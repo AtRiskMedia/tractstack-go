@@ -17,7 +17,7 @@ import (
 )
 
 const (
-	sourceMaxFileBytes  = 2 << 20 // 2 MiB
+	sourceMaxFileBytes   = 2 << 20 // 2 MiB
 	sourceMaxTreeEntries = 20000
 )
 

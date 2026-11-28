@@ -75,14 +75,18 @@ type Container struct {
 	ShopifyService              *services.ShopifyService
 	ShopifyReconciliationWorker *services.ShopifyReconciliationWorker
 	BunnyService                *services.BunnyService
+	AssemblyAITranscriptService *services.AssemblyAITranscriptService
+	VideoPipelineService        *services.VideoPipelineService
+	VideoPipelineWorker         *services.VideoPipelineWorker
+	TranscriptService           *services.TranscriptService
 	Service                     *fts.Service
-	ExtendAssetService     *services.ExtendAssetService
-	ExtendSourceService    *services.ExtendSourceService
-	ExtendRegistryService  *services.ExtendRegistryService
-	ExtendUsageService     *services.ExtendUsageService
-	ExtendRebuildService   *services.ExtendRebuildService
-	ExtendCustomCSSService *services.ExtendCustomCSSService
-	ExtendHistoryService   *services.ExtendHistoryService
+	ExtendAssetService          *services.ExtendAssetService
+	ExtendSourceService         *services.ExtendSourceService
+	ExtendRegistryService       *services.ExtendRegistryService
+	ExtendUsageService          *services.ExtendUsageService
+	ExtendRebuildService        *services.ExtendRebuildService
+	ExtendCustomCSSService      *services.ExtendCustomCSSService
+	ExtendHistoryService        *services.ExtendHistoryService
 
 	// Infrastructure Dependencies
 	TenantManager  *tenant.Manager
@@ -155,6 +159,12 @@ func NewContainer(tenantManager *tenant.Manager, cacheManager *manager.Manager) 
 
 	// Bunny Stream integration (video resources)
 	bunnyService := services.NewBunnyService(logger, tenantManager, resourceService)
+
+	// Video pipeline (upload, encode, transcribe on request)
+	assemblyAITranscriptService := services.NewAssemblyAITranscriptService(logger)
+	videoPipelineService := services.NewVideoPipelineService(logger, bunnyService, resourceService, assemblyAITranscriptService)
+	videoPipelineWorker := services.NewVideoPipelineWorker(videoPipelineService, tenantManager, logger)
+	transcriptService := services.NewTranscriptService(logger)
 
 	emailConfigLoader := tenant.NewLocalEmailConfigLoader()
 	emailTemplateService := services.NewEmailTemplateService(emailConfigLoader, logger, perfTracker)
@@ -304,14 +314,18 @@ func NewContainer(tenantManager *tenant.Manager, cacheManager *manager.Manager) 
 		ShopifyService:              shopifyService,
 		ShopifyReconciliationWorker: shopifyReconciliationWorker,
 		BunnyService:                bunnyService,
+		AssemblyAITranscriptService: assemblyAITranscriptService,
+		VideoPipelineService:        videoPipelineService,
+		VideoPipelineWorker:         videoPipelineWorker,
+		TranscriptService:           transcriptService,
 		Service:                     ftsService,
-		ExtendAssetService:     extendAssetService,
-		ExtendSourceService:    extendSourceService,
-		ExtendRegistryService:  extendRegistryService,
-		ExtendUsageService:     extendUsageService,
-		ExtendRebuildService:   extendRebuildService,
-		ExtendCustomCSSService: extendCustomCSSService,
-		ExtendHistoryService:   extendHistoryService,
+		ExtendAssetService:          extendAssetService,
+		ExtendSourceService:         extendSourceService,
+		ExtendRegistryService:       extendRegistryService,
+		ExtendUsageService:          extendUsageService,
+		ExtendRebuildService:        extendRebuildService,
+		ExtendCustomCSSService:      extendCustomCSSService,
+		ExtendHistoryService:        extendHistoryService,
 
 		// Infrastructure
 		TenantManager: tenantManager,

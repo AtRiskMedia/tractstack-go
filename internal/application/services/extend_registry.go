@@ -17,7 +17,7 @@ var (
 	codehooksManagedRe = regexp.MustCompile(`(?s)^\s*export\s+const\s+availableCodeHookIds\s*:\s*string\[\]\s*=\s*\[(.*?)\];\s*$`)
 	stringLiteralRe    = regexp.MustCompile(`['"]([^'"]+)['"]`)
 	importFromRe       = regexp.MustCompile(`(?m)^\s*import\s+(?:[\w*{}\s,]+\s+from\s+)?['"]([^'"]+)['"]\s*;?\s*$`)
-	clientDirectiveRe = regexp.MustCompile(`client:(?:load|only|idle|visible)`)
+	clientDirectiveRe  = regexp.MustCompile(`client:(?:load|only|idle|visible)`)
 )
 
 // ExtendRegistry is the on-disk / in-memory extend.json shape (version 1).
@@ -395,4 +395,3 @@ func resolveLocalImport(sourceRoot, fromDir, spec string) (rel string, ok bool) 
 	}
 	return "", false
 }
-

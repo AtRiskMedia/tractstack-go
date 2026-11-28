@@ -4,7 +4,11 @@ package services
 
 import (
 	"bytes"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -28,6 +32,10 @@ const (
 
 	bunnyCoreAPIBase   = "https://api.bunny.net"
 	bunnyStreamAPIBase = "https://video.bunnycdn.com"
+	bunnyTusEndpoint   = "https://video.bunnycdn.com/tusupload"
+
+	bunnyWebhookSignatureVersion   = "v1"
+	bunnyWebhookSignatureAlgorithm = "hmac-sha256"
 
 	bunnyLibrariesPerPage = 100
 	bunnyVideosPerPage    = 25
@@ -214,17 +222,19 @@ func (s *BunnyService) doRequest(method, requestURL, accessKey string, body any)
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		// A VendorError carries the status, so callers can tell a 404 and a
+		// permanent rejection from a temporary failure.
+		vendorErr := &VendorError{Vendor: VendorBunny, Status: resp.StatusCode}
 		switch resp.StatusCode {
 		case http.StatusUnauthorized, http.StatusForbidden:
-			return nil, fmt.Errorf("bunny rejected the API key (%s)", resp.Status)
+			vendorErr.Message = fmt.Sprintf("bunny rejected the API key (%s)", resp.Status)
 		case http.StatusNotFound:
-			return nil, fmt.Errorf("bunny could not find it (%s)", resp.Status)
+			vendorErr.Message = fmt.Sprintf("bunny could not find it (%s)", resp.Status)
+		default:
+			vendorErr.Detail = truncateVendorDetail(string(respBody))
+			vendorErr.Message = fmt.Sprintf("bunny api error: %s %s", resp.Status, vendorErr.Detail)
 		}
-		detail := strings.TrimSpace(string(respBody))
-		if len(detail) > 300 {
-			detail = detail[:300]
-		}
-		return nil, fmt.Errorf("bunny api error: %s %s", resp.Status, detail)
+		return nil, vendorErr
 	}
 
 	return respBody, nil
@@ -430,9 +440,9 @@ func buildBunnyLibraryStatus(library *BunnyLibrary, zone *BunnyPullZone) *BunnyL
 // uploaded afterwards. DRM, token authentication and referrer rules are reported by
 // LibraryStatus and never changed here.
 //
-// goBackend is StoryKeep's PUBLIC_GO_BACKEND. It is accepted and not used yet.
+// goBackend is StoryKeep's PUBLIC_GO_BACKEND. The library's webhook URL is built from
+// it, as the Shopify webhook URL is: Go has no public-URL setting of its own.
 func (s *BunnyService) ApplyRecommendedSettings(tenantCtx *tenant.Context, goBackend string) (*BunnyApplyResult, error) {
-	_ = goBackend
 
 	accountKey := tenantCtx.Config.BunnyAPIKey
 	libraryID := tenantCtx.Config.BunnyLibraryID
@@ -462,6 +472,15 @@ func (s *BunnyService) ApplyRecommendedSettings(tenantCtx *tenant.Context, goBac
 	} else {
 		update["ExposeOriginals"] = true
 		result.Applied = append(result.Applied, "ExposeOriginals")
+	}
+	if webhookBase, err := ParseWebhookBase(goBackend); err != nil || webhookBase == "" {
+		result.Skipped = append(result.Skipped, BunnySkippedSetting{
+			Setting: "WebhookUrl",
+			Reason:  "The webhook URL was not set, because this site's backend address is missing or is not a valid http(s) address.",
+		})
+	} else {
+		update["WebhookUrl"] = BunnyWebhookURL(webhookBase, tenantCtx.TenantID)
+		result.Applied = append(result.Applied, "WebhookUrl")
 	}
 
 	requestURL := fmt.Sprintf("%s/videolibrary/%s", bunnyCoreAPIBase, libraryID)
@@ -722,4 +741,311 @@ func (s *BunnyService) ImportVideo(tenantCtx *tenant.Context, guid string) (*con
 		return nil, err
 	}
 	return s.UpsertVideoResource(tenantCtx, s.TransformVideo(video))
+}
+
+// BunnyTusUpload is what the browser needs to upload one video straight to Bunny over TUS.
+type BunnyTusUpload struct {
+	GUID        string `json:"guid"`
+	LibraryID   string `json:"libraryId"`
+	Expire      int64  `json:"expire"`
+	Signature   string `json:"signature"`
+	TusEndpoint string `json:"tusEndpoint"`
+}
+
+// BunnyPlayData holds the two media fields of Bunny's VideoPlayDataModel.
+type BunnyPlayData struct {
+	// FallbackURL is a CDN URL prefix for the MP4 fallback renditions, not a file.
+	FallbackURL string `json:"fallbackUrl"`
+	// OriginalURL is the original upload, only present when the library serves originals.
+	OriginalURL string `json:"originalUrl"`
+}
+
+// BunnyWebhookEvent is the body of a Bunny Stream webhook. Its Status numbering differs
+// from VideoModel.status; the pipeline only uses the event to wake a job and decides
+// every transition from a fresh GetVideo.
+type BunnyWebhookEvent struct {
+	VideoLibraryID      int64  `json:"VideoLibraryId"`
+	VideoGUID           string `json:"VideoGuid"`
+	Status              int    `json:"Status"`
+	EventID             string `json:"EventId"`
+	IsLiveStreamWebhook bool   `json:"IsLiveStreamWebhook"`
+}
+
+// ErrNoFetchableMedia means no MP4 fallback and no original file of a video could be
+// fetched. The files can appear shortly after encoding finishes, so it is retried.
+var ErrNoFetchableMedia = errors.New("no fetchable media file")
+
+// bunnyFallbackHeights are the MP4 fallback renditions probed, smallest first:
+// transcription only needs the audio.
+var bunnyFallbackHeights = []int{240, 360, 480, 720, 1080}
+
+// ParseWebhookBase validates the backend address StoryKeep sends (its PUBLIC_GO_BACKEND)
+// and returns it as a bare http(s) origin. An empty value is allowed and returns "".
+// Go sends a secret header to URLs built from it, so anything else is refused.
+func ParseWebhookBase(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", nil
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return "", fmt.Errorf("the backend address is not a valid URL")
+	}
+	if parsed.Scheme != "http" && parsed.Scheme != "https" {
+		return "", fmt.Errorf("the backend address must start with http:// or https://")
+	}
+	if parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return "", fmt.Errorf("the backend address must be a plain origin such as https://example.com")
+	}
+	if parsed.Path != "" && parsed.Path != "/" {
+		return "", fmt.Errorf("the backend address must be a plain origin such as https://example.com")
+	}
+	return parsed.Scheme + "://" + parsed.Host, nil
+}
+
+// BunnyWebhookURL is the URL Bunny calls for a tenant. The tenant id is part of it,
+// because webhook requests carry no tenant header.
+func BunnyWebhookURL(webhookBase, tenantID string) string {
+	return fmt.Sprintf("%s/api/v1/hooks/bunny?tenantId=%s", webhookBase, url.QueryEscape(tenantID))
+}
+
+// CreateVideo creates an empty video in the tenant's Bunny library, ready to receive an upload.
+func (s *BunnyService) CreateVideo(tenantCtx *tenant.Context, title string) (*BunnyVideo, error) {
+	libraryID, libraryKey, err := libraryCredentials(tenantCtx)
+	if err != nil {
+		return nil, err
+	}
+
+	requestURL := fmt.Sprintf("%s/library/%s/videos", bunnyStreamAPIBase, libraryID)
+	body, err := s.doRequest(http.MethodPost, requestURL, libraryKey, map[string]any{"title": title})
+	if err != nil {
+		return nil, err
+	}
+
+	var video BunnyVideo
+	if err := json.Unmarshal(body, &video); err != nil {
+		return nil, fmt.Errorf("failed to decode bunny video: %w", err)
+	}
+	if video.GUID == "" {
+		return nil, fmt.Errorf("bunny returned no guid for the new video")
+	}
+	video.Raw = json.RawMessage(body)
+	return &video, nil
+}
+
+// DeleteVideo deletes a video from the tenant's Bunny library. A video Bunny no longer
+// has counts as deleted.
+func (s *BunnyService) DeleteVideo(tenantCtx *tenant.Context, guid string) error {
+	if !bunnyGUIDPattern.MatchString(guid) {
+		return fmt.Errorf("invalid bunny video guid")
+	}
+	libraryID, libraryKey, err := libraryCredentials(tenantCtx)
+	if err != nil {
+		return err
+	}
+
+	requestURL := fmt.Sprintf("%s/library/%s/videos/%s", bunnyStreamAPIBase, libraryID, guid)
+	if _, err := s.doRequest(http.MethodDelete, requestURL, libraryKey, nil); err != nil && !IsVendorNotFound(err) {
+		return err
+	}
+	return nil
+}
+
+// SignTusUpload signs a browser TUS upload of one video:
+// hex(SHA256(libraryId + libraryApiKey + expire + guid)), expire in Unix seconds.
+func (s *BunnyService) SignTusUpload(tenantCtx *tenant.Context, guid string, expire time.Time) (*BunnyTusUpload, error) {
+	if !bunnyGUIDPattern.MatchString(guid) {
+		return nil, fmt.Errorf("invalid bunny video guid")
+	}
+	libraryID, libraryKey, err := libraryCredentials(tenantCtx)
+	if err != nil {
+		return nil, err
+	}
+
+	expireUnix := expire.Unix()
+	sum := sha256.Sum256([]byte(libraryID + libraryKey + strconv.FormatInt(expireUnix, 10) + guid))
+	return &BunnyTusUpload{
+		GUID:        guid,
+		LibraryID:   libraryID,
+		Expire:      expireUnix,
+		Signature:   hex.EncodeToString(sum[:]),
+		TusEndpoint: bunnyTusEndpoint,
+	}, nil
+}
+
+// webhookSigningKey is the one place that knows which key signs Bunny webhooks: the
+// library's read-only API key, per the current Bunny docs.
+func webhookSigningKey(tenantCtx *tenant.Context) string {
+	return tenantCtx.Config.BunnyReadOnlyAPIKey
+}
+
+// VerifyWebhook validates a Bunny webhook: the version and algorithm headers, then the
+// signature, a lowercase hex HMAC-SHA256 of the raw body.
+func (s *BunnyService) VerifyWebhook(tenantCtx *tenant.Context, body []byte, version, algorithm, signature string) bool {
+	key := webhookSigningKey(tenantCtx)
+	if key == "" {
+		s.logger.System().Warn("Bunny read-only API key not configured for tenant", "tenantId", tenantCtx.TenantID)
+		return false
+	}
+	return verifyBunnyWebhookSignature(key, body, version, algorithm, signature)
+}
+
+func verifyBunnyWebhookSignature(key string, body []byte, version, algorithm, signature string) bool {
+	if key == "" || signature == "" {
+		return false
+	}
+	if version != bunnyWebhookSignatureVersion || algorithm != bunnyWebhookSignatureAlgorithm {
+		return false
+	}
+
+	mac := hmac.New(sha256.New, []byte(key))
+	mac.Write(body)
+	expectedSignature := hex.EncodeToString(mac.Sum(nil))
+
+	return hmac.Equal([]byte(signature), []byte(expectedSignature))
+}
+
+// GetPlayData fetches a video's play data, which names its MP4 fallback prefix and original file.
+func (s *BunnyService) GetPlayData(tenantCtx *tenant.Context, guid string) (*BunnyPlayData, error) {
+	if !bunnyGUIDPattern.MatchString(guid) {
+		return nil, fmt.Errorf("invalid bunny video guid")
+	}
+	libraryID, libraryKey, err := libraryCredentials(tenantCtx)
+	if err != nil {
+		return nil, err
+	}
+
+	requestURL := fmt.Sprintf("%s/library/%s/videos/%s/play", bunnyStreamAPIBase, libraryID, guid)
+	body, err := s.doRequest(http.MethodGet, requestURL, libraryKey, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	var playData BunnyPlayData
+	if err := json.Unmarshal(body, &playData); err != nil {
+		return nil, fmt.Errorf("failed to decode bunny play data: %w", err)
+	}
+	return &playData, nil
+}
+
+// mediaURLCandidates lists the files to try for a video, in order, without repeats:
+//
+//  1. the MP4 fallback renditions next to the play data's fallbackUrl, smallest first.
+//     Bunny documents fallbackUrl as a "CDN URL prefix", but it has been seen to name one
+//     rendition's file (…/play_720p.mp4), so both shapes are handled: a file's folder is
+//     used as the prefix, and the named file is tried too. A bare prefix is never a candidate;
+//  2. the same renditions on the library's CDN host, whatever the play data said;
+//  3. the play data's originalUrl, then the original on the CDN host.
+func mediaURLCandidates(playData *BunnyPlayData, cdnHost, guid string) []string {
+	candidates := make([]string, 0, 2*len(bunnyFallbackHeights)+3)
+	seen := make(map[string]bool)
+	add := func(candidate string) {
+		if candidate != "" && !seen[candidate] {
+			seen[candidate] = true
+			candidates = append(candidates, candidate)
+		}
+	}
+
+	if playData != nil && playData.FallbackURL != "" {
+		prefix := playData.FallbackURL
+		namedFile := ""
+		if strings.HasSuffix(strings.ToLower(prefix), ".mp4") {
+			namedFile = prefix
+			if cut := strings.LastIndex(prefix, "/"); cut >= 0 {
+				prefix = prefix[:cut]
+			}
+		}
+		prefix = strings.TrimRight(prefix, "/") + "/"
+		for _, height := range bunnyFallbackHeights {
+			add(fmt.Sprintf("%splay_%dp.mp4", prefix, height))
+		}
+		add(namedFile)
+	}
+
+	if cdnHost != "" {
+		for _, height := range bunnyFallbackHeights {
+			add(fmt.Sprintf("https://%s/%s/play_%dp.mp4", cdnHost, guid, height))
+		}
+	}
+
+	if playData != nil {
+		add(playData.OriginalURL)
+	}
+	if cdnHost != "" {
+		add(fmt.Sprintf("https://%s/%s/original", cdnHost, guid))
+	}
+	return candidates
+}
+
+// ResolveMediaURL picks the media file AssemblyAI will fetch: the first candidate that
+// answers a probe. It returns ErrNoFetchableMedia when none does.
+func (s *BunnyService) ResolveMediaURL(tenantCtx *tenant.Context, guid string) (string, error) {
+	if !bunnyGUIDPattern.MatchString(guid) {
+		return "", fmt.Errorf("invalid bunny video guid")
+	}
+
+	playData, err := s.GetPlayData(tenantCtx, guid)
+	if err != nil {
+		// The probe is the final check: fall back to the CDN host's well-known paths.
+		s.logger.System().Warn("Bunny play data unavailable, probing CDN paths", "tenantId", tenantCtx.TenantID, "guid", guid, "error", err)
+		playData = nil
+	}
+
+	// What Bunny answered for each file is kept, so a failure says why: 403 means a
+	// library restriction, 404 means the file was never produced.
+	answers := make([]string, 0, 2)
+	for _, candidate := range mediaURLCandidates(playData, tenantCtx.Config.BunnyCDNHostname, guid) {
+		status := s.probeStatus(candidate)
+		if status == http.StatusOK || status == http.StatusPartialContent {
+			return candidate, nil
+		}
+		answer := "no answer"
+		if status != 0 {
+			answer = strconv.Itoa(status)
+		}
+		s.logger.System().Debug("Bunny media probe failed", "tenantId", tenantCtx.TenantID, "url", candidate, "answer", answer)
+		if !containsString(answers, answer) {
+			answers = append(answers, answer)
+		}
+	}
+	if len(answers) == 0 {
+		return "", ErrNoFetchableMedia
+	}
+	return "", fmt.Errorf("%w (Bunny answered %s)", ErrNoFetchableMedia, strings.Join(answers, ", "))
+}
+
+func containsString(values []string, value string) bool {
+	for _, v := range values {
+		if v == value {
+			return true
+		}
+	}
+	return false
+}
+
+// ProbeURL reports whether a media URL can be fetched by an outside service: a GET for
+// the first byte, with no referrer, answered 200 or 206. The body is closed unread,
+// because a 200 carries the whole file.
+func (s *BunnyService) ProbeURL(mediaURL string) bool {
+	status := s.probeStatus(mediaURL)
+	return status == http.StatusOK || status == http.StatusPartialContent
+}
+
+// probeStatus performs the probe and returns the HTTP status, or 0 when there was no answer.
+func (s *BunnyService) probeStatus(mediaURL string) int {
+	req, err := http.NewRequest(http.MethodGet, mediaURL, nil)
+	if err != nil {
+		return 0
+	}
+	req.Header.Set("Range", "bytes=0-0")
+
+	client := &http.Client{Timeout: config.BunnyProbeTimeout}
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0
+	}
+	if closeErr := resp.Body.Close(); closeErr != nil {
+		s.logger.System().Warn("Failed to close Bunny probe response body", "error", closeErr)
+	}
+	return resp.StatusCode
 }

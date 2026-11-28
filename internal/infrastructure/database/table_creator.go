@@ -141,6 +141,49 @@ var tables = []string{
 		used_at TIMESTAMP,
 		created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
 	)`,
+	`CREATE TABLE IF NOT EXISTS video_pipeline_jobs (
+		id TEXT PRIMARY KEY,
+		resource_id TEXT NOT NULL UNIQUE,
+		bunny_guid TEXT NOT NULL UNIQUE,
+		stage TEXT NOT NULL,
+		auto_transcribe INTEGER NOT NULL DEFAULT 0,
+		attempts INTEGER NOT NULL DEFAULT 0,
+		next_run_at TIMESTAMP NOT NULL,
+		aai_transcript_id TEXT,
+		media_url TEXT,
+		webhook_base TEXT,
+		last_error TEXT,
+		created_at TIMESTAMP NOT NULL,
+		updated_at TIMESTAMP NOT NULL
+	)`,
+	`CREATE TABLE IF NOT EXISTS bunny_webhook_events (
+		event_id TEXT PRIMARY KEY,
+		video_guid TEXT,
+		status INTEGER,
+		received_at TIMESTAMP NOT NULL
+	)`,
+	`CREATE TABLE IF NOT EXISTS transcripts (
+		id TEXT PRIMARY KEY,
+		resource_id TEXT NOT NULL UNIQUE,
+		bunny_guid TEXT NOT NULL,
+		aai_transcript_id TEXT NOT NULL,
+		language_code TEXT,
+		speech_model TEXT,
+		audio_duration_ms INTEGER,
+		word_count INTEGER NOT NULL,
+		chunk_size INTEGER NOT NULL,
+		sentences_json TEXT NOT NULL,
+		paragraphs_json TEXT NOT NULL,
+		created_at TIMESTAMP NOT NULL,
+		updated_at TIMESTAMP NOT NULL
+	)`,
+	`CREATE TABLE IF NOT EXISTS transcript_word_chunks (
+		transcript_id TEXT NOT NULL,
+		chunk_index INTEGER NOT NULL,
+		first_word INTEGER NOT NULL,
+		words_json TEXT NOT NULL,
+		PRIMARY KEY (transcript_id, chunk_index)
+	)`,
 }
 
 var indexes = []string{
@@ -184,4 +227,6 @@ var indexes = []string{
 	`CREATE UNIQUE INDEX IF NOT EXISTS idx_admins_one_main ON admins(is_main) WHERE is_main = 1`,
 	`CREATE INDEX IF NOT EXISTS idx_admin_tokens_admin ON admin_tokens(admin_id)`,
 	`CREATE INDEX IF NOT EXISTS idx_admin_tokens_expires ON admin_tokens(expires_at)`,
+	`CREATE INDEX IF NOT EXISTS idx_vpj_due ON video_pipeline_jobs(stage, next_run_at)`,
+	`CREATE INDEX IF NOT EXISTS idx_vpj_aai ON video_pipeline_jobs(aai_transcript_id)`,
 }

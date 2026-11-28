@@ -324,6 +324,12 @@ func (h *ConfigHandlers) UpdateAdvancedConfig(c *gin.Context) {
 		h.bunnyService.StoreResolvedLibrary(tenantCtx, bunnyLibrary)
 	}
 
+	// Create the AssemblyAI webhook secret once Bunny is connected (video pipeline)
+	if err := h.configService.EnsureAAIWebhookSecret(tenantCtx); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+
 	// Save configuration through service
 	if err := h.configService.SaveAdvancedConfig(tenantCtx); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})

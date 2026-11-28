@@ -15,6 +15,7 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/types"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/security"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	pkgconfig "github.com/AtRiskMedia/tractstack-go/pkg/config"
 
@@ -237,6 +238,25 @@ func (c *ConfigService) ProcessAdvancedConfigUpdate(
 	return nil
 }
 
+// EnsureAAIWebhookSecret creates the secret AssemblyAI sends back on its webhook, once,
+// when the tenant has a Bunny library and no secret yet. It only changes the in-memory
+// config; the caller saves it with SaveAdvancedConfig. No endpoint returns the secret.
+func (c *ConfigService) EnsureAAIWebhookSecret(tenantCtx *tenant.Context) error {
+	cfg := tenantCtx.Config
+	if cfg.AAIWebhookSecret != "" {
+		return nil
+	}
+	if cfg.BunnyLibraryID == "" || cfg.BunnyLibraryAPIKey == "" {
+		return nil
+	}
+	secret, err := security.GenerateSecureToken(32)
+	if err != nil {
+		return fmt.Errorf("failed to generate the AssemblyAI webhook secret: %w", err)
+	}
+	cfg.AAIWebhookSecret = secret
+	return nil
+}
+
 // TestTursoConnection tests connectivity to a Turso database
 func (c *ConfigService) TestTursoConnection(databaseURL, authToken string) error {
 	if databaseURL == "" || authToken == "" {
@@ -324,6 +344,7 @@ func (c *ConfigService) SaveAdvancedConfig(tenantCtx *tenant.Context) error {
 		"TURSO_AUTH_TOKEN":           tenantCtx.Config.TursoToken,
 		"ADMIN_PASSWORD_HASH":        tenantCtx.Config.AdminPasswordHash,
 		"AAI_API_KEY":                tenantCtx.Config.AAIAPIKey,
+		"AAI_WEBHOOK_SECRET":         tenantCtx.Config.AAIWebhookSecret,
 		"JWT_SECRET":                 tenantCtx.Config.JWTSecret,
 		"AES_KEY":                    tenantCtx.Config.AESKey,
 		"TURSO_ENABLED":              tenantCtx.Config.TursoEnabled,

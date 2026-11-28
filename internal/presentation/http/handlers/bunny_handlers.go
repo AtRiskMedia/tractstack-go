@@ -2,6 +2,10 @@
 package handlers
 
 import (
+	"crypto/hmac"
+	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -24,24 +28,57 @@ type BunnyApplyRecommendedRequest struct {
 	GoBackend string `json:"goBackend"`
 }
 
+// BunnyUploadRequest starts an upload: the title of the new video, whether to transcribe
+// it once Bunny finishes encoding, and StoryKeep's PUBLIC_GO_BACKEND for the webhook.
+type BunnyUploadRequest struct {
+	Title          string `json:"title"`
+	AutoTranscribe bool   `json:"autoTranscribe"`
+	WebhookBase    string `json:"webhookBase"`
+}
+
+// BunnyTranscribeRequest carries StoryKeep's PUBLIC_GO_BACKEND for the webhook.
+type BunnyTranscribeRequest struct {
+	WebhookBase string `json:"webhookBase"`
+}
+
+// aaiWebhookPayload is the body of an AssemblyAI webhook.
+type aaiWebhookPayload struct {
+	TranscriptID string `json:"transcript_id"`
+	Status       string `json:"status"`
+}
+
 // BunnyHandlers provides endpoints for the Bunny Stream integration.
 type BunnyHandlers struct {
-	bunnyService *services.BunnyService
-	logger       *logging.ChanneledLogger
-	perfTracker  *performance.Tracker
+	bunnyService    *services.BunnyService
+	pipelineService *services.VideoPipelineService
+	logger          *logging.ChanneledLogger
+	perfTracker     *performance.Tracker
 }
 
 // NewBunnyHandlers creates a new instance of BunnyHandlers.
 func NewBunnyHandlers(
 	bunnyService *services.BunnyService,
+	pipelineService *services.VideoPipelineService,
 	logger *logging.ChanneledLogger,
 	perfTracker *performance.Tracker,
 ) *BunnyHandlers {
 	return &BunnyHandlers{
-		bunnyService: bunnyService,
-		logger:       logger,
-		perfTracker:  perfTracker,
+		bunnyService:    bunnyService,
+		pipelineService: pipelineService,
+		logger:          logger,
+		perfTracker:     perfTracker,
 	}
+}
+
+// respondPipelineError answers a failed pipeline request: a refused request with its own
+// status and message, anything else as a failed call to a vendor or the database.
+func (h *BunnyHandlers) respondPipelineError(c *gin.Context, err error, fallbackStatus int) {
+	var requestErr *services.PipelineRequestError
+	if errors.As(err, &requestErr) {
+		c.JSON(requestErr.Status, gin.H{"error": requestErr.Message})
+		return
+	}
+	c.JSON(fallbackStatus, gin.H{"error": err.Error()})
 }
 
 // HandleGetLibraries handles GET /api/v1/bunny/libraries (admin).
@@ -205,4 +242,207 @@ func (h *BunnyHandlers) HandleImport(c *gin.Context) {
 	h.logger.System().Info("Bunny video imported", "tenantId", tenantCtx.TenantID, "guid", guid, "resourceId", resource.ID, "duration", time.Since(start))
 	marker.SetSuccess(true)
 	c.JSON(http.StatusOK, resource)
+}
+
+// HandleCreateUpload handles POST /api/v1/bunny/uploads {title, autoTranscribe, webhookBase}:
+// it creates the Bunny video, its bunny-video resource and its pipeline job, and returns
+// what the browser needs to upload the file straight to Bunny over TUS.
+func (h *BunnyHandlers) HandleCreateUpload(c *gin.Context) {
+	tenantCtx, exists := middleware.GetTenantContext(c)
+	if !exists {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
+		return
+	}
+
+	start := time.Now()
+	marker := h.perfTracker.StartOperation("bunny_create_upload", tenantCtx.TenantID)
+	defer marker.Complete()
+
+	var req BunnyUploadRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request format"})
+		return
+	}
+
+	ticket, err := h.pipelineService.StartUpload(tenantCtx, req.Title, req.AutoTranscribe, req.WebhookBase)
+	if err != nil {
+		h.logger.System().Warn("Failed to start Bunny upload", "error", err, "tenantId", tenantCtx.TenantID)
+		h.respondPipelineError(c, err, http.StatusBadGateway)
+		return
+	}
+
+	h.logger.System().Info("Bunny upload created", "tenantId", tenantCtx.TenantID, "resourceId", ticket.ResourceID, "guid", ticket.GUID, "duration", time.Since(start))
+	marker.SetSuccess(true)
+	c.JSON(http.StatusOK, ticket)
+}
+
+// HandleCancelUpload handles DELETE /api/v1/bunny/uploads/:resourceId: it cleans up an
+// upload that did not finish (the empty Bunny video, the resource and the job).
+func (h *BunnyHandlers) HandleCancelUpload(c *gin.Context) {
+	tenantCtx, exists := middleware.GetTenantContext(c)
+	if !exists {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
+		return
+	}
+
+	marker := h.perfTracker.StartOperation("bunny_cancel_upload", tenantCtx.TenantID)
+	defer marker.Complete()
+
+	resourceID := strings.TrimSpace(c.Param("resourceId"))
+	if resourceID == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "resourceId is required"})
+		return
+	}
+
+	if err := h.pipelineService.CancelUpload(tenantCtx, resourceID); err != nil {
+		h.logger.System().Warn("Failed to cancel Bunny upload", "error", err, "tenantId", tenantCtx.TenantID, "resourceId", resourceID)
+		h.respondPipelineError(c, err, http.StatusBadGateway)
+		return
+	}
+
+	marker.SetSuccess(true)
+	c.JSON(http.StatusOK, gin.H{"message": "upload cancelled", "resourceId": resourceID})
+}
+
+// HandleTranscribe handles POST /api/v1/bunny/videos/:resourceId/transcribe {webhookBase}:
+// the Transcribe action. It only changes the video's pipeline job; the worker does the work.
+func (h *BunnyHandlers) HandleTranscribe(c *gin.Context) {
+	tenantCtx, exists := middleware.GetTenantContext(c)
+	if !exists {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
+		return
+	}
+
+	marker := h.perfTracker.StartOperation("bunny_transcribe_video", tenantCtx.TenantID)
+	defer marker.Complete()
+
+	resourceID := strings.TrimSpace(c.Param("resourceId"))
+	if resourceID == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "resourceId is required"})
+		return
+	}
+
+	var req BunnyTranscribeRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request format"})
+		return
+	}
+
+	if err := h.pipelineService.RequestTranscribe(tenantCtx, resourceID, req.WebhookBase); err != nil {
+		h.logger.System().Warn("Transcribe request refused", "error", err, "tenantId", tenantCtx.TenantID, "resourceId", resourceID)
+		h.respondPipelineError(c, err, http.StatusBadGateway)
+		return
+	}
+
+	h.logger.System().Info("Transcribe requested", "tenantId", tenantCtx.TenantID, "resourceId", resourceID)
+	marker.SetSuccess(true)
+	c.JSON(http.StatusOK, gin.H{"message": "transcription requested", "resourceId": resourceID})
+}
+
+// HandleBunnyWebhook handles POST /api/v1/hooks/bunny?tenantId=…, called by Bunny Stream.
+// It verifies the request, records the event and wakes the video's job, then answers at
+// once: Bunny is never called from here.
+func (h *BunnyHandlers) HandleBunnyWebhook(c *gin.Context) {
+	tenantCtx, exists := middleware.GetTenantContext(c)
+	if !exists {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
+		return
+	}
+
+	marker := h.perfTracker.StartOperation("bunny_webhook", tenantCtx.TenantID)
+	defer marker.Complete()
+
+	// The signature covers the raw body: read it before anything parses it.
+	body, err := io.ReadAll(c.Request.Body)
+	if err != nil {
+		h.logger.System().Error("Failed to read webhook body", "error", err)
+		c.JSON(http.StatusBadRequest, gin.H{"error": "failed to read request body"})
+		return
+	}
+
+	if !h.bunnyService.VerifyWebhook(
+		tenantCtx,
+		body,
+		c.GetHeader("X-BunnyStream-Signature-Version"),
+		c.GetHeader("X-BunnyStream-Signature-Algorithm"),
+		c.GetHeader("X-BunnyStream-Signature"),
+	) {
+		h.logger.System().Warn("Invalid Bunny webhook signature", "tenantId", tenantCtx.TenantID)
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid signature"})
+		return
+	}
+
+	var event services.BunnyWebhookEvent
+	if err := json.Unmarshal(body, &event); err != nil {
+		h.logger.System().Error("Failed to parse Bunny webhook", "error", err)
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid webhook payload"})
+		return
+	}
+
+	if strconv.FormatInt(event.VideoLibraryID, 10) != tenantCtx.Config.BunnyLibraryID {
+		h.logger.System().Warn("Bunny webhook for a different library", "tenantId", tenantCtx.TenantID, "libraryId", event.VideoLibraryID)
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "library mismatch"})
+		return
+	}
+
+	isNew, err := h.pipelineService.RecordBunnyEvent(tenantCtx, &event)
+	if err != nil {
+		// A 5xx makes Bunny deliver the event again.
+		h.logger.System().Error("Failed to record Bunny webhook", "error", err, "tenantId", tenantCtx.TenantID)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to record event"})
+		return
+	}
+	if !isNew {
+		h.logger.System().Debug("Bunny webhook redelivery ignored", "tenantId", tenantCtx.TenantID, "eventId", event.EventID)
+	}
+
+	marker.SetSuccess(true)
+	c.JSON(http.StatusOK, gin.H{"status": "ok"})
+}
+
+// HandleAAIWebhook handles POST /api/v1/hooks/aai?tenantId=…, called by AssemblyAI when
+// a transcript finishes. It checks the tenant's secret, wakes the job and answers at
+// once (AssemblyAI allows 10 s): AssemblyAI is never called from here.
+func (h *BunnyHandlers) HandleAAIWebhook(c *gin.Context) {
+	tenantCtx, exists := middleware.GetTenantContext(c)
+	if !exists {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
+		return
+	}
+
+	marker := h.perfTracker.StartOperation("aai_webhook", tenantCtx.TenantID)
+	defer marker.Complete()
+
+	body, err := io.ReadAll(c.Request.Body)
+	if err != nil {
+		h.logger.System().Error("Failed to read webhook body", "error", err)
+		c.JSON(http.StatusBadRequest, gin.H{"error": "failed to read request body"})
+		return
+	}
+
+	// Every request is refused while the tenant has no secret.
+	secret := tenantCtx.Config.AAIWebhookSecret
+	token := c.GetHeader(services.AAIWebhookTokenHeader)
+	if secret == "" || token == "" || !hmac.Equal([]byte(token), []byte(secret)) {
+		h.logger.System().Warn("Invalid AssemblyAI webhook token", "tenantId", tenantCtx.TenantID)
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid token"})
+		return
+	}
+
+	var payload aaiWebhookPayload
+	if err := json.Unmarshal(body, &payload); err != nil {
+		h.logger.System().Error("Failed to parse AssemblyAI webhook", "error", err)
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid webhook payload"})
+		return
+	}
+
+	// No matching job also answers 200: there is nothing for AssemblyAI to retry.
+	if _, err := h.pipelineService.WakeByAAITranscriptID(tenantCtx, payload.TranscriptID); err != nil {
+		h.logger.System().Error("Failed to wake job from AssemblyAI webhook", "error", err, "tenantId", tenantCtx.TenantID)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to record event"})
+		return
+	}
+
+	marker.SetSuccess(true)
+	c.JSON(http.StatusOK, gin.H{"status": "ok"})
 }

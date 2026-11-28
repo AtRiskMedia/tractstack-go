@@ -54,7 +54,8 @@ func SetupRoutes(container *container.Container) *gin.Engine {
 	tailwindHandlers := handlers.NewTailwindHandlers(container.TailwindService, container.Logger, container.PerfTracker)
 	searchHandlers := handlers.NewSearchHandlers(container.SearchService, container.Logger, container.PerfTracker)
 	shopifyHandlers := handlers.NewShopifyHandlers(container.ShopifyService, container.ResourceService, container.SaleService, container.Logger, container.PerfTracker)
-	bunnyHandlers := handlers.NewBunnyHandlers(container.BunnyService, container.Logger, container.PerfTracker)
+	bunnyHandlers := handlers.NewBunnyHandlers(container.BunnyService, container.VideoPipelineService, container.Logger, container.PerfTracker)
+	transcriptHandlers := handlers.NewTranscriptHandlers(container.TranscriptService, container.Logger, container.PerfTracker)
 	bookingHandlers := handlers.NewBookingHandlers(container.BookingService, container.Logger, container.PerfTracker)
 	saleHandlers := handlers.NewSaleHandlers(container.SaleService, container.Logger, container.PerfTracker)
 	emailTemplateHandlers := handlers.NewEmailTemplateHandlers(container.EmailTemplateService, container.Logger, container.PerfTracker)
@@ -128,6 +129,8 @@ func SetupRoutes(container *container.Container) *gin.Engine {
 	hooksAPI := r.Group("/api/v1/hooks")
 	hooksAPI.Use(middleware.TenantMiddleware(container.TenantManager, container.PerfTracker))
 	hooksAPI.POST("/shopify", shopifyHandlers.HandleWebhook)
+	hooksAPI.POST("/bunny", bunnyHandlers.HandleBunnyWebhook)
+	hooksAPI.POST("/aai", bunnyHandlers.HandleAAIWebhook)
 
 	// API routes with tenant middleware
 	api := r.Group("/api/v1")
@@ -141,6 +144,9 @@ func SetupRoutes(container *container.Container) *gin.Engine {
 		api.POST("/shopify/checkout", shopifyHandlers.HandleCreateCheckout)
 		api.GET("/bunny/videos", authHandlers.AuthMiddleware(), bunnyHandlers.HandleGetVideos)
 		api.POST("/bunny/import", authHandlers.AuthMiddleware(), bunnyHandlers.HandleImport)
+		api.POST("/bunny/uploads", authHandlers.AuthMiddleware(), bunnyHandlers.HandleCreateUpload)
+		api.DELETE("/bunny/uploads/:resourceId", authHandlers.AuthMiddleware(), bunnyHandlers.HandleCancelUpload)
+		api.POST("/bunny/videos/:resourceId/transcribe", authHandlers.AuthMiddleware(), bunnyHandlers.HandleTranscribe)
 		api.GET("/bunny/libraries", authHandlers.AuthMiddleware(), authHandlers.AdminOnlyMiddleware(), bunnyHandlers.HandleGetLibraries)
 		api.GET("/bunny/library/status", authHandlers.AuthMiddleware(), authHandlers.AdminOnlyMiddleware(), bunnyHandlers.HandleGetLibraryStatus)
 		api.POST("/bunny/library/apply-recommended", authHandlers.AuthMiddleware(), authHandlers.AdminOnlyMiddleware(), bunnyHandlers.HandleApplyRecommended)
@@ -167,6 +173,14 @@ func SetupRoutes(container *container.Container) *gin.Engine {
 		{
 			protectedSales.GET("/list", saleHandlers.HandleListSales)
 			protectedSales.GET("/metrics", saleHandlers.HandleGetMetrics)
+		}
+
+		// Protected Transcripts endpoints (Admin/Editor)
+		protectedTranscripts := api.Group("/transcripts")
+		protectedTranscripts.Use(authHandlers.AuthMiddleware())
+		{
+			protectedTranscripts.GET("/:id", transcriptHandlers.HandleGetTranscript)
+			protectedTranscripts.GET("/:id/words", transcriptHandlers.HandleGetTranscriptWords)
 		}
 
 		// Email Templates
