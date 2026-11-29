@@ -148,6 +148,7 @@ func SetupRoutes(container *container.Container) *gin.Engine {
 		api.POST("/bunny/uploads", authHandlers.AuthMiddleware(), bunnyHandlers.HandleCreateUpload)
 		api.DELETE("/bunny/uploads/:resourceId", authHandlers.AuthMiddleware(), bunnyHandlers.HandleCancelUpload)
 		api.POST("/bunny/videos/:resourceId/transcribe", authHandlers.AuthMiddleware(), bunnyHandlers.HandleTranscribe)
+		api.POST("/bunny/videos/:resourceId/page", authHandlers.AuthMiddleware(), bunnyHandlers.HandleLinkPage)
 		api.GET("/bunny/libraries", authHandlers.AuthMiddleware(), authHandlers.AdminOnlyMiddleware(), bunnyHandlers.HandleGetLibraries)
 		api.GET("/bunny/library/status", authHandlers.AuthMiddleware(), authHandlers.AdminOnlyMiddleware(), bunnyHandlers.HandleGetLibraryStatus)
 		api.POST("/bunny/library/apply-recommended", authHandlers.AuthMiddleware(), authHandlers.AdminOnlyMiddleware(), bunnyHandlers.HandleApplyRecommended)
@@ -216,6 +217,7 @@ func SetupRoutes(container *container.Container) *gin.Engine {
 			recipeGroup.POST("/templates/:category/:name", pageRecipeHandlers.HandleSaveRecipe)
 			recipeGroup.DELETE("/templates/:category/:name", pageRecipeHandlers.HandleDeleteRecipe)
 			recipeGroup.POST("/preview", pageRecipeHandlers.HandlePreviewSection)
+			recipeGroup.POST("/run-section", pageRecipeHandlers.HandleRunSection)
 		}
 
 		googleGroup := api.Group("/google")

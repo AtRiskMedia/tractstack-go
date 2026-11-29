@@ -235,7 +235,11 @@ var bunnyWidgetTmpl = template.Must(template.New("bunnyWidget").Parse(
                   
                   var titleSpan = document.createElement('span');
                   titleSpan.className = 'flex items-center text-sm';
-                  titleSpan.innerHTML = '<span class="w-6 h-6 flex items-center justify-center bg-gray-200 rounded-full text-xs mr-2">' + (index + 1) + '</span> ' + chapter.title;
+                  var badge = document.createElement('span');
+                  badge.className = 'w-6 h-6 flex items-center justify-center bg-gray-200 rounded-full text-xs mr-2';
+                  badge.textContent = String(index + 1);
+                  titleSpan.appendChild(badge);
+                  titleSpan.appendChild(document.createTextNode(' ' + chapter.title));
                   
                   var timeLabel = document.createElement('span');
                   timeLabel.className = 'text-sm text-gray-500 ml-auto';

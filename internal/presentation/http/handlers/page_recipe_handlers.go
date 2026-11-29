@@ -210,3 +210,38 @@ func (h *PageRecipeHandlers) HandlePreviewSection(c *gin.Context) {
 	marker.SetSuccess(true)
 	c.JSON(http.StatusOK, gin.H{"data": result})
 }
+
+// HandleRunSection generates the copy of one instance of a recipe section for
+// a video. Nothing is saved.
+func (h *PageRecipeHandlers) HandleRunSection(c *gin.Context) {
+	tenantCtx, exists := middleware.GetTenantContext(c)
+	if !exists {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
+		return
+	}
+
+	marker := h.perfTracker.StartOperation("handler_recipe_run_section", tenantCtx.TenantID)
+	defer marker.Complete()
+
+	var req services.RecipeRunRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		h.logger.System().Warn("Invalid recipe run payload", "error", err, "tenantId", tenantCtx.TenantID)
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid payload structure"})
+		return
+	}
+
+	result, err := h.pageRecipeService.RunSection(tenantCtx, &req)
+	if err != nil {
+		var requestErr *services.RecipeRequestError
+		if errors.As(err, &requestErr) {
+			c.JSON(requestErr.Status, gin.H{"error": requestErr.Message})
+			return
+		}
+		h.logger.System().Error("Recipe run failed", "error", err, "tenantId", tenantCtx.TenantID, "recipe", req.Recipe, "sectionId", req.SectionID)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+
+	marker.SetSuccess(true)
+	c.JSON(http.StatusOK, gin.H{"data": result})
+}

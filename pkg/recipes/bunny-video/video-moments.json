@@ -11,9 +11,6 @@
     "temperature": 0.4,
     "timeoutSeconds": 90
   },
-  "page": {
-    "titleTemplate": "{{VIDEO_TITLE}}"
-  },
   "sections": [
     {
       "id": "intro",

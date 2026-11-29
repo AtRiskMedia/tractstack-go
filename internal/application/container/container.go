@@ -172,7 +172,7 @@ func NewContainer(tenantManager *tenant.Manager, cacheManager *manager.Manager) 
 	emailWorker := services.NewEmailWorker(emailService, emailTemplateService, tenantManager, logger)
 
 	recipeConfigLoader := tenant.NewLocalRecipeConfigLoader()
-	pageRecipeService := services.NewPageRecipeService(recipeConfigLoader, aaiService, logger, perfTracker)
+	pageRecipeService := services.NewPageRecipeService(recipeConfigLoader, aaiService, transcriptService, logger, perfTracker)
 
 	beliefBroadcastService := services.NewBeliefBroadcastService(cacheManager, beliefRegistryService, tenantManager)
 	sessionService := services.NewSessionService(beliefBroadcastService, logger, perfTracker)

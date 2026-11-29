@@ -2,6 +2,7 @@ package services
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -112,7 +113,7 @@ func setupRecipeTest(t *testing.T, gatewayURL string) (*PageRecipeService, *AAIS
 		Logger: logger,
 	}
 
-	service := NewPageRecipeService(tenant.NewLocalRecipeConfigLoader(), aaiService, logger, perfTracker)
+	service := NewPageRecipeService(tenant.NewLocalRecipeConfigLoader(), aaiService, NewTranscriptService(logger), logger, perfTracker)
 	return service, aaiService, tenantCtx
 }
 
@@ -640,5 +641,54 @@ func TestCopyDefaultRecipesSeedsNewTenant(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("the new tenant's design library should have a locked, retained Bunny Video entry")
+	}
+}
+
+func TestVerbatimWarnings(t *testing.T) {
+	spans := []ResolvedSpan{
+		{Type: "quote", Text: "You're not alone."},
+		{Type: "quote", Text: "It is   finished"},
+		{Type: "quote", Text: "This one is missing"},
+	}
+	generated := `<h3>Title</h3><p><em>“You’re not <strong>alone</strong>.”</em></p><p>It is&nbsp;finished &amp; done</p>`
+
+	warnings := VerbatimWarnings(generated, spans)
+	if len(warnings) != 1 {
+		t.Fatalf("expected 1 warning, got %d: %+v", len(warnings), warnings)
+	}
+	if warnings[0].Field != "quote" || !strings.Contains(warnings[0].Message, "This one is missing") {
+		t.Fatalf("unexpected warning: %+v", warnings[0])
+	}
+
+	if got := VerbatimWarnings(generated, nil); got == nil || len(got) != 0 {
+		t.Fatalf("expected an empty, non-nil list, got %#v", got)
+	}
+}
+
+func TestRunSectionRefusals(t *testing.T) {
+	service, _, tenantCtx := setupRecipeTest(t, "http://127.0.0.1:1")
+
+	cases := []struct {
+		name    string
+		request RecipeRunRequest
+		status  int
+	}{
+		{"bad recipe path", RecipeRunRequest{Recipe: "../x", ResourceID: "r", SectionID: "intro"}, 400},
+		{"missing ids", RecipeRunRequest{Recipe: "bunny-video/video-moments"}, 400},
+		{"unknown recipe", RecipeRunRequest{Recipe: "bunny-video/nope", ResourceID: "r", SectionID: "intro"}, 404},
+	}
+	for _, tc := range cases {
+		_, err := service.RunSection(tenantCtx, &tc.request)
+		var requestErr *RecipeRequestError
+		if !errors.As(err, &requestErr) || requestErr.Status != tc.status {
+			t.Errorf("%s: expected a %d RecipeRequestError, got %v", tc.name, tc.status, err)
+		}
+	}
+
+	tenantCtx.Config.AAIAPIKey = ""
+	_, err := service.RunSection(tenantCtx, &RecipeRunRequest{Recipe: "bunny-video/video-moments", ResourceID: "r", SectionID: "intro"})
+	var requestErr *RecipeRequestError
+	if !errors.As(err, &requestErr) || requestErr.Status != 400 || requestErr.Message != "AssemblyAI required" {
+		t.Errorf("expected AssemblyAI required, got %v", err)
 	}
 }

@@ -266,6 +266,31 @@ func (s *VideoPipelineService) RequestTranscribe(tenantCtx *tenant.Context, reso
 	return repo.Update(tenantCtx.TenantID, job)
 }
 
+// LinkPage records the page built from a video on its resource, so the Videos
+// area can offer the page and not a second one.
+func (s *VideoPipelineService) LinkPage(tenantCtx *tenant.Context, resourceID, storyFragmentID string) error {
+	resource, err := tenantCtx.ResourceRepo().FindByID(tenantCtx.TenantID, resourceID)
+	if err != nil {
+		return err
+	}
+	if resource == nil || !IsBunnyVideoResource(resource) {
+		return pipelineRequestError(http.StatusNotFound, "Video not found.")
+	}
+	if storyFragmentID == "" {
+		return pipelineRequestError(http.StatusBadRequest, "storyFragmentId is required.")
+	}
+	storyFragment, err := tenantCtx.StoryFragmentRepo().FindByID(tenantCtx.TenantID, storyFragmentID)
+	if err != nil {
+		return err
+	}
+	if storyFragment == nil {
+		return pipelineRequestError(http.StatusNotFound, "Page not found.")
+	}
+	return s.resourceService.MergeSystemFields(tenantCtx, resourceID, map[string]any{
+		"pageStoryFragmentId": storyFragmentID,
+	})
+}
+
 // startImportedJob creates the job of an imported video: at "probing" when a fresh look
 // at Bunny shows it finished, otherwise at "encoding".
 func (s *VideoPipelineService) startImportedJob(tenantCtx *tenant.Context, resourceID string, guidValue any, webhookBase string, now time.Time) error {

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"regexp"
 	"slices"
 	"strings"
@@ -194,19 +195,21 @@ func (e *RecipeRequestError) Error() string { return e.Message }
 
 // PageRecipeService manages the storage, retrieval and validation of page recipes.
 type PageRecipeService struct {
-	loader      tenant.RecipeConfigLoader
-	aaiService  *AAIService
-	logger      *logging.ChanneledLogger
-	perfTracker *performance.Tracker
+	loader            tenant.RecipeConfigLoader
+	aaiService        *AAIService
+	transcriptService *TranscriptService
+	logger            *logging.ChanneledLogger
+	perfTracker       *performance.Tracker
 }
 
 // NewPageRecipeService creates a new instance of the page recipe service.
-func NewPageRecipeService(loader tenant.RecipeConfigLoader, aaiService *AAIService, logger *logging.ChanneledLogger, perfTracker *performance.Tracker) *PageRecipeService {
+func NewPageRecipeService(loader tenant.RecipeConfigLoader, aaiService *AAIService, transcriptService *TranscriptService, logger *logging.ChanneledLogger, perfTracker *performance.Tracker) *PageRecipeService {
 	return &PageRecipeService{
-		loader:      loader,
-		aaiService:  aaiService,
-		logger:      logger,
-		perfTracker: perfTracker,
+		loader:            loader,
+		aaiService:        aaiService,
+		transcriptService: transcriptService,
+		logger:            logger,
+		perfTracker:       perfTracker,
 	}
 }
 
@@ -745,6 +748,220 @@ func (s *PageRecipeService) PreviewSection(tenantCtx *tenant.Context, request *R
 		HTML:      StripHTMLFence(completion.Content),
 		RequestID: completion.RequestID,
 	}, nil
+}
+
+// RecipeRunRequest is the body of POST /recipes/run-section: one instance of
+// one section of a stored recipe, run against a real video. The browser sends
+// ids and the design shell only; every transcript text is read here.
+type RecipeRunRequest struct {
+	ResourceID string `json:"resourceId"`
+	// Recipe is "<category>/<name>".
+	Recipe    string `json:"recipe"`
+	SectionID string `json:"sectionId"`
+	// MomentID, MomentIndex and MomentCount belong to a moments section.
+	MomentID    string `json:"momentId,omitempty"`
+	MomentIndex int    `json:"momentIndex,omitempty"`
+	MomentCount int    `json:"momentCount,omitempty"`
+	ShellJSON   string `json:"shellJson"`
+	// UserTemplateOverride replaces the section's user template for this run.
+	UserTemplateOverride string `json:"userTemplateOverride,omitempty"`
+}
+
+// RecipeRunResult is the result of a run. HTML has been through
+// StripHTMLFence. Warnings never block; both fields are always present.
+type RecipeRunResult struct {
+	HTML      string                 `json:"html"`
+	Warnings  []RecipeValidationItem `json:"warnings"`
+	RequestID string                 `json:"requestId"`
+}
+
+// recipeRunError turns a refused transcript request into a refused recipe
+// request, so the handler answers it with its own status. Any other error is
+// returned as it is.
+func recipeRunError(err error) error {
+	var transcriptErr *TranscriptRequestError
+	if errors.As(err, &transcriptErr) {
+		return &RecipeRequestError{Status: transcriptErr.Status, Message: transcriptErr.Message}
+	}
+	return err
+}
+
+// RunSection generates the copy of one instance of a recipe section for a
+// video: the whole of a text section, or one moment of a moments section.
+// A refused request comes back as a *RecipeRequestError.
+func (s *PageRecipeService) RunSection(tenantCtx *tenant.Context, request *RecipeRunRequest) (*RecipeRunResult, error) {
+	marker := s.perfTracker.StartOperation("page_recipe_run_section", tenantCtx.TenantID)
+	defer marker.Complete()
+
+	if tenantCtx.Config.AAIAPIKey == "" {
+		return nil, &RecipeRequestError{Status: 400, Message: "AssemblyAI required"}
+	}
+
+	category, name, ok := strings.Cut(request.Recipe, "/")
+	if !ok || !IsValidRecipePathParam(category) || !IsValidRecipePathParam(name) {
+		return nil, &RecipeRequestError{Status: 400, Message: "invalid recipe category or name"}
+	}
+	if request.ResourceID == "" || request.SectionID == "" {
+		return nil, &RecipeRequestError{Status: 400, Message: "resourceId and sectionId are required"}
+	}
+
+	recipe, err := s.GetRecipe(tenantCtx.TenantID, category, name)
+	if err != nil {
+		if IsRecipeNotFound(err) {
+			return nil, &RecipeRequestError{Status: 404, Message: "recipe not found"}
+		}
+		marker.SetError(err)
+		return nil, err
+	}
+	if validation := s.Validate(tenantCtx, category, name, recipe); validation.HasErrors() {
+		first := validation.Errors[0]
+		return nil, &RecipeRequestError{Status: 400, Message: fmt.Sprintf("The recipe has errors and can't be run: %s", first.Message)}
+	}
+
+	var section *RecipeSection
+	for _, raw := range recipe.Sections {
+		parsed, err := ParseRecipeSection(raw)
+		if err == nil && parsed.ID == request.SectionID {
+			section = parsed
+			break
+		}
+	}
+	if section == nil {
+		return nil, &RecipeRequestError{Status: 404, Message: fmt.Sprintf("the recipe has no section %q", request.SectionID)}
+	}
+	if len(RecipeSectionKinds[section.Kind]) == 0 || section.Prompt == nil || section.Input == nil {
+		return nil, &RecipeRequestError{Status: 400, Message: fmt.Sprintf("a %q section has no prompt to run", section.Kind)}
+	}
+	if strings.TrimSpace(request.UserTemplateOverride) != "" {
+		prompt := *section.Prompt
+		prompt.UserTemplate = request.UserTemplateOverride
+		section.Prompt = &prompt
+	}
+
+	resource, err := tenantCtx.ResourceRepo().FindByID(tenantCtx.TenantID, request.ResourceID)
+	if err != nil {
+		marker.SetError(err)
+		return nil, err
+	}
+	if resource == nil || !IsBunnyVideoResource(resource) {
+		return nil, &RecipeRequestError{Status: 404, Message: "Video not found."}
+	}
+	transcriptID, err := s.transcriptService.TranscriptIDForResource(tenantCtx, request.ResourceID)
+	if err != nil {
+		return nil, recipeRunError(err)
+	}
+
+	values := map[string]string{
+		"SHELL_JSON":  request.ShellJSON,
+		"VIDEO_TITLE": resource.Title,
+	}
+	var verbatim []ResolvedSpan
+
+	switch section.Input.Source {
+	case RecipeInputFullTranscript:
+		text, err := s.transcriptService.CorrectedText(tenantCtx, transcriptID, TranscriptTextPrompt, -1, -1)
+		if err != nil {
+			return nil, recipeRunError(err)
+		}
+		values["TRANSCRIPT"] = text
+
+	case RecipeInputMoments:
+		if request.MomentID == "" {
+			return nil, &RecipeRequestError{Status: 400, Message: "momentId is required for a moments section"}
+		}
+		stored, err := tenantCtx.TranscriptMomentRepo().FindByID(tenantCtx.TenantID, request.MomentID)
+		if err != nil {
+			marker.SetError(err)
+			return nil, err
+		}
+		if stored == nil {
+			return nil, &RecipeRequestError{Status: 404, Message: "The moment was not found."}
+		}
+		if stored.TranscriptID != transcriptID {
+			return nil, &RecipeRequestError{Status: 400, Message: "The moment does not belong to this video."}
+		}
+		moment, err := s.transcriptService.ResolveMoment(tenantCtx, request.MomentID, section.Input.AllowedSpanTypes, section.Input.RequiredSpanTypes)
+		if err != nil {
+			return nil, recipeRunError(err)
+		}
+		values["RANGE_TEXT"] = moment.Text
+		values["MOMENT_INDEX"] = fmt.Sprintf("%d", request.MomentIndex)
+		values["MOMENT_COUNT"] = fmt.Sprintf("%d", request.MomentCount)
+		for _, spanType := range transcript.SpanTypes {
+			var lines []string
+			for _, span := range moment.Spans {
+				if span.Type == spanType.ID {
+					lines = append(lines, span.Text)
+				}
+			}
+			values[spanType.Placeholder] = strings.Join(lines, "\n")
+		}
+		for _, span := range moment.Spans {
+			if slices.Contains(section.VerbatimSpanTypes, span.Type) {
+				verbatim = append(verbatim, span)
+			}
+		}
+	}
+
+	recipeLLM, err := ParseRecipeLLM(recipe.LLM)
+	if err != nil {
+		return nil, &RecipeRequestError{Status: 400, Message: "the llm settings can't be read: " + err.Error()}
+	}
+	system, user := NewRecipeRunner().FillPrompt(section, values)
+
+	completion, err := s.aaiService.Complete(tenantCtx, RecipeLLMCall(MergeRecipeLLM(recipeLLM, section.LLM), system, user))
+	if err != nil {
+		marker.SetError(err)
+		return nil, err
+	}
+
+	result := &RecipeRunResult{
+		HTML:      StripHTMLFence(completion.Content),
+		Warnings:  VerbatimWarnings(StripHTMLFence(completion.Content), verbatim),
+		RequestID: completion.RequestID,
+	}
+	marker.SetSuccess(true)
+	return result, nil
+}
+
+var (
+	verbatimTagPattern   = regexp.MustCompile(`<[^>]*>`)
+	verbatimSpacePattern = regexp.MustCompile(`\s+`)
+	verbatimQuotes       = strings.NewReplacer(
+		"‘", "'", "’", "'", "‚", "'", "‛", "'", "`", "'",
+		"“", `"`, "”", `"`, "„", `"`, "‟", `"`, "«", `"`, "»", `"`,
+		" ", " ",
+	)
+)
+
+// normaliseVerbatim prepares text for the verbatim comparison: quote
+// characters are made plain and every run of whitespace becomes one space.
+func normaliseVerbatim(text string) string {
+	return strings.TrimSpace(verbatimSpacePattern.ReplaceAllString(verbatimQuotes.Replace(text), " "))
+}
+
+// VerbatimWarnings checks that the text of every given span appears word for
+// word in generated HTML. The HTML is compared with its tags stripped and its
+// entities unescaped. Each span that is missing gives one warning, whose Field
+// is the span type.
+func VerbatimWarnings(generatedHTML string, spans []ResolvedSpan) []RecipeValidationItem {
+	warnings := []RecipeValidationItem{}
+	output := normaliseVerbatim(html.UnescapeString(verbatimTagPattern.ReplaceAllString(generatedHTML, "")))
+	for _, span := range spans {
+		want := normaliseVerbatim(span.Text)
+		if want == "" || strings.Contains(output, want) {
+			continue
+		}
+		label := span.Type
+		if spanType, ok := transcript.FindSpanType(span.Type); ok {
+			label = strings.ToLower(spanType.Label)
+		}
+		warnings = append(warnings, RecipeValidationItem{
+			Field:   span.Type,
+			Message: fmt.Sprintf("A %s is not in the copy word for word: %q", label, span.Text),
+		})
+	}
+	return warnings
 }
 
 // RecipeLLMCall builds the Complete call for a filled prompt from merged llm

@@ -41,6 +41,11 @@ type BunnyTranscribeRequest struct {
 	WebhookBase string `json:"webhookBase"`
 }
 
+// BunnyLinkPageRequest is the body of POST /api/v1/bunny/videos/:resourceId/page.
+type BunnyLinkPageRequest struct {
+	StoryFragmentID string `json:"storyFragmentId"`
+}
+
 // aaiWebhookPayload is the body of an AssemblyAI webhook.
 type aaiWebhookPayload struct {
 	TranscriptID string `json:"transcript_id"`
@@ -337,6 +342,42 @@ func (h *BunnyHandlers) HandleTranscribe(c *gin.Context) {
 	h.logger.System().Info("Transcribe requested", "tenantId", tenantCtx.TenantID, "resourceId", resourceID)
 	marker.SetSuccess(true)
 	c.JSON(http.StatusOK, gin.H{"message": "transcription requested", "resourceId": resourceID})
+}
+
+// HandleLinkPage handles POST /api/v1/bunny/videos/:resourceId/page {storyFragmentId}:
+// it records the page that was built from the video.
+func (h *BunnyHandlers) HandleLinkPage(c *gin.Context) {
+	tenantCtx, exists := middleware.GetTenantContext(c)
+	if !exists {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
+		return
+	}
+
+	marker := h.perfTracker.StartOperation("bunny_link_video_page", tenantCtx.TenantID)
+	defer marker.Complete()
+
+	resourceID := strings.TrimSpace(c.Param("resourceId"))
+	if resourceID == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "resourceId is required"})
+		return
+	}
+
+	var req BunnyLinkPageRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request format"})
+		return
+	}
+
+	storyFragmentID := strings.TrimSpace(req.StoryFragmentID)
+	if err := h.pipelineService.LinkPage(tenantCtx, resourceID, storyFragmentID); err != nil {
+		h.logger.System().Warn("Video page link refused", "error", err, "tenantId", tenantCtx.TenantID, "resourceId", resourceID)
+		h.respondPipelineError(c, err, http.StatusInternalServerError)
+		return
+	}
+
+	h.logger.System().Info("Video linked to page", "tenantId", tenantCtx.TenantID, "resourceId", resourceID, "storyFragmentId", storyFragmentID)
+	marker.SetSuccess(true)
+	c.JSON(http.StatusOK, gin.H{"message": "page linked", "resourceId": resourceID, "storyFragmentId": storyFragmentID})
 }
 
 // HandleBunnyWebhook handles POST /api/v1/hooks/bunny?tenantId=…, called by Bunny Stream.
