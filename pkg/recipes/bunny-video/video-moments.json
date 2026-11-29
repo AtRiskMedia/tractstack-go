@@ -1,0 +1,114 @@
+{
+  "id": "video-moments",
+  "title": "Video moments",
+  "version": 1,
+  "source": {
+    "resourceCategory": "bunny-video"
+  },
+  "llm": {
+    "model": "claude-sonnet-4-6",
+    "maxTokens": 2000,
+    "temperature": 0.4,
+    "timeoutSeconds": 90
+  },
+  "page": {
+    "titleTemplate": "{{VIDEO_TITLE}}"
+  },
+  "sections": [
+    {
+      "id": "intro",
+      "label": "Intro",
+      "kind": "text",
+      "video": "player",
+      "input": {
+        "source": "fullTranscript"
+      },
+      "prompt": {
+        "system": "You are an expert web designer and copywriter. You write the opening section of a web page that presents a video, working only from the video's transcript. Your copy is accurate, engaging, well spaced and highly readable.",
+        "user_template": "Here is the design 'shell' and 'theme' (bgColour, parentClasses and defaultClasses) you must write your HTML for. Your HTML will be placed *inside* this shell. Use the `defaultClasses` as your base theme for styling:\n{{SHELL_JSON}}\n\nWrite the introduction for the page of this video.\n\nVideo title: \"{{VIDEO_TITLE}}\"\n\nTranscript:\n{{TRANSCRIPT}}\n\nThe introduction has a headline that names what the video is about, then one or two short paragraphs that tell a visitor what they will see and why it is worth watching. To make the headline stand out, you may wrap key words in `<span>` tags with classes.\n\nCRITICAL RULES:\n1. Respond *only* with the raw HTML. No explanations and no code fences.\n2. Use only these tags: `<h2>`, `<h3>`, `<p>`, `<span>`, `<em>`, `<strong>`. Never use `<h1>`, `<button>`, `<a>`, `<img>`, `<ul>` or `<div>`. A button that plays this part of the video is added afterwards; do not write one, and do not tell the reader to watch or click.\n3. Start with exactly one `<h2>`, then write only `<p>` elements. Use no other heading.\n4. You are responsible for the inner layout and visual rhythm. Add vertical margins (for example `mt-4`, `mt-6`, `mt-8`) to block elements so that no two elements touch.\n5. For responsive styles use only the `md:` and `xl:` prefixes. Do not use `sm:` or `lg:`.\n6. All text must have high contrast (WCAG AA) against the `bgColour` in the shell. Readability comes first.\n7. Write only what the source material supports. Do not invent names, numbers, events or quotes."
+      },
+      "design": {
+        "category": "default",
+        "title": "Video intro"
+      },
+      "llm": {
+        "maxTokens": 2000,
+        "timeoutSeconds": 180
+      }
+    },
+    {
+      "id": "player",
+      "label": "Video player",
+      "kind": "player",
+      "design": {
+        "category": "default",
+        "title": "Bunny Video"
+      }
+    },
+    {
+      "id": "moments",
+      "label": "Moments",
+      "kind": "moments",
+      "video": "player",
+      "input": {
+        "source": "moments",
+        "allowedSpanTypes": [
+          "headline",
+          "anecdote",
+          "quote"
+        ],
+        "requiredSpanTypes": [
+          "anecdote"
+        ]
+      },
+      "prompt": {
+        "system": "You are an expert web designer and copywriter. You write one section of a web page about one moment of a video, working only from the excerpts of its transcript you are given. Your copy is accurate, engaging, well spaced and highly readable.",
+        "user_template": "Here is the design 'shell' and 'theme' (bgColour, parentClasses and defaultClasses) you must write your HTML for. Your HTML will be placed *inside* this shell. Use the `defaultClasses` as your base theme for styling:\n{{SHELL_JSON}}\n\nWrite the section for moment {{MOMENT_INDEX}} of {{MOMENT_COUNT}} of the video \"{{VIDEO_TITLE}}\".\n\nHeadline material (may be empty):\n{{HEADLINES}}\n\nWhat happened, in the speaker's words:\n{{ANECDOTES}}\n\nDirect quotes (may be empty):\n{{QUOTES}}\n\nThe section has a short headline for this moment, then one or two paragraphs that retell what happened in the third person. The headline also becomes this moment's chapter title in the video player, so keep it under eight words. Base the headline on the headline material when there is any.\n\nWhen direct quotes are given, include each one, each in its own `<p>`, inside quotation marks and wrapped in `<em>`. Reproduce every quote word for word, exactly as given: do not correct, shorten or rephrase it.\n\nCRITICAL RULES:\n1. Respond *only* with the raw HTML. No explanations and no code fences.\n2. Use only these tags: `<h2>`, `<h3>`, `<p>`, `<span>`, `<em>`, `<strong>`. Never use `<h1>`, `<button>`, `<a>`, `<img>`, `<ul>` or `<div>`. A button that plays this part of the video is added afterwards; do not write one, and do not tell the reader to watch or click.\n3. Start with exactly one `<h3>`, then write only `<p>` elements. Use no other heading.\n4. You are responsible for the inner layout and visual rhythm. Add vertical margins (for example `mt-4`, `mt-6`, `mt-8`) to block elements so that no two elements touch.\n5. For responsive styles use only the `md:` and `xl:` prefixes. Do not use `sm:` or `lg:`.\n6. All text must have high contrast (WCAG AA) against the `bgColour` in the shell. Readability comes first.\n7. Write only what the source material supports. Do not invent names, numbers, events or quotes."
+      },
+      "design": {
+        "category": "default",
+        "title": "Video moment"
+      },
+      "alternateDesign": {
+        "category": "default",
+        "title": "Video moment alt"
+      },
+      "verbatimSpanTypes": [
+        "quote"
+      ],
+      "seekButton": {
+        "label": "Watch this Moment",
+        "buttonClasses": {
+          "fontWEIGHT": [
+            "bold"
+          ],
+          "textDECORATION": [
+            "underline"
+          ],
+          "textUNDERLINEOFFSET": [
+            "2"
+          ],
+          "textCOLOR": [
+            "brand-5"
+          ]
+        },
+        "buttonHoverClasses": {
+          "textUNDERLINEOFFSET": [
+            "4"
+          ],
+          "textCOLOR": [
+            "brand-1"
+          ]
+        }
+      },
+      "breaks": {
+        "enabled": false,
+        "variants": [
+          "cutwide1",
+          "cutwide2"
+        ],
+        "collection": "kCz"
+      }
+    }
+  ]
+}

@@ -714,6 +714,453 @@
   },
   {
     "category": "default",
+    "title": "Bunny Video",
+    "markdownCount": 1,
+    "retain": true,
+    "locked": true,
+    "template": {
+      "nodeType": "Pane",
+      "title": "Bunny Video",
+      "bgColour": "#f8fafc",
+      "isDecorative": false,
+      "markdowns": [
+        {
+          "nodeType": "Markdown",
+          "type": "markdown",
+          "defaultClasses": {
+            "code": {
+              "desktop": {},
+              "mobile": {
+                "maxW": "xl",
+                "mx": "auto"
+              },
+              "tablet": {}
+            },
+            "li": {
+              "desktop": {},
+              "mobile": {
+                "mx": "auto"
+              },
+              "tablet": {}
+            },
+            "ul": {
+              "desktop": {},
+              "mobile": {
+                "m": "6"
+              },
+              "tablet": {
+                "m": "10"
+              }
+            }
+          },
+          "parentClasses": [],
+          "nodes": [
+            {
+              "nodeType": "TagElement",
+              "tagName": "ul",
+              "nodes": [
+                {
+                  "nodeType": "TagElement",
+                  "tagName": "li",
+                  "nodes": [
+                    {
+                      "nodeType": "TagElement",
+                      "tagName": "code",
+                      "copy": "bunny(LIB/GUID|Title)",
+                      "codeHookParams": [
+                        "LIB/GUID",
+                        "Title"
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "category": "default",
+    "title": "Video intro",
+    "markdownCount": 1,
+    "retain": true,
+    "template": {
+      "nodeType": "Pane",
+      "title": "Video intro",
+      "bgColour": "#f8fafc",
+      "isDecorative": false,
+      "markdowns": [
+        {
+          "nodeType": "Markdown",
+          "type": "markdown",
+          "defaultClasses": {
+            "h2": {
+              "desktop": {
+                "textSIZE": "5xl"
+              },
+              "mobile": {
+                "fontWEIGHT": "bold",
+                "letterSPACING": "tight",
+                "lineHEIGHT": "tight",
+                "textCOLOR": "slate-800",
+                "textSIZE": "3xl"
+              },
+              "tablet": {
+                "textSIZE": "4xl"
+              }
+            },
+            "h3": {
+              "desktop": {
+                "textSIZE": "3xl"
+              },
+              "mobile": {
+                "fontWEIGHT": "bold",
+                "letterSPACING": "tight",
+                "lineHEIGHT": "snug",
+                "textCOLOR": "slate-800",
+                "textSIZE": "xl"
+              },
+              "tablet": {
+                "textSIZE": "2xl"
+              }
+            },
+            "p": {
+              "desktop": {
+                "textSIZE": "xl"
+              },
+              "mobile": {
+                "lineHEIGHT": "7",
+                "mt": "6",
+                "textCOLOR": "slate-600",
+                "textSIZE": "base"
+              },
+              "tablet": {
+                "lineHEIGHT": "8",
+                "textSIZE": "lg"
+              }
+            }
+          },
+          "parentClasses": [
+            {
+              "desktop": {
+                "py": "20"
+              },
+              "mobile": {
+                "py": "12"
+              },
+              "tablet": {
+                "py": "16"
+              }
+            },
+            {
+              "desktop": {
+                "maxW": "5xl"
+              },
+              "mobile": {
+                "maxW": "none",
+                "mx": "auto",
+                "px": "8"
+              },
+              "tablet": {
+                "maxW": "3xl"
+              }
+            }
+          ],
+          "nodes": [
+            {
+              "nodeType": "TagElement",
+              "tagName": "h2",
+              "nodes": [
+                {
+                  "nodeType": "TagElement",
+                  "tagName": "text",
+                  "copy": "Lorem ipsum dolor sit amet."
+                }
+              ]
+            },
+            {
+              "nodeType": "TagElement",
+              "tagName": "p",
+              "nodes": [
+                {
+                  "nodeType": "TagElement",
+                  "tagName": "text",
+                  "copy": "Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua."
+                }
+              ]
+            },
+            {
+              "nodeType": "TagElement",
+              "tagName": "p",
+              "nodes": [
+                {
+                  "nodeType": "TagElement",
+                  "tagName": "text",
+                  "copy": "Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua."
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "category": "default",
+    "title": "Video moment",
+    "markdownCount": 1,
+    "retain": true,
+    "template": {
+      "nodeType": "Pane",
+      "title": "Video moment",
+      "bgColour": "#ffffff",
+      "isDecorative": false,
+      "markdowns": [
+        {
+          "nodeType": "Markdown",
+          "type": "markdown",
+          "defaultClasses": {
+            "h2": {
+              "desktop": {
+                "textSIZE": "5xl"
+              },
+              "mobile": {
+                "fontWEIGHT": "bold",
+                "letterSPACING": "tight",
+                "lineHEIGHT": "tight",
+                "textCOLOR": "slate-800",
+                "textSIZE": "3xl"
+              },
+              "tablet": {
+                "textSIZE": "4xl"
+              }
+            },
+            "h3": {
+              "desktop": {
+                "textSIZE": "3xl"
+              },
+              "mobile": {
+                "fontWEIGHT": "bold",
+                "letterSPACING": "tight",
+                "lineHEIGHT": "snug",
+                "textCOLOR": "slate-800",
+                "textSIZE": "xl"
+              },
+              "tablet": {
+                "textSIZE": "2xl"
+              }
+            },
+            "p": {
+              "desktop": {
+                "textSIZE": "xl"
+              },
+              "mobile": {
+                "lineHEIGHT": "7",
+                "mt": "6",
+                "textCOLOR": "slate-600",
+                "textSIZE": "base"
+              },
+              "tablet": {
+                "lineHEIGHT": "8",
+                "textSIZE": "lg"
+              }
+            }
+          },
+          "parentClasses": [
+            {
+              "desktop": {
+                "py": "20"
+              },
+              "mobile": {
+                "py": "12"
+              },
+              "tablet": {
+                "py": "16"
+              }
+            },
+            {
+              "desktop": {
+                "maxW": "5xl"
+              },
+              "mobile": {
+                "maxW": "none",
+                "mx": "auto",
+                "px": "8"
+              },
+              "tablet": {
+                "maxW": "3xl"
+              }
+            }
+          ],
+          "nodes": [
+            {
+              "nodeType": "TagElement",
+              "tagName": "h3",
+              "nodes": [
+                {
+                  "nodeType": "TagElement",
+                  "tagName": "text",
+                  "copy": "Lorem ipsum dolor sit amet."
+                }
+              ]
+            },
+            {
+              "nodeType": "TagElement",
+              "tagName": "p",
+              "nodes": [
+                {
+                  "nodeType": "TagElement",
+                  "tagName": "text",
+                  "copy": "Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua."
+                }
+              ]
+            },
+            {
+              "nodeType": "TagElement",
+              "tagName": "p",
+              "nodes": [
+                {
+                  "nodeType": "TagElement",
+                  "tagName": "text",
+                  "copy": "Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua."
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "category": "default",
+    "title": "Video moment alt",
+    "markdownCount": 1,
+    "retain": true,
+    "template": {
+      "nodeType": "Pane",
+      "title": "Video moment alt",
+      "bgColour": "#f8fafc",
+      "isDecorative": false,
+      "markdowns": [
+        {
+          "nodeType": "Markdown",
+          "type": "markdown",
+          "defaultClasses": {
+            "h2": {
+              "desktop": {
+                "textSIZE": "5xl"
+              },
+              "mobile": {
+                "fontWEIGHT": "bold",
+                "letterSPACING": "tight",
+                "lineHEIGHT": "tight",
+                "textCOLOR": "slate-800",
+                "textSIZE": "3xl"
+              },
+              "tablet": {
+                "textSIZE": "4xl"
+              }
+            },
+            "h3": {
+              "desktop": {
+                "textSIZE": "3xl"
+              },
+              "mobile": {
+                "fontWEIGHT": "bold",
+                "letterSPACING": "tight",
+                "lineHEIGHT": "snug",
+                "textCOLOR": "slate-800",
+                "textSIZE": "xl"
+              },
+              "tablet": {
+                "textSIZE": "2xl"
+              }
+            },
+            "p": {
+              "desktop": {
+                "textSIZE": "xl"
+              },
+              "mobile": {
+                "lineHEIGHT": "7",
+                "mt": "6",
+                "textCOLOR": "slate-600",
+                "textSIZE": "base"
+              },
+              "tablet": {
+                "lineHEIGHT": "8",
+                "textSIZE": "lg"
+              }
+            }
+          },
+          "parentClasses": [
+            {
+              "desktop": {
+                "py": "20"
+              },
+              "mobile": {
+                "py": "12"
+              },
+              "tablet": {
+                "py": "16"
+              }
+            },
+            {
+              "desktop": {
+                "maxW": "5xl"
+              },
+              "mobile": {
+                "maxW": "none",
+                "mx": "auto",
+                "px": "8"
+              },
+              "tablet": {
+                "maxW": "3xl"
+              }
+            }
+          ],
+          "nodes": [
+            {
+              "nodeType": "TagElement",
+              "tagName": "h3",
+              "nodes": [
+                {
+                  "nodeType": "TagElement",
+                  "tagName": "text",
+                  "copy": "Lorem ipsum dolor sit amet."
+                }
+              ]
+            },
+            {
+              "nodeType": "TagElement",
+              "tagName": "p",
+              "nodes": [
+                {
+                  "nodeType": "TagElement",
+                  "tagName": "text",
+                  "copy": "Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua."
+                }
+              ]
+            },
+            {
+              "nodeType": "TagElement",
+              "tagName": "p",
+              "nodes": [
+                {
+                  "nodeType": "TagElement",
+                  "tagName": "text",
+                  "copy": "Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua."
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "category": "default",
     "title": "Catchy slogan hero",
     "markdownCount": 2,
     "retain": true,

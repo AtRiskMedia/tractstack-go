@@ -59,6 +59,7 @@ func SetupRoutes(container *container.Container) *gin.Engine {
 	bookingHandlers := handlers.NewBookingHandlers(container.BookingService, container.Logger, container.PerfTracker)
 	saleHandlers := handlers.NewSaleHandlers(container.SaleService, container.Logger, container.PerfTracker)
 	emailTemplateHandlers := handlers.NewEmailTemplateHandlers(container.EmailTemplateService, container.Logger, container.PerfTracker)
+	pageRecipeHandlers := handlers.NewPageRecipeHandlers(container.PageRecipeService, container.Logger, container.PerfTracker)
 	googleHandlers := handlers.NewGoogleHandlers(container.GoogleOAuthService, container.ConfigService, container.Logger, container.PerfTracker)
 	extendAssetHandlers := handlers.NewExtendAssetHandlers(container.ExtendAssetService, container.Logger, container.PerfTracker)
 	extendSourceHandlers := handlers.NewExtendSourceHandlers(
@@ -191,6 +192,17 @@ func SetupRoutes(container *container.Container) *gin.Engine {
 			emailGroup.GET("/templates/:category/:template", emailTemplateHandlers.HandleGetTemplate)
 			emailGroup.POST("/templates/:category/:template", emailTemplateHandlers.HandleSaveTemplate)
 			emailGroup.POST("/preview", emailTemplateHandlers.HandlePreviewTemplate)
+		}
+
+		// Page Recipes
+		recipeGroup := api.Group("/recipes")
+		recipeGroup.Use(authHandlers.AuthMiddleware())
+		{
+			recipeGroup.GET("/templates", pageRecipeHandlers.HandleListRecipes)
+			recipeGroup.GET("/templates/:category/:name", pageRecipeHandlers.HandleGetRecipe)
+			recipeGroup.POST("/templates/:category/:name", pageRecipeHandlers.HandleSaveRecipe)
+			recipeGroup.DELETE("/templates/:category/:name", pageRecipeHandlers.HandleDeleteRecipe)
+			recipeGroup.POST("/preview", pageRecipeHandlers.HandlePreviewSection)
 		}
 
 		googleGroup := api.Group("/google")

@@ -62,6 +62,7 @@ type Container struct {
 	DBService                   *services.DBService
 	ConfigService               *services.ConfigService
 	EmailTemplateService        *services.EmailTemplateService
+	PageRecipeService           *services.PageRecipeService
 	EmailWorker                 *services.EmailWorker
 	GoogleOAuthService          *services.GoogleOAuthService
 	GoogleCalendarService       *services.GoogleCalendarService
@@ -169,6 +170,9 @@ func NewContainer(tenantManager *tenant.Manager, cacheManager *manager.Manager) 
 	emailConfigLoader := tenant.NewLocalEmailConfigLoader()
 	emailTemplateService := services.NewEmailTemplateService(emailConfigLoader, logger, perfTracker)
 	emailWorker := services.NewEmailWorker(emailService, emailTemplateService, tenantManager, logger)
+
+	recipeConfigLoader := tenant.NewLocalRecipeConfigLoader()
+	pageRecipeService := services.NewPageRecipeService(recipeConfigLoader, aaiService, logger, perfTracker)
 
 	beliefBroadcastService := services.NewBeliefBroadcastService(cacheManager, beliefRegistryService, tenantManager)
 	sessionService := services.NewSessionService(beliefBroadcastService, logger, perfTracker)
@@ -301,6 +305,7 @@ func NewContainer(tenantManager *tenant.Manager, cacheManager *manager.Manager) 
 		DBService:                   dbService,
 		ConfigService:               configService,
 		EmailTemplateService:        emailTemplateService,
+		PageRecipeService:           pageRecipeService,
 		EmailWorker:                 emailWorker,
 		GoogleOAuthService:          googleOAuthService,
 		GoogleCalendarService:       googleCalendarService,
