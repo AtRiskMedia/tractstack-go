@@ -184,6 +184,26 @@ var tables = []string{
 		words_json TEXT NOT NULL,
 		PRIMARY KEY (transcript_id, chunk_index)
 	)`,
+	`CREATE TABLE IF NOT EXISTS transcript_edits (
+		transcript_id TEXT PRIMARY KEY,
+		data TEXT NOT NULL,
+		version INTEGER NOT NULL,
+		updated_at TIMESTAMP NOT NULL
+	)`,
+	`CREATE TABLE IF NOT EXISTS transcript_moments (
+		id TEXT PRIMARY KEY,
+		transcript_id TEXT NOT NULL,
+		resource_id TEXT NOT NULL,
+		label TEXT NOT NULL,
+		start_word INTEGER NOT NULL,
+		end_word INTEGER NOT NULL,
+		start_ms INTEGER NOT NULL,
+		end_ms INTEGER NOT NULL,
+		spans TEXT NOT NULL,
+		position INTEGER NOT NULL,
+		created_at TIMESTAMP NOT NULL,
+		updated_at TIMESTAMP NOT NULL
+	)`,
 }
 
 var indexes = []string{
@@ -229,4 +249,5 @@ var indexes = []string{
 	`CREATE INDEX IF NOT EXISTS idx_admin_tokens_expires ON admin_tokens(expires_at)`,
 	`CREATE INDEX IF NOT EXISTS idx_vpj_due ON video_pipeline_jobs(stage, next_run_at)`,
 	`CREATE INDEX IF NOT EXISTS idx_vpj_aai ON video_pipeline_jobs(aai_transcript_id)`,
+	`CREATE INDEX IF NOT EXISTS idx_transcript_moments_t ON transcript_moments(transcript_id, position)`,
 }

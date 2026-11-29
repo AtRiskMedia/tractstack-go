@@ -195,3 +195,13 @@ func (ctx *Context) VideoPipelineRepo() repositories.VideoPipelineRepository {
 func (ctx *Context) TranscriptRepo() repositories.TranscriptRepository {
 	return transcript.NewTranscriptRepository(ctx.Database.Conn, ctx.Logger)
 }
+
+// TranscriptEditsRepo returns the repository for the corrections of stored transcripts.
+func (ctx *Context) TranscriptEditsRepo() repositories.TranscriptEditsRepository {
+	return transcript.NewTranscriptEditsRepository(ctx.Database.Conn, ctx.Logger)
+}
+
+// TranscriptMomentRepo returns the repository for the moments of stored transcripts.
+func (ctx *Context) TranscriptMomentRepo() repositories.TranscriptMomentRepository {
+	return transcript.NewTranscriptMomentRepository(ctx.Database.Conn, ctx.Logger)
+}

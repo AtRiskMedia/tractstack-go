@@ -114,7 +114,6 @@ const (
 // Input sources.
 const (
 	RecipeInputFullTranscript = "fullTranscript"
-	RecipeInputRange          = "range"
 	RecipeInputMoments        = "moments"
 )
 
@@ -122,7 +121,6 @@ const (
 // the set.
 var RecipeInputSources = []string{
 	RecipeInputFullTranscript,
-	RecipeInputRange,
 	RecipeInputMoments,
 }
 
@@ -130,7 +128,7 @@ var RecipeInputSources = []string{
 // input sources it accepts. A kind with no sources takes no input and no
 // prompt, and makes no LLM call. Add an entry to extend the set.
 var RecipeSectionKinds = map[string][]string{
-	RecipeSectionKindText:    {RecipeInputFullTranscript, RecipeInputRange},
+	RecipeSectionKindText:    {RecipeInputFullTranscript},
 	RecipeSectionKindMoments: {RecipeInputMoments},
 	RecipeSectionKindPlayer:  {},
 }

@@ -182,6 +182,19 @@ func SetupRoutes(container *container.Container) *gin.Engine {
 		{
 			protectedTranscripts.GET("/:id", transcriptHandlers.HandleGetTranscript)
 			protectedTranscripts.GET("/:id/words", transcriptHandlers.HandleGetTranscriptWords)
+			protectedTranscripts.PUT("/:id/edits", transcriptHandlers.HandlePutTranscriptEdits)
+			protectedTranscripts.GET("/:id/text", transcriptHandlers.HandleGetTranscriptText)
+			protectedTranscripts.GET("/:id/moments", transcriptHandlers.HandleListTranscriptMoments)
+			protectedTranscripts.POST("/:id/moments", transcriptHandlers.HandleCreateTranscriptMoment)
+			protectedTranscripts.PUT("/:id/moments/order", transcriptHandlers.HandleReorderTranscriptMoments)
+		}
+
+		// Protected Transcript Moments endpoints (Admin/Editor)
+		protectedMoments := api.Group("/transcript-moments")
+		protectedMoments.Use(authHandlers.AuthMiddleware())
+		{
+			protectedMoments.PUT("/:mid", transcriptHandlers.HandleUpdateTranscriptMoment)
+			protectedMoments.DELETE("/:mid", transcriptHandlers.HandleDeleteTranscriptMoment)
 		}
 
 		// Email Templates

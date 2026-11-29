@@ -269,7 +269,7 @@ func TestRecipeValidationErrors(t *testing.T) {
 			editSection(t, r, 2, func(section map[string]any) { section["input"] = map[string]any{"source": "fullTranscript"} })
 		}, field: "sections[2].input.source", message: "can't use"},
 		{name: "player with input", edit: func(r *PageRecipe) {
-			editSection(t, r, 1, func(section map[string]any) { section["input"] = map[string]any{"source": "range"} })
+			editSection(t, r, 1, func(section map[string]any) { section["input"] = map[string]any{"source": "fullTranscript"} })
 		}, field: "sections[1].input", message: "takes no input"},
 		{name: "player with prompt", edit: func(r *PageRecipe) {
 			editSection(t, r, 1, func(section map[string]any) { section["prompt"] = map[string]any{"system": "", "user_template": "x"} })

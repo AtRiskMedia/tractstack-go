@@ -342,10 +342,17 @@ func (s *ResourceService) Delete(tenantCtx *tenant.Context, id string) error {
 	}
 
 	if category == BunnyVideoCategory {
-		// A video's pipeline job, transcript and word chunks go with it, so importing
+		// A video's pipeline job, transcript, word chunks, edits and moments go with it, so importing
 		// the same Bunny video again later does not collide with their unique keys.
 		if err := tenantCtx.VideoPipelineRepo().DeleteByResourceID(tenantCtx.TenantID, id); err != nil {
 			return fmt.Errorf("failed to delete the video's pipeline job: %w", err)
+		}
+		// The edits are found through the transcript row, so they go before it.
+		if err := tenantCtx.TranscriptEditsRepo().DeleteByResourceID(tenantCtx.TenantID, id); err != nil {
+			return fmt.Errorf("failed to delete the video's transcript edits: %w", err)
+		}
+		if err := tenantCtx.TranscriptMomentRepo().DeleteByResourceID(tenantCtx.TenantID, id); err != nil {
+			return fmt.Errorf("failed to delete the video's moments: %w", err)
 		}
 		if err := tenantCtx.TranscriptRepo().DeleteByResourceID(tenantCtx.TenantID, id); err != nil {
 			return fmt.Errorf("failed to delete the video's transcript: %w", err)
