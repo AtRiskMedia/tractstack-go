@@ -135,6 +135,11 @@ func (s *MultiTenantService) ProvisionTenant(req ProvisionRequest) error {
 		return err
 	}
 
+	if err := s.copyDefaultRecipes(req.TenantID); err != nil {
+		marker.SetError(err)
+		return err
+	}
+
 	if err := s.updateTenantRegistry(req.TenantID, "reserved", req.Domains); err != nil {
 		marker.SetError(err)
 		return err
@@ -476,6 +481,35 @@ func (s *MultiTenantService) CompleteSetup(tenantID, hydrationToken string) erro
 func (s *MultiTenantService) copyDefaultEmails(tenantID string) error {
 	sourceDir := filepath.Join("pkg", "emails")
 	targetDir := filepath.Join(pkgconfig.BackendPath, "config", tenantID, "emails")
+
+	return filepath.Walk(sourceDir, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil // If no defaults exist yet, gracefully skip
+			}
+			return err
+		}
+
+		relPath, err := filepath.Rel(sourceDir, path)
+		if err != nil {
+			return err
+		}
+
+		targetPath := filepath.Join(targetDir, relPath)
+
+		if info.IsDir() {
+			return os.MkdirAll(targetPath, 0o755)
+		}
+
+		return copyFile(path, targetPath)
+	})
+}
+
+// copyDefaultRecipes recursively copies the baseline page recipes to the tenant's specific config directory.
+// This includes pkg/recipes/manifest.json (merged with the system default at list time) alongside category folders.
+func (s *MultiTenantService) copyDefaultRecipes(tenantID string) error {
+	sourceDir := filepath.Join("pkg", "recipes")
+	targetDir := filepath.Join(pkgconfig.BackendPath, "config", tenantID, "recipes")
 
 	return filepath.Walk(sourceDir, func(path string, info os.FileInfo, err error) error {
 		if err != nil {

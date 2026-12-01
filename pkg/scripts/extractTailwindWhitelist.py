@@ -37,6 +37,31 @@ JS_KEYWORDS = {
 }
 
 STANDALONE_UTILITIES = {
+    # Utilities whose name has no value part: without these the
+    # prefix check rejects them, and their classes never reach frontend.css.
+    "inline-block",
+    "inline-flex",
+    "inline-grid",
+    "inline-table",
+    "flow-root",
+    "list-item",
+    "table-cell",
+    "table-row",
+    "table-caption",
+    "table-column",
+    "table-row-group",
+    "table-header-group",
+    "table-footer-group",
+    "table-column-group",
+    "no-underline",
+    "not-italic",
+    "normal-case",
+    "subpixel-antialiased",
+    "box-border",
+    "box-content",
+    "isolation-auto",
+    "filter",
+    "backdrop-filter",
     "absolute",
     "antialiased",
     "block",

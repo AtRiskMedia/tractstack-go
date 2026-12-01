@@ -11,7 +11,6 @@ var managedManifestCoreIDs = []string{
 	"featured-article",
 	"list-content",
 	"search-widget",
-	"bunny-video",
 	"epinet",
 }
 

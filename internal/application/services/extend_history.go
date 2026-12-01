@@ -30,11 +30,11 @@ const (
 )
 
 var (
-	ErrHistoryNotFound      = errors.New("history slot or site point not found")
-	ErrHistoryInvalidPath   = errors.New("invalid history path")
-	ErrHistoryInvalidJob    = errors.New("invalid history job id")
-	ErrHistorySealConflict  = errors.New("site history point already exists")
-	ErrHistoryNoCustomCSS   = errors.New("custom.css service not configured")
+	ErrHistoryNotFound     = errors.New("history slot or site point not found")
+	ErrHistoryInvalidPath  = errors.New("invalid history path")
+	ErrHistoryInvalidJob   = errors.New("invalid history job id")
+	ErrHistorySealConflict = errors.New("site history point already exists")
+	ErrHistoryNoCustomCSS  = errors.New("custom.css service not configured")
 )
 
 // FileHistorySlot is one immutable per-file epoch snapshot.

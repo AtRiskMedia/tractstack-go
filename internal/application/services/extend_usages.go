@@ -14,22 +14,22 @@ import (
 
 // HookUsageRow is one pane that targets a hook id (§7).
 type HookUsageRow struct {
-	PaneID             string  `json:"paneId"`
-	PaneTitle          string  `json:"paneTitle"`
-	IsContextPane      bool    `json:"isContextPane"`
-	StoryFragmentID    *string `json:"storyFragmentId,omitempty"`
-	StoryFragmentSlug  *string `json:"storyFragmentSlug,omitempty"`
+	PaneID            string  `json:"paneId"`
+	PaneTitle         string  `json:"paneTitle"`
+	IsContextPane     bool    `json:"isContextPane"`
+	StoryFragmentID   *string `json:"storyFragmentId,omitempty"`
+	StoryFragmentSlug *string `json:"storyFragmentSlug,omitempty"`
 }
 
 // RouteUsageRow is one §7 hit for a route name.
 type RouteUsageRow struct {
-	Kind       string  `json:"kind"` // menu | resource | conflict | pane
-	ID         string  `json:"id,omitempty"`
-	Title      string  `json:"title,omitempty"`
-	Slug       string  `json:"slug,omitempty"`
-	ActionLisp string  `json:"actionLisp,omitempty"`
-	PaneID     string  `json:"paneId,omitempty"`
-	PaneTitle  string  `json:"paneTitle,omitempty"`
+	Kind       string `json:"kind"` // menu | resource | conflict | pane
+	ID         string `json:"id,omitempty"`
+	Title      string `json:"title,omitempty"`
+	Slug       string `json:"slug,omitempty"`
+	ActionLisp string `json:"actionLisp,omitempty"`
+	PaneID     string `json:"paneId,omitempty"`
+	PaneTitle  string `json:"paneTitle,omitempty"`
 }
 
 // ErrHookInUse is returned when DELETE /hooks/:id finds usages.

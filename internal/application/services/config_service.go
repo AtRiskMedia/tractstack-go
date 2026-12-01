@@ -15,6 +15,7 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/types"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/security"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	pkgconfig "github.com/AtRiskMedia/tractstack-go/pkg/config"
 
@@ -113,6 +114,8 @@ type AdvancedConfigUpdateRequest struct {
 	GoogleAccessToken       string `json:"GOOGLE_ACCESS_TOKEN,omitempty"`
 	GoogleRefreshToken      string `json:"GOOGLE_REFRESH_TOKEN,omitempty"`
 	GoogleTokenExpiry       string `json:"GOOGLE_TOKEN_EXPIRY,omitempty"`
+	BunnyAPIKey             string `json:"BUNNY_API_KEY,omitempty"`
+	BunnyLibraryID          string `json:"BUNNY_LIBRARY_ID,omitempty"`
 	TursoEnabled            *bool  `json:"turso_enabled,omitempty"`
 }
 
@@ -223,9 +226,34 @@ func (c *ConfigService) ProcessAdvancedConfigUpdate(
 	if request.GoogleTokenExpiry != "" {
 		tenantCtx.Config.GoogleTokenExpiry = request.GoogleTokenExpiry
 	}
+	if request.BunnyAPIKey != "" {
+		tenantCtx.Config.BunnyAPIKey = request.BunnyAPIKey
+	}
+	if request.BunnyLibraryID != "" {
+		tenantCtx.Config.BunnyLibraryID = request.BunnyLibraryID
+	}
 	if request.TursoEnabled != nil {
 		tenantCtx.Config.TursoEnabled = *request.TursoEnabled
 	}
+	return nil
+}
+
+// EnsureAAIWebhookSecret creates the secret AssemblyAI sends back on its webhook, once,
+// when the tenant has a Bunny library and no secret yet. It only changes the in-memory
+// config; the caller saves it with SaveAdvancedConfig. No endpoint returns the secret.
+func (c *ConfigService) EnsureAAIWebhookSecret(tenantCtx *tenant.Context) error {
+	cfg := tenantCtx.Config
+	if cfg.AAIWebhookSecret != "" {
+		return nil
+	}
+	if cfg.BunnyLibraryID == "" || cfg.BunnyLibraryAPIKey == "" {
+		return nil
+	}
+	secret, err := security.GenerateSecureToken(32)
+	if err != nil {
+		return fmt.Errorf("failed to generate the AssemblyAI webhook secret: %w", err)
+	}
+	cfg.AAIWebhookSecret = secret
 	return nil
 }
 
@@ -316,6 +344,7 @@ func (c *ConfigService) SaveAdvancedConfig(tenantCtx *tenant.Context) error {
 		"TURSO_AUTH_TOKEN":           tenantCtx.Config.TursoToken,
 		"ADMIN_PASSWORD_HASH":        tenantCtx.Config.AdminPasswordHash,
 		"AAI_API_KEY":                tenantCtx.Config.AAIAPIKey,
+		"AAI_WEBHOOK_SECRET":         tenantCtx.Config.AAIWebhookSecret,
 		"JWT_SECRET":                 tenantCtx.Config.JWTSecret,
 		"AES_KEY":                    tenantCtx.Config.AESKey,
 		"TURSO_ENABLED":              tenantCtx.Config.TursoEnabled,
@@ -332,6 +361,16 @@ func (c *ConfigService) SaveAdvancedConfig(tenantCtx *tenant.Context) error {
 		"GOOGLE_ACCESS_TOKEN":        tenantCtx.Config.GoogleAccessToken,
 		"GOOGLE_REFRESH_TOKEN":       tenantCtx.Config.GoogleRefreshToken,
 		"GOOGLE_TOKEN_EXPIRY":        tenantCtx.Config.GoogleTokenExpiry,
+		"BUNNY_API_KEY":              tenantCtx.Config.BunnyAPIKey,
+		"BUNNY_LIBRARY_ID":           tenantCtx.Config.BunnyLibraryID,
+		"BUNNY_LIBRARY_NAME":         tenantCtx.Config.BunnyLibraryName,
+		"BUNNY_LIBRARY_API_KEY":      tenantCtx.Config.BunnyLibraryAPIKey,
+		"BUNNY_READONLY_API_KEY":     tenantCtx.Config.BunnyReadOnlyAPIKey,
+		"BUNNY_CDN_HOSTNAME":         tenantCtx.Config.BunnyCDNHostname,
+	}
+	// HYDRATION_TOKEN is loaded with omitempty, so it is only written while it is set.
+	if tenantCtx.Config.HydrationToken != "" {
+		configData["HYDRATION_TOKEN"] = tenantCtx.Config.HydrationToken
 	}
 
 	data, err := json.MarshalIndent(configData, "", "  ")

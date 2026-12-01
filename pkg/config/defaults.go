@@ -141,6 +141,30 @@ var (
 	ShopifyDataTTL time.Duration
 	// ShopifyRequestTimeout is the maximum duration to wait for a Shopify API response
 	ShopifyRequestTimeout time.Duration
+	// BunnyRequestTimeout is the maximum duration to wait for a Bunny API response
+	BunnyRequestTimeout time.Duration
+	// BunnyProbeTimeout is the maximum duration to wait for the first byte of a media URL probe
+	BunnyProbeTimeout time.Duration
+	// BunnyUploadSignatureLifetime is how long a TUS upload signature stays valid. An upload
+	// not finished by then can never finish, and the pipeline worker cleans it up.
+	BunnyUploadSignatureLifetime time.Duration
+	// AAITranscriptRequestTimeout is the maximum duration to wait for an AssemblyAI transcript API response
+	AAITranscriptRequestTimeout time.Duration
+	// VideoPipelineTick is how often the video pipeline worker looks for due jobs,
+	// and how long a waiting job sleeps between polls
+	VideoPipelineTick time.Duration
+	// VideoPipelineStartupDelay is the delay after server startup before the first pass
+	VideoPipelineStartupDelay time.Duration
+	// VideoPipelineBackoffBase is the delay after a job's first temporary failure; it doubles each time
+	VideoPipelineBackoffBase time.Duration
+	// VideoPipelineBackoffCap is the longest delay between two tries of a failing job
+	VideoPipelineBackoffCap time.Duration
+	// VideoPipelineMaxAttempts is the number of temporary failures after which a job errors
+	VideoPipelineMaxAttempts int
+	// VideoPipelineBatchSize is the most due jobs one tenant pass handles
+	VideoPipelineBatchSize int
+	// BunnyWebhookEventRetention is how long recorded Bunny webhook event ids are kept
+	BunnyWebhookEventRetention time.Duration
 
 	// MaxTenants sets the maximum number of tenants allowed in memory.
 	MaxTenants int
@@ -278,6 +302,21 @@ func init() {
 	ShopifyReconcileStartupDelay = time.Duration(getEnvInt("SHOPIFY_RECONCILE_STARTUP_DELAY_MINUTES", 48)) * time.Minute
 	ShopifyDataTTL = time.Duration(getEnvInt("SHOPIFY_DATA_TTL", 5)) * time.Minute
 	ShopifyRequestTimeout = getEnvDuration("SHOPIFY_REQUEST_TIMEOUT", 30*time.Second)
+
+	// Bunny service
+	BunnyRequestTimeout = getEnvDuration("BUNNY_REQUEST_TIMEOUT", 30*time.Second)
+	BunnyProbeTimeout = getEnvDuration("BUNNY_PROBE_TIMEOUT", 15*time.Second)
+	BunnyUploadSignatureLifetime = time.Duration(getEnvInt("BUNNY_UPLOAD_SIGNATURE_LIFETIME_HOURS", 24)) * time.Hour
+
+	// Video pipeline (upload, encode, transcribe)
+	AAITranscriptRequestTimeout = getEnvDuration("AAI_TRANSCRIPT_REQUEST_TIMEOUT", 60*time.Second)
+	VideoPipelineTick = getEnvDuration("VIDEO_PIPELINE_TICK", 60*time.Second)
+	VideoPipelineStartupDelay = getEnvDuration("VIDEO_PIPELINE_STARTUP_DELAY", 30*time.Second)
+	VideoPipelineBackoffBase = getEnvDuration("VIDEO_PIPELINE_BACKOFF_BASE", 60*time.Second)
+	VideoPipelineBackoffCap = getEnvDuration("VIDEO_PIPELINE_BACKOFF_CAP", 30*time.Minute)
+	VideoPipelineMaxAttempts = getEnvInt("VIDEO_PIPELINE_MAX_ATTEMPTS", 8)
+	VideoPipelineBatchSize = getEnvInt("VIDEO_PIPELINE_BATCH_SIZE", 25)
+	BunnyWebhookEventRetention = time.Duration(getEnvInt("BUNNY_WEBHOOK_EVENT_RETENTION_DAYS", 7)) * 24 * time.Hour
 
 	// Memory Management
 	MaxTenants = getEnvInt("MAX_TENANTS", 0)

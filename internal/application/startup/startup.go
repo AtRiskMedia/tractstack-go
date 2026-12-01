@@ -140,6 +140,9 @@ func Initialize() error {
 	if appContainer.BookingReconciliationWorker != nil {
 		go appContainer.BookingReconciliationWorker.Start(ctx)
 	}
+	if appContainer.VideoPipelineWorker != nil {
+		go appContainer.VideoPipelineWorker.Start(ctx)
+	}
 	log.Printf("%s✓ Background Services Up   %s(%s)%s", cyan, darkGrey, time.Since(stepStart), reset)
 
 	// --- Step 8: Start HTTP Server ---

@@ -30,7 +30,7 @@ func SetupRoutes(container *container.Container) *gin.Engine {
 	epinetHandlers := handlers.NewEpinetHandlers(container.EpinetService, container.Logger, container.PerfTracker)
 	contentMapHandlers := handlers.NewContentMapHandlers(container.ContentMapService, container.Logger, container.PerfTracker)
 	orphanHandlers := handlers.NewOrphanAnalysisHandlers(container.OrphanAnalysisService, container.Logger, container.PerfTracker)
-	configHandlers := handlers.NewConfigHandlers(container.ConfigService, container.Logger, container.PerfTracker)
+	configHandlers := handlers.NewConfigHandlers(container.ConfigService, container.BunnyService, container.Logger, container.PerfTracker)
 	fragmentHandlers := handlers.NewFragmentHandlers(container.FragmentService, container.Logger, container.PerfTracker)
 	analyticsHandlers := handlers.NewAnalyticsHandlers(
 		container.AnalyticsService,
@@ -54,9 +54,12 @@ func SetupRoutes(container *container.Container) *gin.Engine {
 	tailwindHandlers := handlers.NewTailwindHandlers(container.TailwindService, container.Logger, container.PerfTracker)
 	searchHandlers := handlers.NewSearchHandlers(container.SearchService, container.Logger, container.PerfTracker)
 	shopifyHandlers := handlers.NewShopifyHandlers(container.ShopifyService, container.ResourceService, container.SaleService, container.Logger, container.PerfTracker)
+	bunnyHandlers := handlers.NewBunnyHandlers(container.BunnyService, container.VideoPipelineService, container.Logger, container.PerfTracker)
+	transcriptHandlers := handlers.NewTranscriptHandlers(container.TranscriptService, container.Logger, container.PerfTracker)
 	bookingHandlers := handlers.NewBookingHandlers(container.BookingService, container.Logger, container.PerfTracker)
 	saleHandlers := handlers.NewSaleHandlers(container.SaleService, container.Logger, container.PerfTracker)
 	emailTemplateHandlers := handlers.NewEmailTemplateHandlers(container.EmailTemplateService, container.Logger, container.PerfTracker)
+	pageRecipeHandlers := handlers.NewPageRecipeHandlers(container.PageRecipeService, container.Logger, container.PerfTracker)
 	googleHandlers := handlers.NewGoogleHandlers(container.GoogleOAuthService, container.ConfigService, container.Logger, container.PerfTracker)
 	extendAssetHandlers := handlers.NewExtendAssetHandlers(container.ExtendAssetService, container.Logger, container.PerfTracker)
 	extendSourceHandlers := handlers.NewExtendSourceHandlers(
@@ -127,6 +130,8 @@ func SetupRoutes(container *container.Container) *gin.Engine {
 	hooksAPI := r.Group("/api/v1/hooks")
 	hooksAPI.Use(middleware.TenantMiddleware(container.TenantManager, container.PerfTracker))
 	hooksAPI.POST("/shopify", shopifyHandlers.HandleWebhook)
+	hooksAPI.POST("/bunny", bunnyHandlers.HandleBunnyWebhook)
+	hooksAPI.POST("/aai", bunnyHandlers.HandleAAIWebhook)
 
 	// API routes with tenant middleware
 	api := r.Group("/api/v1")
@@ -138,6 +143,15 @@ func SetupRoutes(container *container.Container) *gin.Engine {
 
 		api.GET("/shopify/products", authHandlers.AuthMiddleware(), shopifyHandlers.HandleGetProducts)
 		api.POST("/shopify/checkout", shopifyHandlers.HandleCreateCheckout)
+		api.GET("/bunny/videos", authHandlers.AuthMiddleware(), bunnyHandlers.HandleGetVideos)
+		api.POST("/bunny/import", authHandlers.AuthMiddleware(), bunnyHandlers.HandleImport)
+		api.POST("/bunny/uploads", authHandlers.AuthMiddleware(), bunnyHandlers.HandleCreateUpload)
+		api.DELETE("/bunny/uploads/:resourceId", authHandlers.AuthMiddleware(), bunnyHandlers.HandleCancelUpload)
+		api.POST("/bunny/videos/:resourceId/transcribe", authHandlers.AuthMiddleware(), bunnyHandlers.HandleTranscribe)
+		api.POST("/bunny/videos/:resourceId/page", authHandlers.AuthMiddleware(), bunnyHandlers.HandleLinkPage)
+		api.GET("/bunny/libraries", authHandlers.AuthMiddleware(), authHandlers.AdminOnlyMiddleware(), bunnyHandlers.HandleGetLibraries)
+		api.GET("/bunny/library/status", authHandlers.AuthMiddleware(), authHandlers.AdminOnlyMiddleware(), bunnyHandlers.HandleGetLibraryStatus)
+		api.POST("/bunny/library/apply-recommended", authHandlers.AuthMiddleware(), authHandlers.AdminOnlyMiddleware(), bunnyHandlers.HandleApplyRecommended)
 		api.GET("/bookings/availability", bookingHandlers.HandleGetAvailability)
 		api.POST("/bookings/hold", bookingHandlers.HandleHoldSlot)
 		api.POST("/bookings/confirm", bookingHandlers.HandleConfirmBooking)
@@ -163,6 +177,27 @@ func SetupRoutes(container *container.Container) *gin.Engine {
 			protectedSales.GET("/metrics", saleHandlers.HandleGetMetrics)
 		}
 
+		// Protected Transcripts endpoints (Admin/Editor)
+		protectedTranscripts := api.Group("/transcripts")
+		protectedTranscripts.Use(authHandlers.AuthMiddleware())
+		{
+			protectedTranscripts.GET("/:id", transcriptHandlers.HandleGetTranscript)
+			protectedTranscripts.GET("/:id/words", transcriptHandlers.HandleGetTranscriptWords)
+			protectedTranscripts.PUT("/:id/edits", transcriptHandlers.HandlePutTranscriptEdits)
+			protectedTranscripts.GET("/:id/text", transcriptHandlers.HandleGetTranscriptText)
+			protectedTranscripts.GET("/:id/moments", transcriptHandlers.HandleListTranscriptMoments)
+			protectedTranscripts.POST("/:id/moments", transcriptHandlers.HandleCreateTranscriptMoment)
+			protectedTranscripts.PUT("/:id/moments/order", transcriptHandlers.HandleReorderTranscriptMoments)
+		}
+
+		// Protected Transcript Moments endpoints (Admin/Editor)
+		protectedMoments := api.Group("/transcript-moments")
+		protectedMoments.Use(authHandlers.AuthMiddleware())
+		{
+			protectedMoments.PUT("/:mid", transcriptHandlers.HandleUpdateTranscriptMoment)
+			protectedMoments.DELETE("/:mid", transcriptHandlers.HandleDeleteTranscriptMoment)
+		}
+
 		// Email Templates
 		emailGroup := api.Group("/emails")
 		emailGroup.Use(authHandlers.AuthMiddleware())
@@ -171,6 +206,18 @@ func SetupRoutes(container *container.Container) *gin.Engine {
 			emailGroup.GET("/templates/:category/:template", emailTemplateHandlers.HandleGetTemplate)
 			emailGroup.POST("/templates/:category/:template", emailTemplateHandlers.HandleSaveTemplate)
 			emailGroup.POST("/preview", emailTemplateHandlers.HandlePreviewTemplate)
+		}
+
+		// Page Recipes
+		recipeGroup := api.Group("/recipes")
+		recipeGroup.Use(authHandlers.AuthMiddleware())
+		{
+			recipeGroup.GET("/templates", pageRecipeHandlers.HandleListRecipes)
+			recipeGroup.GET("/templates/:category/:name", pageRecipeHandlers.HandleGetRecipe)
+			recipeGroup.POST("/templates/:category/:name", pageRecipeHandlers.HandleSaveRecipe)
+			recipeGroup.DELETE("/templates/:category/:name", pageRecipeHandlers.HandleDeleteRecipe)
+			recipeGroup.POST("/preview", pageRecipeHandlers.HandlePreviewSection)
+			recipeGroup.POST("/run-section", pageRecipeHandlers.HandleRunSection)
 		}
 
 		googleGroup := api.Group("/google")

@@ -14,7 +14,9 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/content"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/database"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/sale"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/transcript"
 	persistenceUser "github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/user"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/videopipeline"
 )
 
 // Context holds tenant-specific request context
@@ -182,4 +184,24 @@ func (ctx *Context) BookingRepo() repositories.BookingRepository {
 // SaleRepo returns the repository for paid Shopify receipt logs.
 func (ctx *Context) SaleRepo() repositories.SaleRepository {
 	return sale.NewSaleRepository(ctx.Database.Conn, ctx.Logger)
+}
+
+// VideoPipelineRepo returns the repository for video pipeline jobs and Bunny webhook events.
+func (ctx *Context) VideoPipelineRepo() repositories.VideoPipelineRepository {
+	return videopipeline.NewVideoPipelineRepository(ctx.Database.Conn, ctx.Logger)
+}
+
+// TranscriptRepo returns the repository for stored video transcripts.
+func (ctx *Context) TranscriptRepo() repositories.TranscriptRepository {
+	return transcript.NewTranscriptRepository(ctx.Database.Conn, ctx.Logger)
+}
+
+// TranscriptEditsRepo returns the repository for the corrections of stored transcripts.
+func (ctx *Context) TranscriptEditsRepo() repositories.TranscriptEditsRepository {
+	return transcript.NewTranscriptEditsRepository(ctx.Database.Conn, ctx.Logger)
+}
+
+// TranscriptMomentRepo returns the repository for the moments of stored transcripts.
+func (ctx *Context) TranscriptMomentRepo() repositories.TranscriptMomentRepository {
+	return transcript.NewTranscriptMomentRepository(ctx.Database.Conn, ctx.Logger)
 }
