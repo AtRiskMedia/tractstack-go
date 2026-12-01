@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
 )
 
 // StateDir is the concierge CSV trigger mailbox (t8k-concierge.sh hardcodes it).
@@ -75,19 +76,16 @@ func PublishEnabled(backendPath string) bool {
 	return isWritableDir(StateDir)
 }
 
+// isWritableDir reports whether the process may create files in dir. It asks
+// the kernel and creates nothing: StateDir is watched by the build watcher, so
+// any file made there, even one deleted at once, would start the concierge.
 func isWritableDir(dir string) bool {
 	info, err := os.Stat(dir)
 	if err != nil || !info.IsDir() {
 		return false
 	}
-	f, err := os.CreateTemp(dir, ".t8k-write-probe-*")
-	if err != nil {
-		return false
-	}
-	name := f.Name()
-	_ = f.Close()
-	_ = os.Remove(name)
-	return true
+	const writeAndSearch = 0x2 | 0x1 // W_OK | X_OK
+	return syscall.Access(dir, writeAndSearch) == nil
 }
 
 // ResolveUnderRoot cleans relPath, rejects absolute paths and "..", EvalSymlinks the
