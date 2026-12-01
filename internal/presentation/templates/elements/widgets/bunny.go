@@ -197,12 +197,11 @@ var bunnyWidgetTmpl = template.Must(template.New("bunnyWidget").Parse(
 	        if( VERBOSE )
             console.log('BUNNY DEBUG: Creating new iframe ' + iframeId);
           var iframe = document.createElement('iframe');
-          var baseURL = 'https://iframe.mediadelivery.net/embed/' + videoId;
+          var baseURL = 'https://player.mediadelivery.net/embed/' + videoId;
           
           var params = new URLSearchParams({
             autoplay: timeInSeconds >= 0 ? '1' : '0',
             preload: 'true',
-            responsive: 'true',
             muted: 'false',
           });
 
