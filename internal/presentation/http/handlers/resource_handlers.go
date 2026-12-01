@@ -219,7 +219,7 @@ func (h *ResourceHandlers) CreateResource(c *gin.Context) {
 
 	// bunny-video resources are created only by the Bunny import (POST /bunny/import).
 	if services.IsBunnyVideoResource(&resource) {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "bunny-video resources cannot be created here. Import the video from the Videos area instead."})
+		c.JSON(http.StatusBadRequest, gin.H{"error": "bunny-video resources cannot be created here. Import the video from the Transcripts area instead."})
 		return
 	}
 

@@ -106,7 +106,7 @@ func (s *VideoPipelineService) StartUpload(tenantCtx *tenant.Context, title stri
 		return nil, pipelineRequestError(http.StatusBadRequest, "Bunny is not connected. Connect your Bunny library in Advanced settings.")
 	}
 	if !hasBunnyVideoSchema(tenantCtx) {
-		return nil, pipelineRequestError(http.StatusBadRequest, "Video resources are not set up yet. Open the Videos page and complete the setup step first.")
+		return nil, pipelineRequestError(http.StatusBadRequest, "Video resources are not set up yet. Open the Transcripts page and complete the setup step first.")
 	}
 	if autoTranscribe && tenantCtx.Config.AAIAPIKey == "" {
 		return nil, pipelineRequestError(http.StatusBadRequest, pipelineMsgAAIRequired)
@@ -266,7 +266,7 @@ func (s *VideoPipelineService) RequestTranscribe(tenantCtx *tenant.Context, reso
 	return repo.Update(tenantCtx.TenantID, job)
 }
 
-// LinkPage records the page built from a video on its resource, so the Videos
+// LinkPage records the page built from a video on its resource, so the Transcripts
 // area can offer the page and not a second one.
 func (s *VideoPipelineService) LinkPage(tenantCtx *tenant.Context, resourceID, storyFragmentID string) error {
 	resource, err := tenantCtx.ResourceRepo().FindByID(tenantCtx.TenantID, resourceID)
