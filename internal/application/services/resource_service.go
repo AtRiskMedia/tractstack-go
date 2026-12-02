@@ -876,3 +876,60 @@ func GuardBunnyVideoUpdate(existing *content.ResourceNode, incoming *content.Res
 func IsBunnyVideoResource(resource *content.ResourceNode) bool {
 	return getResourceCategory(resource) == BunnyVideoCategory
 }
+
+// GetByYouTubeVideoID finds the youtube-video resource for a YouTube video id. It scans
+// the category in memory, as GetByBunnyGUID does. It returns nil when no resource holds
+// the id.
+func (s *ResourceService) GetByYouTubeVideoID(tenantCtx *tenant.Context, videoID string) (*content.ResourceNode, error) {
+	if videoID == "" {
+		return nil, fmt.Errorf("youtube video id cannot be empty")
+	}
+
+	videos, err := s.GetByCategory(tenantCtx, YouTubeVideoCategory)
+	if err != nil {
+		return nil, fmt.Errorf("failed to load youtube videos for id lookup: %w", err)
+	}
+
+	for _, video := range videos {
+		if existingID, ok := video.OptionsPayload["videoId"].(string); ok && existingID == videoID {
+			return video, nil
+		}
+	}
+	return nil, nil
+}
+
+// GuardYouTubeVideoUpdate protects a youtube-video resource from editor writes. When the
+// existing resource's category is youtube-video, the stored values of videoId, every
+// system field, the title, the slug and the category are overlaid onto the incoming
+// node, so only the oneliner, the action and the local fields can change. It returns
+// true when the guard applied. The existing node is a shared cache pointer and is only read.
+func GuardYouTubeVideoUpdate(existing *content.ResourceNode, incoming *content.ResourceNode) bool {
+	if existing == nil || incoming == nil || getResourceCategory(existing) != YouTubeVideoCategory {
+		return false
+	}
+
+	category := YouTubeVideoCategory
+	incoming.CategorySlug = &category
+	incoming.Slug = existing.Slug
+	incoming.Title = existing.Title
+
+	if incoming.OptionsPayload == nil {
+		incoming.OptionsPayload = make(map[string]any)
+	}
+	protected := make([]string, 0, len(YouTubeVideoFixedFields)+len(YouTubeVideoSystemFields))
+	protected = append(protected, YouTubeVideoFixedFields...)
+	protected = append(protected, YouTubeVideoSystemFields...)
+	for _, field := range protected {
+		if stored, found := existing.OptionsPayload[field]; found {
+			incoming.OptionsPayload[field] = stored
+		} else {
+			delete(incoming.OptionsPayload, field)
+		}
+	}
+	return true
+}
+
+// IsYouTubeVideoResource reports whether a resource node is in the youtube-video category.
+func IsYouTubeVideoResource(resource *content.ResourceNode) bool {
+	return getResourceCategory(resource) == YouTubeVideoCategory
+}

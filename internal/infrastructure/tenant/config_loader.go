@@ -47,6 +47,7 @@ type Config struct {
 	YouTubeChannelTitle     string             `json:"YOUTUBE_CHANNEL_TITLE"`
 	YouTubeChannelAvatar    string             `json:"YOUTUBE_CHANNEL_AVATAR"`
 	YouTubePrivacyAccepted  bool               `json:"YOUTUBE_PRIVACY_ACCEPTED"`
+	YouTubeDisconnectedAt   string             `json:"YOUTUBE_DISCONNECTED_AT"`
 	BunnyAPIKey             string             `json:"BUNNY_API_KEY"`
 	BunnyLibraryID          string             `json:"BUNNY_LIBRARY_ID"`
 	BunnyLibraryName        string             `json:"BUNNY_LIBRARY_NAME"`

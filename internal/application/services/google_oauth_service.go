@@ -223,6 +223,34 @@ func getMissingScopes(grantedScopes string, requiredScopes []string) []string {
 	return missing
 }
 
+// RevokeToken revokes a Google access or refresh token. Google revokes every scope the
+// Google account granted to the project, not only the given token's.
+func (s *GoogleOAuthService) RevokeToken(ctx context.Context, token string) error {
+	client := &http.Client{Timeout: config.GoogleOAuthHTTPTimeout}
+	form := url.Values{}
+	form.Set("token", token)
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://oauth2.googleapis.com/revoke", bytes.NewBufferString(form.Encode()))
+	if err != nil {
+		return fmt.Errorf("failed to create oauth revoke request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("oauth revoke failed: %w", err)
+	}
+	defer func() {
+		_ = resp.Body.Close()
+	}()
+
+	if resp.StatusCode >= 300 {
+		body, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("oauth revoke failed: %s", string(body))
+	}
+	return nil
+}
+
 // RefreshAccessToken refreshes a Google access token using the given refresh token,
 // which is the calendar slot's or the YouTube slot's.
 func (s *GoogleOAuthService) RefreshAccessToken(ctx context.Context, tenantCtx *tenant.Context, refreshToken string) (*GoogleTokenPayload, error) {

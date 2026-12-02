@@ -16,6 +16,7 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/AtRiskMedia/tractstack-go/pkg/config"
+	"golang.org/x/sync/singleflight"
 )
 
 const youtubeAPIBase = "https://www.googleapis.com/youtube/v3"
@@ -34,9 +35,11 @@ type YouTubeChannel struct {
 // YouTubeService performs authenticated, read-only YouTube Data API calls for the
 // tenant's connected channel.
 type YouTubeService struct {
-	logger        *logging.ChanneledLogger
-	oauthService  *GoogleOAuthService
-	configService *ConfigService
+	logger          *logging.ChanneledLogger
+	oauthService    *GoogleOAuthService
+	configService   *ConfigService
+	resourceService *ResourceService
+	requestGroup    singleflight.Group
 }
 
 // NewYouTubeService constructs the YouTube service.
@@ -44,11 +47,13 @@ func NewYouTubeService(
 	logger *logging.ChanneledLogger,
 	oauthService *GoogleOAuthService,
 	configService *ConfigService,
+	resourceService *ResourceService,
 ) *YouTubeService {
 	return &YouTubeService{
-		logger:        logger,
-		oauthService:  oauthService,
-		configService: configService,
+		logger:          logger,
+		oauthService:    oauthService,
+		configService:   configService,
+		resourceService: resourceService,
 	}
 }
 
@@ -60,14 +65,15 @@ func (s *YouTubeService) IsConfigured(tenantCtx *tenant.Context) bool {
 }
 
 // ensureAccessToken returns a valid access token from the YouTube slot, refreshing it
-// when needed. It mirrors GoogleCalendarService.ensureAccessToken. A revoked grant clears
-// the YouTube slot only; the channel keys and the calendar slot are left as they are.
-func (s *YouTubeService) ensureAccessToken(ctx context.Context, tenantCtx *tenant.Context) (string, error) {
+// when needed, or always when force is set. It mirrors
+// GoogleCalendarService.ensureAccessToken. A revoked grant clears the YouTube slot only
+// and records when; the channel keys and the calendar slot are left as they are.
+func (s *YouTubeService) ensureAccessToken(ctx context.Context, tenantCtx *tenant.Context, force bool) (string, error) {
 	if !s.IsConfigured(tenantCtx) {
 		return "", fmt.Errorf("youtube not connected")
 	}
 
-	needsRefresh := tenantCtx.Config.YouTubeAccessToken == ""
+	needsRefresh := force || tenantCtx.Config.YouTubeAccessToken == ""
 	if !needsRefresh && tenantCtx.Config.YouTubeTokenExpiry != "" {
 		expiry, err := time.Parse(time.RFC3339, tenantCtx.Config.YouTubeTokenExpiry)
 		if err != nil || time.Now().Add(config.GoogleOAuthRefreshLead).After(expiry) {
@@ -91,8 +97,11 @@ func (s *YouTubeService) ensureAccessToken(ctx context.Context, tenantCtx *tenan
 			tenantCtx.Config.YouTubeAccessToken = ""
 			tenantCtx.Config.YouTubeRefreshToken = ""
 			tenantCtx.Config.YouTubeTokenExpiry = ""
+			if tenantCtx.Config.YouTubeDisconnectedAt == "" {
+				tenantCtx.Config.YouTubeDisconnectedAt = time.Now().UTC().Format(time.RFC3339)
+			}
 			_ = s.configService.SaveAdvancedConfig(tenantCtx)
-			return "", fmt.Errorf("youtube oauth disconnected: %w", err)
+			return "", fmt.Errorf("%w: %v", ErrYouTubeDisconnected, err)
 		}
 
 		if attempt < config.GoogleOAuthRefreshRetries {
@@ -121,12 +130,37 @@ func (s *YouTubeService) ensureAccessToken(ctx context.Context, tenantCtx *tenan
 // Get calls a YouTube Data API method for the tenant's connected channel. resource is
 // the path under /youtube/v3 (for example "channels").
 func (s *YouTubeService) Get(ctx context.Context, tenantCtx *tenant.Context, resource string, query url.Values, responseBody any) error {
-	accessToken, err := s.ensureAccessToken(ctx, tenantCtx)
+	accessToken, err := s.ensureAccessToken(ctx, tenantCtx, false)
 	if err != nil {
 		return err
 	}
-	return s.getWithToken(ctx, accessToken, resource, query, responseBody)
+	err = s.getWithToken(ctx, accessToken, resource, query, responseBody)
+
+	// A token revoked at Google is refused before its stored expiry. One forced refresh
+	// either yields a working token or reaches invalid_grant, which clears the slot.
+	var apiErr *youtubeAPIError
+	if errors.As(err, &apiErr) && apiErr.Status == http.StatusUnauthorized {
+		accessToken, refreshErr := s.ensureAccessToken(ctx, tenantCtx, true)
+		if refreshErr != nil {
+			return refreshErr
+		}
+		return s.getWithToken(ctx, accessToken, resource, query, responseBody)
+	}
+	return err
 }
+
+// youtubeAPIError is a non-2xx answer from the YouTube Data API.
+type youtubeAPIError struct {
+	Status int
+	Body   string
+}
+
+func (e *youtubeAPIError) Error() string {
+	return fmt.Sprintf("youtube api error: %s", e.Body)
+}
+
+// ErrYouTubeDisconnected means the YouTube grant was revoked at Google.
+var ErrYouTubeDisconnected = errors.New("youtube oauth disconnected")
 
 func (s *YouTubeService) getWithToken(ctx context.Context, accessToken, resource string, query url.Values, responseBody any) error {
 	endpoint := youtubeAPIBase + "/" + resource
@@ -155,7 +189,7 @@ func (s *YouTubeService) getWithToken(ctx context.Context, accessToken, resource
 		return err
 	}
 	if resp.StatusCode >= 300 {
-		return fmt.Errorf("youtube api error: %s", string(raw))
+		return &youtubeAPIError{Status: resp.StatusCode, Body: string(raw)}
 	}
 	if responseBody != nil {
 		if err := json.Unmarshal(raw, responseBody); err != nil {

@@ -228,6 +228,14 @@ var (
 	GoogleOAuthStateTTL time.Duration
 	// YouTubeRequestTimeout is the maximum duration to wait for a YouTube Data API response
 	YouTubeRequestTimeout time.Duration
+	// YouTubeReconcileInterval is how often every stored youtube-video resource is refreshed from YouTube
+	YouTubeReconcileInterval time.Duration
+	// YouTubeReconcileStartupDelay is the delay after server startup before the first YouTube pass
+	YouTubeReconcileStartupDelay time.Duration
+	// YouTubeUploadsIndexTTL is how long the cached list of a channel's uploads is served before it is rebuilt
+	YouTubeUploadsIndexTTL time.Duration
+	// YouTubeRevokedPurgeAfter is how long after access was removed at Google the imported videos are deleted
+	YouTubeRevokedPurgeAfter time.Duration
 
 	// CleanupInterval specifies how often background cleanup tasks run.
 	CleanupInterval time.Duration
@@ -344,6 +352,10 @@ func init() {
 
 	// YouTube service
 	YouTubeRequestTimeout = getEnvDuration("YOUTUBE_REQUEST_TIMEOUT", 30*time.Second)
+	YouTubeReconcileInterval = time.Duration(getEnvInt("YOUTUBE_RECONCILE_INTERVAL_HOURS", 6)) * time.Hour
+	YouTubeReconcileStartupDelay = time.Duration(getEnvInt("YOUTUBE_RECONCILE_STARTUP_DELAY_MINUTES", 10)) * time.Minute
+	YouTubeUploadsIndexTTL = time.Duration(getEnvInt("YOUTUBE_UPLOADS_INDEX_TTL_MINUTES", 10)) * time.Minute
+	YouTubeRevokedPurgeAfter = time.Duration(getEnvInt("YOUTUBE_REVOKED_PURGE_DAYS", 30)) * 24 * time.Hour
 
 	// SSE Configuration
 	MaxSessionsPerClient = getEnvInt("MAX_SESSIONS_PER_CLIENT", 10000)

@@ -262,6 +262,8 @@ func (h *GoogleHandlers) HandleOAuthCallback(c *gin.Context) {
 		tenantCtx.Config.YouTubeUploadsPlaylist = channel.UploadsPlaylistID
 		tenantCtx.Config.YouTubeChannelTitle = channel.Title
 		tenantCtx.Config.YouTubeChannelAvatar = channel.Avatar
+		// Connecting again cancels the pending deletion of the imported videos.
+		tenantCtx.Config.YouTubeDisconnectedAt = ""
 		if err := h.configService.SaveAdvancedConfig(tenantCtx); err != nil {
 			h.logger.System().Error("Failed to persist YouTube OAuth tokens", "tenantId", tenantCtx.TenantID, "error", err)
 			c.Redirect(http.StatusFound, redirectTo(purpose, "persist_failed"))
@@ -312,12 +314,14 @@ func (h *GoogleHandlers) HandleOAuthStatus(c *gin.Context) {
 			"youtubeRefreshTokenSet":     tenantCtx.Config.YouTubeRefreshToken != "",
 			"youtubePrivacyAccepted":     tenantCtx.Config.YouTubePrivacyAccepted,
 			"youtubeChannel":             youtubeChannelStatus(tenantCtx.Config),
+			"youtubePurgeAt":             youtubePurgeAt(tenantCtx.Config),
 		},
 	})
 }
 
 // HandleOAuthDisconnect clears oauth token state for tenant. With purpose=youtube it
-// clears the YouTube slot and channel keys and leaves the calendar slot alone.
+// deletes every imported YouTube video, revokes the YouTube token at Google and clears
+// everything stored about the channel; the calendar slot is left alone.
 func (h *GoogleHandlers) HandleOAuthDisconnect(c *gin.Context) {
 	tenantCtx, exists := middleware.GetTenantContext(c)
 	if !exists {
@@ -332,18 +336,13 @@ func (h *GoogleHandlers) HandleOAuthDisconnect(c *gin.Context) {
 	}
 
 	if purpose == services.GoogleOAuthPurposeYouTube {
-		tenantCtx.Config.YouTubeAccessToken = ""
-		tenantCtx.Config.YouTubeRefreshToken = ""
-		tenantCtx.Config.YouTubeTokenExpiry = ""
-		tenantCtx.Config.YouTubeChannelID = ""
-		tenantCtx.Config.YouTubeUploadsPlaylist = ""
-		tenantCtx.Config.YouTubeChannelTitle = ""
-		tenantCtx.Config.YouTubeChannelAvatar = ""
-		if err := h.configService.SaveAdvancedConfig(tenantCtx); err != nil {
+		deleted, err := h.youtubeService.Disconnect(c.Request.Context(), tenantCtx)
+		if err != nil {
 			h.logger.System().Error("Failed to disconnect youtube", "tenantId", tenantCtx.TenantID, "error", err)
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to disconnect youtube"})
 			return
 		}
+		h.logger.System().Info("YouTube disconnected", "tenantId", tenantCtx.TenantID, "deletedVideos", deleted)
 
 		c.JSON(http.StatusOK, gin.H{
 			"success": true,

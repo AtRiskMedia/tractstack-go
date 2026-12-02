@@ -223,6 +223,12 @@ func (h *ResourceHandlers) CreateResource(c *gin.Context) {
 		return
 	}
 
+	// youtube-video resources are created only by the YouTube import (POST /youtube/import).
+	if services.IsYouTubeVideoResource(&resource) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "youtube-video resources cannot be created here. Import the video from the YouTube area instead."})
+		return
+	}
+
 	if gid, ok := resource.OptionsPayload["gid"].(string); ok && strings.HasPrefix(gid, "gid://shopify/") {
 		category := ""
 		if resource.CategorySlug != nil {
@@ -387,6 +393,8 @@ func (h *ResourceHandlers) UpdateResource(c *gin.Context) {
 	// System-managed fields of a bunny-video resource are owned by Go: an editor write
 	// can change only the title and the oneliner.
 	services.GuardBunnyVideoUpdate(existingResource, &updatedResource)
+	// The same holds for a youtube-video resource, whose title is YouTube's as well.
+	services.GuardYouTubeVideoUpdate(existingResource, &updatedResource)
 
 	// Step 3: Compare payloads to find files that are being replaced.
 	orphanedFileIDs := h.findOrphanedFileIDs(existingResource, &updatedResource)

@@ -369,6 +369,7 @@ func (c *ConfigService) SaveAdvancedConfig(tenantCtx *tenant.Context) error {
 		"YOUTUBE_CHANNEL_TITLE":       tenantCtx.Config.YouTubeChannelTitle,
 		"YOUTUBE_CHANNEL_AVATAR":      tenantCtx.Config.YouTubeChannelAvatar,
 		"YOUTUBE_PRIVACY_ACCEPTED":    tenantCtx.Config.YouTubePrivacyAccepted,
+		"YOUTUBE_DISCONNECTED_AT":     tenantCtx.Config.YouTubeDisconnectedAt,
 		"BUNNY_API_KEY":               tenantCtx.Config.BunnyAPIKey,
 		"BUNNY_LIBRARY_ID":            tenantCtx.Config.BunnyLibraryID,
 		"BUNNY_LIBRARY_NAME":          tenantCtx.Config.BunnyLibraryName,

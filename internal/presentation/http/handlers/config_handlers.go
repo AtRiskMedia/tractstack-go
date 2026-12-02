@@ -47,6 +47,7 @@ type AdvancedConfigStatusResponse struct {
 	YouTubeRefreshTokenSet     bool                 `json:"youtubeRefreshTokenSet"`
 	YouTubePrivacyAccepted     bool                 `json:"youtubePrivacyAccepted"`
 	YouTubeChannel             YouTubeChannelStatus `json:"youtubeChannel"`
+	YouTubePurgeAt             string               `json:"youtubePurgeAt"`
 }
 
 // YouTubeChannelStatus is the connected channel as StoryKeep shows it. Its fields are
@@ -208,6 +209,7 @@ func (h *ConfigHandlers) GetAdvancedConfig(c *gin.Context) {
 	status.YouTubeRefreshTokenSet = tenantCtx.Config.YouTubeRefreshToken != ""
 	status.YouTubePrivacyAccepted = tenantCtx.Config.YouTubePrivacyAccepted
 	status.YouTubeChannel = youtubeChannelStatus(tenantCtx.Config)
+	status.YouTubePurgeAt = youtubePurgeAt(tenantCtx.Config)
 
 	h.logger.System().Info("Get advanced config request completed", "duration", time.Since(start))
 	marker.SetSuccess(true)
@@ -318,7 +320,11 @@ func (h *ConfigHandlers) UpdateAdvancedConfig(c *gin.Context) {
 		tenantCtx.Config.ShopifyAdminSlug = request.ShopifyAdminSlug
 	}
 	tenantCtx.Config.UserSetupWebhooks = request.UserSetupWebhooks
-	tenantCtx.Config.YouTubePrivacyAccepted = request.YouTubePrivacyAccepted
+	// The acceptance cannot be withdrawn while a channel is stored; Disconnect YouTube
+	// clears it together with everything else.
+	if tenantCtx.Config.YouTubeChannelID == "" {
+		tenantCtx.Config.YouTubePrivacyAccepted = request.YouTubePrivacyAccepted
+	}
 	if request.ResendAPIKey != "" {
 		tenantCtx.Config.ResendAPIKey = request.ResendAPIKey
 	}
@@ -380,6 +386,16 @@ func computeHasYouTube(cfg *tenant.Config) bool {
 	return cfg.GoogleOAuthClientID != "" && cfg.GoogleOAuthClientSecret != "" &&
 		cfg.YouTubePrivacyAccepted &&
 		cfg.YouTubeRefreshToken != "" && cfg.YouTubeChannelID != ""
+}
+
+// youtubePurgeAt returns when the imported YouTube videos will be deleted because access
+// to the channel is gone, as RFC 3339, or "" while no deletion is pending.
+func youtubePurgeAt(cfg *tenant.Config) string {
+	deadline, pending := services.YouTubePurgeDeadline(cfg)
+	if !pending {
+		return ""
+	}
+	return deadline.UTC().Format(time.RFC3339)
 }
 
 // youtubeChannelStatus returns the stored channel for the status responses.
