@@ -215,6 +215,7 @@ type BrandConfig struct {
 	HasShopify         bool                  `json:"HAS_SHOPIFY"`
 	HasBunny           bool                  `json:"HAS_BUNNY"`
 	HasYouTube         bool                  `json:"HAS_YOUTUBE"`
+	HasYouTubeChannel  bool                  `json:"HAS_YOUTUBE_CHANNEL"`
 	ShowShopifyHelper  bool                  `json:"SHOW_SHOPIFY_HELPER"`
 	HasResend          bool                  `json:"HAS_RESEND"`
 	HasHydrationToken  bool                  `json:"HAS_HYDRATION_TOKEN"`

@@ -104,6 +104,7 @@ func (h *ConfigHandlers) GetBrandConfig(c *gin.Context) {
 	brandConfig.HasShopify = tenantCtx.Config.ShopifyStorefrontToken != "" && tenantCtx.Config.ShopifyAPISecret != "" && tenantCtx.Config.ShopifyStoreDomain != "" && tenantCtx.Config.ShopifyAPIVersion != "" && tenantCtx.Config.ShopifyAdminSlug != "" && tenantCtx.Config.UserSetupWebhooks
 	brandConfig.HasBunny = computeHasBunny(tenantCtx.Config)
 	brandConfig.HasYouTube = computeHasYouTube(tenantCtx.Config)
+	brandConfig.HasYouTubeChannel = computeHasYouTubeChannel(tenantCtx.Config)
 	brandConfig.HasResend = computeHasResend(tenantCtx.Config)
 	brandConfig.HasHydrationToken = tenantCtx.Config.HydrationToken != ""
 	c.JSON(http.StatusOK, brandConfig)
@@ -386,6 +387,13 @@ func computeHasYouTube(cfg *tenant.Config) bool {
 	return cfg.GoogleOAuthClientID != "" && cfg.GoogleOAuthClientSecret != "" &&
 		cfg.YouTubePrivacyAccepted &&
 		cfg.YouTubeRefreshToken != "" && cfg.YouTubeChannelID != ""
+}
+
+// computeHasYouTubeChannel reports whether a YouTube channel is stored for the tenant,
+// connected or waiting to be reconnected. Imported videos stay on the site's pages for
+// as long as it is, so the public YouTube statements are shown on the same condition.
+func computeHasYouTubeChannel(cfg *tenant.Config) bool {
+	return cfg != nil && cfg.YouTubeChannelID != ""
 }
 
 // youtubePurgeAt returns when the imported YouTube videos will be deleted because access
