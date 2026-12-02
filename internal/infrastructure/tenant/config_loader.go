@@ -39,6 +39,14 @@ type Config struct {
 	GoogleAccessToken       string             `json:"GOOGLE_ACCESS_TOKEN"`
 	GoogleRefreshToken      string             `json:"GOOGLE_REFRESH_TOKEN"`
 	GoogleTokenExpiry       string             `json:"GOOGLE_TOKEN_EXPIRY"`
+	YouTubeAccessToken      string             `json:"YOUTUBE_ACCESS_TOKEN"`
+	YouTubeRefreshToken     string             `json:"YOUTUBE_REFRESH_TOKEN"`
+	YouTubeTokenExpiry      string             `json:"YOUTUBE_TOKEN_EXPIRY"`
+	YouTubeChannelID        string             `json:"YOUTUBE_CHANNEL_ID"`
+	YouTubeUploadsPlaylist  string             `json:"YOUTUBE_UPLOADS_PLAYLIST_ID"`
+	YouTubeChannelTitle     string             `json:"YOUTUBE_CHANNEL_TITLE"`
+	YouTubeChannelAvatar    string             `json:"YOUTUBE_CHANNEL_AVATAR"`
+	YouTubePrivacyAccepted  bool               `json:"YOUTUBE_PRIVACY_ACCEPTED"`
 	BunnyAPIKey             string             `json:"BUNNY_API_KEY"`
 	BunnyLibraryID          string             `json:"BUNNY_LIBRARY_ID"`
 	BunnyLibraryName        string             `json:"BUNNY_LIBRARY_NAME"`

@@ -66,6 +66,7 @@ type Container struct {
 	EmailWorker                 *services.EmailWorker
 	GoogleOAuthService          *services.GoogleOAuthService
 	GoogleCalendarService       *services.GoogleCalendarService
+	YouTubeService              *services.YouTubeService
 	TailwindService             *services.TailwindService
 	MultiTenantService          *services.MultiTenantService
 	AAIService                  *services.AAIService
@@ -183,6 +184,7 @@ func NewContainer(tenantManager *tenant.Manager, cacheManager *manager.Manager) 
 	adminAccountService := services.NewAdminAccountService(logger, authService)
 	googleOAuthService := services.NewGoogleOAuthService(logger)
 	googleCalendarService := services.NewGoogleCalendarService(logger, googleOAuthService, configService)
+	youtubeService := services.NewYouTubeService(logger, googleOAuthService, configService)
 
 	// Create the orchestrator first, omitting the PaneService to break the dependency cycle.
 	registryRebuildOrchestrator := services.NewRegistryRebuildOrchestrator(
@@ -309,6 +311,7 @@ func NewContainer(tenantManager *tenant.Manager, cacheManager *manager.Manager) 
 		EmailWorker:                 emailWorker,
 		GoogleOAuthService:          googleOAuthService,
 		GoogleCalendarService:       googleCalendarService,
+		YouTubeService:              youtubeService,
 		TailwindService:             tailwindService,
 		MultiTenantService:          multiTenantService,
 		AAIService:                  aaiService,

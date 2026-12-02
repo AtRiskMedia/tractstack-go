@@ -73,7 +73,7 @@ func (s *GoogleCalendarService) ensureAccessToken(ctx context.Context, tenantCtx
 	var payload *GoogleTokenPayload
 	var err error
 	for attempt := 1; attempt <= config.GoogleOAuthRefreshRetries; attempt++ {
-		payload, err = s.oauthService.RefreshAccessToken(ctx, tenantCtx)
+		payload, err = s.oauthService.RefreshAccessToken(ctx, tenantCtx, tenantCtx.Config.GoogleRefreshToken)
 		if err == nil {
 			break
 		}

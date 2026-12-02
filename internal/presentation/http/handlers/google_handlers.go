@@ -2,6 +2,7 @@
 package handlers
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -17,24 +18,27 @@ import (
 
 // GoogleHandlers manages oauth lifecycle endpoints for Google integration.
 type GoogleHandlers struct {
-	oauthService  *services.GoogleOAuthService
-	configService *services.ConfigService
-	logger        *logging.ChanneledLogger
-	perfTracker   *performance.Tracker
+	oauthService   *services.GoogleOAuthService
+	youtubeService *services.YouTubeService
+	configService  *services.ConfigService
+	logger         *logging.ChanneledLogger
+	perfTracker    *performance.Tracker
 }
 
 // NewGoogleHandlers creates google oauth handlers.
 func NewGoogleHandlers(
 	oauthService *services.GoogleOAuthService,
+	youtubeService *services.YouTubeService,
 	configService *services.ConfigService,
 	logger *logging.ChanneledLogger,
 	perfTracker *performance.Tracker,
 ) *GoogleHandlers {
 	return &GoogleHandlers{
-		oauthService:  oauthService,
-		configService: configService,
-		logger:        logger,
-		perfTracker:   perfTracker,
+		oauthService:   oauthService,
+		youtubeService: youtubeService,
+		configService:  configService,
+		logger:         logger,
+		perfTracker:    perfTracker,
 	}
 }
 
@@ -62,7 +66,18 @@ func deriveBackendCallbackURI(c *gin.Context) string {
 	return fmt.Sprintf("%s://%s/api/google/oauth/callback", proto, host)
 }
 
-func deriveStoryKeepRedirectURL(c *gin.Context, tenantCtx any, googleStatus string) string {
+// storyKeepRedirectTarget is where a purpose's callback lands in StoryKeep and the query
+// key its status is reported under.
+func storyKeepRedirectTarget(purpose string) (string, string) {
+	if purpose == services.GoogleOAuthPurposeYouTube {
+		return "/storykeep/advanced", "youtube"
+	}
+	return "/storykeep", "google"
+}
+
+func deriveStoryKeepRedirectURL(c *gin.Context, tenantCtx any, purpose, googleStatus string) string {
+	redirectPath, statusKey := storyKeepRedirectTarget(purpose)
+
 	type brandConfigCarrier struct {
 		BrandConfig interface {
 			GetSiteURL() string
@@ -108,15 +123,15 @@ func deriveStoryKeepRedirectURL(c *gin.Context, tenantCtx any, googleStatus stri
 		}
 		base, err := url.Parse(siteURL)
 		if err == nil {
-			base.Path = "/storykeep"
-			base.RawQuery = url.Values{"google": []string{googleStatus}}.Encode()
+			base.Path = redirectPath
+			base.RawQuery = url.Values{statusKey: []string{googleStatus}}.Encode()
 			base.Fragment = ""
 			return base.String()
 		}
 	}
 
 	// Safe fallback for environments without configured SITE_URL.
-	return "/storykeep?google=" + url.QueryEscape(googleStatus)
+	return redirectPath + "?" + statusKey + "=" + url.QueryEscape(googleStatus)
 }
 
 type middlewareTenantContextShim struct {
@@ -131,14 +146,38 @@ func (h *GoogleHandlers) HandleOAuthStart(c *gin.Context) {
 		return
 	}
 
-	state, err := h.oauthService.GenerateState(tenantCtx.TenantID)
+	purpose, err := services.NormalizeGoogleOAuthPurpose(c.Query("purpose"))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	// Connect YouTube carries the owner's acceptance of the privacy policy when the switch
+	// is on but not yet saved, so accepting and connecting is one click.
+	if purpose == services.GoogleOAuthPurposeYouTube && c.Query("privacyAccepted") == "true" && !tenantCtx.Config.YouTubePrivacyAccepted {
+		tenantCtx.Config.YouTubePrivacyAccepted = true
+		if err := h.configService.SaveAdvancedConfig(tenantCtx); err != nil {
+			tenantCtx.Config.YouTubePrivacyAccepted = false
+			h.logger.System().Error("Failed to persist YouTube privacy acceptance", "tenantId", tenantCtx.TenantID, "error", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to save the privacy policy acceptance"})
+			return
+		}
+	}
+
+	// YouTube is not connected until the owner has accepted the privacy policy.
+	if purpose == services.GoogleOAuthPurposeYouTube && !tenantCtx.Config.YouTubePrivacyAccepted {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "accept the privacy policy before connecting YouTube"})
+		return
+	}
+
+	state, err := h.oauthService.GenerateState(tenantCtx.TenantID, purpose)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to initialize oauth state"})
 		return
 	}
 
 	callbackURI := deriveBackendCallbackURI(c)
-	authURL, err := h.oauthService.BuildAuthorizeURL(tenantCtx, callbackURI, state)
+	authURL, err := h.oauthService.BuildAuthorizeURL(tenantCtx, purpose, callbackURI, state)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
@@ -159,50 +198,90 @@ func (h *GoogleHandlers) HandleOAuthCallback(c *gin.Context) {
 		return
 	}
 
-	redirectTo := func(status string) string {
+	redirectTo := func(purpose, status string) string {
 		siteURL := ""
 		if tenantCtx.Config != nil && tenantCtx.Config.BrandConfig != nil {
 			siteURL = tenantCtx.Config.BrandConfig.SiteURL
 		}
-		return deriveStoryKeepRedirectURL(c, &middlewareTenantContextShim{siteURL: siteURL}, status)
-	}
-
-	if oauthError := c.Query("error"); oauthError != "" {
-		h.logger.System().Warn("Google OAuth callback returned error", "tenantId", tenantCtx.TenantID, "error", oauthError)
-		c.Redirect(http.StatusFound, redirectTo("oauth_error"))
-		return
+		return deriveStoryKeepRedirectURL(c, &middlewareTenantContextShim{siteURL: siteURL}, purpose, status)
 	}
 
 	state := c.Query("state")
-	code := c.Query("code")
-	if state == "" || code == "" {
-		c.Redirect(http.StatusFound, redirectTo("invalid_callback"))
+
+	if oauthError := c.Query("error"); oauthError != "" {
+		h.logger.System().Warn("Google OAuth callback returned error", "tenantId", tenantCtx.TenantID, "error", oauthError)
+		// The round trip is over: consume the state to learn which integration it was for.
+		purpose := services.GoogleOAuthPurposeCalendar
+		if state != "" {
+			if statePurpose, err := h.oauthService.ValidateAndConsumeState(tenantCtx.TenantID, state); err == nil {
+				purpose = statePurpose
+			}
+		}
+		c.Redirect(http.StatusFound, redirectTo(purpose, "oauth_error"))
 		return
 	}
-	if err := h.oauthService.ValidateAndConsumeState(tenantCtx.TenantID, state); err != nil {
+
+	code := c.Query("code")
+	if state == "" || code == "" {
+		c.Redirect(http.StatusFound, redirectTo(services.GoogleOAuthPurposeCalendar, "invalid_callback"))
+		return
+	}
+	purpose, err := h.oauthService.ValidateAndConsumeState(tenantCtx.TenantID, state)
+	if err != nil {
 		h.logger.System().Warn("Google OAuth state validation failed", "tenantId", tenantCtx.TenantID, "error", err)
-		c.Redirect(http.StatusFound, redirectTo("invalid_state"))
+		c.Redirect(http.StatusFound, redirectTo(services.GoogleOAuthPurposeCalendar, "invalid_state"))
 		return
 	}
 
 	callbackURI := deriveBackendCallbackURI(c)
-	payload, err := h.oauthService.ExchangeCode(c.Request.Context(), tenantCtx, code, callbackURI)
+	payload, err := h.oauthService.ExchangeCode(c.Request.Context(), tenantCtx, purpose, code, callbackURI)
 	if err != nil {
-		h.logger.System().Error("Google OAuth code exchange failed", "tenantId", tenantCtx.TenantID, "error", err)
-		c.Redirect(http.StatusFound, redirectTo("token_exchange_failed"))
+		h.logger.System().Error("Google OAuth code exchange failed", "tenantId", tenantCtx.TenantID, "purpose", purpose, "error", err)
+		c.Redirect(http.StatusFound, redirectTo(purpose, "token_exchange_failed"))
+		return
+	}
+	tokenExpiry := time.Now().Add(time.Duration(payload.ExpiresIn) * time.Second).UTC().Format(time.RFC3339)
+
+	if purpose == services.GoogleOAuthPurposeYouTube {
+		// Resolve the channel before anything is stored, so a failed connect leaves no tokens.
+		channel, err := h.youtubeService.ResolveChannel(c.Request.Context(), payload.AccessToken)
+		if err != nil {
+			status := "channel_lookup_failed"
+			if errors.Is(err, services.ErrYouTubeNoChannel) {
+				status = "no_channel"
+			}
+			h.logger.System().Error("YouTube channel resolve failed", "tenantId", tenantCtx.TenantID, "error", err)
+			c.Redirect(http.StatusFound, redirectTo(purpose, status))
+			return
+		}
+
+		tenantCtx.Config.YouTubeAccessToken = payload.AccessToken
+		tenantCtx.Config.YouTubeRefreshToken = payload.RefreshToken
+		tenantCtx.Config.YouTubeTokenExpiry = tokenExpiry
+		tenantCtx.Config.YouTubeChannelID = channel.ID
+		tenantCtx.Config.YouTubeUploadsPlaylist = channel.UploadsPlaylistID
+		tenantCtx.Config.YouTubeChannelTitle = channel.Title
+		tenantCtx.Config.YouTubeChannelAvatar = channel.Avatar
+		if err := h.configService.SaveAdvancedConfig(tenantCtx); err != nil {
+			h.logger.System().Error("Failed to persist YouTube OAuth tokens", "tenantId", tenantCtx.TenantID, "error", err)
+			c.Redirect(http.StatusFound, redirectTo(purpose, "persist_failed"))
+			return
+		}
+
+		c.Redirect(http.StatusFound, redirectTo(purpose, "connected"))
 		return
 	}
 
 	tenantCtx.Config.GoogleAccessToken = payload.AccessToken
 	tenantCtx.Config.GoogleRefreshToken = payload.RefreshToken
-	tenantCtx.Config.GoogleTokenExpiry = time.Now().Add(time.Duration(payload.ExpiresIn) * time.Second).UTC().Format(time.RFC3339)
+	tenantCtx.Config.GoogleTokenExpiry = tokenExpiry
 	if err := h.configService.SaveAdvancedConfig(tenantCtx); err != nil {
 		h.logger.System().Error("Failed to persist Google OAuth tokens", "tenantId", tenantCtx.TenantID, "error", err)
-		c.Redirect(http.StatusFound, redirectTo("persist_failed"))
+		c.Redirect(http.StatusFound, redirectTo(purpose, "persist_failed"))
 		return
 	}
 
-	c.Redirect(http.StatusFound, redirectTo("connected"))
+	c.Redirect(http.StatusFound, redirectTo(purpose, "connected"))
 }
 
 // HandleOAuthStatus returns google connection status for StoryKeep.
@@ -229,15 +308,47 @@ func (h *GoogleHandlers) HandleOAuthStatus(c *gin.Context) {
 			"googleAccessTokenSet":       tenantCtx.Config.GoogleAccessToken != "",
 			"googleRefreshTokenSet":      tenantCtx.Config.GoogleRefreshToken != "",
 			"googleTokenExpirySet":       tenantCtx.Config.GoogleTokenExpiry != "",
+			"hasYouTube":                 computeHasYouTube(tenantCtx.Config),
+			"youtubeRefreshTokenSet":     tenantCtx.Config.YouTubeRefreshToken != "",
+			"youtubePrivacyAccepted":     tenantCtx.Config.YouTubePrivacyAccepted,
+			"youtubeChannel":             youtubeChannelStatus(tenantCtx.Config),
 		},
 	})
 }
 
-// HandleOAuthDisconnect clears oauth token state for tenant.
+// HandleOAuthDisconnect clears oauth token state for tenant. With purpose=youtube it
+// clears the YouTube slot and channel keys and leaves the calendar slot alone.
 func (h *GoogleHandlers) HandleOAuthDisconnect(c *gin.Context) {
 	tenantCtx, exists := middleware.GetTenantContext(c)
 	if !exists {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
+		return
+	}
+
+	purpose, err := services.NormalizeGoogleOAuthPurpose(c.Query("purpose"))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	if purpose == services.GoogleOAuthPurposeYouTube {
+		tenantCtx.Config.YouTubeAccessToken = ""
+		tenantCtx.Config.YouTubeRefreshToken = ""
+		tenantCtx.Config.YouTubeTokenExpiry = ""
+		tenantCtx.Config.YouTubeChannelID = ""
+		tenantCtx.Config.YouTubeUploadsPlaylist = ""
+		tenantCtx.Config.YouTubeChannelTitle = ""
+		tenantCtx.Config.YouTubeChannelAvatar = ""
+		if err := h.configService.SaveAdvancedConfig(tenantCtx); err != nil {
+			h.logger.System().Error("Failed to disconnect youtube", "tenantId", tenantCtx.TenantID, "error", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to disconnect youtube"})
+			return
+		}
+
+		c.JSON(http.StatusOK, gin.H{
+			"success": true,
+			"message": "YouTube disconnected",
+		})
 		return
 	}
 

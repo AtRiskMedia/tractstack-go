@@ -226,6 +226,8 @@ var (
 	GoogleCalendarHTTPTimeout time.Duration
 	// GoogleOAuthStateTTL defines validity window for oauth state tokens.
 	GoogleOAuthStateTTL time.Duration
+	// YouTubeRequestTimeout is the maximum duration to wait for a YouTube Data API response
+	YouTubeRequestTimeout time.Duration
 
 	// CleanupInterval specifies how often background cleanup tasks run.
 	CleanupInterval time.Duration
@@ -339,6 +341,9 @@ func init() {
 	GoogleOAuthHTTPTimeout = getEnvDuration("GOOGLE_OAUTH_HTTP_TIMEOUT", 15*time.Second)
 	GoogleCalendarHTTPTimeout = getEnvDuration("GOOGLE_CALENDAR_HTTP_TIMEOUT", 20*time.Second)
 	GoogleOAuthStateTTL = time.Duration(getEnvInt("GOOGLE_OAUTH_STATE_TTL_MINUTES", 10)) * time.Minute
+
+	// YouTube service
+	YouTubeRequestTimeout = getEnvDuration("YOUTUBE_REQUEST_TIMEOUT", 30*time.Second)
 
 	// SSE Configuration
 	MaxSessionsPerClient = getEnvInt("MAX_SESSIONS_PER_CLIENT", 10000)

@@ -19,30 +19,42 @@ import (
 
 // AdvancedConfigStatusResponse represents the response structure for advanced config status
 type AdvancedConfigStatusResponse struct {
-	TursoConfigured            bool   `json:"tursoConfigured"`
-	TursoTokenSet              bool   `json:"tursoTokenSet"`
-	AdminPasswordSet           bool   `json:"adminPasswordSet"`
-	AAIAPIKeySet               bool   `json:"aaiAPIKeySet"`
-	TursoEnabled               bool   `json:"tursoEnabled"`
-	ShopifyStorefrontTokenSet  bool   `json:"shopifyStorefrontTokenSet"`
-	ShopifyAPISecretSet        bool   `json:"shopifyApiSecretSet"`
-	ShopifyStoreDomainSet      bool   `json:"shopifyStoreDomainSet"`
-	ShopifyAPIVersion          string `json:"shopifyApiVersion"`
-	ShopifyAdminSlugSet        bool   `json:"shopifyAdminSlugSet"`
-	UserSetupWebhooks          bool   `json:"userSetupWebhooks"`
-	ResendAPIKeySet            bool   `json:"resendApiKeySet"`
-	GoogleOauthClientIDSet     bool   `json:"googleOauthClientIdSet"`
-	GoogleOauthClientSecretSet bool   `json:"googleOauthClientSecretSet"`
-	GoogleCalendarIDSet        bool   `json:"googleCalendarIdSet"`
-	GoogleAccessTokenSet       bool   `json:"googleAccessTokenSet"`
-	GoogleRefreshTokenSet      bool   `json:"googleRefreshTokenSet"`
-	GoogleTokenExpirySet       bool   `json:"googleTokenExpirySet"`
-	HasGoogleSync              bool   `json:"hasGoogleSync"`
-	HasResend                  bool   `json:"hasResend"`
-	BunnyAPIKeySet             bool   `json:"bunnyApiKeySet"`
-	BunnyLibraryID             string `json:"bunnyLibraryId"`
-	BunnyLibraryName           string `json:"bunnyLibraryName"`
-	BunnyReadOnlyKeySet        bool   `json:"bunnyReadOnlyKeySet"`
+	TursoConfigured            bool                 `json:"tursoConfigured"`
+	TursoTokenSet              bool                 `json:"tursoTokenSet"`
+	AdminPasswordSet           bool                 `json:"adminPasswordSet"`
+	AAIAPIKeySet               bool                 `json:"aaiAPIKeySet"`
+	TursoEnabled               bool                 `json:"tursoEnabled"`
+	ShopifyStorefrontTokenSet  bool                 `json:"shopifyStorefrontTokenSet"`
+	ShopifyAPISecretSet        bool                 `json:"shopifyApiSecretSet"`
+	ShopifyStoreDomainSet      bool                 `json:"shopifyStoreDomainSet"`
+	ShopifyAPIVersion          string               `json:"shopifyApiVersion"`
+	ShopifyAdminSlugSet        bool                 `json:"shopifyAdminSlugSet"`
+	UserSetupWebhooks          bool                 `json:"userSetupWebhooks"`
+	ResendAPIKeySet            bool                 `json:"resendApiKeySet"`
+	GoogleOauthClientIDSet     bool                 `json:"googleOauthClientIdSet"`
+	GoogleOauthClientSecretSet bool                 `json:"googleOauthClientSecretSet"`
+	GoogleCalendarIDSet        bool                 `json:"googleCalendarIdSet"`
+	GoogleAccessTokenSet       bool                 `json:"googleAccessTokenSet"`
+	GoogleRefreshTokenSet      bool                 `json:"googleRefreshTokenSet"`
+	GoogleTokenExpirySet       bool                 `json:"googleTokenExpirySet"`
+	HasGoogleSync              bool                 `json:"hasGoogleSync"`
+	HasResend                  bool                 `json:"hasResend"`
+	BunnyAPIKeySet             bool                 `json:"bunnyApiKeySet"`
+	BunnyLibraryID             string               `json:"bunnyLibraryId"`
+	BunnyLibraryName           string               `json:"bunnyLibraryName"`
+	BunnyReadOnlyKeySet        bool                 `json:"bunnyReadOnlyKeySet"`
+	HasYouTube                 bool                 `json:"hasYouTube"`
+	YouTubeRefreshTokenSet     bool                 `json:"youtubeRefreshTokenSet"`
+	YouTubePrivacyAccepted     bool                 `json:"youtubePrivacyAccepted"`
+	YouTubeChannel             YouTubeChannelStatus `json:"youtubeChannel"`
+}
+
+// YouTubeChannelStatus is the connected channel as StoryKeep shows it. Its fields are
+// empty when no channel is stored.
+type YouTubeChannelStatus struct {
+	ID     string `json:"id"`
+	Title  string `json:"title"`
+	Avatar string `json:"avatar"`
 }
 
 // ConfigHandlers contains all config-related HTTP handlers
@@ -90,6 +102,7 @@ func (h *ConfigHandlers) GetBrandConfig(c *gin.Context) {
 	brandConfig.HasAAI = tenantCtx.Config.AAIAPIKey != ""
 	brandConfig.HasShopify = tenantCtx.Config.ShopifyStorefrontToken != "" && tenantCtx.Config.ShopifyAPISecret != "" && tenantCtx.Config.ShopifyStoreDomain != "" && tenantCtx.Config.ShopifyAPIVersion != "" && tenantCtx.Config.ShopifyAdminSlug != "" && tenantCtx.Config.UserSetupWebhooks
 	brandConfig.HasBunny = computeHasBunny(tenantCtx.Config)
+	brandConfig.HasYouTube = computeHasYouTube(tenantCtx.Config)
 	brandConfig.HasResend = computeHasResend(tenantCtx.Config)
 	brandConfig.HasHydrationToken = tenantCtx.Config.HydrationToken != ""
 	c.JSON(http.StatusOK, brandConfig)
@@ -191,6 +204,10 @@ func (h *ConfigHandlers) GetAdvancedConfig(c *gin.Context) {
 		status.GoogleRefreshTokenSet &&
 		status.GoogleTokenExpirySet
 	status.HasResend = computeHasResend(tenantCtx.Config)
+	status.HasYouTube = computeHasYouTube(tenantCtx.Config)
+	status.YouTubeRefreshTokenSet = tenantCtx.Config.YouTubeRefreshToken != ""
+	status.YouTubePrivacyAccepted = tenantCtx.Config.YouTubePrivacyAccepted
+	status.YouTubeChannel = youtubeChannelStatus(tenantCtx.Config)
 
 	h.logger.System().Info("Get advanced config request completed", "duration", time.Since(start))
 	marker.SetSuccess(true)
@@ -225,6 +242,7 @@ func (h *ConfigHandlers) UpdateAdvancedConfig(c *gin.Context) {
 		GoogleOAuthClientID     string `json:"GOOGLE_OAUTH_CLIENT_ID"`
 		GoogleOAuthClientSecret string `json:"GOOGLE_OAUTH_CLIENT_SECRET"`
 		GoogleCalendarID        string `json:"GOOGLE_CALENDAR_ID"`
+		YouTubePrivacyAccepted  bool   `json:"YOUTUBE_PRIVACY_ACCEPTED"`
 	}
 
 	if err := c.ShouldBindJSON(&request); err != nil {
@@ -300,6 +318,7 @@ func (h *ConfigHandlers) UpdateAdvancedConfig(c *gin.Context) {
 		tenantCtx.Config.ShopifyAdminSlug = request.ShopifyAdminSlug
 	}
 	tenantCtx.Config.UserSetupWebhooks = request.UserSetupWebhooks
+	tenantCtx.Config.YouTubePrivacyAccepted = request.YouTubePrivacyAccepted
 	if request.ResendAPIKey != "" {
 		tenantCtx.Config.ResendAPIKey = request.ResendAPIKey
 	}
@@ -349,6 +368,30 @@ func computeHasBunny(cfg *tenant.Config) bool {
 		return false
 	}
 	return cfg.BunnyLibraryID != "" && cfg.BunnyLibraryAPIKey != "" && cfg.BunnyCDNHostname != ""
+}
+
+// computeHasYouTube reports whether YouTube is active for the tenant: the shared Google
+// OAuth client, the owner's acceptance of the privacy policy, a YouTube refresh token
+// and a resolved channel.
+func computeHasYouTube(cfg *tenant.Config) bool {
+	if cfg == nil {
+		return false
+	}
+	return cfg.GoogleOAuthClientID != "" && cfg.GoogleOAuthClientSecret != "" &&
+		cfg.YouTubePrivacyAccepted &&
+		cfg.YouTubeRefreshToken != "" && cfg.YouTubeChannelID != ""
+}
+
+// youtubeChannelStatus returns the stored channel for the status responses.
+func youtubeChannelStatus(cfg *tenant.Config) YouTubeChannelStatus {
+	if cfg == nil {
+		return YouTubeChannelStatus{}
+	}
+	return YouTubeChannelStatus{
+		ID:     cfg.YouTubeChannelID,
+		Title:  cfg.YouTubeChannelTitle,
+		Avatar: cfg.YouTubeChannelAvatar,
+	}
 }
 
 func computeHasResend(cfg *tenant.Config) bool {

@@ -1,0 +1,216 @@
+// Package services provides business logic and orchestration for the application.
+package services
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
+	"github.com/AtRiskMedia/tractstack-go/pkg/config"
+)
+
+const youtubeAPIBase = "https://www.googleapis.com/youtube/v3"
+
+// ErrYouTubeNoChannel means the Google account that signed in has no YouTube channel.
+var ErrYouTubeNoChannel = errors.New("google account has no youtube channel")
+
+// YouTubeChannel is the connected channel as resolved from channels.list.
+type YouTubeChannel struct {
+	ID                string
+	UploadsPlaylistID string
+	Title             string
+	Avatar            string
+}
+
+// YouTubeService performs authenticated, read-only YouTube Data API calls for the
+// tenant's connected channel.
+type YouTubeService struct {
+	logger        *logging.ChanneledLogger
+	oauthService  *GoogleOAuthService
+	configService *ConfigService
+}
+
+// NewYouTubeService constructs the YouTube service.
+func NewYouTubeService(
+	logger *logging.ChanneledLogger,
+	oauthService *GoogleOAuthService,
+	configService *ConfigService,
+) *YouTubeService {
+	return &YouTubeService{
+		logger:        logger,
+		oauthService:  oauthService,
+		configService: configService,
+	}
+}
+
+// IsConfigured indicates the tenant has the Google OAuth client and a YouTube refresh token.
+func (s *YouTubeService) IsConfigured(tenantCtx *tenant.Context) bool {
+	return tenantCtx.Config.GoogleOAuthClientID != "" &&
+		tenantCtx.Config.GoogleOAuthClientSecret != "" &&
+		tenantCtx.Config.YouTubeRefreshToken != ""
+}
+
+// ensureAccessToken returns a valid access token from the YouTube slot, refreshing it
+// when needed. It mirrors GoogleCalendarService.ensureAccessToken. A revoked grant clears
+// the YouTube slot only; the channel keys and the calendar slot are left as they are.
+func (s *YouTubeService) ensureAccessToken(ctx context.Context, tenantCtx *tenant.Context) (string, error) {
+	if !s.IsConfigured(tenantCtx) {
+		return "", fmt.Errorf("youtube not connected")
+	}
+
+	needsRefresh := tenantCtx.Config.YouTubeAccessToken == ""
+	if !needsRefresh && tenantCtx.Config.YouTubeTokenExpiry != "" {
+		expiry, err := time.Parse(time.RFC3339, tenantCtx.Config.YouTubeTokenExpiry)
+		if err != nil || time.Now().Add(config.GoogleOAuthRefreshLead).After(expiry) {
+			needsRefresh = true
+		}
+	}
+
+	if !needsRefresh {
+		return tenantCtx.Config.YouTubeAccessToken, nil
+	}
+
+	var payload *GoogleTokenPayload
+	var err error
+	for attempt := 1; attempt <= config.GoogleOAuthRefreshRetries; attempt++ {
+		payload, err = s.oauthService.RefreshAccessToken(ctx, tenantCtx, tenantCtx.Config.YouTubeRefreshToken)
+		if err == nil {
+			break
+		}
+
+		if strings.Contains(err.Error(), "invalid_grant") {
+			tenantCtx.Config.YouTubeAccessToken = ""
+			tenantCtx.Config.YouTubeRefreshToken = ""
+			tenantCtx.Config.YouTubeTokenExpiry = ""
+			_ = s.configService.SaveAdvancedConfig(tenantCtx)
+			return "", fmt.Errorf("youtube oauth disconnected: %w", err)
+		}
+
+		if attempt < config.GoogleOAuthRefreshRetries {
+			backoff := float64(config.GoogleOAuthRefreshBackoffBase) * math.Pow(2, float64(attempt-1))
+			if time.Duration(backoff) > config.GoogleOAuthRefreshBackoffMax {
+				backoff = float64(config.GoogleOAuthRefreshBackoffMax)
+			}
+			time.Sleep(time.Duration(backoff))
+		}
+	}
+	if err != nil {
+		return "", err
+	}
+
+	expiry := time.Now().Add(time.Duration(payload.ExpiresIn) * time.Second).UTC()
+	tenantCtx.Config.YouTubeAccessToken = payload.AccessToken
+	tenantCtx.Config.YouTubeRefreshToken = payload.RefreshToken
+	tenantCtx.Config.YouTubeTokenExpiry = expiry.Format(time.RFC3339)
+	if saveErr := s.configService.SaveAdvancedConfig(tenantCtx); saveErr != nil {
+		s.logger.System().Warn("Failed to persist refreshed youtube token", "error", saveErr, "tenantId", tenantCtx.TenantID)
+	}
+
+	return payload.AccessToken, nil
+}
+
+// Get calls a YouTube Data API method for the tenant's connected channel. resource is
+// the path under /youtube/v3 (for example "channels").
+func (s *YouTubeService) Get(ctx context.Context, tenantCtx *tenant.Context, resource string, query url.Values, responseBody any) error {
+	accessToken, err := s.ensureAccessToken(ctx, tenantCtx)
+	if err != nil {
+		return err
+	}
+	return s.getWithToken(ctx, accessToken, resource, query, responseBody)
+}
+
+func (s *YouTubeService) getWithToken(ctx context.Context, accessToken, resource string, query url.Values, responseBody any) error {
+	endpoint := youtubeAPIBase + "/" + resource
+	if len(query) > 0 {
+		endpoint += "?" + query.Encode()
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+accessToken)
+	req.Header.Set("Accept", "application/json")
+
+	client := &http.Client{Timeout: config.YouTubeRequestTimeout}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = resp.Body.Close()
+	}()
+
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode >= 300 {
+		return fmt.Errorf("youtube api error: %s", string(raw))
+	}
+	if responseBody != nil {
+		if err := json.Unmarshal(raw, responseBody); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ResolveChannel returns the channel the given access token signed in as, from one
+// channels.list?mine=true call (1 quota unit). It takes the token as an argument so the
+// connect flow can resolve the channel before anything is stored. An account with no
+// channel returns ErrYouTubeNoChannel.
+func (s *YouTubeService) ResolveChannel(ctx context.Context, accessToken string) (*YouTubeChannel, error) {
+	query := url.Values{}
+	query.Set("part", "snippet,contentDetails")
+	query.Set("mine", "true")
+
+	var resp struct {
+		Items []struct {
+			ID      string `json:"id"`
+			Snippet struct {
+				Title      string `json:"title"`
+				Thumbnails struct {
+					Default struct {
+						URL string `json:"url"`
+					} `json:"default"`
+				} `json:"thumbnails"`
+			} `json:"snippet"`
+			ContentDetails struct {
+				RelatedPlaylists struct {
+					Uploads string `json:"uploads"`
+				} `json:"relatedPlaylists"`
+			} `json:"contentDetails"`
+		} `json:"items"`
+	}
+	if err := s.getWithToken(ctx, accessToken, "channels", query, &resp); err != nil {
+		// Google documents this 401 for a Google account without a YouTube channel.
+		if strings.Contains(err.Error(), "youtubeSignupRequired") {
+			return nil, ErrYouTubeNoChannel
+		}
+		return nil, err
+	}
+	if len(resp.Items) == 0 || resp.Items[0].ID == "" {
+		return nil, ErrYouTubeNoChannel
+	}
+
+	item := resp.Items[0]
+	if item.ContentDetails.RelatedPlaylists.Uploads == "" {
+		return nil, fmt.Errorf("youtube channel %s has no uploads playlist", item.ID)
+	}
+	return &YouTubeChannel{
+		ID:                item.ID,
+		UploadsPlaylistID: item.ContentDetails.RelatedPlaylists.Uploads,
+		Title:             item.Snippet.Title,
+		Avatar:            item.Snippet.Thumbnails.Default.URL,
+	}, nil
+}

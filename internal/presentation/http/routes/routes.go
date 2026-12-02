@@ -60,7 +60,7 @@ func SetupRoutes(container *container.Container) *gin.Engine {
 	saleHandlers := handlers.NewSaleHandlers(container.SaleService, container.Logger, container.PerfTracker)
 	emailTemplateHandlers := handlers.NewEmailTemplateHandlers(container.EmailTemplateService, container.Logger, container.PerfTracker)
 	pageRecipeHandlers := handlers.NewPageRecipeHandlers(container.PageRecipeService, container.Logger, container.PerfTracker)
-	googleHandlers := handlers.NewGoogleHandlers(container.GoogleOAuthService, container.ConfigService, container.Logger, container.PerfTracker)
+	googleHandlers := handlers.NewGoogleHandlers(container.GoogleOAuthService, container.YouTubeService, container.ConfigService, container.Logger, container.PerfTracker)
 	extendAssetHandlers := handlers.NewExtendAssetHandlers(container.ExtendAssetService, container.Logger, container.PerfTracker)
 	extendSourceHandlers := handlers.NewExtendSourceHandlers(
 		container.ExtendSourceService,
