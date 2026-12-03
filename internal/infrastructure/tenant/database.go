@@ -11,9 +11,9 @@ import (
 	"time"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/tursoretry"
 	"github.com/AtRiskMedia/tractstack-go/pkg/config"
-	_ "github.com/mattn/go-sqlite3"                      // we got Turso
-	_ "github.com/tursodatabase/libsql-client-go/libsql" // we got Turso
+	_ "github.com/mattn/go-sqlite3" // we got Turso
 )
 
 var (
@@ -84,7 +84,7 @@ func NewDatabase(cfg *Config, logger *logging.ChanneledLogger) (*Database, error
 		logger.Database().Debug("Attempting Turso connection", "tenantID", cfg.TenantID, "database", cfg.TursoDatabase)
 
 		connStr := fmt.Sprintf("%s?authToken=%s", cfg.TursoDatabase, cfg.TursoToken)
-		conn, err = sql.Open("libsql", connStr)
+		conn, err = sql.Open(tursoretry.DriverName, connStr)
 		if err != nil {
 			logger.Database().Error("Turso connection failed", "error", err.Error(), "tenantID", cfg.TenantID)
 			return nil, fmt.Errorf("turso connection failed for tenant %s: %w", cfg.TenantID, err)
@@ -93,14 +93,9 @@ func NewDatabase(cfg *Config, logger *logging.ChanneledLogger) (*Database, error
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 
-		if err := conn.PingContext(ctx); err != nil {
-			logger.Database().Error("Turso ping failed", "error", err.Error(), "tenantID", cfg.TenantID)
-			if err := conn.PingContext(ctx); err != nil {
-				logger.Database().Error("Turso ping failed", "error", err.Error(), "tenantID", cfg.TenantID)
-				if closeErr := conn.Close(); closeErr != nil {
-					logger.Database().Error("Failed to close Turso connection after ping failure", "error", closeErr)
-				}
-				return nil, fmt.Errorf("turso ping failed for tenant %s: %w", cfg.TenantID, err)
+		if err := pingNewTursoConnection(ctx, conn, cfg.TenantID, logger); err != nil {
+			if closeErr := conn.Close(); closeErr != nil {
+				logger.Database().Error("Failed to close Turso connection after ping failure", "error", closeErr)
 			}
 			return nil, fmt.Errorf("turso ping failed for tenant %s: %w", cfg.TenantID, err)
 		}
@@ -171,6 +166,22 @@ func NewDatabase(cfg *Config, logger *logging.ChanneledLogger) (*Database, error
 		isPooled: true,
 		logger:   logger,
 	}, nil
+}
+
+// pingNewTursoConnection pings a new Turso connection, and once more when the first
+// ping fails. A second ping that succeeds carries on with the connection.
+func pingNewTursoConnection(ctx context.Context, conn *sql.DB, tenantID string, logger *logging.ChanneledLogger) error {
+	err := conn.PingContext(ctx)
+	if err == nil {
+		return nil
+	}
+	logger.Database().Error("Turso ping failed", "error", err.Error(), "tenantID", tenantID)
+	err = conn.PingContext(ctx)
+	if err == nil {
+		return nil
+	}
+	logger.Database().Error("Turso ping failed", "error", err.Error(), "tenantID", tenantID)
+	return err
 }
 
 func getPoolKey(config *Config) string {

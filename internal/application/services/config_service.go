@@ -16,12 +16,11 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/types"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/tursoretry"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/security"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	pkgconfig "github.com/AtRiskMedia/tractstack-go/pkg/config"
 
-	// We got turso
-	_ "github.com/tursodatabase/libsql-client-go/libsql"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -286,7 +285,7 @@ func (c *ConfigService) TestTursoConnection(databaseURL, authToken string) error
 	connectionString := fmt.Sprintf("%s?authToken=%s", databaseURL, authToken)
 
 	// Test connection
-	db, err := sql.Open("libsql", connectionString)
+	db, err := sql.Open(tursoretry.DriverName, connectionString)
 	if err != nil {
 		return fmt.Errorf("failed to open database connection: %w", err)
 	}

@@ -8,8 +8,8 @@ import (
 	"time"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/tursoretry"
 	"github.com/AtRiskMedia/tractstack-go/pkg/config"
-	_ "github.com/tursodatabase/libsql-client-go/libsql" // We got turso
 )
 
 // TestTursoConnection tests the Turso database connection
@@ -18,7 +18,7 @@ func TestTursoConnection(databaseURL, authToken string) error {
 	connStr := fmt.Sprintf("%s?authToken=%s", databaseURL, authToken)
 
 	// Attempt to open connection
-	db, err := sql.Open("libsql", connStr)
+	db, err := sql.Open(tursoretry.DriverName, connStr)
 	if err != nil {
 		return fmt.Errorf("failed to open connection: %w", err)
 	}
@@ -51,7 +51,7 @@ func TestTursoConnectionWithLogger(databaseURL, authToken string, logger *loggin
 	connStr := fmt.Sprintf("%s?authToken=%s", databaseURL, authToken)
 
 	// Attempt to open connection
-	db, err := sql.Open("libsql", connStr)
+	db, err := sql.Open(tursoretry.DriverName, connStr)
 	if err != nil {
 		logger.Database().Error("Failed to open Turso connection", "error", err.Error(), "databaseURL", databaseURL)
 		return fmt.Errorf("failed to open connection: %w", err)
