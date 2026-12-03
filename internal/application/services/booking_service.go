@@ -54,10 +54,6 @@ func (s *BookingService) getTenantLock(tenantID string) *sync.Mutex {
 	return lock.(*sync.Mutex)
 }
 
-func (s *BookingService) googleCalendarEnabled(tenantCtx *tenant.Context) bool {
-	return s.googleCalendarSvc != nil && s.googleCalendarSvc.IsConfigured(tenantCtx)
-}
-
 func (s *BookingService) sendRemoteBookingConfirmationOnce(tenantCtx *tenant.Context, traceID string) {
 	mu := s.getTenantLock(tenantCtx.TenantID)
 	mu.Lock()
@@ -100,7 +96,9 @@ func (s *BookingService) sendRemoteBookingConfirmationOnce(tenantCtx *tenant.Con
 	}
 }
 
-// GetAvailability returns overlapping bookings for a given time window to support availability math.
+// GetAvailability returns overlapping bookings for a given time window to support availability math,
+// with the owner's busy times from Google Calendar added as bookings. Without the busy
+// times there is no answer: a slot the owner is busy in must not be offered.
 func (s *BookingService) GetAvailability(tenantCtx *tenant.Context, start, end time.Time) ([]*booking.Booking, error) {
 	repo := tenantCtx.BookingRepo()
 
@@ -108,24 +106,22 @@ func (s *BookingService) GetAvailability(tenantCtx *tenant.Context, start, end t
 	if err != nil {
 		return nil, fmt.Errorf("failed to fetch overlapping bookings: %w", err)
 	}
-	if s.googleCalendarSvc != nil {
-		busyRanges, googleErr := s.googleCalendarSvc.GetBusyRanges(context.Background(), tenantCtx, start, end)
-		if googleErr != nil {
-			s.logger.System().Warn("Failed to load Google busy ranges", "tenantId", tenantCtx.TenantID, "error", googleErr)
-		} else {
-			for idx, busy := range busyRanges {
-				existingBookings = append(existingBookings, &booking.Booking{
-					ID:               fmt.Sprintf("google_busy_%d", idx),
-					ResourceIDs:      []string{},
-					StartTime:        busy.Start.UTC(),
-					EndTime:          busy.End.UTC(),
-					Status:           booking.StatusConfirmed,
-					AppointmentMode:  booking.AppointmentModeInPerson,
-					GoogleSyncStatus: booking.GoogleSyncSynced,
-					CreatedAt:        time.Now().UTC(),
-				})
-			}
-		}
+
+	busyRanges, err := s.googleCalendarSvc.GetBusyRanges(context.Background(), tenantCtx, start, end)
+	if err != nil {
+		return nil, fmt.Errorf("failed to load Google busy ranges: %w", err)
+	}
+	for idx, busy := range busyRanges {
+		existingBookings = append(existingBookings, &booking.Booking{
+			ID:               fmt.Sprintf("google_busy_%d", idx),
+			ResourceIDs:      []string{},
+			StartTime:        busy.Start.UTC(),
+			EndTime:          busy.End.UTC(),
+			Status:           booking.StatusConfirmed,
+			AppointmentMode:  booking.AppointmentModeInPerson,
+			GoogleSyncStatus: booking.GoogleSyncSynced,
+			CreatedAt:        time.Now().UTC(),
+		})
 	}
 
 	return existingBookings, nil
@@ -378,28 +374,22 @@ func (s *BookingService) ConfirmBooking(tenantCtx *tenant.Context, traceID strin
 
 	lead, _ := tenantCtx.LeadRepo().FindByID(b.LeadID)
 
-	if s.googleCalendarEnabled(tenantCtx) {
-		go s.syncConfirmedBookingToGoogle(tenantCtx, traceID)
-	}
-
-	deferRemoteEmail := b.AppointmentMode == booking.AppointmentModeRemote && s.googleCalendarEnabled(tenantCtx)
+	go s.syncConfirmedBookingToGoogle(tenantCtx, traceID)
 
 	if s.emailWorker != nil && lead != nil && lead.Email != "" {
-		if deferRemoteEmail {
+		if b.AppointmentMode == booking.AppointmentModeRemote {
+			// A remote confirmation carries the Meet link, so it is sent by the Google
+			// sync once the event exists, or here once the wait is over.
 			time.AfterFunc(remoteConfirmationEmailMaxWait, func() {
 				s.sendRemoteBookingConfirmationOnce(tenantCtx, traceID)
 			})
 		} else if !b.ConfirmationEmailSent {
 			data := s.buildBookingEmailData(tenantCtx, b, lead.FirstName, shopifyOrderID, validatedResources)
-			templateName := "booking-confirmed"
-			if b.AppointmentMode == booking.AppointmentModeRemote {
-				templateName = "booking-remote-confirmed"
-			}
 			enqueued := s.emailWorker.Enqueue(EmailJob{
 				TenantID:     tenantCtx.TenantID,
 				To:           []string{lead.Email},
 				Category:     "shopify",
-				TemplateName: templateName,
+				TemplateName: "booking-confirmed",
 				Data:         data,
 			})
 			if enqueued {
@@ -482,9 +472,7 @@ func (s *BookingService) CancelBooking(tenantCtx *tenant.Context, traceID string
 		}
 	}
 
-	if s.googleCalendarEnabled(tenantCtx) {
-		go s.syncCancelledBookingToGoogle(tenantCtx, traceID)
-	}
+	go s.syncCancelledBookingToGoogle(tenantCtx, traceID)
 
 	return nil
 }

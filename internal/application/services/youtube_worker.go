@@ -15,6 +15,10 @@ import (
 // of every active tenant from YouTube, renews its push subscription, and deletes the resources once
 // access to the channel has been gone for the allowed time. On its own, faster ticker it
 // tracks the live broadcasts of the tenants that have that switched on.
+//
+// The refresh and the deletion follow the YouTube module, not the feature: what is
+// stored about a channel is kept current or deleted whether or not the feature is on.
+// Push renewal and broadcast tracking follow the feature.
 type YouTubeWorker struct {
 	youtubeService *YouTubeService
 	tenantManager  *tenant.Manager
@@ -101,10 +105,19 @@ func (w *YouTubeWorker) isDue(tenantID string) bool {
 	return time.Since(last) >= config.YouTubeReconcileInterval
 }
 
+// youtubePassWork says what one pass does for a tenant. The deletion check runs on
+// YOUTUBE_DISCONNECTED_AT alone, since a tenant waiting for it is by definition not
+// connected. Reconciliation runs while the module is connected and the interval has
+// elapsed. The push subscription is renewed in the same pass only while the feature is on.
+func (w *YouTubeWorker) youtubePassWork(tenantID string, tenantConfig *tenant.Config) (deletionPending, reconcileDue, renewPush bool) {
+	deletionPending = tenantConfig.YouTubeDisconnectedAt != ""
+	reconcileDue = tenant.ModuleConnected(tenantConfig, tenant.ModuleYouTube) && w.isDue(tenantID)
+	renewPush = reconcileDue && tenantFeatureEnabled(tenantID, tenant.FeatureYouTube, w.logger)
+	return deletionPending, reconcileDue, renewPush
+}
+
 // processTenant runs one pass for a tenant. The tenant's config is read first (a file
-// read), and a tenant with nothing to do is skipped before any context is built. The
-// deletion check runs on YOUTUBE_DISCONNECTED_AT alone, since a tenant waiting for it
-// is by definition not connected.
+// read), and a tenant with nothing to do is skipped before any context is built.
 func (w *YouTubeWorker) processTenant(ctx context.Context, tenantID string) {
 	tenantConfig, err := tenant.LoadTenantConfig(tenantID, w.logger)
 	if err != nil {
@@ -112,9 +125,7 @@ func (w *YouTubeWorker) processTenant(ctx context.Context, tenantID string) {
 		return
 	}
 
-	deletionPending := tenantConfig.YouTubeDisconnectedAt != ""
-	connected := youtubeWorkerConnected(tenantConfig)
-	reconcileDue := connected && w.isDue(tenantID)
+	deletionPending, reconcileDue, renewPush := w.youtubePassWork(tenantID, tenantConfig)
 	if !deletionPending && !reconcileDue {
 		return
 	}
@@ -139,8 +150,10 @@ func (w *YouTubeWorker) processTenant(ctx context.Context, tenantID string) {
 		return
 	}
 
-	if err := w.youtubeService.RenewSubscriptionIfDue(ctx, tenantCtx, time.Now()); err != nil {
-		w.logger.System().Warn("YouTube push subscription renewal failed", "tenantId", tenantID, "error", err)
+	if renewPush {
+		if err := w.youtubeService.RenewSubscriptionIfDue(ctx, tenantCtx, time.Now()); err != nil {
+			w.logger.System().Warn("YouTube push subscription renewal failed", "tenantId", tenantID, "error", err)
+		}
 	}
 
 	start := time.Now()
@@ -163,11 +176,6 @@ func (w *YouTubeWorker) processTenant(ctx context.Context, tenantID string) {
 		"removedCount", removed,
 		"playlistCount", playlists,
 		"duration", time.Since(start))
-}
-
-// youtubeWorkerConnected reports whether a tenant has a channel the worker can read.
-func youtubeWorkerConnected(cfg *tenant.Config) bool {
-	return cfg.YouTubeRefreshToken != "" && cfg.YouTubeChannelID != ""
 }
 
 // runBroadcastLoop tracks live broadcasts at once and then every
@@ -209,16 +217,18 @@ func (w *YouTubeWorker) runBroadcastPass(ctx context.Context) {
 	}
 }
 
-// trackTenantBroadcasts runs one tracking pass for a tenant. The tenant's config is read
-// first (a file read): a tenant that is not connected or has tracking off makes no
-// YouTube call and builds no context.
+// trackTenantBroadcasts runs one tracking pass for a tenant. A tenant without the YouTube
+// feature, or with tracking off, makes no YouTube call and builds no context.
 func (w *YouTubeWorker) trackTenantBroadcasts(ctx context.Context, tenantID string) {
+	if !tenantFeatureEnabled(tenantID, tenant.FeatureYouTube, w.logger) {
+		return
+	}
 	tenantConfig, err := tenant.LoadTenantConfig(tenantID, w.logger)
 	if err != nil {
 		w.logger.System().Error("Failed to load tenant config for YouTube broadcast tracking", "tenantId", tenantID, "error", err)
 		return
 	}
-	if !tenantConfig.YouTubeTrackBroadcasts || !youtubeWorkerConnected(tenantConfig) {
+	if !tenantConfig.YouTubeTrackBroadcasts {
 		return
 	}
 

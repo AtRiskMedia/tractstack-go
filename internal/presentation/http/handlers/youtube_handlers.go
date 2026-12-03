@@ -12,7 +12,6 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/application/services"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/AtRiskMedia/tractstack-go/internal/presentation/http/middleware"
 	"github.com/gin-gonic/gin"
 )
@@ -56,21 +55,6 @@ var youtubeLookupFilters = map[string]bool{
 	"all": true, "long": true, "short": true, "live": true, "upcoming": true, "unlisted": true,
 }
 
-// tenantWithYouTube returns the tenant context of a request once YouTube is active for
-// the tenant; otherwise it has already answered.
-func (h *YouTubeHandlers) tenantWithYouTube(c *gin.Context) (*tenant.Context, bool) {
-	tenantCtx, exists := middleware.GetTenantContext(c)
-	if !exists {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
-		return nil, false
-	}
-	if !tenant.ModuleConnected(tenantCtx.Config, tenant.ModuleYouTube) {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "YouTube is not connected. Connect it in Advanced, under API Integrations."})
-		return nil, false
-	}
-	return tenantCtx, true
-}
-
 // respondYouTubeError answers a failed YouTube request: a refused request with 400 or
 // 404, a revoked grant with 409, anything else as a failed call to YouTube.
 func (h *YouTubeHandlers) respondYouTubeError(c *gin.Context, err error) {
@@ -93,8 +77,9 @@ func (h *YouTubeHandlers) respondYouTubeError(c *gin.Context, err error) {
 // HandleGetChannel handles GET /api/v1/youtube/channel: the connected channel as stored,
 // and how many of its videos are imported. It makes no YouTube call.
 func (h *YouTubeHandlers) HandleGetChannel(c *gin.Context) {
-	tenantCtx, ok := h.tenantWithYouTube(c)
-	if !ok {
+	tenantCtx, exists := middleware.GetTenantContext(c)
+	if !exists {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
 		return
 	}
 
@@ -127,8 +112,9 @@ func (h *YouTubeHandlers) HandleGetChannel(c *gin.Context) {
 // of that playlist's videos in playlist order instead, read from YouTube; q, filter and
 // refresh do not apply to it.
 func (h *YouTubeHandlers) HandleGetVideos(c *gin.Context) {
-	tenantCtx, ok := h.tenantWithYouTube(c)
-	if !ok {
+	tenantCtx, exists := middleware.GetTenantContext(c)
+	if !exists {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
 		return
 	}
 
@@ -172,8 +158,9 @@ func (h *YouTubeHandlers) HandleGetVideos(c *gin.Context) {
 // HandleGetPlaylists handles GET /api/v1/youtube/playlists?cursor=: one page of the
 // connected channel's playlists. cursor is the nextCursor of the page before.
 func (h *YouTubeHandlers) HandleGetPlaylists(c *gin.Context) {
-	tenantCtx, ok := h.tenantWithYouTube(c)
-	if !ok {
+	tenantCtx, exists := middleware.GetTenantContext(c)
+	if !exists {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
 		return
 	}
 
@@ -194,8 +181,9 @@ func (h *YouTubeHandlers) HandleGetPlaylists(c *gin.Context) {
 // HandleResolveVideo handles GET /api/v1/youtube/videos/resolve?url=: one video of the
 // connected channel from a pasted URL or id.
 func (h *YouTubeHandlers) HandleResolveVideo(c *gin.Context) {
-	tenantCtx, ok := h.tenantWithYouTube(c)
-	if !ok {
+	tenantCtx, exists := middleware.GetTenantContext(c)
+	if !exists {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
 		return
 	}
 
@@ -218,8 +206,9 @@ func (h *YouTubeHandlers) HandleResolveVideo(c *gin.Context) {
 // {playlistId} it creates or updates that playlist's youtube-playlist resource and
 // imports the playlist's videos.
 func (h *YouTubeHandlers) HandleImport(c *gin.Context) {
-	tenantCtx, ok := h.tenantWithYouTube(c)
-	if !ok {
+	tenantCtx, exists := middleware.GetTenantContext(c)
+	if !exists {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
 		return
 	}
 
@@ -259,8 +248,9 @@ func (h *YouTubeHandlers) HandleImport(c *gin.Context) {
 // HandleSync handles POST /api/v1/youtube/sync/:videoId: the targeted sync of one
 // imported video. It returns the resource.
 func (h *YouTubeHandlers) HandleSync(c *gin.Context) {
-	tenantCtx, ok := h.tenantWithYouTube(c)
-	if !ok {
+	tenantCtx, exists := middleware.GetTenantContext(c)
+	if !exists {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
 		return
 	}
 
@@ -282,8 +272,9 @@ func (h *YouTubeHandlers) HandleSync(c *gin.Context) {
 // HandleReconcile handles POST /api/v1/youtube/reconcile: it refreshes every imported
 // video and every imported playlist now.
 func (h *YouTubeHandlers) HandleReconcile(c *gin.Context) {
-	tenantCtx, ok := h.tenantWithYouTube(c)
-	if !ok {
+	tenantCtx, exists := middleware.GetTenantContext(c)
+	if !exists {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
 		return
 	}
 
@@ -307,8 +298,9 @@ func (h *YouTubeHandlers) HandleReconcile(c *gin.Context) {
 // YouTube's hub to send the channel's notifications to this backend and returns the
 // subscription state. An empty webhookBase subscribes to nothing.
 func (h *YouTubeHandlers) HandleSubscribe(c *gin.Context) {
-	tenantCtx, ok := h.tenantWithYouTube(c)
-	if !ok {
+	tenantCtx, exists := middleware.GetTenantContext(c)
+	if !exists {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
 		return
 	}
 
@@ -338,8 +330,9 @@ func (h *YouTubeHandlers) HandleSubscribe(c *gin.Context) {
 // HandleGetSettings handles GET /api/v1/youtube/settings: the owner's choices in the
 // dashboard's Settings tab.
 func (h *YouTubeHandlers) HandleGetSettings(c *gin.Context) {
-	tenantCtx, ok := h.tenantWithYouTube(c)
-	if !ok {
+	tenantCtx, exists := middleware.GetTenantContext(c)
+	if !exists {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
 		return
 	}
 	c.JSON(http.StatusOK, h.youtubeService.GetSettings(tenantCtx))
@@ -349,8 +342,9 @@ func (h *YouTubeHandlers) HandleGetSettings(c *gin.Context) {
 // Turning broadcast tracking on is refused with YouTube's reason when YouTube will not
 // list the channel's broadcasts.
 func (h *YouTubeHandlers) HandleUpdateSettings(c *gin.Context) {
-	tenantCtx, ok := h.tenantWithYouTube(c)
-	if !ok {
+	tenantCtx, exists := middleware.GetTenantContext(c)
+	if !exists {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
 		return
 	}
 

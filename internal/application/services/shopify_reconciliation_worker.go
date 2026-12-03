@@ -103,8 +103,13 @@ func (w *ShopifyReconciliationWorker) isDue(tenantID string) bool {
 	return time.Since(last) >= config.ShopifyReconcileInterval
 }
 
-// performReconciliation executes the actual sync via ShopifyService and logs results.
+// performReconciliation executes the actual sync via ShopifyService and logs results. A
+// tenant without Store is skipped before any context is built.
 func (w *ShopifyReconciliationWorker) performReconciliation(tenantID string) {
+	if !tenantFeatureEnabled(tenantID, tenant.FeatureStore, w.logger) {
+		return
+	}
+
 	start := time.Now()
 
 	fmt.Printf("▶ Starting targeted Shopify background sync for tenant: %s\n", tenantID)

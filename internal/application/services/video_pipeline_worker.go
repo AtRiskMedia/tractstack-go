@@ -85,16 +85,10 @@ func (w *VideoPipelineWorker) runPass(ctx context.Context, afterStart bool) {
 	}
 }
 
-// processTenant runs one pass for a tenant. The tenant's config is read first (a file
-// read), and a tenant without Bunny keys is skipped before any context is built or any
-// database is touched.
+// processTenant runs one pass for a tenant. A tenant without Video is skipped before any
+// context is built or any database is touched; its jobs wait until Video is on again.
 func (w *VideoPipelineWorker) processTenant(tenantID string, afterStart bool) {
-	tenantConfig, err := tenant.LoadTenantConfig(tenantID, w.logger)
-	if err != nil {
-		w.logger.System().Error("Failed to load tenant config for video pipeline", "tenantId", tenantID, "error", err)
-		return
-	}
-	if tenantConfig.BunnyLibraryID == "" || tenantConfig.BunnyLibraryAPIKey == "" {
+	if !tenantFeatureEnabled(tenantID, tenant.FeatureVideo, w.logger) {
 		return
 	}
 
