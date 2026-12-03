@@ -18,10 +18,12 @@ import (
 )
 
 // YouTubeImportRequest names the videos to import as youtube-video resources. Group is
-// set only on resources the import creates.
+// set only on resources the import creates. With PlaylistID it names a playlist instead:
+// the playlist is imported, or synced again, together with its videos.
 type YouTubeImportRequest struct {
-	VideoIDs []string `json:"videoIds"`
-	Group    string   `json:"group"`
+	VideoIDs   []string `json:"videoIds"`
+	Group      string   `json:"group"`
+	PlaylistID string   `json:"playlistId"`
 }
 
 // YouTubeSubscribeRequest carries StoryKeep's PUBLIC_GO_BACKEND, the address YouTube's
@@ -74,9 +76,12 @@ func (h *YouTubeHandlers) tenantWithYouTube(c *gin.Context) (*tenant.Context, bo
 func (h *YouTubeHandlers) respondYouTubeError(c *gin.Context, err error) {
 	switch {
 	case errors.Is(err, services.ErrYouTubeInvalidVideoRef), errors.Is(err, services.ErrYouTubeOtherChannel),
-		errors.Is(err, services.ErrYouTubeInvalidWebhookBase), errors.Is(err, services.ErrYouTubeBroadcastsRefused):
+		errors.Is(err, services.ErrYouTubeInvalidWebhookBase), errors.Is(err, services.ErrYouTubeBroadcastsRefused),
+		errors.Is(err, services.ErrYouTubeInvalidPlaylistRef), errors.Is(err, services.ErrYouTubePlaylistOtherChannel),
+		errors.Is(err, services.ErrYouTubePlaylistPrivate):
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-	case errors.Is(err, services.ErrYouTubeVideoNotFound), errors.Is(err, services.ErrYouTubeVideoNotImported):
+	case errors.Is(err, services.ErrYouTubeVideoNotFound), errors.Is(err, services.ErrYouTubeVideoNotImported),
+		errors.Is(err, services.ErrYouTubePlaylistNotFound):
 		c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
 	case errors.Is(err, services.ErrYouTubeDisconnected):
 		c.JSON(http.StatusConflict, gin.H{"error": "This site's access to the YouTube channel was removed. Reconnect YouTube in Advanced, under API Integrations."})
@@ -118,7 +123,9 @@ func (h *YouTubeHandlers) HandleGetChannel(c *gin.Context) {
 }
 
 // HandleGetVideos handles GET /api/v1/youtube/videos?q=&cursor=&filter=&refresh=: one
-// page of the connected channel's uploads, newest first.
+// page of the connected channel's uploads, newest first. With playlistId= it is one page
+// of that playlist's videos in playlist order instead, read from YouTube; q, filter and
+// refresh do not apply to it.
 func (h *YouTubeHandlers) HandleGetVideos(c *gin.Context) {
 	tenantCtx, ok := h.tenantWithYouTube(c)
 	if !ok {
@@ -144,7 +151,13 @@ func (h *YouTubeHandlers) HandleGetVideos(c *gin.Context) {
 		cursor = parsed
 	}
 
-	result, err := h.youtubeService.ListVideos(tenantCtx, c.Query("q"), filter, cursor, c.Query("refresh") == "true")
+	var result map[string]any
+	var err error
+	if playlistID := strings.TrimSpace(c.Query("playlistId")); playlistID != "" {
+		result, err = h.youtubeService.ListPlaylistVideos(c.Request.Context(), tenantCtx, playlistID, cursor)
+	} else {
+		result, err = h.youtubeService.ListVideos(tenantCtx, c.Query("q"), filter, cursor, c.Query("refresh") == "true")
+	}
 	if err != nil {
 		h.logger.System().Error("Failed to list YouTube videos", "error", err, "tenantId", tenantCtx.TenantID)
 		h.respondYouTubeError(c, err)
@@ -152,6 +165,28 @@ func (h *YouTubeHandlers) HandleGetVideos(c *gin.Context) {
 	}
 
 	h.logger.System().Info("YouTube videos listed", "tenantId", tenantCtx.TenantID, "duration", time.Since(start))
+	marker.SetSuccess(true)
+	c.JSON(http.StatusOK, result)
+}
+
+// HandleGetPlaylists handles GET /api/v1/youtube/playlists?cursor=: one page of the
+// connected channel's playlists. cursor is the nextCursor of the page before.
+func (h *YouTubeHandlers) HandleGetPlaylists(c *gin.Context) {
+	tenantCtx, ok := h.tenantWithYouTube(c)
+	if !ok {
+		return
+	}
+
+	marker := h.perfTracker.StartOperation("youtube_get_playlists", tenantCtx.TenantID)
+	defer marker.Complete()
+
+	result, err := h.youtubeService.ListPlaylists(c.Request.Context(), tenantCtx, strings.TrimSpace(c.Query("cursor")))
+	if err != nil {
+		h.logger.System().Error("Failed to list YouTube playlists", "error", err, "tenantId", tenantCtx.TenantID)
+		h.respondYouTubeError(c, err)
+		return
+	}
+
 	marker.SetSuccess(true)
 	c.JSON(http.StatusOK, result)
 }
@@ -179,7 +214,9 @@ func (h *YouTubeHandlers) HandleResolveVideo(c *gin.Context) {
 }
 
 // HandleImport handles POST /api/v1/youtube/import {videoIds, group}: it fetches the
-// videos from YouTube and creates or updates their youtube-video resources.
+// videos from YouTube and creates or updates their youtube-video resources. With
+// {playlistId} it creates or updates that playlist's youtube-playlist resource and
+// imports the playlist's videos.
 func (h *YouTubeHandlers) HandleImport(c *gin.Context) {
 	tenantCtx, ok := h.tenantWithYouTube(c)
 	if !ok {
@@ -195,12 +232,19 @@ func (h *YouTubeHandlers) HandleImport(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request format"})
 		return
 	}
-	if len(req.VideoIDs) == 0 {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "videoIds is required"})
+	playlistID := strings.TrimSpace(req.PlaylistID)
+	if playlistID == "" && len(req.VideoIDs) == 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "videoIds or playlistId is required"})
 		return
 	}
 
-	result, err := h.youtubeService.ImportVideos(c.Request.Context(), tenantCtx, req.VideoIDs, req.Group)
+	var result *services.YouTubeImportResult
+	var err error
+	if playlistID != "" {
+		result, err = h.youtubeService.ImportPlaylist(c.Request.Context(), tenantCtx, playlistID)
+	} else {
+		result, err = h.youtubeService.ImportVideos(c.Request.Context(), tenantCtx, req.VideoIDs, req.Group)
+	}
 	if err != nil {
 		h.logger.System().Error("Failed to import YouTube videos", "error", err, "tenantId", tenantCtx.TenantID)
 		h.respondYouTubeError(c, err)
@@ -236,7 +280,7 @@ func (h *YouTubeHandlers) HandleSync(c *gin.Context) {
 }
 
 // HandleReconcile handles POST /api/v1/youtube/reconcile: it refreshes every imported
-// video now.
+// video and every imported playlist now.
 func (h *YouTubeHandlers) HandleReconcile(c *gin.Context) {
 	tenantCtx, ok := h.tenantWithYouTube(c)
 	if !ok {
@@ -247,16 +291,16 @@ func (h *YouTubeHandlers) HandleReconcile(c *gin.Context) {
 	marker := h.perfTracker.StartOperation("youtube_reconcile", tenantCtx.TenantID)
 	defer marker.Complete()
 
-	verified, updated, removed, err := h.youtubeService.ReconcileAll(c.Request.Context(), tenantCtx)
+	verified, updated, removed, playlists, err := h.youtubeService.ReconcileAll(c.Request.Context(), tenantCtx)
 	if err != nil {
 		h.logger.System().Error("Failed to reconcile YouTube videos", "error", err, "tenantId", tenantCtx.TenantID)
 		h.respondYouTubeError(c, err)
 		return
 	}
 
-	h.logger.System().Info("YouTube videos reconciled", "tenantId", tenantCtx.TenantID, "verified", verified, "updated", updated, "removed", removed, "duration", time.Since(start))
+	h.logger.System().Info("YouTube videos reconciled", "tenantId", tenantCtx.TenantID, "verified", verified, "updated", updated, "removed", removed, "playlists", playlists, "duration", time.Since(start))
 	marker.SetSuccess(true)
-	c.JSON(http.StatusOK, gin.H{"verified": verified, "updated": updated, "removed": removed})
+	c.JSON(http.StatusOK, gin.H{"verified": verified, "updated": updated, "removed": removed, "playlists": playlists})
 }
 
 // HandleSubscribe handles POST /api/v1/youtube/websub/subscribe {webhookBase}: it asks

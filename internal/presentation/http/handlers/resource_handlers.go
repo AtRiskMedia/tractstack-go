@@ -229,6 +229,12 @@ func (h *ResourceHandlers) CreateResource(c *gin.Context) {
 		return
 	}
 
+	// youtube-playlist resources are created only by the playlist import.
+	if services.IsYouTubePlaylistResource(&resource) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "youtube-playlist resources cannot be created here. Import the playlist from the YouTube area instead."})
+		return
+	}
+
 	if gid, ok := resource.OptionsPayload["gid"].(string); ok && strings.HasPrefix(gid, "gid://shopify/") {
 		category := ""
 		if resource.CategorySlug != nil {
@@ -395,6 +401,8 @@ func (h *ResourceHandlers) UpdateResource(c *gin.Context) {
 	services.GuardBunnyVideoUpdate(existingResource, &updatedResource)
 	// The same holds for a youtube-video resource, whose title is YouTube's as well.
 	services.GuardYouTubeVideoUpdate(existingResource, &updatedResource)
+	// And for a youtube-playlist resource.
+	services.GuardYouTubePlaylistUpdate(existingResource, &updatedResource)
 
 	// Step 3: Compare payloads to find files that are being replaced.
 	orphanedFileIDs := h.findOrphanedFileIDs(existingResource, &updatedResource)

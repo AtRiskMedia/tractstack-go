@@ -32,6 +32,10 @@ const (
 	youtubeVideoParts = "snippet,contentDetails,status,liveStreamingDetails,statistics"
 
 	youtubeOneLinerMaxLength = 255
+
+	// Why an import leaves a video out.
+	youtubeSkipPrivate      = "Private videos cannot be imported: they do not play for site visitors"
+	youtubeSkipOtherChannel = "This video belongs to another channel"
 )
 
 // YouTubeVideoFixedFields are set once at creation and never change afterwards.
@@ -106,6 +110,9 @@ type YouTubeLookupVideo struct {
 	// IsNew marks an upload that is not imported and was published within
 	// YouTubeNewUploadWindow. It is worked out when the list is served, never stored.
 	IsNew bool `json:"isNew"`
+	// OtherChannel marks a playlist's video that is not the connected channel's, which
+	// cannot be imported. It is always false in the uploads list.
+	OtherChannel bool `json:"otherChannel"`
 }
 
 // markNewUpload sets IsNew on a lookup video once its Imported ref is known.
@@ -120,10 +127,12 @@ type YouTubeSkippedVideo struct {
 	Reason  string `json:"reason"`
 }
 
-// YouTubeImportResult is the outcome of an import.
+// YouTubeImportResult is the outcome of an import. Playlist is the youtube-playlist
+// resource when a playlist was imported.
 type YouTubeImportResult struct {
 	Imported []*content.ResourceNode `json:"imported"`
 	Skipped  []YouTubeSkippedVideo   `json:"skipped"`
+	Playlist *content.ResourceNode   `json:"playlist,omitempty"`
 }
 
 // parseYouTubeDuration converts an ISO 8601 duration such as PT15M33S to seconds.
@@ -529,13 +538,7 @@ func (s *YouTubeService) ResolveVideo(ctx context.Context, tenantCtx *tenant.Con
 // title + the video id, lower-cased with "_" as "-". The id keeps two videos with the
 // same title apart.
 func YouTubeVideoSlug(title, videoID string) string {
-	idPart := strings.ReplaceAll(strings.ToLower(videoID), "_", "-")
-	parts := []string{YouTubeVideoCategory}
-	if titleSlug := strings.Trim(slugifyBunnyTitle(title), "-"); titleSlug != "" {
-		parts = append(parts, titleSlug)
-	}
-	parts = append(parts, idPart)
-	return strings.Trim(bunnySlugHyphenPattern.ReplaceAllString(strings.Join(parts, "-"), "-"), "-")
+	return youtubeResourceSlug(YouTubeVideoCategory, title, videoID)
 }
 
 // youtubeOneLiner is the first line of a video's description, on one line and at most
@@ -723,10 +726,10 @@ func (s *YouTubeService) ImportVideos(ctx context.Context, tenantCtx *tenant.Con
 			result.Skipped = append(result.Skipped, YouTubeSkippedVideo{VideoID: id, Reason: "YouTube did not return this video"})
 			continue
 		case video.ChannelID != tenantCtx.Config.YouTubeChannelID:
-			result.Skipped = append(result.Skipped, YouTubeSkippedVideo{VideoID: id, Reason: "This video belongs to another channel"})
+			result.Skipped = append(result.Skipped, YouTubeSkippedVideo{VideoID: id, Reason: youtubeSkipOtherChannel})
 			continue
 		case video.PrivacyStatus == "private":
-			result.Skipped = append(result.Skipped, YouTubeSkippedVideo{VideoID: id, Reason: "Private videos cannot be imported: they do not play for site visitors"})
+			result.Skipped = append(result.Skipped, YouTubeSkippedVideo{VideoID: id, Reason: youtubeSkipPrivate})
 			continue
 		}
 
@@ -766,13 +769,15 @@ func (s *YouTubeService) SyncVideo(ctx context.Context, tenantCtx *tenant.Contex
 }
 
 // ReconcileAll refreshes every stored youtube-video resource from YouTube, in
-// videos.list calls of at most 50 ids. A video YouTube no longer returns is flagged as
-// removed; one that went private or had embedding turned off keeps its resource and its
-// fields flip. It returns how many resources were checked, changed and flagged.
-func (s *YouTubeService) ReconcileAll(ctx context.Context, tenantCtx *tenant.Context) (int, int, int, error) {
+// videos.list calls of at most 50 ids, and then brings every stored youtube-playlist
+// resource and its membership in step (see ReconcilePlaylists). A video YouTube no
+// longer returns is flagged as removed; one that went private or had embedding turned
+// off keeps its resource and its fields flip. It returns how many video resources were
+// checked, changed and flagged, and how many playlists were checked.
+func (s *YouTubeService) ReconcileAll(ctx context.Context, tenantCtx *tenant.Context) (int, int, int, int, error) {
 	nodes, err := s.resourceService.GetByCategory(tenantCtx, YouTubeVideoCategory)
 	if err != nil {
-		return 0, 0, 0, fmt.Errorf("failed to load youtube videos: %w", err)
+		return 0, 0, 0, 0, fmt.Errorf("failed to load youtube videos: %w", err)
 	}
 
 	ids := make([]string, 0, len(nodes))
@@ -783,18 +788,26 @@ func (s *YouTubeService) ReconcileAll(ctx context.Context, tenantCtx *tenant.Con
 			nodeByID[videoID] = node
 		}
 	}
+	updated := 0
+	removed := 0
 	if len(ids) == 0 {
 		// Nothing to fetch, but the grant is still checked, so access removed at Google
 		// is noticed while no video is imported.
-		_, err := s.ensureAccessToken(ctx, tenantCtx, false)
-		return 0, 0, 0, err
+		if _, err := s.ensureAccessToken(ctx, tenantCtx, false); err != nil {
+			return 0, 0, 0, 0, err
+		}
+	} else {
+		updated, removed, _, err = s.refreshNodes(ctx, tenantCtx, ids, nodeByID)
+		if err != nil {
+			return 0, 0, 0, 0, err
+		}
 	}
 
-	updated, removed, _, err := s.refreshNodes(ctx, tenantCtx, ids, nodeByID)
+	playlists, _, _, err := s.ReconcilePlaylists(ctx, tenantCtx)
 	if err != nil {
-		return 0, 0, 0, err
+		return 0, 0, 0, 0, err
 	}
-	return len(ids), updated, removed, nil
+	return len(ids), updated, removed, playlists, nil
 }
 
 // refreshNodes refreshes the given stored youtube-video resources from YouTube, in
@@ -863,25 +876,41 @@ func YouTubePurgeDeadline(cfg *tenant.Config) (time.Time, bool) {
 	return disconnectedAt.Add(config.YouTubeRevokedPurgeAfter), true
 }
 
-// deleteStoredYouTubeData deletes every youtube-video resource, then clears the YouTube
-// slot, the channel keys, the privacy acceptance, YOUTUBE_DISCONNECTED_AT, the push
-// subscription keys and the Settings in one save. Nothing is cleared when a delete fails. It returns how many resources it deleted.
-func (s *YouTubeService) deleteStoredYouTubeData(tenantCtx *tenant.Context) (int, error) {
-	nodes, err := s.resourceService.GetByCategory(tenantCtx, YouTubeVideoCategory)
-	if err != nil {
-		return 0, fmt.Errorf("failed to load youtube videos: %w", err)
-	}
-	// GetByCategory returns cached pointers: collect the ids before deleting.
-	ids := make([]string, 0, len(nodes))
-	for _, node := range nodes {
-		ids = append(ids, node.ID)
-	}
+// deleteStoredYouTubeResources deletes every youtube-video resource and then every
+// youtube-playlist resource. It returns how many video resources it deleted.
+func (s *YouTubeService) deleteStoredYouTubeResources(tenantCtx *tenant.Context) (int, error) {
 	deleted := 0
-	for _, id := range ids {
-		if err := s.resourceService.Delete(tenantCtx, id); err != nil {
-			return deleted, fmt.Errorf("failed to delete youtube video resource %s: %w", id, err)
+	// The videos go first, so deleting a playlist finds no video left to correct.
+	for _, category := range []string{YouTubeVideoCategory, YouTubePlaylistCategory} {
+		nodes, err := s.resourceService.GetByCategory(tenantCtx, category)
+		if err != nil {
+			return deleted, fmt.Errorf("failed to load %s resources: %w", category, err)
 		}
-		deleted++
+		// GetByCategory returns cached pointers: collect the ids before deleting.
+		ids := make([]string, 0, len(nodes))
+		for _, node := range nodes {
+			ids = append(ids, node.ID)
+		}
+		for _, id := range ids {
+			if err := s.resourceService.Delete(tenantCtx, id); err != nil {
+				return deleted, fmt.Errorf("failed to delete %s resource %s: %w", category, id, err)
+			}
+			if category == YouTubeVideoCategory {
+				deleted++
+			}
+		}
+	}
+	return deleted, nil
+}
+
+// deleteStoredYouTubeData deletes every youtube-video and youtube-playlist resource,
+// then clears the YouTube slot, the channel keys, the privacy acceptance,
+// YOUTUBE_DISCONNECTED_AT, the push subscription keys and the Settings in one save.
+// Nothing is cleared when a delete fails. It returns how many video resources it deleted.
+func (s *YouTubeService) deleteStoredYouTubeData(tenantCtx *tenant.Context) (int, error) {
+	deleted, err := s.deleteStoredYouTubeResources(tenantCtx)
+	if err != nil {
+		return deleted, err
 	}
 
 	tenantCtx.Config.YouTubeAccessToken = ""

@@ -155,6 +155,7 @@ func SetupRoutes(container *container.Container) *gin.Engine {
 		api.GET("/youtube/channel", authHandlers.AuthMiddleware(), youtubeHandlers.HandleGetChannel)
 		api.GET("/youtube/videos", authHandlers.AuthMiddleware(), youtubeHandlers.HandleGetVideos)
 		api.GET("/youtube/videos/resolve", authHandlers.AuthMiddleware(), youtubeHandlers.HandleResolveVideo)
+		api.GET("/youtube/playlists", authHandlers.AuthMiddleware(), youtubeHandlers.HandleGetPlaylists)
 		api.POST("/youtube/import", authHandlers.AuthMiddleware(), youtubeHandlers.HandleImport)
 		api.POST("/youtube/sync/:videoId", authHandlers.AuthMiddleware(), youtubeHandlers.HandleSync)
 		api.POST("/youtube/reconcile", authHandlers.AuthMiddleware(), youtubeHandlers.HandleReconcile)

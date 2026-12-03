@@ -11,8 +11,8 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 )
 
-// YouTubeWorker periodically refreshes the youtube-video resources of every active
-// tenant from YouTube, renews its push subscription, and deletes the resources once
+// YouTubeWorker periodically refreshes the youtube-video and youtube-playlist resources
+// of every active tenant from YouTube, renews its push subscription, and deletes the resources once
 // access to the channel has been gone for the allowed time. On its own, faster ticker it
 // tracks the live broadcasts of the tenants that have that switched on.
 type YouTubeWorker struct {
@@ -144,7 +144,7 @@ func (w *YouTubeWorker) processTenant(ctx context.Context, tenantID string) {
 	}
 
 	start := time.Now()
-	verified, updated, removed, err := w.youtubeService.ReconcileAll(ctx, tenantCtx)
+	verified, updated, removed, playlists, err := w.youtubeService.ReconcileAll(ctx, tenantCtx)
 
 	w.syncMutex.Lock()
 	w.lastSync[tenantID] = time.Now()
@@ -161,6 +161,7 @@ func (w *YouTubeWorker) processTenant(ctx context.Context, tenantID string) {
 		"trackedVerified", verified,
 		"updatedCount", updated,
 		"removedCount", removed,
+		"playlistCount", playlists,
 		"duration", time.Since(start))
 }
 

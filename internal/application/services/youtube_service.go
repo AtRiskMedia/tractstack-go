@@ -20,7 +20,9 @@ import (
 	"golang.org/x/sync/singleflight"
 )
 
-const youtubeAPIBase = "https://www.googleapis.com/youtube/v3"
+// youtubeAPIBase is where the YouTube Data API is called. It is a variable so a test can
+// stand a local server in for YouTube.
+var youtubeAPIBase = "https://www.googleapis.com/youtube/v3"
 
 // ErrYouTubeNoChannel means the Google account that signed in has no YouTube channel.
 var ErrYouTubeNoChannel = errors.New("google account has no youtube channel")
