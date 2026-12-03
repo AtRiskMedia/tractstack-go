@@ -226,6 +226,26 @@ var (
 	GoogleCalendarHTTPTimeout time.Duration
 	// GoogleOAuthStateTTL defines validity window for oauth state tokens.
 	GoogleOAuthStateTTL time.Duration
+	// YouTubeRequestTimeout is the maximum duration to wait for a YouTube Data API response
+	YouTubeRequestTimeout time.Duration
+	// YouTubeReconcileInterval is how often every stored youtube-video resource is refreshed from YouTube
+	YouTubeReconcileInterval time.Duration
+	// YouTubeReconcileStartupDelay is the delay after server startup before the first YouTube pass
+	YouTubeReconcileStartupDelay time.Duration
+	// YouTubeUploadsIndexTTL is how long the cached list of a channel's uploads is served before it is rebuilt
+	YouTubeUploadsIndexTTL time.Duration
+	// YouTubeRevokedPurgeAfter is how long after access was removed at Google the imported videos are deleted
+	YouTubeRevokedPurgeAfter time.Duration
+	// YouTubeBroadcastPollInterval is how often the live broadcasts of a tenant that tracks them are read from YouTube
+	YouTubeBroadcastPollInterval time.Duration
+	// YouTubeBroadcastFreshFor is how long after a complete broadcast tracking pass a tenant's stored live statuses are trusted
+	YouTubeBroadcastFreshFor time.Duration
+	// YouTubeWebSubLeaseSeconds is the lease asked of YouTube's hub for a channel's push notifications
+	YouTubeWebSubLeaseSeconds int
+	// YouTubeWebSubRenewLead is how long before a push subscription expires the worker subscribes again
+	YouTubeWebSubRenewLead time.Duration
+	// YouTubeNewUploadWindow is how long after it was published an upload that is not imported is marked New
+	YouTubeNewUploadWindow time.Duration
 
 	// CleanupInterval specifies how often background cleanup tasks run.
 	CleanupInterval time.Duration
@@ -339,6 +359,18 @@ func init() {
 	GoogleOAuthHTTPTimeout = getEnvDuration("GOOGLE_OAUTH_HTTP_TIMEOUT", 15*time.Second)
 	GoogleCalendarHTTPTimeout = getEnvDuration("GOOGLE_CALENDAR_HTTP_TIMEOUT", 20*time.Second)
 	GoogleOAuthStateTTL = time.Duration(getEnvInt("GOOGLE_OAUTH_STATE_TTL_MINUTES", 10)) * time.Minute
+
+	// YouTube service
+	YouTubeRequestTimeout = getEnvDuration("YOUTUBE_REQUEST_TIMEOUT", 30*time.Second)
+	YouTubeReconcileInterval = time.Duration(getEnvInt("YOUTUBE_RECONCILE_INTERVAL_HOURS", 6)) * time.Hour
+	YouTubeReconcileStartupDelay = time.Duration(getEnvInt("YOUTUBE_RECONCILE_STARTUP_DELAY_MINUTES", 10)) * time.Minute
+	YouTubeUploadsIndexTTL = time.Duration(getEnvInt("YOUTUBE_UPLOADS_INDEX_TTL_MINUTES", 10)) * time.Minute
+	YouTubeRevokedPurgeAfter = time.Duration(getEnvInt("YOUTUBE_REVOKED_PURGE_DAYS", 30)) * 24 * time.Hour
+	YouTubeBroadcastPollInterval = getEnvDuration("YOUTUBE_BROADCAST_POLL_INTERVAL", 60*time.Second)
+	YouTubeBroadcastFreshFor = getEnvDuration("YOUTUBE_BROADCAST_FRESH_FOR", 3*time.Minute)
+	YouTubeWebSubLeaseSeconds = getEnvInt("YOUTUBE_WEBSUB_LEASE_SECONDS", 432000)
+	YouTubeWebSubRenewLead = time.Duration(getEnvInt("YOUTUBE_WEBSUB_RENEW_LEAD_HOURS", 48)) * time.Hour
+	YouTubeNewUploadWindow = time.Duration(getEnvInt("YOUTUBE_NEW_UPLOAD_DAYS", 7)) * 24 * time.Hour
 
 	// SSE Configuration
 	MaxSessionsPerClient = getEnvInt("MAX_SESSIONS_PER_CLIENT", 10000)

@@ -39,12 +39,32 @@ type Config struct {
 	GoogleAccessToken       string             `json:"GOOGLE_ACCESS_TOKEN"`
 	GoogleRefreshToken      string             `json:"GOOGLE_REFRESH_TOKEN"`
 	GoogleTokenExpiry       string             `json:"GOOGLE_TOKEN_EXPIRY"`
+	YouTubeAccessToken      string             `json:"YOUTUBE_ACCESS_TOKEN"`
+	YouTubeRefreshToken     string             `json:"YOUTUBE_REFRESH_TOKEN"`
+	YouTubeTokenExpiry      string             `json:"YOUTUBE_TOKEN_EXPIRY"`
+	YouTubeChannelID        string             `json:"YOUTUBE_CHANNEL_ID"`
+	YouTubeUploadsPlaylist  string             `json:"YOUTUBE_UPLOADS_PLAYLIST_ID"`
+	YouTubeChannelTitle     string             `json:"YOUTUBE_CHANNEL_TITLE"`
+	YouTubeChannelAvatar    string             `json:"YOUTUBE_CHANNEL_AVATAR"`
+	YouTubePrivacyAccepted  bool               `json:"YOUTUBE_PRIVACY_ACCEPTED"`
+	YouTubeDisconnectedAt   string             `json:"YOUTUBE_DISCONNECTED_AT"`
+	YouTubeHubSecret        string             `json:"YOUTUBE_HUB_SECRET"`
+	YouTubeWebhookBase      string             `json:"YOUTUBE_WEBHOOK_BASE"`
+	YouTubeWebSubExpiresAt  string             `json:"YOUTUBE_WEBSUB_EXPIRES_AT"`
+	YouTubeWebSubLastNotice string             `json:"YOUTUBE_WEBSUB_LAST_NOTIFICATION_AT"`
+	YouTubeAutoImport       bool               `json:"YOUTUBE_AUTO_IMPORT"`
+	YouTubeAutoImportGroup  string             `json:"YOUTUBE_AUTO_IMPORT_GROUP"`
+	YouTubeTrackBroadcasts  bool               `json:"YOUTUBE_TRACK_BROADCASTS"`
 	BunnyAPIKey             string             `json:"BUNNY_API_KEY"`
 	BunnyLibraryID          string             `json:"BUNNY_LIBRARY_ID"`
 	BunnyLibraryName        string             `json:"BUNNY_LIBRARY_NAME"`
 	BunnyLibraryAPIKey      string             `json:"BUNNY_LIBRARY_API_KEY"`
 	BunnyReadOnlyAPIKey     string             `json:"BUNNY_READONLY_API_KEY"`
 	BunnyCDNHostname        string             `json:"BUNNY_CDN_HOSTNAME"`
+	EnableStore             bool               `json:"ENABLE_STORE"`
+	EnableBookings          bool               `json:"ENABLE_BOOKINGS"`
+	EnableVideo             bool               `json:"ENABLE_VIDEO"`
+	EnableYouTube           bool               `json:"ENABLE_YOUTUBE"`
 	SQLitePath              string             `json:"-"`
 	BrandConfig             *types.BrandConfig `json:"-"`
 }

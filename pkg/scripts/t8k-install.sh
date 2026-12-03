@@ -474,11 +474,6 @@ EOF
     echo "PUBLIC_ENABLE_MULTI_TENANT=false" | sudo -u t8k tee -a "${src_dir}/my-tractstack/.env" >/dev/null
   fi
 
-  # Only suppress the Bunny prompt if we are running non-interactively (e.g. via Worker)
-  if [[ "${NON_INTERACTIVE}" == true ]]; then
-    echo "PUBLIC_ENABLE_BUNNY=true" | sudo -u t8k tee -a "${src_dir}/my-tractstack/.env" >/dev/null
-  fi
-
   echo -e "${BLUE}Running TractStack setup...${RESET}"
   if [[ "${NON_INTERACTIVE}" == true ]]; then
     # We pipe 'y' to force non-TTY mode.
@@ -1220,7 +1215,6 @@ EOF
   echo "PUBLIC_GO_BACKEND=http://localhost:8080" >>.env
   echo "PUBLIC_TENANTID=default" >>.env
   echo "PUBLIC_ENABLE_MULTI_TENANT=false" >>.env
-  echo "PUBLIC_ENABLE_BUNNY=true" >>.env
 
   # This if/else handles non-interactive mode for Docker
   if [[ "${NON_INTERACTIVE}" == true ]]; then

@@ -143,6 +143,9 @@ func Initialize() error {
 	if appContainer.VideoPipelineWorker != nil {
 		go appContainer.VideoPipelineWorker.Start(ctx)
 	}
+	if appContainer.YouTubeWorker != nil {
+		go appContainer.YouTubeWorker.Start(ctx)
+	}
 	log.Printf("%s✓ Background Services Up   %s(%s)%s", cyan, darkGrey, time.Since(stepStart), reset)
 
 	// --- Step 8: Start HTTP Server ---

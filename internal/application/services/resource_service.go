@@ -359,6 +359,19 @@ func (s *ResourceService) Delete(tenantCtx *tenant.Context, id string) error {
 		}
 	}
 
+	if category == YouTubePlaylistCategory {
+		// The videos of a playlist stay; they only stop naming it. The slug is read
+		// before the delete: the resource is a cached pointer.
+		slug := resource.Slug
+		if err := s.deleteResourceByID(tenantCtx, id); err != nil {
+			return err
+		}
+		if _, err := s.ClearYouTubeVideoPlaylist(tenantCtx, slug); err != nil {
+			return err
+		}
+		return nil
+	}
+
 	return s.deleteResourceByID(tenantCtx, id)
 }
 
@@ -875,4 +888,172 @@ func GuardBunnyVideoUpdate(existing *content.ResourceNode, incoming *content.Res
 // IsBunnyVideoResource reports whether a resource node is in the bunny-video category.
 func IsBunnyVideoResource(resource *content.ResourceNode) bool {
 	return getResourceCategory(resource) == BunnyVideoCategory
+}
+
+// GetByYouTubeVideoID finds the youtube-video resource for a YouTube video id. It scans
+// the category in memory, as GetByBunnyGUID does. It returns nil when no resource holds
+// the id.
+func (s *ResourceService) GetByYouTubeVideoID(tenantCtx *tenant.Context, videoID string) (*content.ResourceNode, error) {
+	if videoID == "" {
+		return nil, fmt.Errorf("youtube video id cannot be empty")
+	}
+
+	videos, err := s.GetByCategory(tenantCtx, YouTubeVideoCategory)
+	if err != nil {
+		return nil, fmt.Errorf("failed to load youtube videos for id lookup: %w", err)
+	}
+
+	for _, video := range videos {
+		if existingID, ok := video.OptionsPayload["videoId"].(string); ok && existingID == videoID {
+			return video, nil
+		}
+	}
+	return nil, nil
+}
+
+// GuardYouTubeVideoUpdate protects a youtube-video resource from editor writes. When the
+// existing resource's category is youtube-video, the stored values of videoId, every
+// system field, the playlist field, the title, the slug and the category are overlaid
+// onto the incoming node, so only the oneliner, the action and the local fields can
+// change. It returns true when the guard applied. The existing node is a shared cache
+// pointer and is only read.
+func GuardYouTubeVideoUpdate(existing *content.ResourceNode, incoming *content.ResourceNode) bool {
+	if existing == nil || incoming == nil || getResourceCategory(existing) != YouTubeVideoCategory {
+		return false
+	}
+
+	category := YouTubeVideoCategory
+	incoming.CategorySlug = &category
+	incoming.Slug = existing.Slug
+	incoming.Title = existing.Title
+
+	if incoming.OptionsPayload == nil {
+		incoming.OptionsPayload = make(map[string]any)
+	}
+	protected := make([]string, 0, len(YouTubeVideoFixedFields)+len(YouTubeVideoSystemFields)+1)
+	protected = append(protected, YouTubeVideoFixedFields...)
+	protected = append(protected, YouTubeVideoSystemFields...)
+	// Only the playlist sync writes which playlist a video belongs to.
+	protected = append(protected, YouTubeVideoPlaylistField)
+	for _, field := range protected {
+		if stored, found := existing.OptionsPayload[field]; found {
+			incoming.OptionsPayload[field] = stored
+		} else {
+			delete(incoming.OptionsPayload, field)
+		}
+	}
+	return true
+}
+
+// IsYouTubeVideoResource reports whether a resource node is in the youtube-video category.
+func IsYouTubeVideoResource(resource *content.ResourceNode) bool {
+	return getResourceCategory(resource) == YouTubeVideoCategory
+}
+
+// SetYouTubeVideoPlaylist writes the playlist field of a youtube-video resource: the
+// slug of the imported playlist the video belongs to, or nothing when slug is empty.
+// The given node is a shared cache pointer and is only read.
+func (s *ResourceService) SetYouTubeVideoPlaylist(tenantCtx *tenant.Context, video *content.ResourceNode, slug string) error {
+	if video == nil || getResourceCategory(video) != YouTubeVideoCategory {
+		return fmt.Errorf("resource is not a %s resource", YouTubeVideoCategory)
+	}
+
+	next := *video
+	next.OptionsPayload = make(map[string]any, len(video.OptionsPayload)+1)
+	for k, v := range video.OptionsPayload {
+		next.OptionsPayload[k] = v
+	}
+	if slug == "" {
+		delete(next.OptionsPayload, YouTubeVideoPlaylistField)
+	} else {
+		next.OptionsPayload[YouTubeVideoPlaylistField] = slug
+	}
+
+	if err := s.Update(tenantCtx, &next, nil); err != nil {
+		return fmt.Errorf("failed to set the playlist of youtube video resource %s: %w", video.ID, err)
+	}
+	return nil
+}
+
+// ClearYouTubeVideoPlaylist clears the playlist field of every youtube-video resource
+// that names the given playlist slug. It returns how many resources it changed.
+func (s *ResourceService) ClearYouTubeVideoPlaylist(tenantCtx *tenant.Context, slug string) (int, error) {
+	if slug == "" {
+		return 0, nil
+	}
+	cached, err := s.GetByCategory(tenantCtx, YouTubeVideoCategory)
+	if err != nil {
+		return 0, fmt.Errorf("failed to load youtube videos for playlist %s: %w", slug, err)
+	}
+	// GetByCategory returns cached pointers: collect the videos before writing any.
+	videos := make([]*content.ResourceNode, 0)
+	for _, video := range cached {
+		if current, _ := video.OptionsPayload[YouTubeVideoPlaylistField].(string); current == slug {
+			videos = append(videos, video)
+		}
+	}
+	for _, video := range videos {
+		if err := s.SetYouTubeVideoPlaylist(tenantCtx, video, ""); err != nil {
+			return 0, err
+		}
+	}
+	return len(videos), nil
+}
+
+// GetByYouTubePlaylistID finds the youtube-playlist resource for a YouTube playlist id.
+// It scans the category in memory, as GetByYouTubeVideoID does. It returns nil when no
+// resource holds the id.
+func (s *ResourceService) GetByYouTubePlaylistID(tenantCtx *tenant.Context, playlistID string) (*content.ResourceNode, error) {
+	if playlistID == "" {
+		return nil, fmt.Errorf("youtube playlist id cannot be empty")
+	}
+
+	playlists, err := s.GetByCategory(tenantCtx, YouTubePlaylistCategory)
+	if err != nil {
+		return nil, fmt.Errorf("failed to load youtube playlists for id lookup: %w", err)
+	}
+
+	for _, playlist := range playlists {
+		if existingID, ok := playlist.OptionsPayload["playlistId"].(string); ok && existingID == playlistID {
+			return playlist, nil
+		}
+	}
+	return nil, nil
+}
+
+// GuardYouTubePlaylistUpdate protects a youtube-playlist resource from editor writes.
+// When the existing resource's category is youtube-playlist, the stored values of
+// playlistId, every system field, the title, the slug and the category are overlaid onto
+// the incoming node, so only the oneliner and the action can change. It returns true
+// when the guard applied. The existing node is a shared cache pointer and is only read.
+func GuardYouTubePlaylistUpdate(existing *content.ResourceNode, incoming *content.ResourceNode) bool {
+	if existing == nil || incoming == nil || getResourceCategory(existing) != YouTubePlaylistCategory {
+		return false
+	}
+
+	category := YouTubePlaylistCategory
+	incoming.CategorySlug = &category
+	incoming.Slug = existing.Slug
+	incoming.Title = existing.Title
+
+	if incoming.OptionsPayload == nil {
+		incoming.OptionsPayload = make(map[string]any)
+	}
+	protected := make([]string, 0, len(YouTubePlaylistFixedFields)+len(YouTubePlaylistSystemFields))
+	protected = append(protected, YouTubePlaylistFixedFields...)
+	protected = append(protected, YouTubePlaylistSystemFields...)
+	for _, field := range protected {
+		if stored, found := existing.OptionsPayload[field]; found {
+			incoming.OptionsPayload[field] = stored
+		} else {
+			delete(incoming.OptionsPayload, field)
+		}
+	}
+	return true
+}
+
+// IsYouTubePlaylistResource reports whether a resource node is in the youtube-playlist
+// category.
+func IsYouTubePlaylistResource(resource *content.ResourceNode) bool {
+	return getResourceCategory(resource) == YouTubePlaylistCategory
 }

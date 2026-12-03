@@ -23,6 +23,14 @@ import (
 const (
 	googleCalendarEventsScope   = "https://www.googleapis.com/auth/calendar.events"
 	googleCalendarReadonlyScope = "https://www.googleapis.com/auth/calendar.readonly"
+	youtubeReadonlyScope        = "https://www.googleapis.com/auth/youtube.readonly"
+)
+
+// A purpose is the Google integration an OAuth round trip is for. Each purpose has its
+// own scopes and its own token slot in the tenant config.
+const (
+	GoogleOAuthPurposeCalendar = "calendar"
+	GoogleOAuthPurposeYouTube  = "youtube"
 )
 
 var googleRequiredScopes = []string{
@@ -30,8 +38,32 @@ var googleRequiredScopes = []string{
 	googleCalendarReadonlyScope,
 }
 
+var youtubeRequiredScopes = []string{
+	youtubeReadonlyScope,
+}
+
+// NormalizeGoogleOAuthPurpose maps a `purpose` query value to a known purpose. An empty
+// value is the calendar purpose.
+func NormalizeGoogleOAuthPurpose(raw string) (string, error) {
+	switch strings.TrimSpace(raw) {
+	case "", GoogleOAuthPurposeCalendar:
+		return GoogleOAuthPurposeCalendar, nil
+	case GoogleOAuthPurposeYouTube:
+		return GoogleOAuthPurposeYouTube, nil
+	}
+	return "", fmt.Errorf("unknown google oauth purpose")
+}
+
+func googleScopesForPurpose(purpose string) []string {
+	if purpose == GoogleOAuthPurposeYouTube {
+		return youtubeRequiredScopes
+	}
+	return googleRequiredScopes
+}
+
 type oauthStateRecord struct {
 	TenantID  string
+	Purpose   string
 	ExpiresAt time.Time
 	Used      bool
 }
@@ -60,8 +92,8 @@ func NewGoogleOAuthService(logger *logging.ChanneledLogger) *GoogleOAuthService 
 	}
 }
 
-// GenerateState creates single-use state bound to tenant with TTL.
-func (s *GoogleOAuthService) GenerateState(tenantID string) (string, error) {
+// GenerateState creates single-use state bound to tenant and purpose with TTL.
+func (s *GoogleOAuthService) GenerateState(tenantID, purpose string) (string, error) {
 	randomBytes := make([]byte, 32)
 	if _, err := rand.Read(randomBytes); err != nil {
 		return "", fmt.Errorf("failed to generate oauth state: %w", err)
@@ -72,39 +104,41 @@ func (s *GoogleOAuthService) GenerateState(tenantID string) (string, error) {
 	defer s.mu.Unlock()
 	s.stateMap[state] = oauthStateRecord{
 		TenantID:  tenantID,
+		Purpose:   purpose,
 		ExpiresAt: time.Now().Add(config.GoogleOAuthStateTTL),
 		Used:      false,
 	}
 	return state, nil
 }
 
-// ValidateAndConsumeState enforces single-use + ttl.
-func (s *GoogleOAuthService) ValidateAndConsumeState(tenantID, state string) error {
+// ValidateAndConsumeState enforces single-use + ttl and returns the purpose the state
+// was created for.
+func (s *GoogleOAuthService) ValidateAndConsumeState(tenantID, state string) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	record, ok := s.stateMap[state]
 	if !ok {
-		return fmt.Errorf("invalid oauth state")
+		return "", fmt.Errorf("invalid oauth state")
 	}
 	if record.Used {
-		return fmt.Errorf("oauth state already consumed")
+		return "", fmt.Errorf("oauth state already consumed")
 	}
 	if time.Now().After(record.ExpiresAt) {
 		delete(s.stateMap, state)
-		return fmt.Errorf("oauth state expired")
+		return "", fmt.Errorf("oauth state expired")
 	}
 	if record.TenantID != tenantID {
-		return fmt.Errorf("oauth state tenant mismatch")
+		return "", fmt.Errorf("oauth state tenant mismatch")
 	}
 
 	record.Used = true
 	s.stateMap[state] = record
-	return nil
+	return record.Purpose, nil
 }
 
-// BuildAuthorizeURL builds Google oauth consent URL.
-func (s *GoogleOAuthService) BuildAuthorizeURL(tenantCtx *tenant.Context, redirectURI, state string) (string, error) {
+// BuildAuthorizeURL builds Google oauth consent URL for the purpose's scopes.
+func (s *GoogleOAuthService) BuildAuthorizeURL(tenantCtx *tenant.Context, purpose, redirectURI, state string) (string, error) {
 	clientID := tenantCtx.Config.GoogleOAuthClientID
 	if clientID == "" {
 		return "", fmt.Errorf("google oauth client id not configured")
@@ -114,9 +148,12 @@ func (s *GoogleOAuthService) BuildAuthorizeURL(tenantCtx *tenant.Context, redire
 	query.Set("client_id", clientID)
 	query.Set("redirect_uri", redirectURI)
 	query.Set("response_type", "code")
-	query.Set("scope", strings.Join(googleRequiredScopes, " "))
+	query.Set("scope", strings.Join(googleScopesForPurpose(purpose), " "))
 	query.Set("access_type", "offline")
-	query.Set("include_granted_scopes", "true")
+	// The YouTube token is asked for on its own, so it never carries the calendar scopes.
+	if purpose != GoogleOAuthPurposeYouTube {
+		query.Set("include_granted_scopes", "true")
+	}
 	query.Set("prompt", "consent")
 	query.Set("state", state)
 
@@ -124,7 +161,7 @@ func (s *GoogleOAuthService) BuildAuthorizeURL(tenantCtx *tenant.Context, redire
 }
 
 // ExchangeCode exchanges authorization code for token payload.
-func (s *GoogleOAuthService) ExchangeCode(ctx context.Context, tenantCtx *tenant.Context, code, redirectURI string) (*GoogleTokenPayload, error) {
+func (s *GoogleOAuthService) ExchangeCode(ctx context.Context, tenantCtx *tenant.Context, purpose, code, redirectURI string) (*GoogleTokenPayload, error) {
 	client := &http.Client{Timeout: config.GoogleOAuthHTTPTimeout}
 	form := url.Values{}
 	form.Set("code", code)
@@ -163,7 +200,7 @@ func (s *GoogleOAuthService) ExchangeCode(ctx context.Context, tenantCtx *tenant
 		return nil, fmt.Errorf("oauth response missing access token")
 	}
 	if payload.Scope != "" {
-		missingScopes := getMissingScopes(payload.Scope, googleRequiredScopes)
+		missingScopes := getMissingScopes(payload.Scope, googleScopesForPurpose(purpose))
 		if len(missingScopes) > 0 {
 			s.logger.System().Warn("OAuth scope differs from expected", "scope", payload.Scope, "missingScopes", strings.Join(missingScopes, ","))
 		}
@@ -186,13 +223,42 @@ func getMissingScopes(grantedScopes string, requiredScopes []string) []string {
 	return missing
 }
 
-// RefreshAccessToken refreshes Google access token using refresh token.
-func (s *GoogleOAuthService) RefreshAccessToken(ctx context.Context, tenantCtx *tenant.Context) (*GoogleTokenPayload, error) {
+// RevokeToken revokes a Google access or refresh token. Google revokes every scope the
+// Google account granted to the project, not only the given token's.
+func (s *GoogleOAuthService) RevokeToken(ctx context.Context, token string) error {
+	client := &http.Client{Timeout: config.GoogleOAuthHTTPTimeout}
+	form := url.Values{}
+	form.Set("token", token)
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://oauth2.googleapis.com/revoke", bytes.NewBufferString(form.Encode()))
+	if err != nil {
+		return fmt.Errorf("failed to create oauth revoke request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("oauth revoke failed: %w", err)
+	}
+	defer func() {
+		_ = resp.Body.Close()
+	}()
+
+	if resp.StatusCode >= 300 {
+		body, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("oauth revoke failed: %s", string(body))
+	}
+	return nil
+}
+
+// RefreshAccessToken refreshes a Google access token using the given refresh token,
+// which is the calendar slot's or the YouTube slot's.
+func (s *GoogleOAuthService) RefreshAccessToken(ctx context.Context, tenantCtx *tenant.Context, refreshToken string) (*GoogleTokenPayload, error) {
 	client := &http.Client{Timeout: config.GoogleOAuthHTTPTimeout}
 	form := url.Values{}
 	form.Set("client_id", tenantCtx.Config.GoogleOAuthClientID)
 	form.Set("client_secret", tenantCtx.Config.GoogleOAuthClientSecret)
-	form.Set("refresh_token", tenantCtx.Config.GoogleRefreshToken)
+	form.Set("refresh_token", refreshToken)
 	form.Set("grant_type", "refresh_token")
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://oauth2.googleapis.com/token", bytes.NewBufferString(form.Encode()))
@@ -225,7 +291,7 @@ func (s *GoogleOAuthService) RefreshAccessToken(ctx context.Context, tenantCtx *
 		return nil, fmt.Errorf("oauth refresh missing access token")
 	}
 	if payload.RefreshToken == "" {
-		payload.RefreshToken = tenantCtx.Config.GoogleRefreshToken
+		payload.RefreshToken = refreshToken
 	}
 	return &payload, nil
 }

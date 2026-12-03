@@ -219,7 +219,19 @@ func (h *ResourceHandlers) CreateResource(c *gin.Context) {
 
 	// bunny-video resources are created only by the Bunny import (POST /bunny/import).
 	if services.IsBunnyVideoResource(&resource) {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "bunny-video resources cannot be created here. Import the video from the Videos area instead."})
+		c.JSON(http.StatusBadRequest, gin.H{"error": "bunny-video resources cannot be created here. Import the video from the Transcripts area instead."})
+		return
+	}
+
+	// youtube-video resources are created only by the YouTube import (POST /youtube/import).
+	if services.IsYouTubeVideoResource(&resource) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "youtube-video resources cannot be created here. Import the video from the YouTube area instead."})
+		return
+	}
+
+	// youtube-playlist resources are created only by the playlist import.
+	if services.IsYouTubePlaylistResource(&resource) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "youtube-playlist resources cannot be created here. Import the playlist from the YouTube area instead."})
 		return
 	}
 
@@ -387,6 +399,10 @@ func (h *ResourceHandlers) UpdateResource(c *gin.Context) {
 	// System-managed fields of a bunny-video resource are owned by Go: an editor write
 	// can change only the title and the oneliner.
 	services.GuardBunnyVideoUpdate(existingResource, &updatedResource)
+	// The same holds for a youtube-video resource, whose title is YouTube's as well.
+	services.GuardYouTubeVideoUpdate(existingResource, &updatedResource)
+	// And for a youtube-playlist resource.
+	services.GuardYouTubePlaylistUpdate(existingResource, &updatedResource)
 
 	// Step 3: Compare payloads to find files that are being replaced.
 	orphanedFileIDs := h.findOrphanedFileIDs(existingResource, &updatedResource)

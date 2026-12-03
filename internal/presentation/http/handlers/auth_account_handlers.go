@@ -4,6 +4,7 @@ import (
 	"net/http"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/application/services"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/AtRiskMedia/tractstack-go/internal/presentation/http/middleware"
 	"github.com/gin-gonic/gin"
 )
@@ -149,14 +150,7 @@ func (h *AuthHandlers) PostForgotPassword(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"success": true})
 		return
 	}
-	hasResend := false
-	if tenantCtx.Config != nil && tenantCtx.Config.ResendAPIKey != "" &&
-		tenantCtx.Config.BrandConfig != nil &&
-		tenantCtx.Config.BrandConfig.AdminEmail != "" &&
-		tenantCtx.Config.BrandConfig.AdminEmailName != "" {
-		hasResend = true
-	}
-	h.authService.RequestPasswordReset(body.Email, tenantCtx, hasResend)
+	h.authService.RequestPasswordReset(body.Email, tenantCtx, tenant.ModuleConnected(tenantCtx.Config, tenant.ModuleResend))
 	c.JSON(http.StatusOK, gin.H{"success": true})
 }
 

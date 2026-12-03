@@ -109,10 +109,10 @@ func AAIWebhookURL(webhookBase, tenantID string) string {
 // doRequest performs one AssemblyAI API call and returns the response body.
 // The key is sent as the raw Authorization header.
 func (s *AssemblyAITranscriptService) doRequest(tenantCtx *tenant.Context, method, requestURL string, body any) ([]byte, error) {
-	apiKey := tenantCtx.Config.AAIAPIKey
-	if apiKey == "" {
+	if !tenant.ModuleConnected(tenantCtx.Config, tenant.ModuleAAI) {
 		return nil, fmt.Errorf("assembly AI API key not configured")
 	}
+	apiKey := tenantCtx.Config.AAIAPIKey
 
 	var reader io.Reader
 	if body != nil {

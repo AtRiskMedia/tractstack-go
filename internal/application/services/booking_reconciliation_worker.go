@@ -79,8 +79,13 @@ func (w *BookingReconciliationWorker) runPass(ctx context.Context) {
 	}
 }
 
-// performCleanup executes the actual deletion of expired pending bookings.
+// performCleanup executes the actual deletion of expired pending bookings. A tenant
+// without Bookings is skipped before any context is built.
 func (w *BookingReconciliationWorker) performCleanup(tenantID string) {
+	if !tenantFeatureEnabled(tenantID, tenant.FeatureBookings, w.logger) {
+		return
+	}
+
 	tenantCtx, err := w.tenantManager.NewContextFromID(tenantID)
 	if err != nil {
 		w.logger.System().Error("Failed to get tenant context for booking cleanup", "tenantId", tenantID, "error", err)

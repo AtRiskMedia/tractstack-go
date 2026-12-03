@@ -700,7 +700,7 @@ func (s *PageRecipeService) PreviewSection(tenantCtx *tenant.Context, request *R
 	marker := s.perfTracker.StartOperation("page_recipe_preview", tenantCtx.TenantID)
 	defer marker.Complete()
 
-	if tenantCtx.Config.AAIAPIKey == "" {
+	if !tenant.ModuleConnected(tenantCtx.Config, tenant.ModuleAAI) {
 		return nil, &RecipeRequestError{Status: 400, Message: "AssemblyAI required"}
 	}
 
@@ -793,7 +793,7 @@ func (s *PageRecipeService) RunSection(tenantCtx *tenant.Context, request *Recip
 	marker := s.perfTracker.StartOperation("page_recipe_run_section", tenantCtx.TenantID)
 	defer marker.Complete()
 
-	if tenantCtx.Config.AAIAPIKey == "" {
+	if !tenant.ModuleConnected(tenantCtx.Config, tenant.ModuleAAI) {
 		return nil, &RecipeRequestError{Status: 400, Message: "AssemblyAI required"}
 	}
 

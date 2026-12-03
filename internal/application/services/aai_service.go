@@ -84,7 +84,7 @@ func (s *AAIService) Aai(tenantCtx *tenant.Context, request AaiRequest) (any, er
 	defer marker.Complete()
 	s.logger.System().Debug("Executing AAI task", "tenantId", tenantCtx.TenantID)
 
-	if tenantCtx.Config.AAIAPIKey == "" {
+	if !tenant.ModuleConnected(tenantCtx.Config, tenant.ModuleAAI) {
 		s.logger.System().Warn("AAI API key not configured", "tenantId", tenantCtx.TenantID)
 		return nil, fmt.Errorf("assembly AI API key not configured")
 	}
@@ -292,7 +292,7 @@ func (s *AAIService) Complete(tenantCtx *tenant.Context, call Call) (*Completion
 	marker := s.perfTracker.StartOperation("aai_service_complete", tenantCtx.TenantID)
 	defer marker.Complete()
 
-	if tenantCtx.Config.AAIAPIKey == "" {
+	if !tenant.ModuleConnected(tenantCtx.Config, tenant.ModuleAAI) {
 		s.logger.System().Warn("AAI API key not configured", "tenantId", tenantCtx.TenantID)
 		return nil, fmt.Errorf("assembly AI API key not configured")
 	}

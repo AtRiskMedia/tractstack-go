@@ -106,9 +106,9 @@ func (s *VideoPipelineService) StartUpload(tenantCtx *tenant.Context, title stri
 		return nil, pipelineRequestError(http.StatusBadRequest, "Bunny is not connected. Connect your Bunny library in Advanced settings.")
 	}
 	if !hasBunnyVideoSchema(tenantCtx) {
-		return nil, pipelineRequestError(http.StatusBadRequest, "Video resources are not set up yet. Open the Videos page and complete the setup step first.")
+		return nil, pipelineRequestError(http.StatusBadRequest, "Video resources are not set up yet. Open the Transcripts page and complete the setup step first.")
 	}
-	if autoTranscribe && tenantCtx.Config.AAIAPIKey == "" {
+	if autoTranscribe && !tenant.ModuleConnected(tenantCtx.Config, tenant.ModuleAAI) {
 		return nil, pipelineRequestError(http.StatusBadRequest, pipelineMsgAAIRequired)
 	}
 	base, err := ParseWebhookBase(webhookBase)
@@ -205,7 +205,7 @@ func (s *VideoPipelineService) RequestTranscribe(tenantCtx *tenant.Context, reso
 	if resource == nil || !IsBunnyVideoResource(resource) {
 		return pipelineRequestError(http.StatusNotFound, "Video not found.")
 	}
-	if tenantCtx.Config.AAIAPIKey == "" {
+	if !tenant.ModuleConnected(tenantCtx.Config, tenant.ModuleAAI) {
 		return pipelineRequestError(http.StatusBadRequest, pipelineMsgAAIRequired)
 	}
 	base, err := ParseWebhookBase(webhookBase)
@@ -266,7 +266,7 @@ func (s *VideoPipelineService) RequestTranscribe(tenantCtx *tenant.Context, reso
 	return repo.Update(tenantCtx.TenantID, job)
 }
 
-// LinkPage records the page built from a video on its resource, so the Videos
+// LinkPage records the page built from a video on its resource, so the Transcripts
 // area can offer the page and not a second one.
 func (s *VideoPipelineService) LinkPage(tenantCtx *tenant.Context, resourceID, storyFragmentID string) error {
 	resource, err := tenantCtx.ResourceRepo().FindByID(tenantCtx.TenantID, resourceID)
@@ -516,7 +516,7 @@ func (s *VideoPipelineService) stepBunny(tenantCtx *tenant.Context, job *videopi
 // stepProbing chooses the media file AssemblyAI will fetch. Nothing fetchable is a
 // temporary failure, because the MP4 files can appear after encoding finishes.
 func (s *VideoPipelineService) stepProbing(tenantCtx *tenant.Context, job *videopipeline.Job, now time.Time) bool {
-	if tenantCtx.Config.AAIAPIKey == "" {
+	if !tenant.ModuleConnected(tenantCtx.Config, tenant.ModuleAAI) {
 		return s.fail(tenantCtx, job, now, pipelineMsgAAIRequired, "")
 	}
 
@@ -533,7 +533,7 @@ func (s *VideoPipelineService) stepProbing(tenantCtx *tenant.Context, job *video
 // when the tenant has no webhook secret or the job has no webhook base; polling then
 // finishes the job.
 func (s *VideoPipelineService) stepSubmitting(tenantCtx *tenant.Context, job *videopipeline.Job, now time.Time) bool {
-	if tenantCtx.Config.AAIAPIKey == "" {
+	if !tenant.ModuleConnected(tenantCtx.Config, tenant.ModuleAAI) {
 		return s.fail(tenantCtx, job, now, pipelineMsgAAIRequired, "")
 	}
 
@@ -554,7 +554,7 @@ func (s *VideoPipelineService) stepSubmitting(tenantCtx *tenant.Context, job *vi
 
 // stepTranscribing polls AssemblyAI. Its webhook only makes this run sooner.
 func (s *VideoPipelineService) stepTranscribing(tenantCtx *tenant.Context, job *videopipeline.Job, now time.Time) bool {
-	if tenantCtx.Config.AAIAPIKey == "" {
+	if !tenant.ModuleConnected(tenantCtx.Config, tenant.ModuleAAI) {
 		return s.fail(tenantCtx, job, now, pipelineMsgAAIRequired, "")
 	}
 
@@ -585,7 +585,7 @@ func (s *VideoPipelineService) stepTranscribing(tenantCtx *tenant.Context, job *
 // then update the resource, then finish the job. Replaying it repairs a crash between
 // any two of those, and writes the same rows under the same transcript id.
 func (s *VideoPipelineService) stepFetching(tenantCtx *tenant.Context, job *videopipeline.Job, now time.Time) bool {
-	if tenantCtx.Config.AAIAPIKey == "" {
+	if !tenant.ModuleConnected(tenantCtx.Config, tenant.ModuleAAI) {
 		return s.fail(tenantCtx, job, now, pipelineMsgAAIRequired, "")
 	}
 

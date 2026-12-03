@@ -19,6 +19,10 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 )
 
+// googleCalendarAPIBase is where the Google Calendar API is called. It is a variable so a
+// test can stand a local server in for Google.
+var googleCalendarAPIBase = "https://www.googleapis.com/calendar/v3"
+
 // TimeRange represents a busy interval from Google freebusy.
 type TimeRange struct {
 	Start time.Time
@@ -47,10 +51,7 @@ func NewGoogleCalendarService(
 
 // IsConfigured indicates tenant has required oauth credentials and calendar linkage.
 func (s *GoogleCalendarService) IsConfigured(tenantCtx *tenant.Context) bool {
-	return tenantCtx.Config.GoogleOAuthClientID != "" &&
-		tenantCtx.Config.GoogleOAuthClientSecret != "" &&
-		tenantCtx.Config.GoogleCalendarID != "" &&
-		tenantCtx.Config.GoogleRefreshToken != ""
+	return tenant.ModuleConnected(tenantCtx.Config, tenant.ModuleCalendar)
 }
 
 func (s *GoogleCalendarService) ensureAccessToken(ctx context.Context, tenantCtx *tenant.Context) (string, error) {
@@ -73,7 +74,7 @@ func (s *GoogleCalendarService) ensureAccessToken(ctx context.Context, tenantCtx
 	var payload *GoogleTokenPayload
 	var err error
 	for attempt := 1; attempt <= config.GoogleOAuthRefreshRetries; attempt++ {
-		payload, err = s.oauthService.RefreshAccessToken(ctx, tenantCtx)
+		payload, err = s.oauthService.RefreshAccessToken(ctx, tenantCtx, tenantCtx.Config.GoogleRefreshToken)
 		if err == nil {
 			break
 		}
@@ -164,10 +165,6 @@ func (s *GoogleCalendarService) doJSON(
 
 // GetBusyRanges fetches Google busy windows for additive availability blocking.
 func (s *GoogleCalendarService) GetBusyRanges(ctx context.Context, tenantCtx *tenant.Context, start, end time.Time) ([]TimeRange, error) {
-	if !s.IsConfigured(tenantCtx) {
-		return nil, nil
-	}
-
 	req := map[string]any{
 		"timeMin": start.UTC().Format(time.RFC3339),
 		"timeMax": end.UTC().Format(time.RFC3339),
@@ -184,7 +181,7 @@ func (s *GoogleCalendarService) GetBusyRanges(ctx context.Context, tenantCtx *te
 		} `json:"calendars"`
 	}
 
-	if err := s.doJSON(ctx, tenantCtx, http.MethodPost, "https://www.googleapis.com/calendar/v3/freeBusy", req, &resp); err != nil {
+	if err := s.doJSON(ctx, tenantCtx, http.MethodPost, googleCalendarAPIBase+"/freeBusy", req, &resp); err != nil {
 		return nil, err
 	}
 
@@ -226,7 +223,7 @@ func (s *GoogleCalendarService) CreateBookingEvent(ctx context.Context, tenantCt
 		payload["extendedProperties"].(map[string]any)["private"].(map[string]string)["shopifyOrderId"] = *b.ShopifyOrderID
 	}
 	endpoint := fmt.Sprintf(
-		"https://www.googleapis.com/calendar/v3/calendars/%s/events",
+		googleCalendarAPIBase+"/calendars/%s/events",
 		url.PathEscape(tenantCtx.Config.GoogleCalendarID),
 	)
 	if b.AppointmentMode == booking.AppointmentModeRemote {
@@ -278,7 +275,7 @@ func (s *GoogleCalendarService) DeleteEvent(ctx context.Context, tenantCtx *tena
 		return fmt.Errorf("google sync not configured")
 	}
 	endpoint := fmt.Sprintf(
-		"https://www.googleapis.com/calendar/v3/calendars/%s/events/%s",
+		googleCalendarAPIBase+"/calendars/%s/events/%s",
 		url.PathEscape(tenantCtx.Config.GoogleCalendarID),
 		url.PathEscape(eventID),
 	)
@@ -296,7 +293,7 @@ func (s *GoogleCalendarService) FindEventIDByBookingID(ctx context.Context, tena
 	query.Set("maxResults", "1")
 
 	endpoint := fmt.Sprintf(
-		"https://www.googleapis.com/calendar/v3/calendars/%s/events?%s",
+		googleCalendarAPIBase+"/calendars/%s/events?%s",
 		url.PathEscape(tenantCtx.Config.GoogleCalendarID),
 		query.Encode(),
 	)
