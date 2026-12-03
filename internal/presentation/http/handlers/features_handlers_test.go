@@ -356,6 +356,7 @@ func TestBrandFlags(t *testing.T) {
 		"HAS_AAI": true, "HAS_SHOPIFY": false, "HAS_BUNNY": true, "HAS_YOUTUBE": true,
 		"HAS_YOUTUBE_CHANNEL": true, "HAS_RESEND": true, "HAS_CALENDAR": false,
 		"FEATURE_STORE": false, "FEATURE_BOOKINGS": false, "FEATURE_VIDEO": true, "FEATURE_YOUTUBE": false,
+		"FEATURE_YOUTUBE_VIEWS": false,
 	})
 
 	// Calendar connected: the stored Bookings switch takes effect. No token expiry is
@@ -385,6 +386,30 @@ func TestBrandFlags(t *testing.T) {
 	if !advanced.Data.HasResend {
 		t.Error("hasResend = false, want true")
 	}
+
+	// The pages show the imported YouTube videos while the switch is on and a channel is
+	// stored, connected or not.
+	env["ENABLE_YOUTUBE"] = true
+	site.writeJSON("env.json", env)
+	check(flags(), map[string]bool{"FEATURE_YOUTUBE": true, "FEATURE_YOUTUBE_VIEWS": true})
+
+	// Access removed at Google: the feature is off, the videos keep showing.
+	env["YOUTUBE_REFRESH_TOKEN"] = ""
+	site.writeJSON("env.json", env)
+	check(flags(), map[string]bool{
+		"HAS_YOUTUBE": false, "HAS_YOUTUBE_CHANNEL": true, "FEATURE_YOUTUBE": false, "FEATURE_YOUTUBE_VIEWS": true,
+	})
+
+	// Switched off by the owner: they stop.
+	env["ENABLE_YOUTUBE"] = false
+	site.writeJSON("env.json", env)
+	check(flags(), map[string]bool{"HAS_YOUTUBE_CHANNEL": true, "FEATURE_YOUTUBE_VIEWS": false})
+
+	// Disconnected with the switch left on: no channel, nothing to show.
+	env["ENABLE_YOUTUBE"] = true
+	env["YOUTUBE_CHANNEL_ID"] = ""
+	site.writeJSON("env.json", env)
+	check(flags(), map[string]bool{"HAS_YOUTUBE_CHANNEL": false, "FEATURE_YOUTUBE_VIEWS": false})
 }
 
 func TestResendValuesAreValidatedOnSave(t *testing.T) {

@@ -115,6 +115,7 @@ func (h *ConfigHandlers) GetBrandConfig(c *gin.Context) {
 	brandConfig.FeatureBookings = tenant.FeatureEnabled(tenantCtx.Config, tenant.FeatureBookings)
 	brandConfig.FeatureVideo = tenant.FeatureEnabled(tenantCtx.Config, tenant.FeatureVideo)
 	brandConfig.FeatureYouTube = tenant.FeatureEnabled(tenantCtx.Config, tenant.FeatureYouTube)
+	brandConfig.FeatureYouTubeViews = computeFeatureYouTubeViews(tenantCtx.Config)
 	brandConfig.HasHydrationToken = tenantCtx.Config.HydrationToken != ""
 	c.JSON(http.StatusOK, brandConfig)
 }
@@ -394,6 +395,14 @@ func (h *ConfigHandlers) UpdateAdvancedConfig(c *gin.Context) {
 // as long as it is, so the public YouTube statements are shown on the same condition.
 func computeHasYouTubeChannel(cfg *tenant.Config) bool {
 	return cfg != nil && cfg.YouTubeChannelID != ""
+}
+
+// computeFeatureYouTubeViews reports whether the site's pages show the imported YouTube
+// videos: the YouTube switch is on and a channel is stored. It does not ask for a working
+// connection, so the videos keep playing while the channel waits to be reconnected, and
+// stop only when the owner switches YouTube off or disconnects.
+func computeFeatureYouTubeViews(cfg *tenant.Config) bool {
+	return tenant.FeatureSwitchOn(cfg, tenant.FeatureYouTube) && computeHasYouTubeChannel(cfg)
 }
 
 // computeHasYouTubeLive reports whether the stored liveStatus of the tenant's videos is

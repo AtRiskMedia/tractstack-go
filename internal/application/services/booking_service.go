@@ -360,7 +360,9 @@ func (s *BookingService) ConfirmBooking(tenantCtx *tenant.Context, traceID strin
 			return fmt.Errorf("failed to retrieve resources for validation: %w", err)
 		}
 		for _, res := range validatedResources {
-			if _, hasGID := res.OptionsPayload["gid"]; hasGID {
+			// A service made in StoryKeep is stored with an empty gid; only one linked
+			// to a Shopify product has a price.
+			if gid, _ := res.OptionsPayload["gid"].(string); gid != "" {
 				return fmt.Errorf("unauthorized: cannot natively confirm paid resource %s", res.ID)
 			}
 		}

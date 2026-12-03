@@ -272,6 +272,55 @@ func TestConfirmInPersonBooking(t *testing.T) {
 	}
 }
 
+// storeTestServiceBooking stores a pending booking of one service resource with the given
+// options payload.
+func storeTestServiceBooking(t *testing.T, tenantCtx *tenant.Context, id string, payload map[string]any) {
+	t.Helper()
+	insertBunnyTestResource(t, tenantCtx, "service-"+id, "service-"+id, "service", payload)
+	start := bookingTestSlot()
+	err := tenantCtx.BookingRepo().Store(tenantCtx.TenantID, &booking.Booking{
+		ID:               id,
+		ResourceIDs:      []string{"service-" + id},
+		LeadID:           bookingTestLead,
+		StartTime:        start,
+		EndTime:          start.Add(30 * time.Minute),
+		Status:           booking.StatusPending,
+		AppointmentMode:  booking.AppointmentModeInPerson,
+		GoogleSyncStatus: booking.GoogleSyncNotSynced,
+		CreatedAt:        time.Now().UTC(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A service made in StoryKeep is stored with an empty gid and is free: it is confirmed
+// without an order. A service linked to a Shopify product is not.
+func TestConfirmWithoutAnOrderNeedsAFreeService(t *testing.T) {
+	service, tenantCtx, _, _ := setupBookingServiceTest(t)
+
+	storeTestServiceBooking(t, tenantCtx, "free-empty", map[string]any{"gid": "", "bookingLengthMinutes": 30})
+	if err := service.ConfirmBooking(tenantCtx, "free-empty", nil); err != nil {
+		t.Errorf("a service with an empty gid: %v", err)
+	}
+	waitForGoogleSync(t, tenantCtx, "free-empty", booking.GoogleSyncSynced)
+	storeTestServiceBooking(t, tenantCtx, "free-none", map[string]any{"bookingLengthMinutes": 30})
+	if err := service.ConfirmBooking(tenantCtx, "free-none", nil); err != nil {
+		t.Errorf("a service with no gid: %v", err)
+	}
+	waitForGoogleSync(t, tenantCtx, "free-none", booking.GoogleSyncSynced)
+
+	storeTestServiceBooking(t, tenantCtx, "paid", map[string]any{"gid": "gid://shopify/Product/1", "bookingLengthMinutes": 30})
+	err := service.ConfirmBooking(tenantCtx, "paid", nil)
+	if err == nil || !strings.Contains(err.Error(), "cannot natively confirm paid resource") {
+		t.Errorf("a service with a Shopify gid: err = %v, want a refusal", err)
+	}
+	stored, findErr := tenantCtx.BookingRepo().FindByID(tenantCtx.TenantID, "paid")
+	if findErr != nil || stored == nil || stored.Status != booking.StatusPending {
+		t.Errorf("the refused booking = %+v (%v), want it still pending", stored, findErr)
+	}
+}
+
 // A remote booking's one confirmation waits for the calendar event and carries its Meet link.
 func TestConfirmRemoteBookingWaitsForTheMeetLink(t *testing.T) {
 	service, tenantCtx, google, mail := setupBookingServiceTest(t)
