@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
@@ -40,6 +41,11 @@ type YouTubeService struct {
 	configService   *ConfigService
 	resourceService *ResourceService
 	requestGroup    singleflight.Group
+
+	// Push topics Disconnect has asked the hub to unsubscribe, by tenant id, until the
+	// hub has verified the request. In memory: the channel keys are already cleared.
+	pendingUnsubscribes map[string]youtubePendingUnsubscribe
+	unsubscribeMutex    sync.Mutex
 }
 
 // NewYouTubeService constructs the YouTube service.
@@ -54,6 +60,8 @@ func NewYouTubeService(
 		oauthService:    oauthService,
 		configService:   configService,
 		resourceService: resourceService,
+
+		pendingUnsubscribes: make(map[string]youtubePendingUnsubscribe),
 	}
 }
 

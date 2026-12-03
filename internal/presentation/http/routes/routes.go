@@ -133,6 +133,8 @@ func SetupRoutes(container *container.Container) *gin.Engine {
 	hooksAPI.POST("/shopify", shopifyHandlers.HandleWebhook)
 	hooksAPI.POST("/bunny", bunnyHandlers.HandleBunnyWebhook)
 	hooksAPI.POST("/aai", bunnyHandlers.HandleAAIWebhook)
+	hooksAPI.GET("/youtube", youtubeHandlers.HandleWebSubVerify)
+	hooksAPI.POST("/youtube", youtubeHandlers.HandleWebSubNotification)
 
 	// API routes with tenant middleware
 	api := r.Group("/api/v1")
@@ -156,6 +158,9 @@ func SetupRoutes(container *container.Container) *gin.Engine {
 		api.POST("/youtube/import", authHandlers.AuthMiddleware(), youtubeHandlers.HandleImport)
 		api.POST("/youtube/sync/:videoId", authHandlers.AuthMiddleware(), youtubeHandlers.HandleSync)
 		api.POST("/youtube/reconcile", authHandlers.AuthMiddleware(), youtubeHandlers.HandleReconcile)
+		api.POST("/youtube/websub/subscribe", authHandlers.AuthMiddleware(), youtubeHandlers.HandleSubscribe)
+		api.GET("/youtube/settings", authHandlers.AuthMiddleware(), youtubeHandlers.HandleGetSettings)
+		api.PUT("/youtube/settings", authHandlers.AuthMiddleware(), youtubeHandlers.HandleUpdateSettings)
 		api.GET("/bunny/libraries", authHandlers.AuthMiddleware(), authHandlers.AdminOnlyMiddleware(), bunnyHandlers.HandleGetLibraries)
 		api.GET("/bunny/library/status", authHandlers.AuthMiddleware(), authHandlers.AdminOnlyMiddleware(), bunnyHandlers.HandleGetLibraryStatus)
 		api.POST("/bunny/library/apply-recommended", authHandlers.AuthMiddleware(), authHandlers.AdminOnlyMiddleware(), bunnyHandlers.HandleApplyRecommended)

@@ -1099,6 +1099,13 @@ func (m *Manager) GetGeneric(tenantID, key string) (any, bool) {
 	return item.Value, true
 }
 
+// DeleteGeneric removes a value from the generic cache.
+func (m *Manager) DeleteGeneric(tenantID, key string) {
+	m.Mu.Lock()
+	defer m.Mu.Unlock()
+	delete(m.genericStore, fmt.Sprintf("%s:%s", tenantID, key))
+}
+
 // SetGenericWithTTL sets a value in the generic cache with a specific TTL.
 func (m *Manager) SetGenericWithTTL(tenantID, key string, value any, ttl time.Duration) {
 	m.Mu.Lock()

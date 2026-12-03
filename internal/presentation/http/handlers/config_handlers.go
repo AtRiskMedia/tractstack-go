@@ -48,6 +48,9 @@ type AdvancedConfigStatusResponse struct {
 	YouTubePrivacyAccepted     bool                 `json:"youtubePrivacyAccepted"`
 	YouTubeChannel             YouTubeChannelStatus `json:"youtubeChannel"`
 	YouTubePurgeAt             string               `json:"youtubePurgeAt"`
+	YouTubeWebSubStatus        string               `json:"youtubeWebSubStatus"`
+	YouTubeWebSubExpiresAt     string               `json:"youtubeWebSubExpiresAt"`
+	YouTubeWebSubLastNotice    string               `json:"youtubeWebSubLastNotificationAt"`
 }
 
 // YouTubeChannelStatus is the connected channel as StoryKeep shows it. Its fields are
@@ -105,6 +108,7 @@ func (h *ConfigHandlers) GetBrandConfig(c *gin.Context) {
 	brandConfig.HasBunny = computeHasBunny(tenantCtx.Config)
 	brandConfig.HasYouTube = computeHasYouTube(tenantCtx.Config)
 	brandConfig.HasYouTubeChannel = computeHasYouTubeChannel(tenantCtx.Config)
+	brandConfig.HasYouTubeLive = computeHasYouTubeLive(tenantCtx)
 	brandConfig.HasResend = computeHasResend(tenantCtx.Config)
 	brandConfig.HasHydrationToken = tenantCtx.Config.HydrationToken != ""
 	c.JSON(http.StatusOK, brandConfig)
@@ -211,6 +215,9 @@ func (h *ConfigHandlers) GetAdvancedConfig(c *gin.Context) {
 	status.YouTubePrivacyAccepted = tenantCtx.Config.YouTubePrivacyAccepted
 	status.YouTubeChannel = youtubeChannelStatus(tenantCtx.Config)
 	status.YouTubePurgeAt = youtubePurgeAt(tenantCtx.Config)
+	status.YouTubeWebSubStatus = services.YouTubeWebSubStatus(tenantCtx.Config, time.Now())
+	status.YouTubeWebSubExpiresAt = tenantCtx.Config.YouTubeWebSubExpiresAt
+	status.YouTubeWebSubLastNotice = tenantCtx.Config.YouTubeWebSubLastNotice
 
 	h.logger.System().Info("Get advanced config request completed", "duration", time.Since(start))
 	marker.SetSuccess(true)
@@ -394,6 +401,14 @@ func computeHasYouTube(cfg *tenant.Config) bool {
 // as long as it is, so the public YouTube statements are shown on the same condition.
 func computeHasYouTubeChannel(cfg *tenant.Config) bool {
 	return cfg != nil && cfg.YouTubeChannelID != ""
+}
+
+// computeHasYouTubeLive reports whether the stored liveStatus of the tenant's videos is
+// being kept fresh: YouTube is active, the owner has broadcast tracking on, and a
+// tracking pass completed recently. Only then may a site say that the channel is live.
+func computeHasYouTubeLive(tenantCtx *tenant.Context) bool {
+	return computeHasYouTube(tenantCtx.Config) && tenantCtx.Config.YouTubeTrackBroadcasts &&
+		services.YouTubeBroadcastsFresh(tenantCtx)
 }
 
 // youtubePurgeAt returns when the imported YouTube videos will be deleted because access

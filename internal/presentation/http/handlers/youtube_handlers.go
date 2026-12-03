@@ -3,6 +3,7 @@ package handlers
 
 import (
 	"errors"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -21,6 +22,12 @@ import (
 type YouTubeImportRequest struct {
 	VideoIDs []string `json:"videoIds"`
 	Group    string   `json:"group"`
+}
+
+// YouTubeSubscribeRequest carries StoryKeep's PUBLIC_GO_BACKEND, the address YouTube's
+// hub is to call.
+type YouTubeSubscribeRequest struct {
+	WebhookBase string `json:"webhookBase"`
 }
 
 // YouTubeHandlers provides endpoints for the YouTube integration.
@@ -66,7 +73,8 @@ func (h *YouTubeHandlers) tenantWithYouTube(c *gin.Context) (*tenant.Context, bo
 // 404, a revoked grant with 409, anything else as a failed call to YouTube.
 func (h *YouTubeHandlers) respondYouTubeError(c *gin.Context, err error) {
 	switch {
-	case errors.Is(err, services.ErrYouTubeInvalidVideoRef), errors.Is(err, services.ErrYouTubeOtherChannel):
+	case errors.Is(err, services.ErrYouTubeInvalidVideoRef), errors.Is(err, services.ErrYouTubeOtherChannel),
+		errors.Is(err, services.ErrYouTubeInvalidWebhookBase), errors.Is(err, services.ErrYouTubeBroadcastsRefused):
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 	case errors.Is(err, services.ErrYouTubeVideoNotFound), errors.Is(err, services.ErrYouTubeVideoNotImported):
 		c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
@@ -102,6 +110,10 @@ func (h *YouTubeHandlers) HandleGetChannel(c *gin.Context) {
 		"avatar":    tenantCtx.Config.YouTubeChannelAvatar,
 		"connected": true,
 		"imported":  imported,
+
+		"youtubeWebSubStatus":             services.YouTubeWebSubStatus(tenantCtx.Config, time.Now()),
+		"youtubeWebSubExpiresAt":          tenantCtx.Config.YouTubeWebSubExpiresAt,
+		"youtubeWebSubLastNotificationAt": tenantCtx.Config.YouTubeWebSubLastNotice,
 	})
 }
 
@@ -245,4 +257,138 @@ func (h *YouTubeHandlers) HandleReconcile(c *gin.Context) {
 	h.logger.System().Info("YouTube videos reconciled", "tenantId", tenantCtx.TenantID, "verified", verified, "updated", updated, "removed", removed, "duration", time.Since(start))
 	marker.SetSuccess(true)
 	c.JSON(http.StatusOK, gin.H{"verified": verified, "updated": updated, "removed": removed})
+}
+
+// HandleSubscribe handles POST /api/v1/youtube/websub/subscribe {webhookBase}: it asks
+// YouTube's hub to send the channel's notifications to this backend and returns the
+// subscription state. An empty webhookBase subscribes to nothing.
+func (h *YouTubeHandlers) HandleSubscribe(c *gin.Context) {
+	tenantCtx, ok := h.tenantWithYouTube(c)
+	if !ok {
+		return
+	}
+
+	marker := h.perfTracker.StartOperation("youtube_websub_subscribe", tenantCtx.TenantID)
+	defer marker.Complete()
+
+	var req YouTubeSubscribeRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request format"})
+		return
+	}
+
+	if err := h.youtubeService.Subscribe(c.Request.Context(), tenantCtx, req.WebhookBase); err != nil {
+		h.logger.System().Error("Failed to subscribe to YouTube notifications", "error", err, "tenantId", tenantCtx.TenantID)
+		h.respondYouTubeError(c, err)
+		return
+	}
+
+	marker.SetSuccess(true)
+	c.JSON(http.StatusOK, gin.H{
+		"youtubeWebSubStatus":             services.YouTubeWebSubStatus(tenantCtx.Config, time.Now()),
+		"youtubeWebSubExpiresAt":          tenantCtx.Config.YouTubeWebSubExpiresAt,
+		"youtubeWebSubLastNotificationAt": tenantCtx.Config.YouTubeWebSubLastNotice,
+	})
+}
+
+// HandleGetSettings handles GET /api/v1/youtube/settings: the owner's choices in the
+// dashboard's Settings tab.
+func (h *YouTubeHandlers) HandleGetSettings(c *gin.Context) {
+	tenantCtx, ok := h.tenantWithYouTube(c)
+	if !ok {
+		return
+	}
+	c.JSON(http.StatusOK, h.youtubeService.GetSettings(tenantCtx))
+}
+
+// HandleUpdateSettings handles PUT /api/v1/youtube/settings and returns what is stored.
+// Turning broadcast tracking on is refused with YouTube's reason when YouTube will not
+// list the channel's broadcasts.
+func (h *YouTubeHandlers) HandleUpdateSettings(c *gin.Context) {
+	tenantCtx, ok := h.tenantWithYouTube(c)
+	if !ok {
+		return
+	}
+
+	marker := h.perfTracker.StartOperation("youtube_update_settings", tenantCtx.TenantID)
+	defer marker.Complete()
+
+	var req services.YouTubeSettings
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request format"})
+		return
+	}
+
+	if err := h.youtubeService.UpdateSettings(c.Request.Context(), tenantCtx, req); err != nil {
+		h.logger.System().Error("Failed to update YouTube settings", "error", err, "tenantId", tenantCtx.TenantID)
+		h.respondYouTubeError(c, err)
+		return
+	}
+
+	marker.SetSuccess(true)
+	c.JSON(http.StatusOK, h.youtubeService.GetSettings(tenantCtx))
+}
+
+// HandleWebSubVerify handles GET /api/v1/hooks/youtube?tenantId=…, the request YouTube's
+// hub sends to check that this tenant asked for a subscribe or unsubscribe. The answer
+// is the challenge echoed back, or 404 to refuse.
+func (h *YouTubeHandlers) HandleWebSubVerify(c *gin.Context) {
+	tenantCtx, exists := middleware.GetTenantContext(c)
+	if !exists {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
+		return
+	}
+
+	challenge := c.Query("hub.challenge")
+	if challenge == "" || !h.youtubeService.VerifyWebSubIntent(tenantCtx, c.Query("hub.mode"), c.Query("hub.topic"), c.Query("hub.lease_seconds")) {
+		h.logger.System().Warn("YouTube hub verification refused", "tenantId", tenantCtx.TenantID, "mode", c.Query("hub.mode"))
+		c.Status(http.StatusNotFound)
+		return
+	}
+
+	h.logger.System().Info("YouTube hub verification answered", "tenantId", tenantCtx.TenantID, "mode", c.Query("hub.mode"))
+	c.String(http.StatusOK, challenge)
+}
+
+// HandleWebSubNotification handles POST /api/v1/hooks/youtube?tenantId=…, a notification
+// from YouTube's hub. A message whose signature does not verify, or that is not a feed,
+// is acknowledged and ignored, as the WebSub spec requires; a failed sync or import
+// answers 500 so the hub delivers the message again.
+func (h *YouTubeHandlers) HandleWebSubNotification(c *gin.Context) {
+	tenantCtx, exists := middleware.GetTenantContext(c)
+	if !exists {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
+		return
+	}
+
+	marker := h.perfTracker.StartOperation("youtube_webhook", tenantCtx.TenantID)
+	defer marker.Complete()
+
+	// The signature covers the raw body: read it before anything parses it.
+	body, err := io.ReadAll(c.Request.Body)
+	if err != nil {
+		h.logger.System().Error("Failed to read webhook body", "error", err)
+		c.JSON(http.StatusBadRequest, gin.H{"error": "failed to read request body"})
+		return
+	}
+
+	if !services.VerifyWebSubSignature(tenantCtx.Config.YouTubeHubSecret, body, c.GetHeader(services.YouTubeWebSubSignatureHeader)) {
+		h.logger.System().Warn("Invalid YouTube notification signature, message ignored", "tenantId", tenantCtx.TenantID)
+		c.Status(http.StatusNoContent)
+		return
+	}
+
+	if err := h.youtubeService.HandleNotification(c.Request.Context(), tenantCtx, body); err != nil {
+		if errors.Is(err, services.ErrYouTubeInvalidNotification) {
+			h.logger.System().Warn("Unreadable YouTube notification, message ignored", "error", err, "tenantId", tenantCtx.TenantID)
+			c.Status(http.StatusNoContent)
+			return
+		}
+		h.logger.System().Error("Failed to handle YouTube notification", "error", err, "tenantId", tenantCtx.TenantID)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to handle notification"})
+		return
+	}
+
+	marker.SetSuccess(true)
+	c.Status(http.StatusNoContent)
 }

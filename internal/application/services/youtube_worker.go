@@ -12,8 +12,9 @@ import (
 )
 
 // YouTubeWorker periodically refreshes the youtube-video resources of every active
-// tenant from YouTube, and deletes them once access to the channel has been gone for
-// the allowed time.
+// tenant from YouTube, renews its push subscription, and deletes the resources once
+// access to the channel has been gone for the allowed time. On its own, faster ticker it
+// tracks the live broadcasts of the tenants that have that switched on.
 type YouTubeWorker struct {
 	youtubeService *YouTubeService
 	tenantManager  *tenant.Manager
@@ -38,8 +39,11 @@ func NewYouTubeWorker(
 	}
 }
 
-// Start begins the background loop with a startup delay.
+// Start begins the background loops: broadcast tracking at once, reconciliation after a
+// startup delay.
 func (w *YouTubeWorker) Start(ctx context.Context) {
+	go w.runBroadcastLoop(ctx)
+
 	startupDelay := config.YouTubeReconcileStartupDelay
 	w.logger.System().Info("YouTube worker scheduled", "delayMinutes", startupDelay.Minutes())
 
@@ -109,7 +113,7 @@ func (w *YouTubeWorker) processTenant(ctx context.Context, tenantID string) {
 	}
 
 	deletionPending := tenantConfig.YouTubeDisconnectedAt != ""
-	connected := tenantConfig.YouTubeRefreshToken != "" && tenantConfig.YouTubeChannelID != ""
+	connected := youtubeWorkerConnected(tenantConfig)
 	reconcileDue := connected && w.isDue(tenantID)
 	if !deletionPending && !reconcileDue {
 		return
@@ -135,6 +139,10 @@ func (w *YouTubeWorker) processTenant(ctx context.Context, tenantID string) {
 		return
 	}
 
+	if err := w.youtubeService.RenewSubscriptionIfDue(ctx, tenantCtx, time.Now()); err != nil {
+		w.logger.System().Warn("YouTube push subscription renewal failed", "tenantId", tenantID, "error", err)
+	}
+
 	start := time.Now()
 	verified, updated, removed, err := w.youtubeService.ReconcileAll(ctx, tenantCtx)
 
@@ -154,6 +162,79 @@ func (w *YouTubeWorker) processTenant(ctx context.Context, tenantID string) {
 		"updatedCount", updated,
 		"removedCount", removed,
 		"duration", time.Since(start))
+}
+
+// youtubeWorkerConnected reports whether a tenant has a channel the worker can read.
+func youtubeWorkerConnected(cfg *tenant.Config) bool {
+	return cfg.YouTubeRefreshToken != "" && cfg.YouTubeChannelID != ""
+}
+
+// runBroadcastLoop tracks live broadcasts at once and then every
+// YouTubeBroadcastPollInterval. The first pass is not delayed: until one completes after
+// a start, no site reports a broadcast (see YouTubeBroadcastsFresh).
+func (w *YouTubeWorker) runBroadcastLoop(ctx context.Context) {
+	ticker := time.NewTicker(config.YouTubeBroadcastPollInterval)
+	defer ticker.Stop()
+
+	w.logger.System().Info("YouTube broadcast tracking active", "intervalSeconds", config.YouTubeBroadcastPollInterval.Seconds())
+
+	w.runBroadcastPass(ctx)
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			w.runBroadcastPass(ctx)
+		}
+	}
+}
+
+// runBroadcastPass tracks the broadcasts of every active tenant that has it switched on.
+func (w *YouTubeWorker) runBroadcastPass(ctx context.Context) {
+	activeTenants, err := w.getActiveTenantIDs()
+	if err != nil {
+		w.logger.System().Error("YouTube worker failed to get active tenants", "error", err)
+		return
+	}
+
+	for _, tenantID := range activeTenants {
+		select {
+		case <-ctx.Done():
+			return
+		default:
+			w.trackTenantBroadcasts(ctx, tenantID)
+		}
+	}
+}
+
+// trackTenantBroadcasts runs one tracking pass for a tenant. The tenant's config is read
+// first (a file read): a tenant that is not connected or has tracking off makes no
+// YouTube call and builds no context.
+func (w *YouTubeWorker) trackTenantBroadcasts(ctx context.Context, tenantID string) {
+	tenantConfig, err := tenant.LoadTenantConfig(tenantID, w.logger)
+	if err != nil {
+		w.logger.System().Error("Failed to load tenant config for YouTube broadcast tracking", "tenantId", tenantID, "error", err)
+		return
+	}
+	if !tenantConfig.YouTubeTrackBroadcasts || !youtubeWorkerConnected(tenantConfig) {
+		return
+	}
+
+	tenantCtx, err := w.tenantManager.NewContextFromID(tenantID)
+	if err != nil {
+		w.logger.System().Error("Failed to get tenant context for YouTube broadcast tracking", "tenantId", tenantID, "error", err)
+		return
+	}
+
+	imported, refreshed, err := w.youtubeService.TrackBroadcasts(ctx, tenantCtx)
+	if err != nil {
+		w.logger.System().Error("YouTube broadcast tracking failed", "tenantId", tenantID, "error", err)
+		return
+	}
+	if imported > 0 || refreshed > 0 {
+		w.logger.System().Info("YouTube broadcasts tracked", "tenantId", tenantID, "importedCount", imported, "refreshedCount", refreshed)
+	}
 }
 
 func (w *YouTubeWorker) getActiveTenantIDs() ([]string, error) {

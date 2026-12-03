@@ -103,6 +103,15 @@ type YouTubeLookupVideo struct {
 	LiveStatus      string              `json:"liveStatus"`
 	IsShort         bool                `json:"isShort"`
 	Imported        *YouTubeImportedRef `json:"imported"`
+	// IsNew marks an upload that is not imported and was published within
+	// YouTubeNewUploadWindow. It is worked out when the list is served, never stored.
+	IsNew bool `json:"isNew"`
+}
+
+// markNewUpload sets IsNew on a lookup video once its Imported ref is known.
+func markNewUpload(video *YouTubeLookupVideo, now time.Time) {
+	video.IsNew = video.Imported == nil && video.PublishedAt > 0 &&
+		now.Sub(time.Unix(video.PublishedAt, 0)) < config.YouTubeNewUploadWindow
 }
 
 // YouTubeSkippedVideo is a video an import left out, and why.
@@ -378,6 +387,12 @@ func (s *YouTubeService) UploadsIndex(tenantCtx *tenant.Context, refresh bool) (
 	return v.([]YouTubeLookupVideo), nil
 }
 
+// dropUploadsIndex discards the cached uploads index, so the next lookup reads the
+// channel from YouTube again.
+func (s *YouTubeService) dropUploadsIndex(tenantCtx *tenant.Context) {
+	tenantCtx.CacheManager.DeleteGeneric(tenantCtx.TenantID, youtubeUploadsCacheKey(tenantCtx))
+}
+
 func youtubeLookupVideo(video *YouTubeVideo) YouTubeLookupVideo {
 	title := strings.TrimSpace(video.Title)
 	if title == "" {
@@ -462,8 +477,10 @@ func (s *YouTubeService) ListVideos(tenantCtx *tenant.Context, queryStr, filter 
 	// The index is shared: the page is a copy before the imported refs are set on it.
 	page := make([]YouTubeLookupVideo, end-cursor)
 	copy(page, matches[cursor:end])
+	now := time.Now()
 	for i := range page {
 		page[i].Imported = refs[page[i].VideoID]
+		markNewUpload(&page[i], now)
 	}
 
 	nextCursor := ""
@@ -504,6 +521,7 @@ func (s *YouTubeService) ResolveVideo(ctx context.Context, tenantCtx *tenant.Con
 	if existing != nil {
 		result.Imported = &YouTubeImportedRef{ResourceID: existing.ID, Slug: existing.Slug}
 	}
+	markNewUpload(&result, time.Now())
 	return &result, nil
 }
 
@@ -772,6 +790,18 @@ func (s *YouTubeService) ReconcileAll(ctx context.Context, tenantCtx *tenant.Con
 		return 0, 0, 0, err
 	}
 
+	updated, removed, _, err := s.refreshNodes(ctx, tenantCtx, ids, nodeByID)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	return len(ids), updated, removed, nil
+}
+
+// refreshNodes refreshes the given stored youtube-video resources from YouTube, in
+// videos.list calls of at most 50 ids. A video YouTube no longer returns is flagged as
+// removed. nodeByID holds the resource of every id. It returns how many resources
+// changed, how many were flagged and how many could not be stored.
+func (s *YouTubeService) refreshNodes(ctx context.Context, tenantCtx *tenant.Context, ids []string, nodeByID map[string]*content.ResourceNode) (int, int, int, error) {
 	videos, err := s.FetchVideos(ctx, tenantCtx, ids)
 	if err != nil {
 		return 0, 0, 0, err
@@ -783,11 +813,13 @@ func (s *YouTubeService) ReconcileAll(ctx context.Context, tenantCtx *tenant.Con
 
 	updated := 0
 	removed := 0
+	failed := 0
 	for _, id := range ids {
 		video, found := byID[id]
 		if !found {
 			_, changed, err := s.markRemovedOnYouTube(tenantCtx, nodeByID[id])
 			if err != nil {
+				failed++
 				s.logger.System().Error("Failed to flag removed youtube video", "error", err, "tenantId", tenantCtx.TenantID, "videoId", id)
 			} else if changed {
 				removed++
@@ -797,14 +829,15 @@ func (s *YouTubeService) ReconcileAll(ctx context.Context, tenantCtx *tenant.Con
 
 		_, op, err := s.upsertFromYouTube(tenantCtx, video, "")
 		if err != nil {
-			s.logger.System().Error("Failed to reconcile youtube video", "error", err, "tenantId", tenantCtx.TenantID, "videoId", id)
+			failed++
+			s.logger.System().Error("Failed to refresh youtube video", "error", err, "tenantId", tenantCtx.TenantID, "videoId", id)
 			continue
 		}
 		if op != "none" {
 			updated++
 		}
 	}
-	return len(ids), updated, removed, nil
+	return updated, removed, failed, nil
 }
 
 // CountVideoResources returns how many youtube-video resources the tenant holds.
@@ -831,8 +864,8 @@ func YouTubePurgeDeadline(cfg *tenant.Config) (time.Time, bool) {
 }
 
 // deleteStoredYouTubeData deletes every youtube-video resource, then clears the YouTube
-// slot, the channel keys, the privacy acceptance and YOUTUBE_DISCONNECTED_AT in one
-// save. Nothing is cleared when a delete fails. It returns how many resources it deleted.
+// slot, the channel keys, the privacy acceptance, YOUTUBE_DISCONNECTED_AT, the push
+// subscription keys and the Settings in one save. Nothing is cleared when a delete fails. It returns how many resources it deleted.
 func (s *YouTubeService) deleteStoredYouTubeData(tenantCtx *tenant.Context) (int, error) {
 	nodes, err := s.resourceService.GetByCategory(tenantCtx, YouTubeVideoCategory)
 	if err != nil {
@@ -860,22 +893,37 @@ func (s *YouTubeService) deleteStoredYouTubeData(tenantCtx *tenant.Context) (int
 	tenantCtx.Config.YouTubeChannelAvatar = ""
 	tenantCtx.Config.YouTubePrivacyAccepted = false
 	tenantCtx.Config.YouTubeDisconnectedAt = ""
+	tenantCtx.Config.YouTubeHubSecret = ""
+	tenantCtx.Config.YouTubeWebhookBase = ""
+	tenantCtx.Config.YouTubeWebSubExpiresAt = ""
+	tenantCtx.Config.YouTubeWebSubLastNotice = ""
+	tenantCtx.Config.YouTubeAutoImport = false
+	tenantCtx.Config.YouTubeAutoImportGroup = ""
+	tenantCtx.Config.YouTubeTrackBroadcasts = false
 	if err := s.configService.SaveAdvancedConfig(tenantCtx); err != nil {
 		return deleted, fmt.Errorf("failed to clear the stored youtube connection: %w", err)
 	}
 	return deleted, nil
 }
 
-// Disconnect is Disconnect YouTube: it deletes every imported video at once, revokes the
-// token at Google and clears everything stored about the channel, including the privacy
-// acceptance, so connecting again starts from the beginning.
+// Disconnect is Disconnect YouTube: it deletes every imported video at once, ends the
+// push subscription, revokes the token at Google and clears everything stored about the
+// channel, including the privacy acceptance, so connecting again starts from the beginning.
 func (s *YouTubeService) Disconnect(ctx context.Context, tenantCtx *tenant.Context) (int, error) {
 	token := tenantCtx.Config.YouTubeRefreshToken
 	calendarConnected := tenantCtx.Config.GoogleRefreshToken != ""
+	webhookBase := tenantCtx.Config.YouTubeWebhookBase
+	channelID := tenantCtx.Config.YouTubeChannelID
 
 	deleted, err := s.deleteStoredYouTubeData(tenantCtx)
 	if err != nil {
 		return deleted, err
+	}
+
+	if webhookBase != "" && channelID != "" {
+		if err := s.unsubscribe(ctx, tenantCtx.TenantID, webhookBase, channelID); err != nil {
+			s.logger.System().Warn("Failed to end the YouTube push subscription", "tenantId", tenantCtx.TenantID, "error", err)
+		}
 	}
 
 	// YouTube's Developer Policies have the token revoked when the owner disconnects.

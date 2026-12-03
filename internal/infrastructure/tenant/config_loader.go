@@ -48,6 +48,13 @@ type Config struct {
 	YouTubeChannelAvatar    string             `json:"YOUTUBE_CHANNEL_AVATAR"`
 	YouTubePrivacyAccepted  bool               `json:"YOUTUBE_PRIVACY_ACCEPTED"`
 	YouTubeDisconnectedAt   string             `json:"YOUTUBE_DISCONNECTED_AT"`
+	YouTubeHubSecret        string             `json:"YOUTUBE_HUB_SECRET"`
+	YouTubeWebhookBase      string             `json:"YOUTUBE_WEBHOOK_BASE"`
+	YouTubeWebSubExpiresAt  string             `json:"YOUTUBE_WEBSUB_EXPIRES_AT"`
+	YouTubeWebSubLastNotice string             `json:"YOUTUBE_WEBSUB_LAST_NOTIFICATION_AT"`
+	YouTubeAutoImport       bool               `json:"YOUTUBE_AUTO_IMPORT"`
+	YouTubeAutoImportGroup  string             `json:"YOUTUBE_AUTO_IMPORT_GROUP"`
+	YouTubeTrackBroadcasts  bool               `json:"YOUTUBE_TRACK_BROADCASTS"`
 	BunnyAPIKey             string             `json:"BUNNY_API_KEY"`
 	BunnyLibraryID          string             `json:"BUNNY_LIBRARY_ID"`
 	BunnyLibraryName        string             `json:"BUNNY_LIBRARY_NAME"`
