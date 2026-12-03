@@ -219,6 +219,11 @@ type BrandConfig struct {
 	HasYouTubeLive     bool                  `json:"HAS_YOUTUBE_LIVE"`
 	ShowShopifyHelper  bool                  `json:"SHOW_SHOPIFY_HELPER"`
 	HasResend          bool                  `json:"HAS_RESEND"`
+	HasCalendar        bool                  `json:"HAS_CALENDAR"`
+	FeatureStore       bool                  `json:"FEATURE_STORE"`
+	FeatureBookings    bool                  `json:"FEATURE_BOOKINGS"`
+	FeatureVideo       bool                  `json:"FEATURE_VIDEO"`
+	FeatureYouTube     bool                  `json:"FEATURE_YOUTUBE"`
 	HasHydrationToken  bool                  `json:"HAS_HYDRATION_TOKEN"`
 	DesignLibrary      *DesignLibraryConfig  `json:"DESIGN_LIBRARY,omitempty"`
 	Scheduling         Scheduling            `json:"SCHEDULING"`

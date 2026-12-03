@@ -119,6 +119,7 @@ func setupPlaylistSyncTest(t *testing.T) (*YouTubeService, *ResourceService, *te
 	// A connected channel whose access token is still good, so nothing is refreshed.
 	tenantCtx.Config.GoogleOAuthClientID = "client"
 	tenantCtx.Config.GoogleOAuthClientSecret = "secret"
+	tenantCtx.Config.YouTubePrivacyAccepted = true
 	tenantCtx.Config.YouTubeRefreshToken = "refresh"
 	tenantCtx.Config.YouTubeAccessToken = "access"
 	tenantCtx.Config.YouTubeTokenExpiry = time.Now().Add(time.Hour).UTC().Format(time.RFC3339)

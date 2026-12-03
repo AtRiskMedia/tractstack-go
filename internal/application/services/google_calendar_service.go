@@ -47,10 +47,7 @@ func NewGoogleCalendarService(
 
 // IsConfigured indicates tenant has required oauth credentials and calendar linkage.
 func (s *GoogleCalendarService) IsConfigured(tenantCtx *tenant.Context) bool {
-	return tenantCtx.Config.GoogleOAuthClientID != "" &&
-		tenantCtx.Config.GoogleOAuthClientSecret != "" &&
-		tenantCtx.Config.GoogleCalendarID != "" &&
-		tenantCtx.Config.GoogleRefreshToken != ""
+	return tenant.ModuleConnected(tenantCtx.Config, tenant.ModuleCalendar)
 }
 
 func (s *GoogleCalendarService) ensureAccessToken(ctx context.Context, tenantCtx *tenant.Context) (string, error) {

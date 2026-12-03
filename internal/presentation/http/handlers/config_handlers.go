@@ -103,13 +103,18 @@ func (h *ConfigHandlers) GetBrandConfig(c *gin.Context) {
 	h.logger.System().Info("Get brand config request completed", "duration", time.Since(start))
 
 	brandConfig := *tenantCtx.Config.BrandConfig
-	brandConfig.HasAAI = tenantCtx.Config.AAIAPIKey != ""
-	brandConfig.HasShopify = tenantCtx.Config.ShopifyStorefrontToken != "" && tenantCtx.Config.ShopifyAPISecret != "" && tenantCtx.Config.ShopifyStoreDomain != "" && tenantCtx.Config.ShopifyAPIVersion != "" && tenantCtx.Config.ShopifyAdminSlug != "" && tenantCtx.Config.UserSetupWebhooks
-	brandConfig.HasBunny = computeHasBunny(tenantCtx.Config)
-	brandConfig.HasYouTube = computeHasYouTube(tenantCtx.Config)
+	brandConfig.HasAAI = tenant.ModuleConnected(tenantCtx.Config, tenant.ModuleAAI)
+	brandConfig.HasShopify = tenant.ModuleConnected(tenantCtx.Config, tenant.ModuleShopify)
+	brandConfig.HasBunny = tenant.ModuleConnected(tenantCtx.Config, tenant.ModuleBunny)
+	brandConfig.HasYouTube = tenant.ModuleConnected(tenantCtx.Config, tenant.ModuleYouTube)
 	brandConfig.HasYouTubeChannel = computeHasYouTubeChannel(tenantCtx.Config)
 	brandConfig.HasYouTubeLive = computeHasYouTubeLive(tenantCtx)
-	brandConfig.HasResend = computeHasResend(tenantCtx.Config)
+	brandConfig.HasResend = tenant.ModuleConnected(tenantCtx.Config, tenant.ModuleResend)
+	brandConfig.HasCalendar = tenant.ModuleConnected(tenantCtx.Config, tenant.ModuleCalendar)
+	brandConfig.FeatureStore = tenant.FeatureEnabled(tenantCtx.Config, tenant.FeatureStore)
+	brandConfig.FeatureBookings = tenant.FeatureEnabled(tenantCtx.Config, tenant.FeatureBookings)
+	brandConfig.FeatureVideo = tenant.FeatureEnabled(tenantCtx.Config, tenant.FeatureVideo)
+	brandConfig.FeatureYouTube = tenant.FeatureEnabled(tenantCtx.Config, tenant.FeatureYouTube)
 	brandConfig.HasHydrationToken = tenantCtx.Config.HydrationToken != ""
 	c.JSON(http.StatusOK, brandConfig)
 }
@@ -131,6 +136,11 @@ func (h *ConfigHandlers) UpdateBrandConfig(c *gin.Context) {
 	var request services.BrandConfigUpdateRequest
 	if err := c.ShouldBindJSON(&request); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request format"})
+		return
+	}
+
+	if err := services.NormalizeBrandSender(&request); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
 
@@ -204,13 +214,9 @@ func (h *ConfigHandlers) GetAdvancedConfig(c *gin.Context) {
 		BunnyLibraryName:           tenantCtx.Config.BunnyLibraryName,
 		BunnyReadOnlyKeySet:        tenantCtx.Config.BunnyReadOnlyAPIKey != "",
 	}
-	status.HasGoogleSync = status.GoogleOauthClientIDSet &&
-		status.GoogleOauthClientSecretSet &&
-		status.GoogleCalendarIDSet &&
-		status.GoogleRefreshTokenSet &&
-		status.GoogleTokenExpirySet
-	status.HasResend = computeHasResend(tenantCtx.Config)
-	status.HasYouTube = computeHasYouTube(tenantCtx.Config)
+	status.HasGoogleSync = tenant.ModuleConnected(tenantCtx.Config, tenant.ModuleCalendar)
+	status.HasResend = tenant.ModuleConnected(tenantCtx.Config, tenant.ModuleResend)
+	status.HasYouTube = tenant.ModuleConnected(tenantCtx.Config, tenant.ModuleYouTube)
 	status.YouTubeRefreshTokenSet = tenantCtx.Config.YouTubeRefreshToken != ""
 	status.YouTubePrivacyAccepted = tenantCtx.Config.YouTubePrivacyAccepted
 	status.YouTubeChannel = youtubeChannelStatus(tenantCtx.Config)
@@ -282,6 +288,13 @@ func (h *ConfigHandlers) UpdateAdvancedConfig(c *gin.Context) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "Turso connection test failed: " + err.Error()})
 			return
 		}
+	}
+
+	// A Resend API key is stored trimmed and never with whitespace inside it
+	request.ResendAPIKey = strings.TrimSpace(request.ResendAPIKey)
+	if strings.ContainsAny(request.ResendAPIKey, " \t\r\n") {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Resend API Key must not contain spaces or line breaks"})
+		return
 	}
 
 	// Validate shopify API version
@@ -376,26 +389,6 @@ func (h *ConfigHandlers) UpdateAdvancedConfig(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"message": "Configuration updated successfully"})
 }
 
-// computeHasBunny reports whether the tenant has a resolved Bunny Stream library.
-func computeHasBunny(cfg *tenant.Config) bool {
-	if cfg == nil {
-		return false
-	}
-	return cfg.BunnyLibraryID != "" && cfg.BunnyLibraryAPIKey != "" && cfg.BunnyCDNHostname != ""
-}
-
-// computeHasYouTube reports whether YouTube is active for the tenant: the shared Google
-// OAuth client, the owner's acceptance of the privacy policy, a YouTube refresh token
-// and a resolved channel.
-func computeHasYouTube(cfg *tenant.Config) bool {
-	if cfg == nil {
-		return false
-	}
-	return cfg.GoogleOAuthClientID != "" && cfg.GoogleOAuthClientSecret != "" &&
-		cfg.YouTubePrivacyAccepted &&
-		cfg.YouTubeRefreshToken != "" && cfg.YouTubeChannelID != ""
-}
-
 // computeHasYouTubeChannel reports whether a YouTube channel is stored for the tenant,
 // connected or waiting to be reconnected. Imported videos stay on the site's pages for
 // as long as it is, so the public YouTube statements are shown on the same condition.
@@ -407,7 +400,7 @@ func computeHasYouTubeChannel(cfg *tenant.Config) bool {
 // being kept fresh: YouTube is active, the owner has broadcast tracking on, and a
 // tracking pass completed recently. Only then may a site say that the channel is live.
 func computeHasYouTubeLive(tenantCtx *tenant.Context) bool {
-	return computeHasYouTube(tenantCtx.Config) && tenantCtx.Config.YouTubeTrackBroadcasts &&
+	return tenant.ModuleConnected(tenantCtx.Config, tenant.ModuleYouTube) && tenantCtx.Config.YouTubeTrackBroadcasts &&
 		services.YouTubeBroadcastsFresh(tenantCtx)
 }
 
@@ -431,15 +424,4 @@ func youtubeChannelStatus(cfg *tenant.Config) YouTubeChannelStatus {
 		Title:  cfg.YouTubeChannelTitle,
 		Avatar: cfg.YouTubeChannelAvatar,
 	}
-}
-
-func computeHasResend(cfg *tenant.Config) bool {
-	if cfg == nil || strings.TrimSpace(cfg.ResendAPIKey) == "" {
-		return false
-	}
-	if cfg.BrandConfig == nil {
-		return false
-	}
-	return strings.TrimSpace(cfg.BrandConfig.AdminEmail) != "" &&
-		strings.TrimSpace(cfg.BrandConfig.AdminEmailName) != ""
 }

@@ -12,6 +12,7 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/application/services"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/AtRiskMedia/tractstack-go/internal/presentation/http/middleware"
 	"github.com/gin-gonic/gin"
 )
@@ -66,76 +67,17 @@ func deriveBackendCallbackURI(c *gin.Context) string {
 	return fmt.Sprintf("%s://%s/api/google/oauth/callback", proto, host)
 }
 
-// storyKeepRedirectTarget is where a purpose's callback lands in StoryKeep and the query
-// key its status is reported under.
-func storyKeepRedirectTarget(purpose string) (string, string) {
+// storyKeepRedirect is where a Google OAuth round trip lands in StoryKeep: always the
+// Advanced page, with the outcome under the integration's own query key ("google" for
+// Calendar and for a round trip whose purpose is unknown, "youtube" for YouTube). The
+// path is relative: the site's callback route resolves it against the address the owner
+// started from.
+func storyKeepRedirect(purpose, status string) string {
+	statusKey := "google"
 	if purpose == services.GoogleOAuthPurposeYouTube {
-		return "/storykeep/advanced", "youtube"
+		statusKey = "youtube"
 	}
-	return "/storykeep", "google"
-}
-
-func deriveStoryKeepRedirectURL(c *gin.Context, tenantCtx any, purpose, googleStatus string) string {
-	redirectPath, statusKey := storyKeepRedirectTarget(purpose)
-
-	type brandConfigCarrier struct {
-		BrandConfig interface {
-			GetSiteURL() string
-		}
-	}
-
-	siteURL := ""
-	if typed, ok := tenantCtx.(interface {
-		GetBrandSiteURL() string
-	}); ok {
-		siteURL = typed.GetBrandSiteURL()
-	}
-
-	// Fallback path: use concrete tenant context structure fields when available.
-	if siteURL == "" {
-		if ctx, ok := tenantCtx.(interface {
-			BrandSiteURL() string
-		}); ok {
-			siteURL = ctx.BrandSiteURL()
-		}
-	}
-
-	// Direct access path for current tenant context type.
-	if siteURL == "" {
-		if ctx, ok := tenantCtx.(interface {
-			GetConfigSiteURL() string
-		}); ok {
-			siteURL = ctx.GetConfigSiteURL()
-		}
-	}
-
-	// Current implementation path: access the expected struct fields.
-	if siteURL == "" {
-		if ctx, ok := tenantCtx.(*middlewareTenantContextShim); ok {
-			siteURL = ctx.siteURL
-		}
-	}
-
-	siteURL = strings.TrimSpace(siteURL)
-	if siteURL != "" {
-		if !strings.HasPrefix(siteURL, "http://") && !strings.HasPrefix(siteURL, "https://") {
-			siteURL = "https://" + siteURL
-		}
-		base, err := url.Parse(siteURL)
-		if err == nil {
-			base.Path = redirectPath
-			base.RawQuery = url.Values{statusKey: []string{googleStatus}}.Encode()
-			base.Fragment = ""
-			return base.String()
-		}
-	}
-
-	// Safe fallback for environments without configured SITE_URL.
-	return redirectPath + "?" + statusKey + "=" + url.QueryEscape(googleStatus)
-}
-
-type middlewareTenantContextShim struct {
-	siteURL string
+	return "/storykeep/advanced?" + url.Values{statusKey: []string{status}}.Encode()
 }
 
 // HandleOAuthStart creates state and returns oauth consent URL.
@@ -198,14 +140,6 @@ func (h *GoogleHandlers) HandleOAuthCallback(c *gin.Context) {
 		return
 	}
 
-	redirectTo := func(purpose, status string) string {
-		siteURL := ""
-		if tenantCtx.Config != nil && tenantCtx.Config.BrandConfig != nil {
-			siteURL = tenantCtx.Config.BrandConfig.SiteURL
-		}
-		return deriveStoryKeepRedirectURL(c, &middlewareTenantContextShim{siteURL: siteURL}, purpose, status)
-	}
-
 	state := c.Query("state")
 
 	if oauthError := c.Query("error"); oauthError != "" {
@@ -217,19 +151,19 @@ func (h *GoogleHandlers) HandleOAuthCallback(c *gin.Context) {
 				purpose = statePurpose
 			}
 		}
-		c.Redirect(http.StatusFound, redirectTo(purpose, "oauth_error"))
+		c.Redirect(http.StatusFound, storyKeepRedirect(purpose, "oauth_error"))
 		return
 	}
 
 	code := c.Query("code")
 	if state == "" || code == "" {
-		c.Redirect(http.StatusFound, redirectTo(services.GoogleOAuthPurposeCalendar, "invalid_callback"))
+		c.Redirect(http.StatusFound, storyKeepRedirect(services.GoogleOAuthPurposeCalendar, "invalid_callback"))
 		return
 	}
 	purpose, err := h.oauthService.ValidateAndConsumeState(tenantCtx.TenantID, state)
 	if err != nil {
 		h.logger.System().Warn("Google OAuth state validation failed", "tenantId", tenantCtx.TenantID, "error", err)
-		c.Redirect(http.StatusFound, redirectTo(services.GoogleOAuthPurposeCalendar, "invalid_state"))
+		c.Redirect(http.StatusFound, storyKeepRedirect(services.GoogleOAuthPurposeCalendar, "invalid_state"))
 		return
 	}
 
@@ -237,7 +171,7 @@ func (h *GoogleHandlers) HandleOAuthCallback(c *gin.Context) {
 	payload, err := h.oauthService.ExchangeCode(c.Request.Context(), tenantCtx, purpose, code, callbackURI)
 	if err != nil {
 		h.logger.System().Error("Google OAuth code exchange failed", "tenantId", tenantCtx.TenantID, "purpose", purpose, "error", err)
-		c.Redirect(http.StatusFound, redirectTo(purpose, "token_exchange_failed"))
+		c.Redirect(http.StatusFound, storyKeepRedirect(purpose, "token_exchange_failed"))
 		return
 	}
 	tokenExpiry := time.Now().Add(time.Duration(payload.ExpiresIn) * time.Second).UTC().Format(time.RFC3339)
@@ -251,7 +185,7 @@ func (h *GoogleHandlers) HandleOAuthCallback(c *gin.Context) {
 				status = "no_channel"
 			}
 			h.logger.System().Error("YouTube channel resolve failed", "tenantId", tenantCtx.TenantID, "error", err)
-			c.Redirect(http.StatusFound, redirectTo(purpose, status))
+			c.Redirect(http.StatusFound, storyKeepRedirect(purpose, status))
 			return
 		}
 
@@ -266,11 +200,11 @@ func (h *GoogleHandlers) HandleOAuthCallback(c *gin.Context) {
 		tenantCtx.Config.YouTubeDisconnectedAt = ""
 		if err := h.configService.SaveAdvancedConfig(tenantCtx); err != nil {
 			h.logger.System().Error("Failed to persist YouTube OAuth tokens", "tenantId", tenantCtx.TenantID, "error", err)
-			c.Redirect(http.StatusFound, redirectTo(purpose, "persist_failed"))
+			c.Redirect(http.StatusFound, storyKeepRedirect(purpose, "persist_failed"))
 			return
 		}
 
-		c.Redirect(http.StatusFound, redirectTo(purpose, "connected"))
+		c.Redirect(http.StatusFound, storyKeepRedirect(purpose, "connected"))
 		return
 	}
 
@@ -279,11 +213,11 @@ func (h *GoogleHandlers) HandleOAuthCallback(c *gin.Context) {
 	tenantCtx.Config.GoogleTokenExpiry = tokenExpiry
 	if err := h.configService.SaveAdvancedConfig(tenantCtx); err != nil {
 		h.logger.System().Error("Failed to persist Google OAuth tokens", "tenantId", tenantCtx.TenantID, "error", err)
-		c.Redirect(http.StatusFound, redirectTo(purpose, "persist_failed"))
+		c.Redirect(http.StatusFound, storyKeepRedirect(purpose, "persist_failed"))
 		return
 	}
 
-	c.Redirect(http.StatusFound, redirectTo(purpose, "connected"))
+	c.Redirect(http.StatusFound, storyKeepRedirect(purpose, "connected"))
 }
 
 // HandleOAuthStatus returns google connection status for StoryKeep.
@@ -294,23 +228,17 @@ func (h *GoogleHandlers) HandleOAuthStatus(c *gin.Context) {
 		return
 	}
 
-	hasGoogleSync := tenantCtx.Config.GoogleOAuthClientID != "" &&
-		tenantCtx.Config.GoogleOAuthClientSecret != "" &&
-		tenantCtx.Config.GoogleCalendarID != "" &&
-		tenantCtx.Config.GoogleRefreshToken != "" &&
-		tenantCtx.Config.GoogleTokenExpiry != ""
-
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"data": gin.H{
-			"hasGoogleSync":                   hasGoogleSync,
+			"hasGoogleSync":                   tenant.ModuleConnected(tenantCtx.Config, tenant.ModuleCalendar),
 			"googleOauthClientIdSet":          tenantCtx.Config.GoogleOAuthClientID != "",
 			"googleOauthClientSecretSet":      tenantCtx.Config.GoogleOAuthClientSecret != "",
 			"googleCalendarIdSet":             tenantCtx.Config.GoogleCalendarID != "",
 			"googleAccessTokenSet":            tenantCtx.Config.GoogleAccessToken != "",
 			"googleRefreshTokenSet":           tenantCtx.Config.GoogleRefreshToken != "",
 			"googleTokenExpirySet":            tenantCtx.Config.GoogleTokenExpiry != "",
-			"hasYouTube":                      computeHasYouTube(tenantCtx.Config),
+			"hasYouTube":                      tenant.ModuleConnected(tenantCtx.Config, tenant.ModuleYouTube),
 			"youtubeRefreshTokenSet":          tenantCtx.Config.YouTubeRefreshToken != "",
 			"youtubePrivacyAccepted":          tenantCtx.Config.YouTubePrivacyAccepted,
 			"youtubeChannel":                  youtubeChannelStatus(tenantCtx.Config),

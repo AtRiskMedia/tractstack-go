@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"net/mail"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -117,6 +118,24 @@ type AdvancedConfigUpdateRequest struct {
 	BunnyAPIKey             string `json:"BUNNY_API_KEY,omitempty"`
 	BunnyLibraryID          string `json:"BUNNY_LIBRARY_ID,omitempty"`
 	TursoEnabled            *bool  `json:"turso_enabled,omitempty"`
+}
+
+// NormalizeBrandSender trims the From email and From name of a brand update and refuses
+// values Resend's "Name <email>" sender cannot carry. Empty values are left alone: an
+// empty field keeps what is stored.
+func NormalizeBrandSender(request *BrandConfigUpdateRequest) error {
+	request.AdminEmail = strings.TrimSpace(request.AdminEmail)
+	request.AdminEmailName = strings.TrimSpace(request.AdminEmailName)
+	if request.AdminEmail != "" {
+		parsed, err := mail.ParseAddress(request.AdminEmail)
+		if err != nil || parsed.Address != request.AdminEmail {
+			return fmt.Errorf("From Email must be one email address, like name@example.com")
+		}
+	}
+	if strings.ContainsAny(request.AdminEmailName, "<>\r\n") {
+		return fmt.Errorf("From Name must not contain < or > or a line break")
+	}
+	return nil
 }
 
 // ProcessBrandConfigUpdate processes brand configuration updates including base64 assets
@@ -246,7 +265,7 @@ func (c *ConfigService) EnsureAAIWebhookSecret(tenantCtx *tenant.Context) error 
 	if cfg.AAIWebhookSecret != "" {
 		return nil
 	}
-	if cfg.BunnyLibraryID == "" || cfg.BunnyLibraryAPIKey == "" {
+	if !tenant.ModuleConnected(cfg, tenant.ModuleBunny) {
 		return nil
 	}
 	secret, err := security.GenerateSecureToken(32)
@@ -383,6 +402,10 @@ func (c *ConfigService) SaveAdvancedConfig(tenantCtx *tenant.Context) error {
 		"BUNNY_LIBRARY_API_KEY":               tenantCtx.Config.BunnyLibraryAPIKey,
 		"BUNNY_READONLY_API_KEY":              tenantCtx.Config.BunnyReadOnlyAPIKey,
 		"BUNNY_CDN_HOSTNAME":                  tenantCtx.Config.BunnyCDNHostname,
+		"ENABLE_STORE":                        tenantCtx.Config.EnableStore,
+		"ENABLE_BOOKINGS":                     tenantCtx.Config.EnableBookings,
+		"ENABLE_VIDEO":                        tenantCtx.Config.EnableVideo,
+		"ENABLE_YOUTUBE":                      tenantCtx.Config.EnableYouTube,
 	}
 	// HYDRATION_TOKEN is loaded with omitempty, so it is only written while it is set.
 	if tenantCtx.Config.HydrationToken != "" {

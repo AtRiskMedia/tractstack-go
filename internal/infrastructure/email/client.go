@@ -3,7 +3,6 @@ package email
 
 import (
 	"fmt"
-	"strings"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/resend/resend-go/v2"
@@ -31,26 +30,14 @@ func (c *ResendClient) SendDynamicHTML(tenantID string, to []string, subject str
 		return fmt.Errorf("failed to load tenant config for email sending: %w", err)
 	}
 
-	if strings.TrimSpace(config.ResendAPIKey) == "" {
-		return fmt.Errorf("resend API key not configured for tenant %s", tenantID)
-	}
-
-	var adminEmail, adminEmailName string
-	if config.BrandConfig != nil {
-		adminEmail = config.BrandConfig.AdminEmail
-		adminEmailName = config.BrandConfig.AdminEmailName
-	}
-	if strings.TrimSpace(adminEmail) == "" {
-		return fmt.Errorf("admin email not configured for tenant %s", tenantID)
-	}
-	if strings.TrimSpace(adminEmailName) == "" {
-		return fmt.Errorf("admin email name not configured for tenant %s", tenantID)
+	if !tenant.ModuleConnected(config, tenant.ModuleResend) {
+		return fmt.Errorf("resend is not connected for tenant %s: it needs an API key, a From email and a From name", tenantID)
 	}
 
 	client := resend.NewClient(config.ResendAPIKey)
 
 	params := &resend.SendEmailRequest{
-		From:    fmt.Sprintf("%s <%s>", adminEmailName, adminEmail),
+		From:    fmt.Sprintf("%s <%s>", config.BrandConfig.AdminEmailName, config.BrandConfig.AdminEmail),
 		To:      to,
 		Subject: subject,
 		Html:    htmlBody,

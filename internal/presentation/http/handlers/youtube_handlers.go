@@ -64,7 +64,7 @@ func (h *YouTubeHandlers) tenantWithYouTube(c *gin.Context) (*tenant.Context, bo
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
 		return nil, false
 	}
-	if !computeHasYouTube(tenantCtx.Config) {
+	if !tenant.ModuleConnected(tenantCtx.Config, tenant.ModuleYouTube) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "YouTube is not connected. Connect it in Advanced, under API Integrations."})
 		return nil, false
 	}

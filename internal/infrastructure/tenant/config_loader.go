@@ -61,6 +61,10 @@ type Config struct {
 	BunnyLibraryAPIKey      string             `json:"BUNNY_LIBRARY_API_KEY"`
 	BunnyReadOnlyAPIKey     string             `json:"BUNNY_READONLY_API_KEY"`
 	BunnyCDNHostname        string             `json:"BUNNY_CDN_HOSTNAME"`
+	EnableStore             bool               `json:"ENABLE_STORE"`
+	EnableBookings          bool               `json:"ENABLE_BOOKINGS"`
+	EnableVideo             bool               `json:"ENABLE_VIDEO"`
+	EnableYouTube           bool               `json:"ENABLE_YOUTUBE"`
 	SQLitePath              string             `json:"-"`
 	BrandConfig             *types.BrandConfig `json:"-"`
 }

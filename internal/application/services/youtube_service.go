@@ -67,11 +67,9 @@ func NewYouTubeService(
 	}
 }
 
-// IsConfigured indicates the tenant has the Google OAuth client and a YouTube refresh token.
+// IsConfigured indicates the tenant's YouTube module is connected.
 func (s *YouTubeService) IsConfigured(tenantCtx *tenant.Context) bool {
-	return tenantCtx.Config.GoogleOAuthClientID != "" &&
-		tenantCtx.Config.GoogleOAuthClientSecret != "" &&
-		tenantCtx.Config.YouTubeRefreshToken != ""
+	return tenant.ModuleConnected(tenantCtx.Config, tenant.ModuleYouTube)
 }
 
 // ensureAccessToken returns a valid access token from the YouTube slot, refreshing it

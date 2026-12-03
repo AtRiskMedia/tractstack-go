@@ -252,6 +252,8 @@ func SetupRoutes(container *container.Container) *gin.Engine {
 			configGroup.PUT("/brand", configHandlers.UpdateBrandConfig)
 			configGroup.GET("/advanced", configHandlers.GetAdvancedConfig)
 			configGroup.PUT("/advanced", authHandlers.AdminOnlyMiddleware(), configHandlers.UpdateAdvancedConfig)
+			configGroup.GET("/features", configHandlers.GetFeatures)
+			configGroup.PUT("/features", authHandlers.AdminOnlyMiddleware(), configHandlers.UpdateFeature)
 		}
 
 		// Extend asset endpoints (admin/editor; per-tenant under config/<tenant>/custom)
