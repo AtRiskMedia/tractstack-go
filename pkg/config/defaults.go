@@ -373,9 +373,6 @@ var (
 	// LogVerbosity sets the level of logging detail (e.g., DEBUG, INFO, WARN).
 	LogVerbosity string
 
-	// SysopPassword is the password required for accessing system operator endpoints.
-	SysopPassword string
-
 	// SandboxSecret is the secret key used to authorize access to sandbox features.
 	SandboxSecret string
 
@@ -503,9 +500,6 @@ func load() {
 
 	// Logging Configuration
 	LogVerbosity = getEnvString("LOG_VERBOSITY", "WARN")
-
-	// SysOp Configuration
-	SysopPassword = getEnvString("SYSOP_PASSWORD", "")
 
 	// Sandbox Access
 	SandboxSecret = getEnvString("SANDBOX_SECRET", "")

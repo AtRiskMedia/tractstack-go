@@ -69,8 +69,8 @@ UNCLOSED_SINGLE='8080
 }
 
 func TestParseEnvKeepsHashWithoutLeadingSpace(t *testing.T) {
-	values := parseEnvString(t, "SYSOP_PASSWORD=abc#123\nURL=https://example.com/#top\n")
-	expectValue(t, values, "SYSOP_PASSWORD", "abc#123")
+	values := parseEnvString(t, "SANDBOX_SECRET=abc#123\nURL=https://example.com/#top\n")
+	expectValue(t, values, "SANDBOX_SECRET", "abc#123")
 	expectValue(t, values, "URL", "https://example.com/#top")
 }
 
@@ -196,8 +196,7 @@ func TestSecretValuesNotLogged(t *testing.T) {
 		log.SetFlags(previousFlags)
 	})
 
-	const password, sandbox, badToken, badKey = "hunter2-sysop", "sandbox-s3cret", "token-v4lue", "key-v4lue"
-	t.Setenv("SYSOP_PASSWORD", password)
+	const sandbox, badToken, badKey = "sandbox-s3cret", "token-v4lue", "key-v4lue"
 	t.Setenv("SANDBOX_SECRET", sandbox)
 	t.Setenv("T8K_TEST_API_TOKEN", badToken)
 	t.Setenv("T8K_TEST_KEY_TTL", badKey)
@@ -207,12 +206,12 @@ func TestSecretValuesNotLogged(t *testing.T) {
 	getEnvInt("T8K_TEST_API_TOKEN", 1)
 	getEnvDuration("T8K_TEST_KEY_TTL", time.Second)
 
-	if !strings.Contains(buffer.String(), "Config override: SYSOP_PASSWORD is set") {
+	if !strings.Contains(buffer.String(), "Config override: SANDBOX_SECRET is set") {
 		t.Fatalf("the override line must name the key; log was %q", buffer.String())
 	}
 	expectErrNames(t, "T8K_TEST_API_TOKEN")
 	expectErrNames(t, "T8K_TEST_KEY_TTL")
-	for _, value := range []string{password, sandbox, badToken, badKey} {
+	for _, value := range []string{sandbox, badToken, badKey} {
 		if strings.Contains(buffer.String(), value) {
 			t.Fatalf("log contains the secret value %q", value)
 		}

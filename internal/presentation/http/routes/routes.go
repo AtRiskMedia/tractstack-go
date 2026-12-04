@@ -40,26 +40,6 @@ func SetupRoutes(container *container.Container, streamCtx context.Context) *gin
 		c.JSON(200, gin.H{"status": "alive"})
 	})
 
-	sysopAPI := r.Group("/api/sysop")
-	{
-		sysopAPI.GET("/auth", sysopHandlers.AuthCheck)
-		sysopAPI.POST("/login", sysopHandlers.Login)
-
-		// SysOp Authenticated endpoints
-		sysopAPI.Use(sysopHandlers.SysOpAuthMiddleware())
-		{
-			sysopAPI.GET("/tenants", sysopHandlers.GetTenants)
-			sysopAPI.GET("/activity", sysopHandlers.GetActivityMetrics)
-			sysopAPI.POST("/tenant-token", sysopHandlers.GetTenantToken)
-			sysopAPI.GET("/logs/levels", sysopHandlers.GetLogLevels)
-			sysopAPI.POST("/logs/levels", sysopHandlers.SetLogLevel)
-			sysopAPI.GET("/orphan-analysis", sysopHandlers.GetOrphanAnalysis)
-			sysopAPI.GET("/ws/session-map", sysopHandlers.HandleSessionMapStream)
-			sysopAPI.GET("/graph", sysopHandlers.GetActivityGraph)
-		}
-	}
-	r.GET("/sysop-logs/stream", middleware.StreamMiddleware(streamCtx, container.Logger), sysopHandlers.StreamLogs)
-
 	// Multi-tenant provisioning routes (conditional)
 	if config.EnableMultiTenant {
 		tenantAPI := r.Group("/api/v1/tenant")
@@ -325,13 +305,19 @@ func registerTenantRoutes(
 		extendCustomCSS.PUT("", extendCustomCSSHandlers.Put)
 	}
 
-	// Extend source endpoints: Admin/Editor on prod/dedicated/quick; SysOp on multi (§10/11)
-	extendSource := api.Group("/extend/source")
+	// Extend source, rebuild, and source and site history edit <install>/src/my-tractstack,
+	// which every tenant of a multi-tenant install builds from, so there they are refused
+	// after the login. Elsewhere they are for admins and editors.
+	sharedSource := []gin.HandlerFunc{authHandlers.AuthMiddleware()}
 	if config.EnableMultiTenant {
-		extendSource.Use(sysopHandlers.SysOpAuthMiddleware())
-	} else {
-		extendSource.Use(authHandlers.AuthMiddleware())
+		sharedSource = append(sharedSource, func(c *gin.Context) {
+			c.JSON(http.StatusForbidden, gin.H{"error": "Extend source editing is not available on multi-tenant installs"})
+			c.Abort()
+		})
 	}
+
+	extendSource := api.Group("/extend/source")
+	extendSource.Use(sharedSource...)
 	{
 		extendSource.GET("/tree", extendSourceHandlers.GetTree)
 		extendSource.GET("/file", extendSourceHandlers.GetFile)
@@ -347,11 +333,7 @@ func registerTenantRoutes(
 
 	// Extend rebuild: same source auth; GET /latest before /:jobId
 	extendRebuild := api.Group("/extend/rebuild")
-	if config.EnableMultiTenant {
-		extendRebuild.Use(sysopHandlers.SysOpAuthMiddleware())
-	} else {
-		extendRebuild.Use(authHandlers.AuthMiddleware())
-	}
+	extendRebuild.Use(sharedSource...)
 	{
 		extendRebuild.POST("", extendRebuildHandlers.PostRebuild)
 		extendRebuild.GET("/latest", extendRebuildHandlers.GetLatest)
@@ -372,21 +354,13 @@ func registerTenantRoutes(
 		extendHistoryCSS.POST("/restore", extendHistoryHandlers.RestoreCustomCSS)
 	}
 	extendHistorySource := api.Group("/extend/history/source")
-	if config.EnableMultiTenant {
-		extendHistorySource.Use(sysopHandlers.SysOpAuthMiddleware())
-	} else {
-		extendHistorySource.Use(authHandlers.AuthMiddleware())
-	}
+	extendHistorySource.Use(sharedSource...)
 	{
 		extendHistorySource.GET("", extendHistoryHandlers.GetSourceSlots)
 		extendHistorySource.POST("/restore", extendHistoryHandlers.RestoreSource)
 	}
 	extendHistorySite := api.Group("/extend/history/site")
-	if config.EnableMultiTenant {
-		extendHistorySite.Use(sysopHandlers.SysOpAuthMiddleware())
-	} else {
-		extendHistorySite.Use(authHandlers.AuthMiddleware())
-	}
+	extendHistorySite.Use(sharedSource...)
 	{
 		extendHistorySite.GET("", extendHistoryHandlers.GetSitePoints)
 		extendHistorySite.GET("/:jobId", extendHistoryHandlers.GetSiteManifest)
@@ -418,6 +392,20 @@ func registerTenantRoutes(
 		auth.PUT("/me", authHandlers.AuthMiddleware(), authHandlers.PutMe)
 		auth.DELETE("/me", authHandlers.AuthMiddleware(), authHandlers.DeleteMe)
 		auth.POST("/password", authHandlers.AuthMiddleware(), authHandlers.PostChangePassword)
+	}
+
+	// SysOp: the tenant's own observability panel, for that tenant's admins. The two
+	// streams take the tenant from ?tenantId= (a websocket and an EventSource cannot send
+	// headers); the login is the StoryKeep cookie.
+	sysop := api.Group("/sysop")
+	sysop.Use(authHandlers.AdminOnlyMiddleware())
+	{
+		sysop.GET("/activity", sysopHandlers.GetActivityMetrics)
+		sysop.GET("/graph", sysopHandlers.GetActivityGraph)
+		sysop.GET("/ws/session-map", sysopHandlers.HandleSessionMapStream)
+		sysop.GET("/logs/stream", middleware.StreamMiddleware(streamCtx, container.Logger), sysopHandlers.StreamLogs)
+		sysop.GET("/logs/levels", sysopHandlers.LogLevelsAccess(), sysopHandlers.GetLogLevels)
+		sysop.POST("/logs/levels", sysopHandlers.LogLevelsAccess(), sysopHandlers.SetLogLevel)
 	}
 
 	adminsGroup := api.Group("/admins")

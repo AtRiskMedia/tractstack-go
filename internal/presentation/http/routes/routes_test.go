@@ -19,6 +19,15 @@ import (
 // folder with the default-only registry a fresh install gets. No database is opened.
 func newFullRouter(t *testing.T) *gin.Engine {
 	t.Helper()
+	return newFullRouterWith(t, nil)
+}
+
+// newFullRouterWith is newFullRouter with a hook that runs after the tenant manager
+// exists and before the routes are registered, so a test can add tenants and the
+// container fields its routes use. The manager gets the logger: opening a tenant
+// database logs through it.
+func newFullRouterWith(t *testing.T, extend func(*container.Container)) *gin.Engine {
+	t.Helper()
 	gin.SetMode(gin.TestMode)
 
 	previous := config.BackendPath
@@ -28,10 +37,6 @@ func newFullRouter(t *testing.T) *gin.Engine {
 	if _, err := tenant.EnsureTenantRegistry(); err != nil {
 		t.Fatal(err)
 	}
-	tm, err := tenant.NewManager(nil)
-	if err != nil {
-		t.Fatal(err)
-	}
 	loggerConfig := logging.DefaultLoggerConfig()
 	loggerConfig.OutputToFile = false
 	loggerConfig.OutputToConsole = false
@@ -39,7 +44,15 @@ func newFullRouter(t *testing.T) *gin.Engine {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return SetupRoutes(&container.Container{TenantManager: tm, Logger: logger}, context.Background())
+	tm, err := tenant.NewManager(logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	appContainer := &container.Container{TenantManager: tm, Logger: logger}
+	if extend != nil {
+		extend(appContainer)
+	}
+	return SetupRoutes(appContainer, context.Background())
 }
 
 func TestBodyCapTableMatchesRoutes(t *testing.T) {

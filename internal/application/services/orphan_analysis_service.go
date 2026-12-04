@@ -3,6 +3,7 @@ package services
 
 import (
 	"crypto/md5"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"sync"
@@ -79,8 +80,7 @@ func (s *OrphanAnalysisService) GetOrphanAnalysis(
 			Status:         "loading",
 		}
 
-		// Stable ETag for loading
-		etag := s.generateETag(tenantCtx.TenantID)
+		etag := s.payloadETag(tenantCtx.TenantID, loadingPayload)
 		return loadingPayload, etag, nil
 	}
 
@@ -114,8 +114,7 @@ func (s *OrphanAnalysisService) GetOrphanAnalysis(
 		)
 	}()
 
-	// Stable ETag for loading
-	etag := s.generateETag(tenantCtx.TenantID)
+	etag := s.payloadETag(tenantCtx.TenantID, loadingPayload)
 	s.logger.Content().Debug(
 		"Orphan analysis request completed with loading status",
 		"tenantId", tenantCtx.TenantID,
@@ -235,7 +234,7 @@ func (s *OrphanAnalysisService) computeOrphanAnalysisParallel(tenantCtx *tenant.
 		Status:         "complete",
 	}
 
-	etag := s.generateETag(tenantCtx.TenantID)
+	etag := s.payloadETag(tenantCtx.TenantID, payload)
 	cacheManager.SetOrphanAnalysis(tenantCtx.TenantID, payload, etag)
 
 	s.logger.Content().Debug("Orphan analysis cached with complete status", "tenantId", tenantCtx.TenantID, "etag", etag, "duration", time.Since(start))
@@ -428,6 +427,14 @@ func (s *OrphanAnalysisService) scanBeliefDependenciesFromCache(tenantCtx *tenan
 	s.logger.Content().Debug("Belief dependencies scan from cache completed", "tenantId", tenantCtx.TenantID,
 		"beliefCount", beliefCount, "depCount", depCount, "registryCount", len(registryIDs), "duration", time.Since(start))
 	return dependencies, nil
+}
+
+// payloadETag is the ETag of one tenant's analysis: it changes whenever the payload
+// does, so a client holding the "loading" answer is sent the finished one.
+func (s *OrphanAnalysisService) payloadETag(tenantID string, payload *types.OrphanAnalysisPayload) string {
+	// Maps of string slices and a string always marshal.
+	data, _ := json.Marshal(payload)
+	return s.generateETag(tenantID + ":" + string(data))
 }
 
 // generateETag creates a unique ETag from a given string

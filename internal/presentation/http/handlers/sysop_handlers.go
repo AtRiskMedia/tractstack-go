@@ -7,20 +7,19 @@ import (
 	"log"
 	"log/slog"
 	"net/http"
-	"net/url"
-	"strings"
 	"time"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/application/container"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/messaging"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
+	"github.com/AtRiskMedia/tractstack-go/internal/presentation/http/middleware"
 	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
-	"golang.org/x/crypto/bcrypt"
 )
 
-// SysOpHandlers handles SysOp dashboard authentication and data streaming
+// SysOpHandlers serves the SysOp dashboard's data for the tenant of the request. The
+// routes sit behind the tenant middleware and AdminOnlyMiddleware.
 type SysOpHandlers struct {
 	container        *container.Container
 	sysOpBroadcaster *messaging.SysOpBroadcaster
@@ -34,27 +33,21 @@ func NewSysOpHandlers(container *container.Container) *SysOpHandlers {
 	}
 }
 
-// GetTenants returns available tenants
-func (h *SysOpHandlers) GetTenants(c *gin.Context) {
-	registry := h.container.TenantManager.GetDetector().GetRegistry()
-	if registry == nil || registry.Tenants == nil {
-		c.JSON(http.StatusOK, map[string]any{"tenants": []string{}})
-		return
+// requestTenantID returns the tenant the tenant middleware resolved, or answers 500
+// when it did not run.
+func requestTenantID(c *gin.Context) (string, bool) {
+	tenantCtx, exists := middleware.GetTenantContext(c)
+	if !exists {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
+		return "", false
 	}
-
-	tenants := make([]string, 0, len(registry.Tenants))
-	for tenantID := range registry.Tenants {
-		tenants = append(tenants, tenantID)
-	}
-
-	c.JSON(http.StatusOK, map[string]any{"tenants": tenants})
+	return tenantCtx.TenantID, true
 }
 
 // GetActivityMetrics fetches live activity counts from the cache manager.
 func (h *SysOpHandlers) GetActivityMetrics(c *gin.Context) {
-	tenantID := c.Query("tenant")
-	if tenantID == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "tenant query parameter is required"})
+	tenantID, ok := requestTenantID(c)
+	if !ok {
 		return
 	}
 	cacheManager := h.container.CacheManager
@@ -72,211 +65,12 @@ func (h *SysOpHandlers) GetActivityMetrics(c *gin.Context) {
 	})
 }
 
-// GetTenantToken is the secure token broker endpoint.
-func (h *SysOpHandlers) GetTenantToken(c *gin.Context) {
-	var req struct {
-		TenantID string `json:"tenantId" binding:"required"`
-	}
-	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request: tenantId is required"})
-		return
-	}
-
-	tenantCtx, err := h.container.TenantManager.NewContextFromID(req.TenantID)
-	if err != nil {
-		h.container.Logger.System().Error("SysOp failed to create context for token generation", "error", err, "tenantId", req.TenantID)
-		c.JSON(http.StatusNotFound, gin.H{"error": "Tenant not found or could not be initialized"})
-		return
-	}
-	defer func() {
-		_ = tenantCtx.Close()
-	}()
-
-	claims := map[string]any{
-		"sub":      "sysop",
-		"main":     true,
-		"role":     "admin",
-		"tenantId": tenantCtx.Config.TenantID,
-		"type":     "admin_auth",
-		"exp":      time.Now().Add(1 * time.Hour).Unix(),
-		"iat":      time.Now().Unix(),
-	}
-
-	token, err := h.container.AuthService.GenerateJWT(claims, tenantCtx.Config.JWTSecret)
-	if err != nil {
-		h.container.Logger.System().Error("SysOp failed to generate JWT for tenant", "error", err, "tenantId", req.TenantID)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to generate tenant token"})
-		return
-	}
-
-	c.JSON(http.StatusOK, gin.H{
-		"success": true,
-		"token":   token,
-		"role":    "admin",
-	})
-}
-
-// AuthCheck validates the current system operator's session and permissions.
-func (h *SysOpHandlers) AuthCheck(c *gin.Context) {
-	sysopPassword := config.SysopPassword
-
-	var fallbackHash string
-	tenantCtx, err := h.container.TenantManager.NewContextFromID("default")
-	if err == nil {
-		fallbackHash = tenantCtx.Config.AdminPasswordHash
-		_ = tenantCtx.Close()
-	}
-
-	var effectivePassword string
-	var passwordRequired bool
-	var message string
-	var docsLink string
-
-	switch {
-	case sysopPassword == "storykeep":
-		passwordRequired = true
-		message = "Default SYSOP_PASSWORD 'storykeep' is not secure. Please set SYSOP_PASSWORD or configure tenant admin password."
-	case sysopPassword != "":
-		effectivePassword = sysopPassword
-		passwordRequired = true
-	case fallbackHash != "":
-		passwordRequired = true
-		message = "Using tenant admin password for SysOp access. Set SYSOP_PASSWORD to restrict SysOp authentication."
-	default:
-		passwordRequired = false
-		message = "Welcome to your story keep. Set SYSOP_PASSWORD to protect the system"
-		docsLink = "https://tractstack.org"
-	}
-
-	response := map[string]any{
-		"passwordRequired": passwordRequired,
-		"authenticated":    false,
-	}
-
-	if message != "" {
-		response["message"] = message
-	}
-	if docsLink != "" {
-		response["docsLink"] = docsLink
-	}
-
-	auth := c.GetHeader("Authorization")
-	token := strings.TrimPrefix(auth, "Bearer ")
-
-	if passwordRequired && token != "" {
-		if effectivePassword != "" {
-			if token == effectivePassword {
-				response["authenticated"] = true
-			}
-		} else if fallbackHash != "" {
-			if err := bcrypt.CompareHashAndPassword([]byte(fallbackHash), []byte(token)); err == nil {
-				response["authenticated"] = true
-			} else if token == fallbackHash {
-				response["authenticated"] = true
-			}
-		}
-	}
-
-	c.JSON(http.StatusOK, response)
-}
-
-// Login handles system operator authentication requests.
-func (h *SysOpHandlers) Login(c *gin.Context) {
-	var request struct {
-		Password string `json:"password"`
-	}
-	if err := c.ShouldBindJSON(&request); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request"})
-		return
-	}
-
-	sysopPassword := config.SysopPassword
-
-	var fallbackHash string
-	tenantCtx, err := h.container.TenantManager.NewContextFromID("default")
-	if err == nil {
-		fallbackHash = tenantCtx.Config.AdminPasswordHash
-		_ = tenantCtx.Close()
-	}
-
-	if sysopPassword == "storykeep" {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "Default password 'storykeep' is not secure. Please set SYSOP_PASSWORD or configure tenant admin password."})
-		return
-	}
-
-	if sysopPassword == "" && fallbackHash == "" {
-		c.JSON(http.StatusOK, gin.H{"success": true, "token": "no-auth-required"})
-		return
-	}
-
-	if sysopPassword != "" && sysopPassword != "storykeep" {
-		if request.Password == sysopPassword {
-			c.JSON(http.StatusOK, gin.H{"success": true, "token": sysopPassword})
-			return
-		}
-	}
-
-	if fallbackHash != "" {
-		if err := bcrypt.CompareHashAndPassword([]byte(fallbackHash), []byte(request.Password)); err == nil {
-			c.JSON(http.StatusOK, gin.H{"success": true, "token": fallbackHash})
-			return
-		}
-	}
-
-	c.JSON(http.StatusUnauthorized, gin.H{"error": "Invalid password"})
-}
-
-// SysOpAuthMiddleware provides a GIN middleware for protecting system operator routes.
-func (h *SysOpHandlers) SysOpAuthMiddleware() gin.HandlerFunc {
-	return func(c *gin.Context) {
-		sysopPassword := config.SysopPassword
-
-		var fallbackHash string
-		tenantCtx, err := h.container.TenantManager.NewContextFromID("default")
-		if err == nil {
-			fallbackHash = tenantCtx.Config.AdminPasswordHash
-			_ = tenantCtx.Close()
-		}
-
-		if (sysopPassword == "" || sysopPassword == "storykeep") && fallbackHash == "" {
-			if sysopPassword == "storykeep" {
-				c.JSON(http.StatusUnauthorized, gin.H{"error": "Default password 'storykeep' is not secure"})
-				c.Abort()
-				return
-			}
-			c.Next()
-			return
-		}
-
-		token := ""
-		authHeader := c.GetHeader("Authorization")
-		if len(authHeader) > 7 && strings.HasPrefix(authHeader, "Bearer ") {
-			token = authHeader[7:]
-		} else {
-			token = c.Query("token")
-		}
-
-		if sysopPassword != "" && sysopPassword != "storykeep" {
-			if token == sysopPassword {
-				c.Next()
-				return
-			}
-		}
-
-		if fallbackHash != "" {
-			if token == fallbackHash {
-				c.Next()
-				return
-			}
-		}
-
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "Unauthorized"})
-		c.Abort()
-	}
-}
-
 // StreamLogs handles the SSE connection for live log streaming.
 func (h *SysOpHandlers) StreamLogs(c *gin.Context) {
+	tenantID, ok := requestTenantID(c)
+	if !ok {
+		return
+	}
 	broadcaster := h.container.LogBroadcaster
 	if broadcaster == nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Log broadcaster not available"})
@@ -286,27 +80,20 @@ func (h *SysOpHandlers) StreamLogs(c *gin.Context) {
 	c.Writer.Header().Set("Content-Type", "text/event-stream")
 	c.Writer.Header().Set("Cache-Control", "no-cache")
 	c.Writer.Header().Set("Connection", "keep-alive")
-	c.Writer.Header().Set("Access-Control-Allow-Origin", "*")
 
 	channelFilter := c.DefaultQuery("channel", "all")
-	levelFilter := c.DefaultQuery("level", "INFO")
-	var logLevel slog.Level
-	switch levelFilter {
-	case "DEBUG":
-		logLevel = slog.LevelDebug
-	case "INFO":
-		logLevel = slog.LevelInfo
-	case "WARN":
-		logLevel = slog.LevelWarn
-	case "ERROR":
-		logLevel = slog.LevelError
-	default:
+	logLevel := slog.LevelInfo
+	if err := logLevel.UnmarshalText([]byte(c.DefaultQuery("level", "INFO"))); err != nil {
 		logLevel = slog.LevelInfo
 	}
 
 	filters := logging.AppliedFilters{
 		Channel: logging.Channel(channelFilter),
 		Level:   logLevel,
+	}
+	// On a multi-tenant server a tenant's admins see only their own tenant's lines.
+	if config.EnableMultiTenant {
+		filters.TenantID = tenantID
 	}
 
 	client := broadcaster.NewClient(filters)
@@ -330,7 +117,27 @@ func (h *SysOpHandlers) StreamLogs(c *gin.Context) {
 	})
 }
 
-// GetLogLevels handles GET /sysop-logs/levels
+// LogLevelsAccess guards the log-level routes, which change a channel's level for the
+// whole server process. It runs after AdminOnlyMiddleware. On a single-tenant server any
+// admin passes; on a multi-tenant server only the main admin of the default tenant.
+func (h *SysOpHandlers) LogLevelsAccess() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if !config.EnableMultiTenant {
+			c.Next()
+			return
+		}
+		tenantCtx, exists := middleware.GetTenantContext(c)
+		p := getPrincipal(c)
+		if !exists || tenantCtx.TenantID != "default" || p == nil || !p.IsMain {
+			c.JSON(http.StatusForbidden, gin.H{"error": "Admin access required"})
+			c.Abort()
+			return
+		}
+		c.Next()
+	}
+}
+
+// GetLogLevels handles GET /api/v1/sysop/logs/levels
 func (h *SysOpHandlers) GetLogLevels(c *gin.Context) {
 	logger := h.container.Logger
 	if logger == nil {
@@ -341,7 +148,7 @@ func (h *SysOpHandlers) GetLogLevels(c *gin.Context) {
 	c.JSON(http.StatusOK, levels)
 }
 
-// SetLogLevel handles POST /sysop-logs/levels
+// SetLogLevel handles POST /api/v1/sysop/logs/levels
 func (h *SysOpHandlers) SetLogLevel(c *gin.Context) {
 	logger := h.container.Logger
 	if logger == nil {
@@ -382,37 +189,17 @@ func (h *SysOpHandlers) SetLogLevel(c *gin.Context) {
 
 // HandleSessionMapStream handles the WebSocket connection for the session map.
 func (h *SysOpHandlers) HandleSessionMapStream(c *gin.Context) {
-	tenantID := c.Query("tenant")
-	if tenantID == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "tenant query parameter is required"})
+	tenantID, ok := requestTenantID(c)
+	if !ok {
 		return
 	}
 
+	// No CheckOrigin: gorilla's default accepts only an Origin whose host equals the
+	// request's Host. The login is an ambient cookie, so a permissive check would let a
+	// cross-site page open the stream with an admin's cookie.
 	upgrader := websocket.Upgrader{
 		ReadBufferSize:  1024,
 		WriteBufferSize: 1024,
-		CheckOrigin: func(r *http.Request) bool {
-			origin := r.Header.Get("Origin")
-
-			// Allow localhost origins
-			if strings.HasPrefix(origin, "http://localhost") ||
-				strings.HasPrefix(origin, "http://127.0.0.1") ||
-				strings.HasPrefix(origin, "https://localhost") ||
-				strings.HasPrefix(origin, "https://127.0.0.1") {
-				return true
-			}
-
-			// For production origins, validate against tenant domains
-			if origin != "" {
-				if u, err := url.Parse(origin); err == nil {
-					hostname := u.Hostname()
-					detector := h.container.TenantManager.GetDetector()
-					return detector.ValidateDomain("default", hostname)
-				}
-			}
-
-			return false
-		},
 	}
 	conn, err := upgrader.Upgrade(c.Writer, c.Request, nil)
 	if err != nil {
@@ -489,9 +276,8 @@ func (h *SysOpHandlers) clientWritePump(client *messaging.SysOpClient) {
 
 // GetActivityGraph returns time-series data for system activity visualization.
 func (h *SysOpHandlers) GetActivityGraph(c *gin.Context) {
-	tenantID := c.Query("tenant")
-	if tenantID == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "tenant query parameter is required"})
+	tenantID, ok := requestTenantID(c)
+	if !ok {
 		return
 	}
 

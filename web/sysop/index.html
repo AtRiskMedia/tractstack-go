@@ -7,8 +7,8 @@
   <title>TractStack SysOp</title>
   <link rel="icon" href="favicon.ico" type="image/x-icon">
   <script src="app.js" defer></script>
-  <script src="https://cdn.jsdelivr.net/npm/alpinejs@3.x.x/dist/cdn.min.js" defer></script>
-  <script src="https://d3js.org/d3.v7.min.js"></script>
+  <script src="alpinejs-3.17.6.min.js" defer></script>
+  <script src="d3-7.9.2.min.js"></script>
   <style>
     /* --- 1. ROOT VARIABLES & THEME --- */
     :root {
@@ -256,22 +256,6 @@
       font-size: 16px;
     }
 
-    .login-input {
-      background: transparent;
-      border: 1px solid var(--color-text-dim);
-      color: var(--color-cyan-1-ultra);
-      padding: 8px 16px;
-      font-family: inherit;
-      font-size: 14px;
-      margin-right: 10px;
-      width: 250px;
-    }
-
-    .login-input:focus {
-      outline: none;
-      border-color: var(--color-cyan-2-bright);
-    }
-
     .sysop-button {
       background: transparent;
       border: none;
@@ -483,22 +467,6 @@
       color: var(--color-red);
     }
 
-    /* Tenant Selection */
-    .tenant-option {
-      color: var(--color-text-dim);
-      padding: 4px 0;
-      cursor: pointer;
-      display: block;
-    }
-
-    .tenant-option:hover {
-      color: var(--color-cyan-1-ultra);
-    }
-
-    .tenant-option.active {
-      color: var(--color-lead-1-ultra);
-    }
-
     /* Log Levels */
     .log-level-channel {
       color: var(--color-cyan-2-bright);
@@ -652,10 +620,6 @@
         <div class="attribution">made by At Risk Media</div>
       </div>
       <div id="login-message" class="login-message">Initializing...</div>
-      <div id="password-form" style="display: none;"><input type="password" id="password-input" class="login-input"
-          placeholder="Enter SysOp password" /><button id="login-btn" class="sysop-button">[ submit ]</button></div>
-      <div id="no-auth-form" style="display: none;"><button id="enter-btn" class="sysop-button">[ enter system
-          ]</button></div>
     </div>
   </div>
 
@@ -682,9 +646,6 @@
         </div>
         <div class="tab-item" :class="{ 'active': currentTab === 'analytics' }" @click="switchTab('analytics')">
           <span class="tab-key">[ A ]</span> Analytics
-        </div>
-        <div class="tab-item" :class="{ 'active': currentTab === 'tenants' }" @click="switchTab('tenants')">
-          <span class="tab-key">[ T ]</span> Tenants
         </div>
         <div class="tab-item" :class="{ 'active': currentTab === 'logs' }" @click="switchTab('logs')">
           <span class="tab-key">[ L ]</span> Logs
@@ -832,19 +793,6 @@
           </div>
         </div>
 
-        <div id="tab-tenants" x-show="currentTab === 'tenants'" x-cloak>
-          <div class="dashboard-header">TENANT MANAGEMENT</div>
-          <div class="status-section">
-            <div class="section-title">AVAILABLE TENANTS</div>
-            <template x-for="(tenant, index) in availableTenants" :key="tenant">
-              <div class="tenant-option" :class="{ 'active': tenant === currentTenant }" @click="switchTenant(tenant)">
-                <span x-text="`[${index + 1}] ${tenant}`"></span>
-                <span x-show="tenant === currentTenant" x-text="' (current)'"></span>
-              </div>
-            </template>
-          </div>
-        </div>
-
         <div id="tab-logs" x-show="currentTab === 'logs'" x-cloak>
           <div class="dashboard-header">
             <span class="header-label">SYSTEM LOGS</span>
@@ -901,6 +849,7 @@
 
     <div class="status-bar">
       <div class="status-bar-left">
+        <div>Tenant: <span class="metric-value" x-text="currentTenant"></span></div>
         <div>Status: <span :class="connectionStatusClass" x-text="statusBarContent.status">CONNECTING</span></div>
         <div x-show="statusBarContent.details" x-html="statusBarContent.details"></div>
       </div>

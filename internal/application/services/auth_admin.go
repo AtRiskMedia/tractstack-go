@@ -161,14 +161,6 @@ func (a *AuthService) ValidateTokenWithRolesPrincipal(tokenString string, tenant
 	}
 
 	sub, _ := claims["sub"].(string)
-	if sub == "sysop" {
-		return &AdminPrincipal{
-			Sub:      "sysop",
-			Username: "admin",
-			Role:     "admin",
-			IsMain:   true,
-		}, true
-	}
 
 	// Pre-cutover cookies: no sub
 	if sub == "" {
@@ -231,7 +223,7 @@ func (a *AuthService) InvalidateAdminPrincipalCache(tenantCtx *tenant.Context, a
 // MintTokenForPrincipal re-mints a JWT for an existing principal (refresh / after password change).
 func (a *AuthService) MintTokenForPrincipal(p *AdminPrincipal, tenantCtx *tenant.Context) (string, error) {
 	// Reload row for fresh mcp/tv when sub is a real admin id
-	if p.Sub != "" && p.Sub != "sysop" {
+	if p.Sub != "" {
 		admin, err := tenantCtx.AdminRepo().FindByID(p.Sub)
 		if err == nil && admin != nil {
 			p = principalFromAdmin(admin, tenantCtx.Config.AdminPasswordHash)

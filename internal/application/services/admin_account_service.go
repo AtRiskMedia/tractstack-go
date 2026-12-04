@@ -217,7 +217,7 @@ func (s *AdminAccountService) Delete(p *AdminPrincipal, id string, tenantCtx *te
 
 // UpdateMe updates the caller's own profile (not username for anyone; email/display for self).
 func (s *AdminAccountService) UpdateMe(p *AdminPrincipal, displayName *string, email *string, tenantCtx *tenant.Context) (*domainUser.Admin, error) {
-	if p == nil || p.Sub == "" || p.Sub == "sysop" {
+	if p == nil || p.Sub == "" {
 		return nil, fmt.Errorf("forbidden")
 	}
 	repo := tenantCtx.AdminRepo()
@@ -247,7 +247,7 @@ func (s *AdminAccountService) UpdateMe(p *AdminPrincipal, displayName *string, e
 
 // DeleteSelf allows non-main users to delete their own account.
 func (s *AdminAccountService) DeleteSelf(p *AdminPrincipal, tenantCtx *tenant.Context) error {
-	if p == nil || p.IsMain || p.Sub == "" || p.Sub == "sysop" {
+	if p == nil || p.IsMain || p.Sub == "" {
 		return fmt.Errorf("forbidden")
 	}
 	if err := tenantCtx.AdminRepo().Delete(p.Sub); err != nil {

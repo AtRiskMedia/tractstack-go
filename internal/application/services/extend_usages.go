@@ -2,13 +2,11 @@ package services
 
 import (
 	"encoding/json"
-	"fmt"
 	"strings"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/lisp"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
-	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 )
 
 // HookUsageRow is one pane that targets a hook id (§7).
@@ -62,24 +60,13 @@ func NewExtendUsageService(
 	}
 }
 
+// tenantIDsForScan is the request's tenant. Its callers are the Extend source routes,
+// which multi-tenant installs refuse, so the scan never needs another tenant's content.
 func (s *ExtendUsageService) tenantIDsForScan(requestTenantID string) ([]string, error) {
-	if !config.EnableMultiTenant {
-		if requestTenantID == "" {
-			requestTenantID = "default"
-		}
-		return []string{requestTenantID}, nil
+	if requestTenantID == "" {
+		requestTenantID = "default"
 	}
-	registry := s.tenantManager.GetDetector().GetRegistry()
-	if registry == nil {
-		return nil, fmt.Errorf("tenant registry unavailable")
-	}
-	var ids []string
-	for id, info := range registry.Tenants {
-		if info.Status == "active" {
-			ids = append(ids, id)
-		}
-	}
-	return ids, nil
+	return []string{requestTenantID}, nil
 }
 
 // FindHookUsages returns panes targeting id across the §7 tenant set.

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha1"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"net/http"
@@ -14,7 +15,6 @@ import (
 	"sort"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/application/container"
 	"github.com/AtRiskMedia/tractstack-go/internal/application/services"
@@ -23,7 +23,6 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/presentation/http/handlers"
 	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 	"github.com/gin-gonic/gin"
-	"github.com/golang-jwt/jwt/v5"
 )
 
 const (
@@ -207,18 +206,15 @@ func newRoutesTestSiteWith(t *testing.T, env map[string]any, extend func(*contai
 		extend(appContainer)
 	}
 
-	// An admin's token, as StoryKeep sends it.
-	token, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
-		"type":     "admin_auth",
-		"tenantId": "default",
-		"role":     "admin",
-		"sub":      "sysop",
-		"exp":      time.Now().Add(time.Hour).Unix(),
-	}).SignedString([]byte(routesTestJWTSecret))
+	// The site's main admin, and its token as StoryKeep sends it.
+	admins, err := sql.Open("sqlite3", filepath.Join(t.TempDir(), "admins.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	site.token = token
+	t.Cleanup(func() { _ = admins.Close() })
+	createAdminsTable(t, admins)
+	insertAdmin(t, admins, "main-admin", "admin", true)
+	site.token = signAdminToken(t, routesTestJWTSecret, "default", "main-admin", "admin")
 
 	site.router = gin.New()
 	site.router.Use(func(c *gin.Context) {
@@ -234,7 +230,7 @@ func newRoutesTestSiteWith(t *testing.T, env map[string]any, extend func(*contai
 		if err != nil {
 			t.Fatalf("load tenant config: %v", err)
 		}
-		c.Set("tenant", &tenant.Context{TenantID: "default", Config: cfg})
+		c.Set("tenant", &tenant.Context{TenantID: "default", Config: cfg, Database: &tenant.Database{Conn: admins}})
 	}
 	hooksAPI := site.router.Group("/api/v1/hooks")
 	hooksAPI.Use(loadTenant)
