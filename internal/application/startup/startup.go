@@ -3,6 +3,7 @@ package startup
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -23,6 +24,14 @@ func Initialize() error {
 	if err := config.Err(); err != nil {
 		return fmt.Errorf("invalid configuration (.env or environment):\n%w", err)
 	}
+	// Bind the port before any tenant work: a second instance, a bad address or a bad
+	// certificate stops here, before migrations, warming or the background workers run.
+	// Requests wait in the kernel backlog until step 8 starts serving.
+	listener, err := server.Listen(config.BindAddress + ":" + config.Port)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = listener.Close() }()
 	setupLogging()
 
 	// --- One Dark ANSI Color Codes ---
@@ -148,29 +157,36 @@ func Initialize() error {
 
 	// --- Step 8: Start HTTP Server ---
 	stepStart = time.Now()
-	port := os.Getenv("PORT")
-	if port == "" {
-		port = "8080"
-	}
-	httpServer := server.New(port, appContainer)
+	httpServer := server.New(listener, appContainer)
+	serveErr := make(chan error, 1)
 	go func() {
-		if err := httpServer.Start(); err != nil {
-			logger.System().Error("HTTP server failed", "error", err.Error())
-		}
+		serveErr <- httpServer.Serve()
 	}()
-	log.Printf("%s✓ HTTP Server Listening    %s(port: %s, started in %s)%s", cyan, darkGrey, port, time.Since(stepStart), reset)
+	log.Printf("%s✓ HTTP Server Listening    %s(port: %s, started in %s)%s", cyan, darkGrey, config.Port, time.Since(stepStart), reset)
 
 	// --- Startup Complete ---
 	log.Printf("\n%sApplication startup complete %s(%s total)%s", blue, darkGrey, time.Since(totalStart), reset)
-	log.Printf("%sServer is now accepting connections at %shttp://localhost:%s%s", white, green, port, reset)
+	log.Printf("%sServer is now accepting connections at %shttp://localhost:%s%s", white, green, config.Port, reset)
 
 	// --- Graceful Shutdown Sequence ---
+	// A signal or a server that stops serving both run the same shutdown; a serve
+	// failure is then returned, so the process exits non-zero.
 	gracefulShutdown := make(chan os.Signal, 1)
 	signal.Notify(gracefulShutdown, syscall.SIGINT, syscall.SIGTERM)
-	<-gracefulShutdown
+	var serveFailure error
+	select {
+	case <-gracefulShutdown:
+		log.Printf("\n%s[Shutdown]%s Signal received, starting graceful shutdown...", yellow, reset)
+	case err := <-serveErr:
+		if err == nil {
+			err = errors.New("stopped serving")
+		}
+		serveFailure = fmt.Errorf("HTTP server failed: %w", err)
+		logger.System().Error("HTTP server failed", "error", err.Error())
+		log.Printf("\n%s[Shutdown]%s HTTP server failed, starting shutdown...", yellow, reset)
+	}
 
 	shutdownStart := time.Now()
-	log.Printf("\n%s[Shutdown]%s Signal received, starting graceful shutdown...", yellow, reset)
 	cancelBackgroundTasks()
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -191,7 +207,7 @@ func Initialize() error {
 	log.Printf("%s[Shutdown]%s Complete. Total uptime: %s, shutdown duration: %s.", yellow, reset,
 		time.Since(totalStart).Round(time.Second), time.Since(shutdownStart))
 
-	return nil
+	return serveFailure
 }
 
 // setupLogging configures application logging

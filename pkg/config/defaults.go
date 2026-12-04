@@ -416,9 +416,9 @@ func load() {
 
 	// Server Configuration
 	Port = getEnvString("PORT", "8080")
-	ServerReadTimeout = getEnvDuration("SERVER_READ_TIMEOUT", 15*time.Second)
-	ServerWriteTimeout = getEnvDuration("SERVER_WRITE_TIMEOUT", 15*time.Second)
-	ServerIdleTimeout = getEnvDuration("SERVER_IDLE_TIMEOUT", 60*time.Second)
+	ServerReadTimeout = getEnvDuration("SERVER_READ_TIMEOUT", 30*time.Second)
+	ServerWriteTimeout = getEnvDuration("SERVER_WRITE_TIMEOUT", 120*time.Second)
+	ServerIdleTimeout = getEnvDuration("SERVER_IDLE_TIMEOUT", 120*time.Second)
 
 	// Multi-tenant Configuration
 	EnableMultiTenant = getEnvBool("ENABLE_MULTI_TENANT", false)

@@ -1,6 +1,7 @@
 package routes
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha1"
 	"encoding/hex"
@@ -243,6 +244,7 @@ func newRoutesTestSiteWith(t *testing.T, env map[string]any, extend func(*contai
 		hooksAPI, api, appContainer,
 		handlers.NewSysOpHandlers(appContainer),
 		handlers.NewMultiTenantHandlers(nil, logger),
+		context.Background(),
 	)
 	return site
 }

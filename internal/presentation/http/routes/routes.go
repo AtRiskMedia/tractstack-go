@@ -2,6 +2,7 @@
 package routes
 
 import (
+	"context"
 	"net/http"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/application/container"
@@ -13,10 +14,20 @@ import (
 )
 
 // SetupRoutes configures all HTTP routes and middleware with dependency injection.
-func SetupRoutes(container *container.Container) *gin.Engine {
+// streamCtx is cancelled when the server shuts down; it ends the open streams.
+func SetupRoutes(container *container.Container, streamCtx context.Context) *gin.Engine {
 	r := gin.Default()
+	// No proxy sits in front of Go, so X-Forwarded-For and X-Real-IP are never trusted
+	// and ClientIP() is the connection's own address.
+	if err := r.SetTrustedProxies(nil); err != nil {
+		container.Logger.System().Error("Failed to clear trusted proxies", "error", err.Error())
+	}
+	r.MaxMultipartMemory = defaultBodyCap
 
 	r.Use(middleware.CORSMiddleware(container.TenantManager))
+	// Registered before any route, so every route gets it; after CORS, so a 413 keeps
+	// the CORS headers and the browser can read it.
+	r.Use(middleware.BodyLimit(container.Logger, defaultBodyCap, bodyCaps))
 
 	// Serve static SysOp dashboard files from the /sysop URL.
 	r.Static("/sysop", "web/sysop")
@@ -47,7 +58,7 @@ func SetupRoutes(container *container.Container) *gin.Engine {
 			sysopAPI.GET("/graph", sysopHandlers.GetActivityGraph)
 		}
 	}
-	r.GET("/sysop-logs/stream", sysopHandlers.StreamLogs)
+	r.GET("/sysop-logs/stream", middleware.StreamMiddleware(streamCtx, container.Logger), sysopHandlers.StreamLogs)
 
 	// Multi-tenant provisioning routes (conditional)
 	if config.EnableMultiTenant {
@@ -74,7 +85,7 @@ func SetupRoutes(container *container.Container) *gin.Engine {
 	api.Use(middleware.TenantMiddleware(container.TenantManager))
 	api.Use(middleware.DomainValidationMiddleware(container.TenantManager))
 
-	registerTenantRoutes(hooksAPI, api, container, sysopHandlers, multiTenantHandlers)
+	registerTenantRoutes(hooksAPI, api, container, sysopHandlers, multiTenantHandlers, streamCtx)
 
 	// Serve index.html for unmatched routes
 	r.NoRoute(func(c *gin.Context) {
@@ -92,6 +103,7 @@ func registerTenantRoutes(
 	container *container.Container,
 	sysopHandlers *handlers.SysOpHandlers,
 	multiTenantHandlers *handlers.MultiTenantHandlers,
+	streamCtx context.Context,
 ) {
 	menuHandlers := handlers.NewMenuHandlers(container.MenuService, container.Logger)
 	paneHandlers := handlers.NewPaneHandlers(container.PaneService, container.Logger)
@@ -160,6 +172,8 @@ func registerTenantRoutes(
 	requireBookings := middleware.RequireFeature(tenant.FeatureBookings)
 	requireVideo := middleware.RequireFeature(tenant.FeatureVideo)
 	requireYouTube := middleware.RequireFeature(tenant.FeatureYouTube)
+	// Routes that wait on long work answer after the server's write timeout would end.
+	noWriteDeadline := middleware.NoWriteDeadline(container.Logger)
 
 	// A refused webhook answers what its vendor takes as "not for me": Shopify deletes a
 	// subscription that keeps failing, so it is acknowledged; Bunny and AssemblyAI do not
@@ -188,9 +202,9 @@ func registerTenantRoutes(
 	api.GET("/youtube/videos", authHandlers.AuthMiddleware(), requireYouTube, youtubeHandlers.HandleGetVideos)
 	api.GET("/youtube/videos/resolve", authHandlers.AuthMiddleware(), requireYouTube, youtubeHandlers.HandleResolveVideo)
 	api.GET("/youtube/playlists", authHandlers.AuthMiddleware(), requireYouTube, youtubeHandlers.HandleGetPlaylists)
-	api.POST("/youtube/import", authHandlers.AuthMiddleware(), requireYouTube, youtubeHandlers.HandleImport)
+	api.POST("/youtube/import", authHandlers.AuthMiddleware(), requireYouTube, noWriteDeadline, youtubeHandlers.HandleImport)
 	api.POST("/youtube/sync/:videoId", authHandlers.AuthMiddleware(), requireYouTube, youtubeHandlers.HandleSync)
-	api.POST("/youtube/reconcile", authHandlers.AuthMiddleware(), requireYouTube, youtubeHandlers.HandleReconcile)
+	api.POST("/youtube/reconcile", authHandlers.AuthMiddleware(), requireYouTube, noWriteDeadline, youtubeHandlers.HandleReconcile)
 	api.POST("/youtube/websub/subscribe", authHandlers.AuthMiddleware(), requireYouTube, youtubeHandlers.HandleSubscribe)
 	api.GET("/youtube/settings", authHandlers.AuthMiddleware(), requireYouTube, youtubeHandlers.HandleGetSettings)
 	api.PUT("/youtube/settings", authHandlers.AuthMiddleware(), requireYouTube, youtubeHandlers.HandleUpdateSettings)
@@ -261,8 +275,8 @@ func registerTenantRoutes(
 		recipeGroup.GET("/templates/:category/:name", pageRecipeHandlers.HandleGetRecipe)
 		recipeGroup.POST("/templates/:category/:name", pageRecipeHandlers.HandleSaveRecipe)
 		recipeGroup.DELETE("/templates/:category/:name", pageRecipeHandlers.HandleDeleteRecipe)
-		recipeGroup.POST("/preview", pageRecipeHandlers.HandlePreviewSection)
-		recipeGroup.POST("/run-section", pageRecipeHandlers.HandleRunSection)
+		recipeGroup.POST("/preview", noWriteDeadline, pageRecipeHandlers.HandlePreviewSection)
+		recipeGroup.POST("/run-section", noWriteDeadline, pageRecipeHandlers.HandleRunSection)
 	}
 
 	googleGroup := api.Group("/google")
@@ -390,7 +404,7 @@ func registerTenantRoutes(
 	auth := api.Group("/auth")
 	{
 		auth.POST("/visit", visitHandlers.PostVisit)
-		auth.GET("/sse", visitHandlers.GetSSE)
+		auth.GET("/sse", middleware.StreamMiddleware(streamCtx, container.Logger), visitHandlers.GetSSE)
 		auth.GET("/profile/decode", authHandlers.GetDecodeProfile)
 		auth.POST("/profile", visitHandlers.PostProfile)
 		auth.POST("/login", authHandlers.PostLogin)
@@ -446,7 +460,7 @@ func registerTenantRoutes(
 		admin.GET("/db/stats", dbHandlers.GetConnectionStats)
 		admin.GET("/pulse", analyticsHandlers.HandlePulse)
 		admin.GET("/leads/download", analyticsHandlers.HandleLeadsDownload)
-		api.POST("/aai/aai", authHandlers.AaiAuthMiddleware(), aaiHandlers.PostAai)
+		api.POST("/aai/aai", authHandlers.AaiAuthMiddleware(), noWriteDeadline, aaiHandlers.PostAai)
 	}
 
 	// Fragment rendering endpoints
