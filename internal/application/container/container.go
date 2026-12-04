@@ -13,7 +13,6 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/fts"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/messaging"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/AtRiskMedia/tractstack-go/internal/presentation/templates"
 	"github.com/AtRiskMedia/tractstack-go/pkg/config"
@@ -95,7 +94,6 @@ type Container struct {
 	TenantManager  *tenant.Manager
 	CacheManager   *manager.Manager
 	Logger         *logging.ChanneledLogger
-	PerfTracker    *performance.Tracker
 	EmailService   email.Service
 	LeadRepository user.LeadRepository
 }
@@ -103,7 +101,6 @@ type Container struct {
 // NewContainer creates and wires all singleton services
 func NewContainer(tenantManager *tenant.Manager, cacheManager *manager.Manager) *Container {
 	// Initialize observability infrastructure
-	perfTracker := performance.NewTracker(performance.DefaultTrackerConfig())
 
 	loggerConfig := logging.DefaultLoggerConfig()
 	loggerConfig.LogDirectory = filepath.Join(config.BackendPath, "log")
@@ -133,7 +130,7 @@ func NewContainer(tenantManager *tenant.Manager, cacheManager *manager.Manager) 
 	emailService := email.NewService()
 	logger.Startup().Info("Email worker started; tenant email readiness checked at send time")
 
-	aaiService := services.NewAAIService(logger, perfTracker)
+	aaiService := services.NewAAIService(logger)
 	ftsService := fts.NewService(logger)
 	beliefEvaluationService := services.NewBeliefEvaluationService()
 	beliefRegistryService := services.NewBeliefRegistryService(logger)
@@ -145,16 +142,15 @@ func NewContainer(tenantManager *tenant.Manager, cacheManager *manager.Manager) 
 		widgetContextService,
 		sessionBeliefService,
 		beliefEvaluationService,
-		perfTracker,
 		logger,
 		unsetButtonRenderer,
 		scrollTargetService,
 	)
 
 	// --- Core Content Services (Ordered by Dependency) ---
-	contentMapService := services.NewContentMapService(logger, perfTracker)
-	imageFileService := services.NewImageFileService(logger, perfTracker, contentMapService)
-	resourceService := services.NewResourceService(logger, perfTracker, contentMapService, imageFileService)
+	contentMapService := services.NewContentMapService(logger)
+	imageFileService := services.NewImageFileService(logger, contentMapService)
+	resourceService := services.NewResourceService(logger, contentMapService, imageFileService)
 
 	// Shopify integration with now-defined ResourceService
 	shopifyService := services.NewShopifyService(logger, tenantManager, resourceService)
@@ -170,18 +166,18 @@ func NewContainer(tenantManager *tenant.Manager, cacheManager *manager.Manager) 
 	transcriptService := services.NewTranscriptService(logger)
 
 	emailConfigLoader := tenant.NewLocalEmailConfigLoader()
-	emailTemplateService := services.NewEmailTemplateService(emailConfigLoader, logger, perfTracker)
+	emailTemplateService := services.NewEmailTemplateService(emailConfigLoader, logger)
 	emailWorker := services.NewEmailWorker(emailService, emailTemplateService, tenantManager, logger)
 
 	recipeConfigLoader := tenant.NewLocalRecipeConfigLoader()
-	pageRecipeService := services.NewPageRecipeService(recipeConfigLoader, aaiService, transcriptService, logger, perfTracker)
+	pageRecipeService := services.NewPageRecipeService(recipeConfigLoader, aaiService, transcriptService, logger)
 
 	beliefBroadcastService := services.NewBeliefBroadcastService(cacheManager, beliefRegistryService, tenantManager)
-	sessionService := services.NewSessionService(beliefBroadcastService, logger, perfTracker)
+	sessionService := services.NewSessionService(beliefBroadcastService, logger)
 	eventProcessingService := services.NewEventProcessingService(beliefBroadcastService, beliefEvaluationService, logger)
-	dbService := services.NewDBService(logger, perfTracker)
-	configService := services.NewConfigService(logger, perfTracker)
-	authService := services.NewAuthService(logger, perfTracker, emailWorker, configService)
+	dbService := services.NewDBService(logger)
+	configService := services.NewConfigService(logger)
+	authService := services.NewAuthService(logger, emailWorker, configService)
 	adminAccountService := services.NewAdminAccountService(logger, authService)
 	googleOAuthService := services.NewGoogleOAuthService(logger)
 	googleCalendarService := services.NewGoogleCalendarService(logger, googleOAuthService, configService)
@@ -198,7 +194,6 @@ func NewContainer(tenantManager *tenant.Manager, cacheManager *manager.Manager) 
 	// Create PaneService, injecting the orchestrator and other dependencies.
 	paneService := services.NewPaneService(
 		logger,
-		perfTracker,
 		contentMapService,
 		registryRebuildOrchestrator,
 		aaiService,
@@ -208,11 +203,11 @@ func NewContainer(tenantManager *tenant.Manager, cacheManager *manager.Manager) 
 	// Now that PaneService is created, inject it back into the orchestrator.
 	registryRebuildOrchestrator.SetPaneService(paneService)
 
-	storyFragmentService := services.NewStoryFragmentService(logger, perfTracker, contentMapService, sessionBeliefService, beliefRegistryService)
-	tractStackService := services.NewTractStackService(logger, perfTracker, contentMapService)
-	menuService := services.NewMenuService(logger, perfTracker, contentMapService)
-	beliefService := services.NewBeliefService(logger, perfTracker, contentMapService)
-	epinetService := services.NewEpinetService(logger, perfTracker, contentMapService)
+	storyFragmentService := services.NewStoryFragmentService(logger, contentMapService, sessionBeliefService, beliefRegistryService)
+	tractStackService := services.NewTractStackService(logger, contentMapService)
+	menuService := services.NewMenuService(logger, contentMapService)
+	beliefService := services.NewBeliefService(logger, contentMapService)
+	epinetService := services.NewEpinetService(logger, contentMapService)
 	searchService := services.NewSearchService(paneService, storyFragmentService, resourceService, contentMapService)
 	bookingService := services.NewBookingService(logger, resourceService, emailWorker, googleCalendarService)
 	saleService := services.NewSaleService(resourceService, bookingService, emailWorker, logger)
@@ -221,7 +216,6 @@ func NewContainer(tenantManager *tenant.Manager, cacheManager *manager.Manager) 
 	// Create WarmingService, now injecting all its required content service dependencies.
 	warmingService := services.NewWarmingService(
 		logger,
-		perfTracker,
 		beliefEvaluationService,
 		sessionBeliefService,
 		tractStackService,
@@ -235,9 +229,9 @@ func NewContainer(tenantManager *tenant.Manager, cacheManager *manager.Manager) 
 		contentMapService,
 	)
 
-	tailwindService := services.NewTailwindService(paneService, configService, logger, perfTracker)
+	tailwindService := services.NewTailwindService(paneService, configService, logger)
 
-	multiTenantService := services.NewMultiTenantService(tenantManager, emailService, logger, perfTracker)
+	multiTenantService := services.NewMultiTenantService(tenantManager, emailService, logger)
 	logBroadcaster := logging.GetBroadcaster()
 	broadcaster := messaging.NewSSEBroadcaster(logger)
 	sysOpService := services.NewSysOpService(
@@ -245,19 +239,18 @@ func NewContainer(tenantManager *tenant.Manager, cacheManager *manager.Manager) 
 		tenantManager,
 		contentMapService,
 		logger,
-		perfTracker,
 	)
 	sysOpBroadcaster := messaging.NewSysOpBroadcaster(tenantManager, cacheManager)
 	go sysOpBroadcaster.Run()
 
-	extendAssetService := services.NewExtendAssetService(logger, perfTracker)
-	extendSourceService := services.NewExtendSourceService(logger, perfTracker)
-	extendRegistryService := services.NewExtendRegistryService(logger, perfTracker)
-	extendUsageService := services.NewExtendUsageService(tenantManager, logger, perfTracker)
+	extendAssetService := services.NewExtendAssetService(logger)
+	extendSourceService := services.NewExtendSourceService(logger)
+	extendRegistryService := services.NewExtendRegistryService(logger)
+	extendUsageService := services.NewExtendUsageService(tenantManager, logger)
 	extendRegistryService.SetUsageService(extendUsageService)
-	extendRebuildService := services.NewExtendRebuildService(logger, perfTracker)
-	extendCustomCSSService := services.NewExtendCustomCSSService(configService, logger, perfTracker)
-	extendHistoryService := services.NewExtendHistoryService(logger, perfTracker)
+	extendRebuildService := services.NewExtendRebuildService(logger)
+	extendCustomCSSService := services.NewExtendCustomCSSService(configService, logger)
+	extendHistoryService := services.NewExtendHistoryService(logger)
 	extendHistoryService.SetCustomCSSService(extendCustomCSSService)
 	extendAssetService.SetHistory(extendHistoryService)
 	extendSourceService.SetHistory(extendHistoryService)
@@ -295,11 +288,11 @@ func NewContainer(tenantManager *tenant.Manager, cacheManager *manager.Manager) 
 		UnsetButtonRenderer:  unsetButtonRenderer,
 
 		// Analytics Services
-		AnalyticsService:          services.NewAnalyticsService(broadcaster, logger, perfTracker),
-		DashboardAnalyticsService: services.NewDashboardAnalyticsService(logger, perfTracker),
-		EpinetAnalyticsService:    services.NewEpinetAnalyticsService(logger, perfTracker),
-		LeadAnalyticsService:      services.NewLeadAnalyticsService(logger, perfTracker),
-		ContentAnalyticsService:   services.NewContentAnalyticsService(logger, perfTracker),
+		AnalyticsService:          services.NewAnalyticsService(broadcaster, logger),
+		DashboardAnalyticsService: services.NewDashboardAnalyticsService(logger),
+		EpinetAnalyticsService:    services.NewEpinetAnalyticsService(logger),
+		LeadAnalyticsService:      services.NewLeadAnalyticsService(logger),
+		ContentAnalyticsService:   services.NewContentAnalyticsService(logger),
 
 		// System & State Services
 		AuthService:                 authService,
@@ -342,7 +335,6 @@ func NewContainer(tenantManager *tenant.Manager, cacheManager *manager.Manager) 
 		TenantManager: tenantManager,
 		CacheManager:  cacheManager,
 		Logger:        logger,
-		PerfTracker:   perfTracker,
 		EmailService:  emailService,
 	}
 }

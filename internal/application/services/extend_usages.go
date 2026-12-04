@@ -7,7 +7,6 @@ import (
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/lisp"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 )
@@ -50,19 +49,16 @@ func (e *ErrRouteInUse) Error() string { return "route is in use" }
 type ExtendUsageService struct {
 	tenantManager *tenant.Manager
 	logger        *logging.ChanneledLogger
-	perfTracker   *performance.Tracker
 }
 
 // NewExtendUsageService constructs the usage scanner.
 func NewExtendUsageService(
 	tenantManager *tenant.Manager,
 	logger *logging.ChanneledLogger,
-	perfTracker *performance.Tracker,
 ) *ExtendUsageService {
 	return &ExtendUsageService{
 		tenantManager: tenantManager,
 		logger:        logger,
-		perfTracker:   perfTracker,
 	}
 }
 

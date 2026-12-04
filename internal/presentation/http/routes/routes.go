@@ -23,7 +23,7 @@ func SetupRoutes(container *container.Container) *gin.Engine {
 	r.StaticFile("/favicon.ico", "web/sysop/favicon.ico")
 
 	sysopHandlers := handlers.NewSysOpHandlers(container)
-	multiTenantHandlers := handlers.NewMultiTenantHandlers(container.MultiTenantService, container.Logger, container.PerfTracker)
+	multiTenantHandlers := handlers.NewMultiTenantHandlers(container.MultiTenantService, container.Logger)
 
 	r.GET("/health", func(c *gin.Context) {
 		c.JSON(200, gin.H{"status": "alive"})
@@ -67,11 +67,11 @@ func SetupRoutes(container *container.Container) *gin.Engine {
 	r.GET("/api/v1/resolve-domain", multiTenantHandlers.HandleResolveDomain)
 
 	hooksAPI := r.Group("/api/v1/hooks")
-	hooksAPI.Use(middleware.TenantMiddleware(container.TenantManager, container.PerfTracker))
+	hooksAPI.Use(middleware.TenantMiddleware(container.TenantManager))
 
 	// API routes with tenant middleware
 	api := r.Group("/api/v1")
-	api.Use(middleware.TenantMiddleware(container.TenantManager, container.PerfTracker))
+	api.Use(middleware.TenantMiddleware(container.TenantManager))
 	api.Use(middleware.DomainValidationMiddleware(container.TenantManager))
 
 	registerTenantRoutes(hooksAPI, api, container, sysopHandlers, multiTenantHandlers)
@@ -93,18 +93,18 @@ func registerTenantRoutes(
 	sysopHandlers *handlers.SysOpHandlers,
 	multiTenantHandlers *handlers.MultiTenantHandlers,
 ) {
-	menuHandlers := handlers.NewMenuHandlers(container.MenuService, container.Logger, container.PerfTracker)
-	paneHandlers := handlers.NewPaneHandlers(container.PaneService, container.Logger, container.PerfTracker)
-	resourceHandlers := handlers.NewResourceHandlers(container.ResourceService, container.ImageFileService, container.Logger, container.PerfTracker)
-	storyFragmentHandlers := handlers.NewStoryFragmentHandlers(container.StoryFragmentService, container.FragmentService, container.BeliefRegistryService, container.Logger, container.PerfTracker)
-	tractStackHandlers := handlers.NewTractStackHandlers(container.TractStackService, container.Logger, container.PerfTracker)
-	beliefHandlers := handlers.NewBeliefHandlers(container.BeliefService, container.Logger, container.PerfTracker)
-	imageFileHandlers := handlers.NewImageFileHandlers(container.ImageFileService, container.Logger, container.PerfTracker)
-	epinetHandlers := handlers.NewEpinetHandlers(container.EpinetService, container.Logger, container.PerfTracker)
-	contentMapHandlers := handlers.NewContentMapHandlers(container.ContentMapService, container.Logger, container.PerfTracker)
-	orphanHandlers := handlers.NewOrphanAnalysisHandlers(container.OrphanAnalysisService, container.Logger, container.PerfTracker)
-	configHandlers := handlers.NewConfigHandlers(container.ConfigService, container.BunnyService, container.Logger, container.PerfTracker)
-	fragmentHandlers := handlers.NewFragmentHandlers(container.FragmentService, container.Logger, container.PerfTracker)
+	menuHandlers := handlers.NewMenuHandlers(container.MenuService, container.Logger)
+	paneHandlers := handlers.NewPaneHandlers(container.PaneService, container.Logger)
+	resourceHandlers := handlers.NewResourceHandlers(container.ResourceService, container.ImageFileService, container.Logger)
+	storyFragmentHandlers := handlers.NewStoryFragmentHandlers(container.StoryFragmentService, container.FragmentService, container.BeliefRegistryService, container.Logger)
+	tractStackHandlers := handlers.NewTractStackHandlers(container.TractStackService, container.Logger)
+	beliefHandlers := handlers.NewBeliefHandlers(container.BeliefService, container.Logger)
+	imageFileHandlers := handlers.NewImageFileHandlers(container.ImageFileService, container.Logger)
+	epinetHandlers := handlers.NewEpinetHandlers(container.EpinetService, container.Logger)
+	contentMapHandlers := handlers.NewContentMapHandlers(container.ContentMapService, container.Logger)
+	orphanHandlers := handlers.NewOrphanAnalysisHandlers(container.OrphanAnalysisService, container.Logger)
+	configHandlers := handlers.NewConfigHandlers(container.ConfigService, container.BunnyService, container.Logger)
+	fragmentHandlers := handlers.NewFragmentHandlers(container.FragmentService, container.Logger)
 	analyticsHandlers := handlers.NewAnalyticsHandlers(
 		container.AnalyticsService,
 		container.DashboardAnalyticsService,
@@ -114,49 +114,44 @@ func registerTenantRoutes(
 		container.WarmingService,
 		container.TenantManager,
 		container.Logger,
-		container.PerfTracker,
 	)
-	authHandlers := handlers.NewAuthHandlers(container.AuthService, container.Logger, container.PerfTracker)
-	adminAccountHandlers := handlers.NewAdminAccountHandlers(container.AdminAccountService, container.Logger, container.PerfTracker)
-	visitHandlers := handlers.NewVisitHandlers(container.SessionService, container.AuthService, container.Broadcaster, container.Logger, container.PerfTracker)
-	stateHandlers := handlers.NewStateHandlers(container.EventProcessingService, container.Broadcaster, container.Logger, container.PerfTracker)
-	dbHandlers := handlers.NewDBHandlers(container.DBService, container.Logger, container.PerfTracker, container.TenantManager)
-	aaiHandlers := handlers.NewAAIHandlers(container.AAIService, container.Logger, container.PerfTracker)
-	tailwindHandlers := handlers.NewTailwindHandlers(container.TailwindService, container.Logger, container.PerfTracker)
-	searchHandlers := handlers.NewSearchHandlers(container.SearchService, container.Logger, container.PerfTracker)
-	shopifyHandlers := handlers.NewShopifyHandlers(container.ShopifyService, container.ResourceService, container.SaleService, container.Logger, container.PerfTracker)
-	bunnyHandlers := handlers.NewBunnyHandlers(container.BunnyService, container.VideoPipelineService, container.Logger, container.PerfTracker)
-	transcriptHandlers := handlers.NewTranscriptHandlers(container.TranscriptService, container.Logger, container.PerfTracker)
-	bookingHandlers := handlers.NewBookingHandlers(container.BookingService, container.Logger, container.PerfTracker)
-	saleHandlers := handlers.NewSaleHandlers(container.SaleService, container.Logger, container.PerfTracker)
-	emailTemplateHandlers := handlers.NewEmailTemplateHandlers(container.EmailTemplateService, container.Logger, container.PerfTracker)
-	pageRecipeHandlers := handlers.NewPageRecipeHandlers(container.PageRecipeService, container.Logger, container.PerfTracker)
-	youtubeHandlers := handlers.NewYouTubeHandlers(container.YouTubeService, container.Logger, container.PerfTracker)
-	googleHandlers := handlers.NewGoogleHandlers(container.GoogleOAuthService, container.YouTubeService, container.ConfigService, container.Logger, container.PerfTracker)
-	extendAssetHandlers := handlers.NewExtendAssetHandlers(container.ExtendAssetService, container.Logger, container.PerfTracker)
+	authHandlers := handlers.NewAuthHandlers(container.AuthService, container.Logger)
+	adminAccountHandlers := handlers.NewAdminAccountHandlers(container.AdminAccountService, container.Logger)
+	visitHandlers := handlers.NewVisitHandlers(container.SessionService, container.AuthService, container.Broadcaster, container.Logger)
+	stateHandlers := handlers.NewStateHandlers(container.EventProcessingService, container.Broadcaster, container.Logger)
+	dbHandlers := handlers.NewDBHandlers(container.DBService, container.Logger, container.TenantManager)
+	aaiHandlers := handlers.NewAAIHandlers(container.AAIService, container.Logger)
+	tailwindHandlers := handlers.NewTailwindHandlers(container.TailwindService, container.Logger)
+	searchHandlers := handlers.NewSearchHandlers(container.SearchService, container.Logger)
+	shopifyHandlers := handlers.NewShopifyHandlers(container.ShopifyService, container.ResourceService, container.SaleService, container.Logger)
+	bunnyHandlers := handlers.NewBunnyHandlers(container.BunnyService, container.VideoPipelineService, container.Logger)
+	transcriptHandlers := handlers.NewTranscriptHandlers(container.TranscriptService, container.Logger)
+	bookingHandlers := handlers.NewBookingHandlers(container.BookingService, container.Logger)
+	saleHandlers := handlers.NewSaleHandlers(container.SaleService, container.Logger)
+	emailTemplateHandlers := handlers.NewEmailTemplateHandlers(container.EmailTemplateService, container.Logger)
+	pageRecipeHandlers := handlers.NewPageRecipeHandlers(container.PageRecipeService, container.Logger)
+	youtubeHandlers := handlers.NewYouTubeHandlers(container.YouTubeService, container.Logger)
+	googleHandlers := handlers.NewGoogleHandlers(container.GoogleOAuthService, container.YouTubeService, container.ConfigService, container.Logger)
+	extendAssetHandlers := handlers.NewExtendAssetHandlers(container.ExtendAssetService, container.Logger)
 	extendSourceHandlers := handlers.NewExtendSourceHandlers(
 		container.ExtendSourceService,
 		container.ExtendRegistryService,
 		container.ExtendUsageService,
 		container.Logger,
-		container.PerfTracker,
 	)
 	extendRebuildHandlers := handlers.NewExtendRebuildHandlers(
 		container.ExtendRebuildService,
 		container.Logger,
-		container.PerfTracker,
 	)
 	extendCustomCSSHandlers := handlers.NewExtendCustomCSSHandlers(
 		container.ExtendCustomCSSService,
 		container.Logger,
-		container.PerfTracker,
 	)
 	extendHistoryHandlers := handlers.NewExtendHistoryHandlers(
 		container.ExtendHistoryService,
 		container.ExtendRegistryService,
 		container.TenantManager,
 		container.Logger,
-		container.PerfTracker,
 	)
 
 	// A route of a feature refuses while the feature is off. On a route that needs a

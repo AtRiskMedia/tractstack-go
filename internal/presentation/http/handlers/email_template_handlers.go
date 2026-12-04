@@ -7,7 +7,6 @@ import (
 
 	"github.com/AtRiskMedia/tractstack-go/internal/application/services"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/internal/presentation/http/middleware"
 	"github.com/gin-gonic/gin"
 )
@@ -16,19 +15,16 @@ import (
 type EmailTemplateHandlers struct {
 	emailTemplateService *services.EmailTemplateService
 	logger               *logging.ChanneledLogger
-	perfTracker          *performance.Tracker
 }
 
 // NewEmailTemplateHandlers creates a new instance of EmailTemplateHandlers.
 func NewEmailTemplateHandlers(
 	emailTemplateService *services.EmailTemplateService,
 	logger *logging.ChanneledLogger,
-	perfTracker *performance.Tracker,
 ) *EmailTemplateHandlers {
 	return &EmailTemplateHandlers{
 		emailTemplateService: emailTemplateService,
 		logger:               logger,
-		perfTracker:          perfTracker,
 	}
 }
 
@@ -41,9 +37,6 @@ func (h *EmailTemplateHandlers) HandleListTemplates(c *gin.Context) {
 		return
 	}
 
-	marker := h.perfTracker.StartOperation("handler_email_list", tenantCtx.TenantID)
-	defer marker.Complete()
-
 	templates, err := h.emailTemplateService.ListTemplates(tenantCtx.TenantID)
 	if err != nil {
 		h.logger.System().Error("Failed to list email templates", "error", err, "tenantId", tenantCtx.TenantID)
@@ -51,7 +44,6 @@ func (h *EmailTemplateHandlers) HandleListTemplates(c *gin.Context) {
 		return
 	}
 
-	marker.SetSuccess(true)
 	c.JSON(http.StatusOK, gin.H{"data": templates})
 }
 
@@ -66,9 +58,6 @@ func (h *EmailTemplateHandlers) HandleGetTemplate(c *gin.Context) {
 	category := c.Param("category")
 	templateName := c.Param("template")
 
-	marker := h.perfTracker.StartOperation("handler_email_get", tenantCtx.TenantID)
-	defer marker.Complete()
-
 	template, err := h.emailTemplateService.GetTemplate(tenantCtx.TenantID, category, templateName)
 	if err != nil {
 		h.logger.System().Error("Failed to get email template", "error", err, "tenantId", tenantCtx.TenantID, "category", category, "template", templateName)
@@ -76,7 +65,6 @@ func (h *EmailTemplateHandlers) HandleGetTemplate(c *gin.Context) {
 		return
 	}
 
-	marker.SetSuccess(true)
 	c.JSON(http.StatusOK, gin.H{"data": template})
 }
 
@@ -90,9 +78,6 @@ func (h *EmailTemplateHandlers) HandleSaveTemplate(c *gin.Context) {
 
 	category := c.Param("category")
 	templateName := c.Param("template")
-
-	marker := h.perfTracker.StartOperation("handler_email_save", tenantCtx.TenantID)
-	defer marker.Complete()
 
 	var templateData services.EmailTemplate // Renamed to templateData to avoid shadowing the "html/template" package
 	if err := c.ShouldBindJSON(&templateData); err != nil {
@@ -121,7 +106,6 @@ func (h *EmailTemplateHandlers) HandleSaveTemplate(c *gin.Context) {
 		return
 	}
 
-	marker.SetSuccess(true)
 	c.JSON(http.StatusOK, gin.H{"success": true})
 }
 
@@ -132,9 +116,6 @@ func (h *EmailTemplateHandlers) HandlePreviewTemplate(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
 		return
 	}
-
-	marker := h.perfTracker.StartOperation("handler_email_preview", tenantCtx.TenantID)
-	defer marker.Complete()
 
 	var req struct {
 		Template services.EmailTemplate `json:"template"`
@@ -154,7 +135,6 @@ func (h *EmailTemplateHandlers) HandlePreviewTemplate(c *gin.Context) {
 		return
 	}
 
-	marker.SetSuccess(true)
 	c.JSON(http.StatusOK, gin.H{
 		"data": gin.H{
 			"subject": subject,

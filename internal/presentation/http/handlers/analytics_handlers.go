@@ -14,7 +14,6 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/adapters"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/types"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/AtRiskMedia/tractstack-go/internal/presentation/http/middleware"
 	"github.com/gin-gonic/gin"
@@ -30,7 +29,6 @@ type AnalyticsHandlers struct {
 	warmingService            *services.WarmingService
 	tenantManager             *tenant.Manager
 	logger                    *logging.ChanneledLogger
-	perfTracker               *performance.Tracker
 }
 
 // NewAnalyticsHandlers creates analytics handlers with injected dependencies
@@ -43,7 +41,6 @@ func NewAnalyticsHandlers(
 	warmingService *services.WarmingService,
 	tenantManager *tenant.Manager,
 	logger *logging.ChanneledLogger,
-	perfTracker *performance.Tracker,
 ) *AnalyticsHandlers {
 	return &AnalyticsHandlers{
 		analyticsService:          analyticsService,
@@ -54,7 +51,6 @@ func NewAnalyticsHandlers(
 		warmingService:            warmingService,
 		tenantManager:             tenantManager,
 		logger:                    logger,
-		perfTracker:               perfTracker,
 	}
 }
 
@@ -67,8 +63,6 @@ func (h *AnalyticsHandlers) HandleEpinetSankey(c *gin.Context) {
 	}
 
 	start := time.Now()
-	marker := h.perfTracker.StartOperation("epinet_sankey_request", tenantCtx.TenantID)
-	defer marker.Complete()
 	h.logger.Analytics().Debug("Received epinet analytics request", "method", c.Request.Method, "path", c.Request.URL.Path)
 
 	epinetID := c.Param("id")
@@ -118,8 +112,7 @@ func (h *AnalyticsHandlers) HandleEpinetSankey(c *gin.Context) {
 	hourlyNodeActivity, _ := h.contentAnalyticsService.GetHourlyNodeActivity(tenantCtx, epinetID, &startHour, &endHour)
 
 	h.logger.Analytics().Info("Epinet analytics request completed", "epinetId", epinetID, "startHour", startHour, "endHour", endHour, "duration", time.Since(start))
-	marker.SetSuccess(true)
-	h.logger.Perf().Info("Performance for HandleEpinetSankey request", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true)
+	h.logger.Perf().Info("Performance for HandleEpinetSankey request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
 
 	c.JSON(http.StatusOK, gin.H{
 		"epinet":             epinet,
@@ -205,8 +198,6 @@ func (h *AnalyticsHandlers) HandleDashboardAnalytics(c *gin.Context) {
 	}
 
 	start := time.Now()
-	marker := h.perfTracker.StartOperation("dashboard_analytics_request", tenantCtx.TenantID)
-	defer marker.Complete()
 	h.logger.Analytics().Debug("Received dashboard analytics request", "method", c.Request.Method, "path", c.Request.URL.Path)
 
 	startHour, endHour := h.parseTimeRange(c)
@@ -232,8 +223,7 @@ func (h *AnalyticsHandlers) HandleDashboardAnalytics(c *gin.Context) {
 	}
 
 	h.logger.Analytics().Info("Dashboard analytics request completed", "startHour", startHour, "endHour", endHour, "duration", time.Since(start))
-	marker.SetSuccess(true)
-	h.logger.Perf().Info("Performance for HandleDashboardAnalytics request", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true)
+	h.logger.Perf().Info("Performance for HandleDashboardAnalytics request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
 
 	c.JSON(http.StatusOK, gin.H{"dashboard": dashboard})
 }
@@ -247,8 +237,6 @@ func (h *AnalyticsHandlers) HandleStoryfragmentAnalytics(c *gin.Context) {
 	}
 
 	start := time.Now()
-	marker := h.perfTracker.StartOperation("storyfragment_analytics_request", tenantCtx.TenantID)
-	defer marker.Complete()
 	h.logger.Analytics().Debug("Received storyfragment analytics request", "method", c.Request.Method, "path", c.Request.URL.Path)
 
 	startHour, endHour := h.parseTimeRange(c)
@@ -273,8 +261,7 @@ func (h *AnalyticsHandlers) HandleStoryfragmentAnalytics(c *gin.Context) {
 	}
 
 	h.logger.Analytics().Info("Storyfragment analytics request completed", "epinetId", epinetID, "startHour", startHour, "endHour", endHour, "duration", time.Since(start))
-	marker.SetSuccess(true)
-	h.logger.Perf().Info("Performance for HandleStoryfragmentAnalytics request", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true)
+	h.logger.Perf().Info("Performance for HandleStoryfragmentAnalytics request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
 
 	c.JSON(http.StatusOK, gin.H{"storyfragments": storyfragments})
 }
@@ -288,8 +275,6 @@ func (h *AnalyticsHandlers) HandleLeadMetrics(c *gin.Context) {
 	}
 
 	start := time.Now()
-	marker := h.perfTracker.StartOperation("lead_metrics_request", tenantCtx.TenantID)
-	defer marker.Complete()
 	h.logger.Analytics().Debug("Received lead analytics request", "method", c.Request.Method, "path", c.Request.URL.Path)
 
 	startHour, endHour := h.parseTimeRange(c)
@@ -314,8 +299,7 @@ func (h *AnalyticsHandlers) HandleLeadMetrics(c *gin.Context) {
 	}
 
 	h.logger.Analytics().Info("Lead analytics request completed", "startHour", startHour, "endHour", endHour, "duration", time.Since(start))
-	marker.SetSuccess(true)
-	h.logger.Perf().Info("Performance for HandleLeadMetrics request", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true)
+	h.logger.Perf().Info("Performance for HandleLeadMetrics request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
 
 	c.JSON(http.StatusOK, gin.H{"leads": leadMetrics})
 }
@@ -329,8 +313,6 @@ func (h *AnalyticsHandlers) HandleAllAnalytics(c *gin.Context) {
 	}
 
 	start := time.Now()
-	marker := h.perfTracker.StartOperation("all_analytics_request", tenantCtx.TenantID)
-	defer marker.Complete()
 	h.logger.Analytics().Debug("Received all analytics request", "method", c.Request.Method, "path", c.Request.URL.Path)
 
 	startHour, endHour := h.parseTimeRange(c)
@@ -437,8 +419,7 @@ func (h *AnalyticsHandlers) HandleAllAnalytics(c *gin.Context) {
 	}
 
 	h.logger.Analytics().Info("All analytics request completed", "startHour", startHour, "endHour", endHour, "duration", time.Since(start))
-	marker.SetSuccess(true)
-	h.logger.Perf().Info("Performance for HandleAllAnalytics request", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true)
+	h.logger.Perf().Info("Performance for HandleAllAnalytics request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
 
 	c.JSON(http.StatusOK, gin.H{
 		"dashboard":          dashboard,
@@ -459,8 +440,6 @@ func (h *AnalyticsHandlers) HandleContentSummary(c *gin.Context) {
 	}
 
 	start := time.Now()
-	marker := h.perfTracker.StartOperation("content_summary_request", tenantCtx.TenantID)
-	defer marker.Complete()
 	h.logger.Analytics().Debug("Received content summary request", "method", c.Request.Method, "path", c.Request.URL.Path)
 
 	startHour, endHour := h.parseTimeRange(c)
@@ -486,8 +465,7 @@ func (h *AnalyticsHandlers) HandleContentSummary(c *gin.Context) {
 	}
 
 	h.logger.Analytics().Info("Content summary request completed", "hotContentCount", len(dashboard.HotContent), "duration", time.Since(start))
-	marker.SetSuccess(true)
-	h.logger.Perf().Info("Performance for HandleContentSummary", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true)
+	h.logger.Perf().Info("Performance for HandleContentSummary", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
 
 	c.JSON(http.StatusOK, gin.H{"hotContent": dashboard.HotContent})
 }
@@ -501,8 +479,6 @@ func (h *AnalyticsHandlers) HandleLeadsDownload(c *gin.Context) {
 	}
 
 	start := time.Now()
-	marker := h.perfTracker.StartOperation("leads_download_request", tenantCtx.TenantID)
-	defer marker.Complete()
 
 	csvData, err := h.leadAnalyticsService.GenerateLeadsCSV(tenantCtx)
 	if err != nil {
@@ -515,7 +491,6 @@ func (h *AnalyticsHandlers) HandleLeadsDownload(c *gin.Context) {
 	c.Data(http.StatusOK, "text/csv", csvData)
 
 	h.logger.Analytics().Info("Leads download completed", "tenantId", tenantCtx.TenantID, "duration", time.Since(start))
-	marker.SetSuccess(true)
 }
 
 // HandlePulse returns real-time activity metrics for the current tenant.

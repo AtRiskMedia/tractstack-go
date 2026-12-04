@@ -6,7 +6,6 @@ import (
 
 	"github.com/AtRiskMedia/tractstack-go/internal/application/services"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/internal/presentation/http/middleware"
 	"github.com/gin-gonic/gin"
 )
@@ -17,7 +16,6 @@ type ExtendSourceHandlers struct {
 	registryService *services.ExtendRegistryService
 	usageService    *services.ExtendUsageService
 	logger          *logging.ChanneledLogger
-	perfTracker     *performance.Tracker
 }
 
 // NewExtendSourceHandlers constructs source handlers.
@@ -26,14 +24,12 @@ func NewExtendSourceHandlers(
 	registryService *services.ExtendRegistryService,
 	usageService *services.ExtendUsageService,
 	logger *logging.ChanneledLogger,
-	perfTracker *performance.Tracker,
 ) *ExtendSourceHandlers {
 	return &ExtendSourceHandlers{
 		sourceService:   sourceService,
 		registryService: registryService,
 		usageService:    usageService,
 		logger:          logger,
-		perfTracker:     perfTracker,
 	}
 }
 

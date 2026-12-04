@@ -10,7 +10,6 @@ import (
 
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/user"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/security"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/golang-jwt/jwt/v5"
@@ -20,16 +19,14 @@ import (
 // AuthService handles authentication workflows and JWT operations
 type AuthService struct {
 	logger        *logging.ChanneledLogger
-	perfTracker   *performance.Tracker
 	emailWorker   *EmailWorker
 	configService *ConfigService
 }
 
 // NewAuthService creates a new authentication service
-func NewAuthService(logger *logging.ChanneledLogger, perfTracker *performance.Tracker, emailWorker *EmailWorker, configService *ConfigService) *AuthService {
+func NewAuthService(logger *logging.ChanneledLogger, emailWorker *EmailWorker, configService *ConfigService) *AuthService {
 	return &AuthService{
 		logger:        logger,
-		perfTracker:   perfTracker,
 		emailWorker:   emailWorker,
 		configService: configService,
 	}

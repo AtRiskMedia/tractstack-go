@@ -67,9 +67,6 @@ func (h *ConfigHandlers) UpdateFeature(c *gin.Context) {
 		return
 	}
 
-	marker := h.perfTracker.StartOperation("update_feature_request", tenantCtx.TenantID)
-	defer marker.Complete()
-
 	var request struct {
 		Feature tenant.Feature `json:"feature"`
 		Enabled *bool          `json:"enabled"`
@@ -105,6 +102,5 @@ func (h *ConfigHandlers) UpdateFeature(c *gin.Context) {
 		return
 	}
 
-	marker.SetSuccess(true)
 	c.JSON(http.StatusOK, buildFeaturesResponse(tenantCtx.Config))
 }

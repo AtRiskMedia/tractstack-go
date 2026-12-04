@@ -15,7 +15,6 @@ import (
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/types"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/tursoretry"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/security"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
@@ -26,15 +25,13 @@ import (
 
 // ConfigService handles configuration management operations
 type ConfigService struct {
-	logger      *logging.ChanneledLogger
-	perfTracker *performance.Tracker
+	logger *logging.ChanneledLogger
 }
 
 // NewConfigService creates a new configuration service
-func NewConfigService(logger *logging.ChanneledLogger, perfTracker *performance.Tracker) *ConfigService {
+func NewConfigService(logger *logging.ChanneledLogger) *ConfigService {
 	return &ConfigService{
-		logger:      logger,
-		perfTracker: perfTracker,
+		logger: logger,
 	}
 }
 

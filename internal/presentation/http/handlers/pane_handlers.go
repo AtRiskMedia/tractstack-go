@@ -8,7 +8,6 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/application/services"
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/entities/content"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/internal/presentation/http/middleware"
 	"github.com/gin-gonic/gin"
 )
@@ -35,15 +34,13 @@ type BulkPaneRequest struct {
 type PaneHandlers struct {
 	paneService *services.PaneService
 	logger      *logging.ChanneledLogger
-	perfTracker *performance.Tracker
 }
 
 // NewPaneHandlers creates pane handlers with injected dependencies
-func NewPaneHandlers(paneService *services.PaneService, logger *logging.ChanneledLogger, perfTracker *performance.Tracker) *PaneHandlers {
+func NewPaneHandlers(paneService *services.PaneService, logger *logging.ChanneledLogger) *PaneHandlers {
 	return &PaneHandlers{
 		paneService: paneService,
 		logger:      logger,
-		perfTracker: perfTracker,
 	}
 }
 
@@ -51,8 +48,6 @@ func NewPaneHandlers(paneService *services.PaneService, logger *logging.Channele
 func (h *PaneHandlers) BulkProcessPanes(c *gin.Context) {
 	tenantCtx, exists := middleware.GetTenantContext(c)
 	start := time.Now()
-	marker := h.perfTracker.StartOperation("bulk_process_panes_request", tenantCtx.TenantID)
-	defer marker.Complete()
 	h.logger.Content().Debug("Received bulk process panes request", "method", c.Request.Method, "path", c.Request.URL.Path)
 	if !exists {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
@@ -77,8 +72,7 @@ func (h *PaneHandlers) BulkProcessPanes(c *gin.Context) {
 	}
 
 	h.logger.Content().Info("Bulk process panes request completed", "processedCount", len(processedIDs), "duration", time.Since(start))
-	marker.SetSuccess(true)
-	h.logger.Perf().Info("Performance for BulkProcessPanes request", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true, "paneCount", len(req.Panes))
+	h.logger.Perf().Info("Performance for BulkProcessPanes request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "paneCount", len(req.Panes))
 
 	c.JSON(http.StatusOK, gin.H{
 		"message":      "panes processed successfully",
@@ -90,8 +84,6 @@ func (h *PaneHandlers) BulkProcessPanes(c *gin.Context) {
 func (h *PaneHandlers) GetAllPaneIDs(c *gin.Context) {
 	tenantCtx, exists := middleware.GetTenantContext(c)
 	start := time.Now()
-	marker := h.perfTracker.StartOperation("get_all_pane_ids_request", tenantCtx.TenantID)
-	defer marker.Complete()
 	if !exists {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
 		return
@@ -104,8 +96,7 @@ func (h *PaneHandlers) GetAllPaneIDs(c *gin.Context) {
 	}
 
 	h.logger.Content().Info("Get pane IDs request completed", "foundCount", len(paneIDs), "duration", time.Since(start))
-	marker.SetSuccess(true)
-	h.logger.Perf().Info("Performance for GetAllPaneIDs request", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true)
+	h.logger.Perf().Info("Performance for GetAllPaneIDs request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
 
 	c.JSON(http.StatusOK, gin.H{
 		"paneIds": paneIDs,
@@ -117,8 +108,6 @@ func (h *PaneHandlers) GetAllPaneIDs(c *gin.Context) {
 func (h *PaneHandlers) GetPanesByIDs(c *gin.Context) {
 	tenantCtx, exists := middleware.GetTenantContext(c)
 	start := time.Now()
-	marker := h.perfTracker.StartOperation("get_panes_by_ids_request", tenantCtx.TenantID)
-	defer marker.Complete()
 	h.logger.Content().Debug("Received get all pane IDs request", "method", c.Request.Method, "path", c.Request.URL.Path)
 	if !exists {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
@@ -143,8 +132,7 @@ func (h *PaneHandlers) GetPanesByIDs(c *gin.Context) {
 	}
 
 	h.logger.Content().Info("Get panes by IDs request completed", "requestedCount", len(req.PaneIDs), "foundCount", len(panes), "duration", time.Since(start))
-	marker.SetSuccess(true)
-	h.logger.Perf().Info("Performance for GetPanesByIDs request", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true, "requestedCount", len(req.PaneIDs))
+	h.logger.Perf().Info("Performance for GetPanesByIDs request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "requestedCount", len(req.PaneIDs))
 
 	c.JSON(http.StatusOK, gin.H{
 		"panes": panes,
@@ -156,8 +144,6 @@ func (h *PaneHandlers) GetPanesByIDs(c *gin.Context) {
 func (h *PaneHandlers) GetPaneByID(c *gin.Context) {
 	tenantCtx, exists := middleware.GetTenantContext(c)
 	start := time.Now()
-	marker := h.perfTracker.StartOperation("get_pane_by_id_request", tenantCtx.TenantID)
-	defer marker.Complete()
 	h.logger.Content().Debug("Received get pane by ID request", "method", c.Request.Method, "path", c.Request.URL.Path, "paneId", c.Param("id"))
 	if !exists {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
@@ -182,8 +168,7 @@ func (h *PaneHandlers) GetPaneByID(c *gin.Context) {
 	}
 
 	h.logger.Content().Info("Get pane by ID request completed", "paneId", paneID, "found", paneNode != nil, "duration", time.Since(start))
-	marker.SetSuccess(true)
-	h.logger.Perf().Info("Performance for GetPaneByID request", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true, "paneId", paneID)
+	h.logger.Perf().Info("Performance for GetPaneByID request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "paneId", paneID)
 
 	c.JSON(http.StatusOK, paneNode)
 }
@@ -192,8 +177,6 @@ func (h *PaneHandlers) GetPaneByID(c *gin.Context) {
 func (h *PaneHandlers) GetPaneBySlug(c *gin.Context) {
 	tenantCtx, exists := middleware.GetTenantContext(c)
 	start := time.Now()
-	marker := h.perfTracker.StartOperation("get_pane_by_slug_request", tenantCtx.TenantID)
-	defer marker.Complete()
 	h.logger.Content().Debug("Received get pane by slug request", "method", c.Request.Method, "path", c.Request.URL.Path, "slug", c.Param("slug"))
 	if !exists {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
@@ -218,8 +201,7 @@ func (h *PaneHandlers) GetPaneBySlug(c *gin.Context) {
 	}
 
 	h.logger.Content().Info("Get pane by slug request completed", "slug", slug, "found", paneNode != nil, "duration", time.Since(start))
-	marker.SetSuccess(true)
-	h.logger.Perf().Info("Performance for GetPaneBySlug request", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true, "slug", slug)
+	h.logger.Perf().Info("Performance for GetPaneBySlug request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "slug", slug)
 
 	c.JSON(http.StatusOK, paneNode)
 }
@@ -228,8 +210,6 @@ func (h *PaneHandlers) GetPaneBySlug(c *gin.Context) {
 func (h *PaneHandlers) GetContextPanes(c *gin.Context) {
 	tenantCtx, exists := middleware.GetTenantContext(c)
 	start := time.Now()
-	marker := h.perfTracker.StartOperation("get_context_panes_request", tenantCtx.TenantID)
-	defer marker.Complete()
 	h.logger.Content().Debug("Received get context panes request", "method", c.Request.Method, "path", c.Request.URL.Path)
 	if !exists {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
@@ -243,8 +223,7 @@ func (h *PaneHandlers) GetContextPanes(c *gin.Context) {
 	}
 
 	h.logger.Content().Info("Get context panes request completed", "count", len(contextPanes), "duration", time.Since(start))
-	marker.SetSuccess(true)
-	h.logger.Perf().Info("Performance for GetContextPanes request", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true)
+	h.logger.Perf().Info("Performance for GetContextPanes request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
 
 	c.JSON(http.StatusOK, gin.H{
 		"contextPanes": contextPanes,
@@ -256,8 +235,6 @@ func (h *PaneHandlers) GetContextPanes(c *gin.Context) {
 func (h *PaneHandlers) CreatePane(c *gin.Context) {
 	tenantCtx, exists := middleware.GetTenantContext(c)
 	start := time.Now()
-	marker := h.perfTracker.StartOperation("create_pane_request", tenantCtx.TenantID)
-	defer marker.Complete()
 	h.logger.Content().Debug("Received create pane request", "method", c.Request.Method, "path", c.Request.URL.Path)
 	if !exists {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
@@ -276,8 +253,7 @@ func (h *PaneHandlers) CreatePane(c *gin.Context) {
 	}
 
 	h.logger.Content().Info("Create pane request completed", "paneId", pane.ID, "title", pane.Title, "duration", time.Since(start))
-	marker.SetSuccess(true)
-	h.logger.Perf().Info("Performance for CreatePane request", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true, "paneId", pane.ID)
+	h.logger.Perf().Info("Performance for CreatePane request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "paneId", pane.ID)
 
 	c.JSON(http.StatusCreated, gin.H{
 		"message": "pane created successfully",
@@ -289,8 +265,6 @@ func (h *PaneHandlers) CreatePane(c *gin.Context) {
 func (h *PaneHandlers) UpdatePane(c *gin.Context) {
 	tenantCtx, exists := middleware.GetTenantContext(c)
 	start := time.Now()
-	marker := h.perfTracker.StartOperation("update_pane_request", tenantCtx.TenantID)
-	defer marker.Complete()
 	h.logger.Content().Debug("Received update pane request", "method", c.Request.Method, "path", c.Request.URL.Path, "paneId", c.Param("id"))
 	if !exists {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
@@ -316,8 +290,7 @@ func (h *PaneHandlers) UpdatePane(c *gin.Context) {
 	}
 
 	h.logger.Content().Info("Update pane request completed", "paneId", pane.ID, "title", pane.Title, "duration", time.Since(start))
-	marker.SetSuccess(true)
-	h.logger.Perf().Info("Performance for UpdatePane request", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true, "paneId", pane.ID)
+	h.logger.Perf().Info("Performance for UpdatePane request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "paneId", pane.ID)
 
 	c.JSON(http.StatusOK, gin.H{
 		"message": "pane updated successfully",
@@ -329,8 +302,6 @@ func (h *PaneHandlers) UpdatePane(c *gin.Context) {
 func (h *PaneHandlers) DeletePane(c *gin.Context) {
 	tenantCtx, exists := middleware.GetTenantContext(c)
 	start := time.Now()
-	marker := h.perfTracker.StartOperation("delete_pane_request", tenantCtx.TenantID)
-	defer marker.Complete()
 	h.logger.Content().Debug("Received delete pane request", "method", c.Request.Method, "path", c.Request.URL.Path, "paneId", c.Param("id"))
 	if !exists {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
@@ -349,8 +320,7 @@ func (h *PaneHandlers) DeletePane(c *gin.Context) {
 	}
 
 	h.logger.Content().Info("Delete pane request completed", "paneId", paneID, "duration", time.Since(start))
-	marker.SetSuccess(true)
-	h.logger.Perf().Info("Performance for DeletePane request", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true, "paneId", paneID)
+	h.logger.Perf().Info("Performance for DeletePane request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "paneId", paneID)
 
 	c.JSON(http.StatusOK, gin.H{
 		"message": "pane deleted successfully",
@@ -362,8 +332,6 @@ func (h *PaneHandlers) DeletePane(c *gin.Context) {
 func (h *PaneHandlers) GetPaneTemplate(c *gin.Context) {
 	tenantCtx, exists := middleware.GetTenantContext(c)
 	start := time.Now()
-	marker := h.perfTracker.StartOperation("get_pane_template_request", tenantCtx.TenantID)
-	defer marker.Complete()
 	h.logger.Content().Debug("Received get pane template request", "method", c.Request.Method, "path", c.Request.URL.Path, "paneId", c.Param("id"))
 
 	if !exists {
@@ -389,8 +357,7 @@ func (h *PaneHandlers) GetPaneTemplate(c *gin.Context) {
 	}
 
 	h.logger.Content().Info("Get pane template request completed", "paneId", paneID, "duration", time.Since(start))
-	marker.SetSuccess(true)
-	h.logger.Perf().Info("Performance for GetPaneTemplate request", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true, "paneId", paneID)
+	h.logger.Perf().Info("Performance for GetPaneTemplate request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "paneId", paneID)
 
 	c.JSON(http.StatusOK, templatePayload)
 }
@@ -399,8 +366,6 @@ func (h *PaneHandlers) GetPaneTemplate(c *gin.Context) {
 func (h *PaneHandlers) BulkUpdateFilePaneRelationships(c *gin.Context) {
 	tenantCtx, exists := middleware.GetTenantContext(c)
 	start := time.Now()
-	marker := h.perfTracker.StartOperation("bulk_update_file_pane_relationships_request", tenantCtx.TenantID)
-	defer marker.Complete()
 	h.logger.Content().Debug("Received bulk update file-pane relationships request", "method", c.Request.Method, "path", c.Request.URL.Path)
 	if !exists {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
@@ -429,8 +394,7 @@ func (h *PaneHandlers) BulkUpdateFilePaneRelationships(c *gin.Context) {
 	}
 
 	h.logger.Content().Info("Bulk update file-pane relationships completed", "paneCount", len(req.Relationships), "duration", time.Since(start))
-	marker.SetSuccess(true)
-	h.logger.Perf().Info("Performance for BulkUpdateFilePaneRelationships request", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true, "paneCount", len(req.Relationships))
+	h.logger.Perf().Info("Performance for BulkUpdateFilePaneRelationships request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "paneCount", len(req.Relationships))
 
 	c.JSON(http.StatusOK, gin.H{
 		"message":   "file-pane relationships updated successfully",
@@ -442,8 +406,6 @@ func (h *PaneHandlers) BulkUpdateFilePaneRelationships(c *gin.Context) {
 func (h *PaneHandlers) GetContextPaneFullPayload(c *gin.Context) {
 	tenantCtx, exists := middleware.GetTenantContext(c)
 	start := time.Now()
-	marker := h.perfTracker.StartOperation("get_context_pane_full_payload_request", tenantCtx.TenantID)
-	defer marker.Complete()
 	h.logger.Content().Debug("Received get context pane full payload request", "method", c.Request.Method, "path", c.Request.URL.Path, "slug", c.Param("slug"))
 	if !exists {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
@@ -502,8 +464,7 @@ func (h *PaneHandlers) GetContextPaneFullPayload(c *gin.Context) {
 	}
 
 	h.logger.Content().Info("Get context pane full payload request completed", "slug", slug, "found", contextPane != nil, "childNodeCount", len(allChildNodes), "duration", time.Since(start))
-	marker.SetSuccess(true)
-	h.logger.Perf().Info("Performance for GetContextPaneFullPayload request", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true, "slug", slug)
+	h.logger.Perf().Info("Performance for GetContextPaneFullPayload request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "slug", slug)
 
 	c.JSON(http.StatusOK, response)
 }
@@ -512,8 +473,6 @@ func (h *PaneHandlers) GetContextPaneFullPayload(c *gin.Context) {
 func (h *PaneHandlers) BulkDeletePanes(c *gin.Context) {
 	tenantCtx, exists := middleware.GetTenantContext(c)
 	start := time.Now()
-	marker := h.perfTracker.StartOperation("bulk_delete_panes_request", tenantCtx.TenantID)
-	defer marker.Complete()
 	h.logger.Content().Debug("Received bulk delete panes request", "method", c.Request.Method, "path", c.Request.URL.Path)
 	if !exists {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
@@ -537,8 +496,7 @@ func (h *PaneHandlers) BulkDeletePanes(c *gin.Context) {
 	}
 
 	h.logger.Content().Info("Bulk delete panes request completed", "deletedCount", len(req.PaneIDs), "duration", time.Since(start))
-	marker.SetSuccess(true)
-	h.logger.Perf().Info("Performance for BulkDeletePanes request", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true, "deletedCount", len(req.PaneIDs))
+	h.logger.Perf().Info("Performance for BulkDeletePanes request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "deletedCount", len(req.PaneIDs))
 
 	c.JSON(http.StatusOK, gin.H{
 		"message":      "panes deleted successfully",

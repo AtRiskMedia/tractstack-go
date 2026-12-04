@@ -9,7 +9,6 @@ import (
 
 	"github.com/AtRiskMedia/tractstack-go/internal/application/services"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/internal/presentation/http/middleware"
 	"github.com/gin-gonic/gin"
 )
@@ -33,19 +32,16 @@ type HoldSlotRequest struct {
 type BookingHandlers struct {
 	bookingService *services.BookingService
 	logger         *logging.ChanneledLogger
-	perfTracker    *performance.Tracker
 }
 
 // NewBookingHandlers creates a new instance of BookingHandlers.
 func NewBookingHandlers(
 	bookingService *services.BookingService,
 	logger *logging.ChanneledLogger,
-	perfTracker *performance.Tracker,
 ) *BookingHandlers {
 	return &BookingHandlers{
 		bookingService: bookingService,
 		logger:         logger,
-		perfTracker:    perfTracker,
 	}
 }
 
@@ -56,9 +52,6 @@ func (h *BookingHandlers) HandleGetAvailability(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
 		return
 	}
-
-	marker := h.perfTracker.StartOperation("booking_get_availability", tenantCtx.TenantID)
-	defer marker.Complete()
 
 	startStr := c.Query("start")
 	endStr := c.Query("end")
@@ -92,7 +85,6 @@ func (h *BookingHandlers) HandleGetAvailability(c *gin.Context) {
 		"scheduling": tenantCtx.Config.BrandConfig.Scheduling,
 	})
 
-	marker.SetSuccess(true)
 }
 
 // HandleHoldSlot attempts to create a PENDING booking hold for a specific time slot.
@@ -102,9 +94,6 @@ func (h *BookingHandlers) HandleHoldSlot(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
 		return
 	}
-
-	marker := h.perfTracker.StartOperation("booking_hold_slot", tenantCtx.TenantID)
-	defer marker.Complete()
 
 	var req HoldSlotRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -133,7 +122,6 @@ func (h *BookingHandlers) HandleHoldSlot(c *gin.Context) {
 		"success": true,
 		"status":  "PENDING",
 	})
-	marker.SetSuccess(true)
 }
 
 // HandleReleaseHold drops a pending booking when explicitly cancelled by the frontend
@@ -168,9 +156,6 @@ func (h *BookingHandlers) HandleConfirmBooking(c *gin.Context) {
 		return
 	}
 
-	marker := h.perfTracker.StartOperation("booking_confirm_free", tenantCtx.TenantID)
-	defer marker.Complete()
-
 	var req ConfirmBookingRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
@@ -184,7 +169,6 @@ func (h *BookingHandlers) HandleConfirmBooking(c *gin.Context) {
 		return
 	}
 
-	marker.SetSuccess(true)
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"status":  "CONFIRMED",
@@ -198,9 +182,6 @@ func (h *BookingHandlers) HandleListBookings(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
 		return
 	}
-
-	marker := h.perfTracker.StartOperation("booking_list", tenantCtx.TenantID)
-	defer marker.Complete()
 
 	limit, err := strconv.Atoi(c.DefaultQuery("limit", "50"))
 	if err != nil {
@@ -221,7 +202,6 @@ func (h *BookingHandlers) HandleListBookings(c *gin.Context) {
 		return
 	}
 
-	marker.SetSuccess(true)
 	c.JSON(http.StatusOK, gin.H{
 		"data":       bookings,
 		"totalCount": totalCount,
@@ -236,9 +216,6 @@ func (h *BookingHandlers) HandleGetMetrics(c *gin.Context) {
 		return
 	}
 
-	marker := h.perfTracker.StartOperation("booking_metrics", tenantCtx.TenantID)
-	defer marker.Complete()
-
 	metrics, err := h.bookingService.GetMetrics(tenantCtx)
 	if err != nil {
 		h.logger.System().Error("Failed to get booking metrics", "error", err, "tenantId", tenantCtx.TenantID)
@@ -246,7 +223,6 @@ func (h *BookingHandlers) HandleGetMetrics(c *gin.Context) {
 		return
 	}
 
-	marker.SetSuccess(true)
 	c.JSON(http.StatusOK, metrics)
 }
 
@@ -257,9 +233,6 @@ func (h *BookingHandlers) HandleCancelBooking(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
 		return
 	}
-
-	marker := h.perfTracker.StartOperation("booking_cancel", tenantCtx.TenantID)
-	defer marker.Complete()
 
 	traceID := c.Param("traceId")
 	if traceID == "" {
@@ -273,7 +246,6 @@ func (h *BookingHandlers) HandleCancelBooking(c *gin.Context) {
 		return
 	}
 
-	marker.SetSuccess(true)
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"status":  "CANCELLED",

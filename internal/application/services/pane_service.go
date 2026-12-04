@@ -15,7 +15,6 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/repositories"
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/services/markdown"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/security"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/mitchellh/mapstructure"
@@ -24,7 +23,6 @@ import (
 // PaneService orchestrates pane operations with cache-first repository pattern
 type PaneService struct {
 	logger               *logging.ChanneledLogger
-	perfTracker          *performance.Tracker
 	contentMapService    *ContentMapService
 	registryOrchestrator *RegistryRebuildOrchestrator
 	markdownConverter    *markdown.Converter
@@ -57,7 +55,6 @@ var slugRegex = regexp.MustCompile(`^[a-z0-9-]+$`)
 // NewPaneService creates a new pane service singleton
 func NewPaneService(
 	logger *logging.ChanneledLogger,
-	perfTracker *performance.Tracker,
 	contentMapService *ContentMapService,
 	registryOrchestrator *RegistryRebuildOrchestrator,
 	aaiService *AAIService,
@@ -65,7 +62,6 @@ func NewPaneService(
 ) *PaneService {
 	return &PaneService{
 		logger:               logger,
-		perfTracker:          perfTracker,
 		contentMapService:    contentMapService,
 		registryOrchestrator: registryOrchestrator,
 		markdownConverter:    markdown.NewConverter(),

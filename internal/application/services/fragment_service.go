@@ -12,7 +12,6 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/entities/widgets"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/types"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/AtRiskMedia/tractstack-go/internal/presentation/templates"
 )
@@ -22,7 +21,6 @@ type FragmentService struct {
 	widgetContextService    *WidgetContextService
 	sessionBeliefService    *SessionBeliefService
 	beliefEvaluationService *BeliefEvaluationService
-	perfTracker             *performance.Tracker
 	logger                  *logging.ChanneledLogger
 	buttonRenderer          *templates.UnsetButtonRenderer
 	scrollTargetSvc         *ScrollTargetService
@@ -33,7 +31,6 @@ func NewFragmentService(
 	widgetContextService *WidgetContextService,
 	sessionBeliefService *SessionBeliefService,
 	beliefEvaluationService *BeliefEvaluationService,
-	perfTracker *performance.Tracker,
 	logger *logging.ChanneledLogger,
 	buttonRenderer *templates.UnsetButtonRenderer,
 	scrollTargetSvc *ScrollTargetService,
@@ -42,7 +39,6 @@ func NewFragmentService(
 		widgetContextService:    widgetContextService,
 		sessionBeliefService:    sessionBeliefService,
 		beliefEvaluationService: beliefEvaluationService,
-		perfTracker:             perfTracker,
 		logger:                  logger,
 		buttonRenderer:          buttonRenderer,
 		scrollTargetSvc:         scrollTargetSvc,

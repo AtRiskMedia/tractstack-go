@@ -12,7 +12,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 )
 
@@ -44,14 +43,13 @@ type SourceNode struct {
 
 // ExtendSourceService serves allowlisted source under SourceRoot.
 type ExtendSourceService struct {
-	logger      *logging.ChanneledLogger
-	perfTracker *performance.Tracker
-	history     *ExtendHistoryService
+	logger  *logging.ChanneledLogger
+	history *ExtendHistoryService
 }
 
 // NewExtendSourceService creates the source file service.
-func NewExtendSourceService(logger *logging.ChanneledLogger, perfTracker *performance.Tracker) *ExtendSourceService {
-	return &ExtendSourceService{logger: logger, perfTracker: perfTracker}
+func NewExtendSourceService(logger *logging.ChanneledLogger) *ExtendSourceService {
+	return &ExtendSourceService{logger: logger}
 }
 
 // SetHistory attaches design-history snapshots for writes.

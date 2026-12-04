@@ -8,7 +8,6 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/application/services"
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/entities/content"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/internal/presentation/http/middleware"
 	"github.com/gin-gonic/gin"
 )
@@ -22,15 +21,13 @@ type BeliefIDsRequest struct {
 type BeliefHandlers struct {
 	beliefService *services.BeliefService
 	logger        *logging.ChanneledLogger
-	perfTracker   *performance.Tracker
 }
 
 // NewBeliefHandlers creates belief handlers with injected dependencies
-func NewBeliefHandlers(beliefService *services.BeliefService, logger *logging.ChanneledLogger, perfTracker *performance.Tracker) *BeliefHandlers {
+func NewBeliefHandlers(beliefService *services.BeliefService, logger *logging.ChanneledLogger) *BeliefHandlers {
 	return &BeliefHandlers{
 		beliefService: beliefService,
 		logger:        logger,
-		perfTracker:   perfTracker,
 	}
 }
 
@@ -38,8 +35,6 @@ func NewBeliefHandlers(beliefService *services.BeliefService, logger *logging.Ch
 func (h *BeliefHandlers) GetAllBeliefIDs(c *gin.Context) {
 	tenantCtx, exists := middleware.GetTenantContext(c)
 	start := time.Now()
-	marker := h.perfTracker.StartOperation("get_all_belief_ids_request", tenantCtx.TenantID)
-	defer marker.Complete()
 	h.logger.Content().Debug("Received get all belief IDs request", "method", c.Request.Method, "path", c.Request.URL.Path)
 	if !exists {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
@@ -53,8 +48,7 @@ func (h *BeliefHandlers) GetAllBeliefIDs(c *gin.Context) {
 	}
 
 	h.logger.Content().Info("Get all belief IDs request completed", "count", len(beliefIDs), "duration", time.Since(start))
-	marker.SetSuccess(true)
-	h.logger.Perf().Info("Performance for GetAllBeliefIDs request", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true)
+	h.logger.Perf().Info("Performance for GetAllBeliefIDs request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
 
 	c.JSON(http.StatusOK, gin.H{
 		"beliefIds": beliefIDs,
@@ -66,8 +60,6 @@ func (h *BeliefHandlers) GetAllBeliefIDs(c *gin.Context) {
 func (h *BeliefHandlers) GetBeliefsByIDs(c *gin.Context) {
 	tenantCtx, exists := middleware.GetTenantContext(c)
 	start := time.Now()
-	marker := h.perfTracker.StartOperation("get_beliefs_by_ids_request", tenantCtx.TenantID)
-	defer marker.Complete()
 	h.logger.Content().Debug("Received get beliefs by IDs request", "method", c.Request.Method, "path", c.Request.URL.Path)
 	if !exists {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
@@ -92,8 +84,7 @@ func (h *BeliefHandlers) GetBeliefsByIDs(c *gin.Context) {
 	}
 
 	h.logger.Content().Info("Get beliefs by IDs request completed", "requestedCount", len(req.BeliefIDs), "foundCount", len(beliefs), "duration", time.Since(start))
-	marker.SetSuccess(true)
-	h.logger.Perf().Info("Performance for GetBeliefsByIDs request", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true, "requestedCount", len(req.BeliefIDs))
+	h.logger.Perf().Info("Performance for GetBeliefsByIDs request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "requestedCount", len(req.BeliefIDs))
 
 	c.JSON(http.StatusOK, gin.H{
 		"beliefs": beliefs,
@@ -105,8 +96,6 @@ func (h *BeliefHandlers) GetBeliefsByIDs(c *gin.Context) {
 func (h *BeliefHandlers) GetBeliefByID(c *gin.Context) {
 	tenantCtx, exists := middleware.GetTenantContext(c)
 	start := time.Now()
-	marker := h.perfTracker.StartOperation("get_belief_by_id_request", tenantCtx.TenantID)
-	defer marker.Complete()
 	h.logger.Content().Debug("Received get belief by ID request", "method", c.Request.Method, "path", c.Request.URL.Path, "beliefId", c.Param("id"))
 	if !exists {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
@@ -131,8 +120,7 @@ func (h *BeliefHandlers) GetBeliefByID(c *gin.Context) {
 	}
 
 	h.logger.Content().Info("Get belief by ID request completed", "beliefId", beliefID, "found", beliefNode != nil, "duration", time.Since(start))
-	marker.SetSuccess(true)
-	h.logger.Perf().Info("Performance for GetBeliefByID request", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true, "beliefId", beliefID)
+	h.logger.Perf().Info("Performance for GetBeliefByID request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "beliefId", beliefID)
 
 	c.JSON(http.StatusOK, beliefNode)
 }
@@ -141,8 +129,6 @@ func (h *BeliefHandlers) GetBeliefByID(c *gin.Context) {
 func (h *BeliefHandlers) GetBeliefBySlug(c *gin.Context) {
 	tenantCtx, exists := middleware.GetTenantContext(c)
 	start := time.Now()
-	marker := h.perfTracker.StartOperation("get_belief_by_slug_request", tenantCtx.TenantID)
-	defer marker.Complete()
 	h.logger.Content().Debug("Received get belief by slug request", "method", c.Request.Method, "path", c.Request.URL.Path, "slug", c.Param("slug"))
 	if !exists {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
@@ -167,8 +153,7 @@ func (h *BeliefHandlers) GetBeliefBySlug(c *gin.Context) {
 	}
 
 	h.logger.Content().Info("Get belief by slug request completed", "slug", slug, "found", beliefNode != nil, "duration", time.Since(start))
-	marker.SetSuccess(true)
-	h.logger.Perf().Info("Performance for GetBeliefBySlug request", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true, "slug", slug)
+	h.logger.Perf().Info("Performance for GetBeliefBySlug request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "slug", slug)
 
 	c.JSON(http.StatusOK, beliefNode)
 }
@@ -176,8 +161,7 @@ func (h *BeliefHandlers) GetBeliefBySlug(c *gin.Context) {
 // CreateBelief creates a new belief
 func (h *BeliefHandlers) CreateBelief(c *gin.Context) {
 	tenantCtx, exists := middleware.GetTenantContext(c)
-	marker := h.perfTracker.StartOperation("create_belief_request", tenantCtx.TenantID)
-	defer marker.Complete()
+	start := time.Now()
 	if !exists {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
 		return
@@ -195,8 +179,7 @@ func (h *BeliefHandlers) CreateBelief(c *gin.Context) {
 		return
 	}
 
-	marker.SetSuccess(true)
-	h.logger.Perf().Info("Performance for CreateBelief request", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true)
+	h.logger.Perf().Info("Performance for CreateBelief request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
 
 	c.JSON(http.StatusCreated, gin.H{
 		"message":  "belief created successfully",
@@ -207,8 +190,7 @@ func (h *BeliefHandlers) CreateBelief(c *gin.Context) {
 // UpdateBelief updates an existing belief
 func (h *BeliefHandlers) UpdateBelief(c *gin.Context) {
 	tenantCtx, exists := middleware.GetTenantContext(c)
-	marker := h.perfTracker.StartOperation("update_belief_request", tenantCtx.TenantID)
-	defer marker.Complete()
+	start := time.Now()
 	if !exists {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
 		return
@@ -235,8 +217,7 @@ func (h *BeliefHandlers) UpdateBelief(c *gin.Context) {
 		return
 	}
 
-	marker.SetSuccess(true)
-	h.logger.Perf().Info("Performance for UpdateBelief request", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true, "beliefId", belief.ID)
+	h.logger.Perf().Info("Performance for UpdateBelief request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "beliefId", belief.ID)
 
 	c.JSON(http.StatusOK, gin.H{
 		"message":  "belief updated successfully",
@@ -247,8 +228,7 @@ func (h *BeliefHandlers) UpdateBelief(c *gin.Context) {
 // DeleteBelief deletes a belief
 func (h *BeliefHandlers) DeleteBelief(c *gin.Context) {
 	tenantCtx, exists := middleware.GetTenantContext(c)
-	marker := h.perfTracker.StartOperation("delete_belief_request", tenantCtx.TenantID)
-	defer marker.Complete()
+	start := time.Now()
 	if !exists {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
 		return
@@ -266,8 +246,7 @@ func (h *BeliefHandlers) DeleteBelief(c *gin.Context) {
 		return
 	}
 
-	marker.SetSuccess(true)
-	h.logger.Perf().Info("Performance for DeleteBelief request", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true, "beliefId", beliefID)
+	h.logger.Perf().Info("Performance for DeleteBelief request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "beliefId", beliefID)
 
 	c.JSON(http.StatusOK, gin.H{
 		"message":  "belief deleted successfully",

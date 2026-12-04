@@ -6,7 +6,6 @@ import (
 
 	"github.com/AtRiskMedia/tractstack-go/internal/application/services"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/internal/presentation/http/middleware"
 	"github.com/gin-gonic/gin"
 )
@@ -15,15 +14,13 @@ import (
 type ExtendAssetHandlers struct {
 	assetService *services.ExtendAssetService
 	logger       *logging.ChanneledLogger
-	perfTracker  *performance.Tracker
 }
 
 // NewExtendAssetHandlers constructs asset handlers.
-func NewExtendAssetHandlers(assetService *services.ExtendAssetService, logger *logging.ChanneledLogger, perfTracker *performance.Tracker) *ExtendAssetHandlers {
+func NewExtendAssetHandlers(assetService *services.ExtendAssetService, logger *logging.ChanneledLogger) *ExtendAssetHandlers {
 	return &ExtendAssetHandlers{
 		assetService: assetService,
 		logger:       logger,
-		perfTracker:  perfTracker,
 	}
 }
 

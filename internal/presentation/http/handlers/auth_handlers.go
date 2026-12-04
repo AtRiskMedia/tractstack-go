@@ -8,7 +8,6 @@ import (
 
 	"github.com/AtRiskMedia/tractstack-go/internal/application/services"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/internal/presentation/http/middleware"
 	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 	"github.com/gin-gonic/gin"
@@ -23,7 +22,6 @@ type LookupLeadRequest struct {
 type AuthHandlers struct {
 	authService *services.AuthService
 	logger      *logging.ChanneledLogger
-	perfTracker *performance.Tracker
 }
 
 // VerifyLeadRequest contains auth fields for lead verification request
@@ -65,11 +63,10 @@ type RefreshTokenResponse struct {
 }
 
 // NewAuthHandlers creates auth handlers with injected dependencies
-func NewAuthHandlers(authService *services.AuthService, logger *logging.ChanneledLogger, perfTracker *performance.Tracker) *AuthHandlers {
+func NewAuthHandlers(authService *services.AuthService, logger *logging.ChanneledLogger) *AuthHandlers {
 	return &AuthHandlers{
 		authService: authService,
 		logger:      logger,
-		perfTracker: perfTracker,
 	}
 }
 
@@ -82,8 +79,6 @@ func (h *AuthHandlers) GetDecodeProfile(c *gin.Context) {
 	}
 
 	start := time.Now()
-	marker := h.perfTracker.StartOperation("get_decode_profile_request", tenantCtx.TenantID)
-	defer marker.Complete()
 	h.logger.Auth().Debug("Received decode profile request", "method", c.Request.Method, "path", c.Request.URL.Path, "tenantId", tenantCtx.TenantID)
 
 	// Get Authorization header
@@ -106,8 +101,7 @@ func (h *AuthHandlers) GetDecodeProfile(c *gin.Context) {
 	}
 
 	h.logger.Auth().Info("Profile token decoded successfully", "tenantId", tenantCtx.TenantID, "hasProfile", result.Profile != nil, "duration", time.Since(start))
-	marker.SetSuccess(true)
-	h.logger.Perf().Info("Performance for GetDecodeProfile request", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true)
+	h.logger.Perf().Info("Performance for GetDecodeProfile request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
 
 	c.JSON(http.StatusOK, gin.H{"profile": result.Profile})
 }
@@ -121,8 +115,6 @@ func (h *AuthHandlers) GetAuthStatus(c *gin.Context) {
 	}
 
 	start := time.Now()
-	marker := h.perfTracker.StartOperation("get_auth_status_request", tenantCtx.TenantID)
-	defer marker.Complete()
 	h.logger.Auth().Debug("Received auth status request", "method", c.Request.Method, "path", c.Request.URL.Path, "tenantId", tenantCtx.TenantID)
 
 	token := extractAuthToken(c)
@@ -153,8 +145,7 @@ func (h *AuthHandlers) GetAuthStatus(c *gin.Context) {
 	}
 
 	h.logger.Auth().Info("Auth status check completed", "tenantId", tenantCtx.TenantID, "authenticated", authenticated, "method", authMethod, "duration", time.Since(start))
-	marker.SetSuccess(true)
-	h.logger.Perf().Info("Performance for GetAuthStatus request", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true)
+	h.logger.Perf().Info("Performance for GetAuthStatus request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
 
 	c.JSON(http.StatusOK, response)
 }
@@ -257,8 +248,6 @@ func (h *AuthHandlers) PostLogin(c *gin.Context) {
 	}
 
 	start := time.Now()
-	marker := h.perfTracker.StartOperation("post_login_request", tenantCtx.TenantID)
-	defer marker.Complete()
 	h.logger.Auth().Debug("Received login request", "method", c.Request.Method, "path", c.Request.URL.Path, "tenantId", tenantCtx.TenantID)
 
 	var loginReq struct {
@@ -281,8 +270,7 @@ func (h *AuthHandlers) PostLogin(c *gin.Context) {
 
 	if !result.Success {
 		h.logger.Auth().Warn("Login attempt failed", "tenantId", tenantCtx.TenantID, "error", result.Error, "duration", time.Since(start))
-		marker.SetSuccess(false)
-		h.logger.Perf().Info("Performance for PostLogin request", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", false)
+		h.logger.Perf().Info("Performance for PostLogin request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", false)
 
 		c.JSON(http.StatusUnauthorized, gin.H{"error": result.Error})
 		return
@@ -297,8 +285,7 @@ func (h *AuthHandlers) PostLogin(c *gin.Context) {
 	c.SetCookie(cookieName, result.Token, 86400, "/", cookieDomain, cookieSecure(c), true)
 
 	h.logger.Auth().Info("Login successful", "tenantId", tenantCtx.TenantID, "role", result.Role, "domain", cookieDomain, "duration", time.Since(start))
-	marker.SetSuccess(true)
-	h.logger.Perf().Info("Performance for PostLogin request", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true)
+	h.logger.Perf().Info("Performance for PostLogin request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
 
 	resp := gin.H{
 		"status": "ok",
@@ -323,8 +310,6 @@ func (h *AuthHandlers) PostLogout(c *gin.Context) {
 	}
 
 	start := time.Now()
-	marker := h.perfTracker.StartOperation("post_logout_request", tenantCtx.TenantID)
-	defer marker.Complete()
 	h.logger.Auth().Debug("Received logout request", "method", c.Request.Method, "path", c.Request.URL.Path, "tenantId", tenantCtx.TenantID)
 
 	cookieDomain := cookieDomainFor(tenantCtx)
@@ -333,8 +318,7 @@ func (h *AuthHandlers) PostLogout(c *gin.Context) {
 	c.SetCookie("editor_auth", "", -1, "/", cookieDomain, secure, true)
 
 	h.logger.Auth().Info("Logout completed", "tenantId", tenantCtx.TenantID, "domain", cookieDomain, "duration", time.Since(start))
-	marker.SetSuccess(true)
-	h.logger.Perf().Info("Performance for PostLogout request", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true)
+	h.logger.Perf().Info("Performance for PostLogout request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
 
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
@@ -351,8 +335,6 @@ func (h *AuthHandlers) PostRefreshToken(c *gin.Context) {
 	}
 
 	start := time.Now()
-	marker := h.perfTracker.StartOperation("post_refresh_token_request", tenantCtx.TenantID)
-	defer marker.Complete()
 	h.logger.Auth().Debug("Received refresh token request", "method", c.Request.Method, "path", c.Request.URL.Path, "tenantId", tenantCtx.TenantID)
 
 	var currentToken string
@@ -401,8 +383,7 @@ func (h *AuthHandlers) PostRefreshToken(c *gin.Context) {
 	}
 
 	h.logger.Auth().Info("Token refresh successful", "tenantId", tenantCtx.TenantID, "role", p.Role, "source", tokenSource, "duration", time.Since(start))
-	marker.SetSuccess(true)
-	h.logger.Perf().Info("Performance for PostRefreshToken request", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true)
+	h.logger.Perf().Info("Performance for PostRefreshToken request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
 
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,

@@ -8,7 +8,6 @@ import (
 
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/entities/content"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/security"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 )
@@ -16,15 +15,13 @@ import (
 // EpinetService orchestrates epinet operations with cache-first repository pattern
 type EpinetService struct {
 	logger            *logging.ChanneledLogger
-	perfTracker       *performance.Tracker
 	contentMapService *ContentMapService
 }
 
 // NewEpinetService creates a new epinet service singleton
-func NewEpinetService(logger *logging.ChanneledLogger, perfTracker *performance.Tracker, contentMapService *ContentMapService) *EpinetService {
+func NewEpinetService(logger *logging.ChanneledLogger, contentMapService *ContentMapService) *EpinetService {
 	return &EpinetService{
 		logger:            logger,
-		perfTracker:       perfTracker,
 		contentMapService: contentMapService,
 	}
 }
@@ -32,8 +29,6 @@ func NewEpinetService(logger *logging.ChanneledLogger, perfTracker *performance.
 // GetAllIDs returns all epinet IDs for a tenant by leveraging the robust repository.
 func (s *EpinetService) GetAllIDs(tenantCtx *tenant.Context) ([]string, error) {
 	start := time.Now()
-	marker := s.perfTracker.StartOperation("get_all_epinet_ids", tenantCtx.TenantID)
-	defer marker.Complete()
 	epinetRepo := tenantCtx.EpinetRepo()
 
 	// The repository's FindAll method is now the cache-aware entry point.
@@ -49,8 +44,7 @@ func (s *EpinetService) GetAllIDs(tenantCtx *tenant.Context) ([]string, error) {
 	}
 
 	s.logger.Content().Info("Successfully retrieved all epinet IDs", "tenantId", tenantCtx.TenantID, "count", len(ids), "duration", time.Since(start))
-	marker.SetSuccess(true)
-	s.logger.Perf().Info("Performance for GetAllEpinetIDs", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true)
+	s.logger.Perf().Info("Performance for GetAllEpinetIDs", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
 
 	return ids, nil
 }
@@ -58,8 +52,6 @@ func (s *EpinetService) GetAllIDs(tenantCtx *tenant.Context) ([]string, error) {
 // GetByID returns an epinet by ID (cache-first via repository)
 func (s *EpinetService) GetByID(tenantCtx *tenant.Context, id string) (*content.EpinetNode, error) {
 	start := time.Now()
-	marker := s.perfTracker.StartOperation("get_epinet_by_id", tenantCtx.TenantID)
-	defer marker.Complete()
 	if id == "" {
 		return nil, fmt.Errorf("epinet ID cannot be empty")
 	}
@@ -71,8 +63,7 @@ func (s *EpinetService) GetByID(tenantCtx *tenant.Context, id string) (*content.
 	}
 
 	s.logger.Content().Info("Successfully retrieved epinet by ID", "tenantId", tenantCtx.TenantID, "epinetId", id, "found", epinet != nil, "duration", time.Since(start))
-	marker.SetSuccess(true)
-	s.logger.Perf().Info("Performance for GetEpinetByID", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true, "epinetId", id)
+	s.logger.Perf().Info("Performance for GetEpinetByID", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "epinetId", id)
 
 	return epinet, nil
 }
@@ -80,8 +71,6 @@ func (s *EpinetService) GetByID(tenantCtx *tenant.Context, id string) (*content.
 // GetByIDs returns multiple epinets by IDs (cache-first with bulk loading via repository)
 func (s *EpinetService) GetByIDs(tenantCtx *tenant.Context, ids []string) ([]*content.EpinetNode, error) {
 	start := time.Now()
-	marker := s.perfTracker.StartOperation("get_epinets_by_ids", tenantCtx.TenantID)
-	defer marker.Complete()
 	if len(ids) == 0 {
 		return []*content.EpinetNode{}, nil
 	}
@@ -93,8 +82,7 @@ func (s *EpinetService) GetByIDs(tenantCtx *tenant.Context, ids []string) ([]*co
 	}
 
 	s.logger.Content().Info("Successfully retrieved epinets by IDs", "tenantId", tenantCtx.TenantID, "requestedCount", len(ids), "foundCount", len(epinets), "duration", time.Since(start))
-	marker.SetSuccess(true)
-	s.logger.Perf().Info("Performance for GetEpinetsByIDs", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true, "requestedCount", len(ids))
+	s.logger.Perf().Info("Performance for GetEpinetsByIDs", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "requestedCount", len(ids))
 
 	return epinets, nil
 }
@@ -102,8 +90,6 @@ func (s *EpinetService) GetByIDs(tenantCtx *tenant.Context, ids []string) ([]*co
 // Create creates a new epinet
 func (s *EpinetService) Create(tenantCtx *tenant.Context, epinet *content.EpinetNode) error {
 	start := time.Now()
-	marker := s.perfTracker.StartOperation("create_epinet", tenantCtx.TenantID)
-	defer marker.Complete()
 	if epinet.ID == "" {
 		epinet.ID = security.GenerateULID()
 	}
@@ -129,8 +115,7 @@ func (s *EpinetService) Create(tenantCtx *tenant.Context, epinet *content.Epinet
 	}
 
 	s.logger.Content().Info("Successfully created epinet", "tenantId", tenantCtx.TenantID, "epinetId", epinet.ID, "title", epinet.Title, "duration", time.Since(start))
-	marker.SetSuccess(true)
-	s.logger.Perf().Info("Performance for CreateEpinet", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true, "epinetId", epinet.ID)
+	s.logger.Perf().Info("Performance for CreateEpinet", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "epinetId", epinet.ID)
 
 	return nil
 }
@@ -138,8 +123,6 @@ func (s *EpinetService) Create(tenantCtx *tenant.Context, epinet *content.Epinet
 // Update updates an existing epinet
 func (s *EpinetService) Update(tenantCtx *tenant.Context, epinet *content.EpinetNode) error {
 	start := time.Now()
-	marker := s.perfTracker.StartOperation("update_epinet", tenantCtx.TenantID)
-	defer marker.Complete()
 	if epinet == nil {
 		return fmt.Errorf("epinet cannot be nil")
 	}
@@ -173,8 +156,7 @@ func (s *EpinetService) Update(tenantCtx *tenant.Context, epinet *content.Epinet
 	}
 
 	s.logger.Content().Info("Successfully updated epinet", "tenantId", tenantCtx.TenantID, "epinetId", epinet.ID, "title", epinet.Title, "duration", time.Since(start))
-	marker.SetSuccess(true)
-	s.logger.Perf().Info("Performance for UpdateEpinet", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true, "epinetId", epinet.ID)
+	s.logger.Perf().Info("Performance for UpdateEpinet", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "epinetId", epinet.ID)
 
 	return nil
 }
@@ -182,8 +164,6 @@ func (s *EpinetService) Update(tenantCtx *tenant.Context, epinet *content.Epinet
 // Delete deletes an epinet
 func (s *EpinetService) Delete(tenantCtx *tenant.Context, id string) error {
 	start := time.Now()
-	marker := s.perfTracker.StartOperation("delete_epinet", tenantCtx.TenantID)
-	defer marker.Complete()
 	if id == "" {
 		return fmt.Errorf("epinet ID cannot be empty")
 	}
@@ -213,8 +193,7 @@ func (s *EpinetService) Delete(tenantCtx *tenant.Context, id string) error {
 	}
 
 	s.logger.Content().Info("Successfully deleted epinet", "tenantId", tenantCtx.TenantID, "epinetId", id, "duration", time.Since(start))
-	marker.SetSuccess(true)
-	s.logger.Perf().Info("Performance for DeleteEpinet", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true, "epinetId", id)
+	s.logger.Perf().Info("Performance for DeleteEpinet", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "epinetId", id)
 
 	return nil
 }

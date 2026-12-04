@@ -9,7 +9,6 @@ import (
 
 	"github.com/AtRiskMedia/tractstack-go/internal/application/services"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/AtRiskMedia/tractstack-go/internal/presentation/http/middleware"
 	"github.com/gin-gonic/gin"
@@ -21,7 +20,6 @@ type ExtendHistoryHandlers struct {
 	registryService *services.ExtendRegistryService
 	tenantManager   *tenant.Manager
 	logger          *logging.ChanneledLogger
-	perfTracker     *performance.Tracker
 }
 
 // NewExtendHistoryHandlers constructs history handlers.
@@ -30,14 +28,12 @@ func NewExtendHistoryHandlers(
 	registryService *services.ExtendRegistryService,
 	tenantManager *tenant.Manager,
 	logger *logging.ChanneledLogger,
-	perfTracker *performance.Tracker,
 ) *ExtendHistoryHandlers {
 	return &ExtendHistoryHandlers{
 		historyService:  historyService,
 		registryService: registryService,
 		tenantManager:   tenantManager,
 		logger:          logger,
-		perfTracker:     perfTracker,
 	}
 }
 

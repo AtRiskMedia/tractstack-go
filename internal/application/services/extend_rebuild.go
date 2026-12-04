@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/security"
 	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 )
@@ -60,14 +59,13 @@ type RebuildJobResponse struct {
 
 // ExtendRebuildService serves /api/v1/extend/rebuild*.
 type ExtendRebuildService struct {
-	logger      *logging.ChanneledLogger
-	perfTracker *performance.Tracker
-	history     *ExtendHistoryService
+	logger  *logging.ChanneledLogger
+	history *ExtendHistoryService
 }
 
 // NewExtendRebuildService creates the rebuild job service.
-func NewExtendRebuildService(logger *logging.ChanneledLogger, perfTracker *performance.Tracker) *ExtendRebuildService {
-	return &ExtendRebuildService{logger: logger, perfTracker: perfTracker}
+func NewExtendRebuildService(logger *logging.ChanneledLogger) *ExtendRebuildService {
+	return &ExtendRebuildService{logger: logger}
 }
 
 // SetHistory attaches provisional site history on rebuild queue / finalize.

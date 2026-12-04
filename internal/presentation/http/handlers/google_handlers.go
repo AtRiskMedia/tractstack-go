@@ -11,7 +11,6 @@ import (
 
 	"github.com/AtRiskMedia/tractstack-go/internal/application/services"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/AtRiskMedia/tractstack-go/internal/presentation/http/middleware"
 	"github.com/gin-gonic/gin"
@@ -23,7 +22,6 @@ type GoogleHandlers struct {
 	youtubeService *services.YouTubeService
 	configService  *services.ConfigService
 	logger         *logging.ChanneledLogger
-	perfTracker    *performance.Tracker
 }
 
 // NewGoogleHandlers creates google oauth handlers.
@@ -32,14 +30,12 @@ func NewGoogleHandlers(
 	youtubeService *services.YouTubeService,
 	configService *services.ConfigService,
 	logger *logging.ChanneledLogger,
-	perfTracker *performance.Tracker,
 ) *GoogleHandlers {
 	return &GoogleHandlers{
 		oauthService:   oauthService,
 		youtubeService: youtubeService,
 		configService:  configService,
 		logger:         logger,
-		perfTracker:    perfTracker,
 	}
 }
 

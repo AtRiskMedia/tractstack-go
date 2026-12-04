@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 )
 
@@ -31,8 +30,7 @@ const (
 )
 
 type AAIService struct {
-	logger      *logging.ChanneledLogger
-	perfTracker *performance.Tracker
+	logger *logging.ChanneledLogger
 
 	// gatewayBaseURL is the LLM Gateway origin used by Complete and Models.
 	gatewayBaseURL string
@@ -42,10 +40,9 @@ type AAIService struct {
 	modelsFetchedAt time.Time
 }
 
-func NewAAIService(logger *logging.ChanneledLogger, perfTracker *performance.Tracker) *AAIService {
+func NewAAIService(logger *logging.ChanneledLogger) *AAIService {
 	return &AAIService{
 		logger:         logger,
-		perfTracker:    perfTracker,
 		gatewayBaseURL: aaiGatewayBaseURL,
 	}
 }
@@ -80,8 +77,6 @@ type aaiResponse struct {
 
 func (s *AAIService) Aai(tenantCtx *tenant.Context, request AaiRequest) (any, error) {
 	start := time.Now()
-	marker := s.perfTracker.StartOperation("aai_service_aai", tenantCtx.TenantID)
-	defer marker.Complete()
 	s.logger.System().Debug("Executing AAI task", "tenantId", tenantCtx.TenantID)
 
 	if !tenant.ModuleConnected(tenantCtx.Config, tenant.ModuleAAI) {
@@ -167,8 +162,7 @@ func (s *AAIService) Aai(tenantCtx *tenant.Context, request AaiRequest) (any, er
 	}
 
 	s.logger.System().Info("Assembly AI LLM Gateway call successful", "tenantId", tenantCtx.TenantID, "duration", time.Since(start))
-	marker.SetSuccess(true)
-	s.logger.Perf().Info("Performance for AAI service call", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true)
+	s.logger.Perf().Info("Performance for AAI service call", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
 
 	return parsedResponse, nil
 }
@@ -289,8 +283,6 @@ type aaiCompleteResponse struct {
 // Retry-After fits within the timeout.
 func (s *AAIService) Complete(tenantCtx *tenant.Context, call Call) (*Completion, error) {
 	start := time.Now()
-	marker := s.perfTracker.StartOperation("aai_service_complete", tenantCtx.TenantID)
-	defer marker.Complete()
 
 	if !tenant.ModuleConnected(tenantCtx.Config, tenant.ModuleAAI) {
 		s.logger.System().Warn("AAI API key not configured", "tenantId", tenantCtx.TenantID)
@@ -391,8 +383,7 @@ func (s *AAIService) Complete(tenantCtx *tenant.Context, call Call) (*Completion
 	}
 
 	s.logger.System().Info("Assembly AI LLM Gateway call successful", "tenantId", tenantCtx.TenantID, "duration", time.Since(start))
-	marker.SetSuccess(true)
-	s.logger.Perf().Info("Performance for AAI service call", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true)
+	s.logger.Perf().Info("Performance for AAI service call", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
 
 	return completion, nil
 }

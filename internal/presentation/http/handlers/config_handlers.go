@@ -10,7 +10,6 @@ import (
 
 	"github.com/AtRiskMedia/tractstack-go/internal/application/services"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/AtRiskMedia/tractstack-go/internal/presentation/http/middleware"
 	"github.com/AtRiskMedia/tractstack-go/pkg/config"
@@ -66,7 +65,6 @@ type ConfigHandlers struct {
 	configService *services.ConfigService
 	bunnyService  *services.BunnyService
 	logger        *logging.ChanneledLogger
-	perfTracker   *performance.Tracker
 }
 
 // NewConfigHandlers creates config handlers with injected dependencies
@@ -74,13 +72,11 @@ func NewConfigHandlers(
 	configService *services.ConfigService,
 	bunnyService *services.BunnyService,
 	logger *logging.ChanneledLogger,
-	perfTracker *performance.Tracker,
 ) *ConfigHandlers {
 	return &ConfigHandlers{
 		configService: configService,
 		bunnyService:  bunnyService,
 		logger:        logger,
-		perfTracker:   perfTracker,
 	}
 }
 
@@ -93,13 +89,10 @@ func (h *ConfigHandlers) GetBrandConfig(c *gin.Context) {
 	}
 
 	start := time.Now()
-	marker := h.perfTracker.StartOperation("get_brand_config_request", tenantCtx.TenantID)
-	defer marker.Complete()
 	h.logger.System().Debug("Received get brand config request", "method", c.Request.Method, "path", c.Request.URL.Path)
 
 	// Return current brand configuration
-	marker.SetSuccess(true)
-	h.logger.Perf().Info("Performance for GetBrandConfig request", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true)
+	h.logger.Perf().Info("Performance for GetBrandConfig request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
 	h.logger.System().Info("Get brand config request completed", "duration", time.Since(start))
 
 	brandConfig := *tenantCtx.Config.BrandConfig
@@ -129,8 +122,6 @@ func (h *ConfigHandlers) UpdateBrandConfig(c *gin.Context) {
 	}
 
 	start := time.Now()
-	marker := h.perfTracker.StartOperation("update_brand_config_request", tenantCtx.TenantID)
-	defer marker.Complete()
 	h.logger.System().Debug("Received update brand config request", "method", c.Request.Method, "path", c.Request.URL.Path)
 
 	// Parse request
@@ -171,8 +162,7 @@ func (h *ConfigHandlers) UpdateBrandConfig(c *gin.Context) {
 	tenantCtx.Config.BrandConfig = updatedConfig
 
 	h.logger.System().Info("Update brand config request completed", "duration", time.Since(start))
-	marker.SetSuccess(true)
-	h.logger.Perf().Info("Performance for UpdateBrandConfig request", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true)
+	h.logger.Perf().Info("Performance for UpdateBrandConfig request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
 
 	c.JSON(http.StatusOK, gin.H{"message": "Brand configuration updated successfully"})
 }
@@ -186,8 +176,6 @@ func (h *ConfigHandlers) GetAdvancedConfig(c *gin.Context) {
 	}
 
 	start := time.Now()
-	marker := h.perfTracker.StartOperation("get_advanced_config_request", tenantCtx.TenantID)
-	defer marker.Complete()
 	h.logger.System().Debug("Received get advanced config request", "method", c.Request.Method, "path", c.Request.URL.Path)
 
 	// Check configuration status (never expose actual values)
@@ -227,8 +215,7 @@ func (h *ConfigHandlers) GetAdvancedConfig(c *gin.Context) {
 	status.YouTubeWebSubLastNotice = tenantCtx.Config.YouTubeWebSubLastNotice
 
 	h.logger.System().Info("Get advanced config request completed", "duration", time.Since(start))
-	marker.SetSuccess(true)
-	h.logger.Perf().Info("Performance for GetAdvancedConfig request", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true)
+	h.logger.Perf().Info("Performance for GetAdvancedConfig request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
 
 	c.JSON(http.StatusOK, gin.H{"data": status})
 }
@@ -242,8 +229,6 @@ func (h *ConfigHandlers) UpdateAdvancedConfig(c *gin.Context) {
 	}
 
 	start := time.Now()
-	marker := h.perfTracker.StartOperation("update_advanced_config_request", tenantCtx.TenantID)
-	defer marker.Complete()
 	h.logger.System().Debug("Received update advanced config request", "method", c.Request.Method, "path", c.Request.URL.Path)
 
 	// Define local request struct to include new fields without modifying service interface yet
@@ -384,8 +369,7 @@ func (h *ConfigHandlers) UpdateAdvancedConfig(c *gin.Context) {
 	}
 
 	h.logger.System().Info("Update advanced config request completed", "duration", time.Since(start))
-	marker.SetSuccess(true)
-	h.logger.Perf().Info("Performance for UpdateAdvancedConfig request", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true)
+	h.logger.Perf().Info("Performance for UpdateAdvancedConfig request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
 
 	c.JSON(http.StatusOK, gin.H{"message": "Configuration updated successfully"})
 }

@@ -6,7 +6,6 @@ import (
 
 	"github.com/AtRiskMedia/tractstack-go/internal/application/services"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/internal/presentation/http/middleware"
 	"github.com/gin-gonic/gin"
 )
@@ -15,19 +14,16 @@ import (
 type ExtendRebuildHandlers struct {
 	rebuildService *services.ExtendRebuildService
 	logger         *logging.ChanneledLogger
-	perfTracker    *performance.Tracker
 }
 
 // NewExtendRebuildHandlers constructs rebuild handlers.
 func NewExtendRebuildHandlers(
 	rebuildService *services.ExtendRebuildService,
 	logger *logging.ChanneledLogger,
-	perfTracker *performance.Tracker,
 ) *ExtendRebuildHandlers {
 	return &ExtendRebuildHandlers{
 		rebuildService: rebuildService,
 		logger:         logger,
-		perfTracker:    perfTracker,
 	}
 }
 

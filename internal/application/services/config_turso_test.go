@@ -11,7 +11,7 @@ import (
 // query whose first request gets no response succeeds on the second.
 func TestConfigServiceTursoConnectionTestRetries(t *testing.T) {
 	srv := tursotest.New(t)
-	service := NewConfigService(nil, nil)
+	service := NewConfigService(nil)
 
 	srv.Drop(1)
 	if err := service.TestTursoConnection(srv.URL, "token"); err != nil {

@@ -6,21 +6,18 @@ import (
 	"time"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 )
 
 // DBService handles database connectivity and health checking
 type DBService struct {
-	logger      *logging.ChanneledLogger
-	perfTracker *performance.Tracker
+	logger *logging.ChanneledLogger
 }
 
 // NewDBService creates a new database service
-func NewDBService(logger *logging.ChanneledLogger, perfTracker *performance.Tracker) *DBService {
+func NewDBService(logger *logging.ChanneledLogger) *DBService {
 	return &DBService{
-		logger:      logger,
-		perfTracker: perfTracker,
+		logger: logger,
 	}
 }
 

@@ -7,7 +7,6 @@ import (
 
 	"github.com/AtRiskMedia/tractstack-go/internal/application/services"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/internal/presentation/http/middleware"
 	"github.com/gin-gonic/gin"
 )
@@ -16,15 +15,13 @@ import (
 type OrphanAnalysisHandlers struct {
 	orphanAnalysisService *services.OrphanAnalysisService
 	logger                *logging.ChanneledLogger
-	perfTracker           *performance.Tracker
 }
 
 // NewOrphanAnalysisHandlers creates orphan analysis handlers with injected dependencies
-func NewOrphanAnalysisHandlers(orphanAnalysisService *services.OrphanAnalysisService, logger *logging.ChanneledLogger, perfTracker *performance.Tracker) *OrphanAnalysisHandlers {
+func NewOrphanAnalysisHandlers(orphanAnalysisService *services.OrphanAnalysisService, logger *logging.ChanneledLogger) *OrphanAnalysisHandlers {
 	return &OrphanAnalysisHandlers{
 		orphanAnalysisService: orphanAnalysisService,
 		logger:                logger,
-		perfTracker:           perfTracker,
 	}
 }
 
@@ -37,8 +34,6 @@ func (h *OrphanAnalysisHandlers) GetOrphanAnalysis(c *gin.Context) {
 	}
 
 	start := time.Now()
-	marker := h.perfTracker.StartOperation("orphan_analysis_request", tenantCtx.TenantID)
-	defer marker.Complete()
 	h.logger.Content().Debug("Received get orphan analysis request", "method", c.Request.Method, "path", c.Request.URL.Path)
 
 	// Get client's ETag for cache validation
@@ -56,8 +51,7 @@ func (h *OrphanAnalysisHandlers) GetOrphanAnalysis(c *gin.Context) {
 	}
 
 	h.logger.Content().Info("Get orphan analysis request completed", "duration", time.Since(start))
-	marker.SetSuccess(true)
-	h.logger.Perf().Info("Performance for GetOrphanAnalysis request", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true)
+	h.logger.Perf().Info("Performance for GetOrphanAnalysis request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
 
 	c.JSON(http.StatusOK, payload)
 }

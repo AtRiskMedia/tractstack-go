@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/types"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/gin-gonic/gin"
 )
@@ -42,13 +41,11 @@ func isBotUserAgent(ua string) bool {
 }
 
 // TenantMiddleware creates middleware that extracts tenant information and creates a full tenant context.
-func TenantMiddleware(tenantManager *tenant.Manager, perfTracker *performance.Tracker) gin.HandlerFunc {
+func TenantMiddleware(tenantManager *tenant.Manager) gin.HandlerFunc {
 	logger := tenantManager.GetLogger()
 
 	return func(c *gin.Context) {
 		start := time.Now()
-		marker := perfTracker.StartOperation("middleware_tenant_resolution", "unknown")
-		defer marker.Complete()
 
 		// 1. Explicit Identity
 		tenantID := c.GetHeader("X-Tenant-ID")
@@ -68,12 +65,6 @@ func TenantMiddleware(tenantManager *tenant.Manager, perfTracker *performance.Tr
 			}
 		}
 
-		marker.AddMetadata("path", c.Request.URL.Path)
-		marker.AddMetadata("method", c.Request.Method)
-		if tenantID != "" {
-			marker.TenantID = tenantID
-		}
-
 		if tenantID == "" {
 			// 3. Stateful Verification & Bot Silencing
 			hasState := false
@@ -82,16 +73,12 @@ func TenantMiddleware(tenantManager *tenant.Manager, perfTracker *performance.Tr
 			}
 
 			if !hasState && isBotUserAgent(c.Request.UserAgent()) {
-				marker.SetSuccess(false)
-				marker.SetError(fmt.Errorf("bot request discarded"))
 				c.AbortWithStatus(http.StatusForbidden)
 				return
 			}
 
 			errMsg := "X-Tenant-ID header or registered domain is required"
 			logger.Tenant().Warn(errMsg, "path", c.Request.URL.Path, "host", c.Request.Host)
-			marker.SetSuccess(false)
-			marker.SetError(fmt.Errorf("%s", errMsg))
 			c.JSON(http.StatusBadRequest, gin.H{"error": errMsg})
 			c.Abort()
 			return
@@ -120,7 +107,6 @@ func TenantMiddleware(tenantManager *tenant.Manager, perfTracker *performance.Tr
 					c.Set("tenant", safeCtx)
 					c.Set("setupNeeded", true)
 					c.Set("tenantId", "default")
-					marker.SetSuccess(true)
 					c.Next()
 					return
 				}
@@ -128,8 +114,6 @@ func TenantMiddleware(tenantManager *tenant.Manager, perfTracker *performance.Tr
 
 			errMsg := fmt.Sprintf("tenant '%s' not found or failed to initialize", tenantID)
 			logger.Tenant().Error(errMsg, "error", err, "tenantId", tenantID)
-			marker.SetSuccess(false)
-			marker.SetError(err)
 			c.JSON(http.StatusNotFound, gin.H{"error": "tenant not found"})
 			c.Abort()
 			return
@@ -184,7 +168,6 @@ func TenantMiddleware(tenantManager *tenant.Manager, perfTracker *performance.Tr
 			"duration", time.Since(start),
 			"database", tenantCtx.GetDatabaseInfo(),
 		)
-		marker.SetSuccess(true)
 
 		c.Set("tenant", tenantCtx)
 

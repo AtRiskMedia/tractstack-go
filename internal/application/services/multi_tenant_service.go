@@ -12,7 +12,6 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/database"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/email"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/security"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	pkgconfig "github.com/AtRiskMedia/tractstack-go/pkg/config"
@@ -24,7 +23,6 @@ type MultiTenantService struct {
 	tenantManager *tenant.Manager
 	emailService  email.Service
 	logger        *logging.ChanneledLogger
-	perfTracker   *performance.Tracker
 }
 
 // NewMultiTenantService creates a new MultiTenantService.
@@ -32,13 +30,11 @@ func NewMultiTenantService(
 	tenantManager *tenant.Manager,
 	emailService email.Service,
 	logger *logging.ChanneledLogger,
-	perfTracker *performance.Tracker,
 ) *MultiTenantService {
 	return &MultiTenantService{
 		tenantManager: tenantManager,
 		emailService:  emailService,
 		logger:        logger,
-		perfTracker:   perfTracker,
 	}
 }
 
@@ -65,15 +61,12 @@ type CapacityResult struct {
 
 // ProvisionTenant handles the creation of a new, reserved tenant.
 func (s *MultiTenantService) ProvisionTenant(req ProvisionRequest) error {
-	marker := s.perfTracker.StartOperation("service_provision_tenant", req.TenantID)
-	defer marker.Complete()
 
 	if len(req.Domains) == 0 {
 		req.Domains = []string{"*"}
 	}
 
 	if err := s.validateProvisionRequest(req); err != nil {
-		marker.SetError(err)
 		return err
 	}
 
@@ -86,7 +79,6 @@ func (s *MultiTenantService) ProvisionTenant(req ProvisionRequest) error {
 	} else {
 		hashedBytes, err := bcrypt.GenerateFromPassword([]byte(req.AdminPassword), bcrypt.DefaultCost)
 		if err != nil {
-			marker.SetError(err)
 			return fmt.Errorf("failed to hash password: %w", err)
 		}
 		finalPasswordHash = string(hashedBytes)
@@ -105,47 +97,38 @@ func (s *MultiTenantService) ProvisionTenant(req ProvisionRequest) error {
 	}
 
 	if err := s.saveTenantConfig(newConfig); err != nil {
-		marker.SetError(err)
 		return err
 	}
 
 	// Create initial brand.json with SITE_URL from the first domain in the list
 	if err := s.saveInitialBrandConfig(req.TenantID, req.Domains[0], req.AdminEmail); err != nil {
-		marker.SetError(err)
 		return err
 	}
 
 	if err := s.copyDefaultStyles(req.TenantID); err != nil {
-		marker.SetError(err)
 		return err
 	}
 
 	if err := s.copyDefaultFonts(req.TenantID); err != nil {
-		marker.SetError(err)
 		return err
 	}
 
 	if err := s.copyDefaultDesigns(req.TenantID); err != nil {
-		marker.SetError(err)
 		return err
 	}
 
 	if err := s.copyDefaultEmails(req.TenantID); err != nil {
-		marker.SetError(err)
 		return err
 	}
 
 	if err := s.copyDefaultRecipes(req.TenantID); err != nil {
-		marker.SetError(err)
 		return err
 	}
 
 	if err := s.updateTenantRegistry(req.TenantID, "reserved", req.Domains); err != nil {
-		marker.SetError(err)
 		return err
 	}
 
-	marker.SetSuccess(true)
 	s.logger.Tenant().Info("Tenant successfully provisioned", "tenantId", req.TenantID)
 	return nil
 }
@@ -179,12 +162,9 @@ func (s *MultiTenantService) validateProvisionRequest(req ProvisionRequest) erro
 
 // ActivateTenant finalizes tenant setup by creating the database schema.
 func (s *MultiTenantService) ActivateTenant(tenantID string) error {
-	marker := s.perfTracker.StartOperation("service_activate_tenant", tenantID)
-	defer marker.Complete()
 
 	ctx, err := s.tenantManager.NewContextFromID(tenantID)
 	if err != nil {
-		marker.SetError(err)
 		return fmt.Errorf("failed to create context for activation: %w", err)
 	}
 	defer func() {
@@ -195,11 +175,9 @@ func (s *MultiTenantService) ActivateTenant(tenantID string) error {
 
 	tableCreator := database.NewTableCreator()
 	if err := tableCreator.CreateSchema(ctx.Database.Conn); err != nil {
-		marker.SetError(err)
 		return fmt.Errorf("database schema creation failed: %w", err)
 	}
 	if err := tableCreator.SeedInitialContent(ctx.Database.Conn); err != nil {
-		marker.SetError(err)
 		return fmt.Errorf("database seeding failed: %w", err)
 	}
 
@@ -208,23 +186,19 @@ func (s *MultiTenantService) ActivateTenant(tenantID string) error {
 		adminEmail = ctx.Config.BrandConfig.AdminEmail
 	}
 	if err := database.EnsureMainAdmin(ctx.Database.Conn, adminEmail); err != nil {
-		marker.SetError(err)
 		return fmt.Errorf("main admin seed failed: %w", err)
 	}
 
 	if err := s.updateTenantRegistry(tenantID, "active", nil); err != nil {
-		marker.SetError(err)
 		return err
 	}
 
 	detector := s.tenantManager.GetDetector()
 	if err := detector.RefreshRegistry(); err != nil {
-		marker.SetError(err)
 		return fmt.Errorf("failed to refresh tenant registry: %w", err)
 	}
 	s.tenantManager.InvalidateTenantContext(tenantID)
 
-	marker.SetSuccess(true)
 	s.logger.Tenant().Info("Tenant successfully activated", "tenantId", tenantID)
 	return nil
 }
@@ -431,8 +405,6 @@ func (s *MultiTenantService) saveInitialBrandConfig(tenantID, domain, adminEmail
 
 // CompleteSetup finalizes the setup process for a tenant.
 func (s *MultiTenantService) CompleteSetup(tenantID, hydrationToken string) error {
-	marker := s.perfTracker.StartOperation("service_complete_setup", tenantID)
-	defer marker.Complete()
 
 	// 1. Clear from env.json (The Source of Truth)
 	configPath := filepath.Join(pkgconfig.BackendPath, "config", tenantID, "env.json")
@@ -470,7 +442,6 @@ func (s *MultiTenantService) CompleteSetup(tenantID, hydrationToken string) erro
 		return fmt.Errorf("failed to refresh registry: %w", err)
 	}
 
-	marker.SetSuccess(true)
 	s.logger.Tenant().Info("Setup completed and hydration token cleared", "tenantId", tenantID)
 	return nil
 }

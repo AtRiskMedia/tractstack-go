@@ -7,7 +7,6 @@ import (
 
 	"github.com/AtRiskMedia/tractstack-go/internal/application/services"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/AtRiskMedia/tractstack-go/internal/presentation/http/middleware"
 	"github.com/gin-gonic/gin"
@@ -17,16 +16,14 @@ import (
 type DatabaseHandlers struct {
 	dbService     *services.DBService
 	logger        *logging.ChanneledLogger
-	perfTracker   *performance.Tracker
 	tenantManager *tenant.Manager
 }
 
 // NewDBHandlers creates database handlers with injected dependencies
-func NewDBHandlers(dbService *services.DBService, logger *logging.ChanneledLogger, perfTracker *performance.Tracker, tenantManager *tenant.Manager) *DatabaseHandlers {
+func NewDBHandlers(dbService *services.DBService, logger *logging.ChanneledLogger, tenantManager *tenant.Manager) *DatabaseHandlers {
 	return &DatabaseHandlers{
 		dbService:     dbService,
 		logger:        logger,
-		perfTracker:   perfTracker,
 		tenantManager: tenantManager,
 	}
 }
@@ -40,8 +37,6 @@ func (h *DatabaseHandlers) GetConnectionStats(c *gin.Context) {
 	}
 
 	start := time.Now()
-	marker := h.perfTracker.StartOperation("get_connection_stats_request", tenantCtx.TenantID)
-	defer marker.Complete()
 	h.logger.System().Debug("Received get connection stats request", "method", c.Request.Method, "path", c.Request.URL.Path, "tenantId", tenantCtx.TenantID)
 
 	// Get connection statistics
@@ -55,8 +50,7 @@ func (h *DatabaseHandlers) GetConnectionStats(c *gin.Context) {
 		"idle", stats["idle"],
 		"duration", time.Since(start))
 
-	marker.SetSuccess(true)
-	h.logger.Perf().Info("Performance for GetConnectionStats request", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true)
+	h.logger.Perf().Info("Performance for GetConnectionStats request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
 
 	c.JSON(http.StatusOK, gin.H{
 		"tenantId": tenantCtx.TenantID,
@@ -73,8 +67,6 @@ func (h *DatabaseHandlers) PostDatabaseTest(c *gin.Context) {
 	}
 
 	start := time.Now()
-	marker := h.perfTracker.StartOperation("post_database_test_request", tenantCtx.TenantID)
-	defer marker.Complete()
 	h.logger.System().Debug("Received post database test request", "method", c.Request.Method, "path", c.Request.URL.Path, "tenantId", tenantCtx.TenantID)
 
 	// Parse request body for test parameters
@@ -148,8 +140,7 @@ func (h *DatabaseHandlers) PostDatabaseTest(c *gin.Context) {
 		}
 	}
 
-	marker.SetSuccess(success)
-	h.logger.Perf().Info("Performance for PostDatabaseTest request", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", success)
+	h.logger.Perf().Info("Performance for PostDatabaseTest request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", success)
 
 	// Return test results
 	c.JSON(http.StatusOK, gin.H{

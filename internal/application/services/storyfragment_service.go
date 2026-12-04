@@ -9,7 +9,6 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/entities/content"
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/repositories"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/security"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 )
@@ -25,7 +24,6 @@ type StoryFragmentFullPayload struct {
 // StoryFragmentService orchestrates storyfragment operations with cache-first repository pattern
 type StoryFragmentService struct {
 	logger                *logging.ChanneledLogger
-	perfTracker           *performance.Tracker
 	contentMapService     *ContentMapService
 	sessionBeliefService  *SessionBeliefService
 	beliefRegistryService *BeliefRegistryService
@@ -34,14 +32,12 @@ type StoryFragmentService struct {
 // NewStoryFragmentService creates a new storyfragment service singleton
 func NewStoryFragmentService(
 	logger *logging.ChanneledLogger,
-	perfTracker *performance.Tracker,
 	contentMapService *ContentMapService,
 	sessionBeliefService *SessionBeliefService,
 	beliefRegistryService *BeliefRegistryService,
 ) *StoryFragmentService {
 	return &StoryFragmentService{
 		logger:                logger,
-		perfTracker:           perfTracker,
 		contentMapService:     contentMapService,
 		sessionBeliefService:  sessionBeliefService,
 		beliefRegistryService: beliefRegistryService,
@@ -51,8 +47,6 @@ func NewStoryFragmentService(
 // GetAllIDs returns all storyfragment IDs for a tenant by leveraging the robust repository.
 func (s *StoryFragmentService) GetAllIDs(tenantCtx *tenant.Context) ([]string, error) {
 	start := time.Now()
-	marker := s.perfTracker.StartOperation("get_all_storyfragment_ids", tenantCtx.TenantID)
-	defer marker.Complete()
 	storyFragmentRepo := tenantCtx.StoryFragmentRepo()
 
 	// The repository's FindAll method is now the cache-aware entry point.
@@ -68,8 +62,7 @@ func (s *StoryFragmentService) GetAllIDs(tenantCtx *tenant.Context) ([]string, e
 	}
 
 	s.logger.Content().Info("Successfully retrieved all storyfragment IDs", "tenantId", tenantCtx.TenantID, "count", len(ids), "duration", time.Since(start))
-	marker.SetSuccess(true)
-	s.logger.Perf().Info("Performance for GetAllStoryFragmentIDs", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true)
+	s.logger.Perf().Info("Performance for GetAllStoryFragmentIDs", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
 
 	return ids, nil
 }
@@ -77,8 +70,6 @@ func (s *StoryFragmentService) GetAllIDs(tenantCtx *tenant.Context) ([]string, e
 // GetByID returns a storyfragment by ID (cache-first via repository)
 func (s *StoryFragmentService) GetByID(tenantCtx *tenant.Context, id string) (*content.StoryFragmentNode, error) {
 	start := time.Now()
-	marker := s.perfTracker.StartOperation("get_storyfragment_by_id", tenantCtx.TenantID)
-	defer marker.Complete()
 	if id == "" {
 		return nil, fmt.Errorf("storyfragment ID cannot be empty")
 	}
@@ -90,8 +81,7 @@ func (s *StoryFragmentService) GetByID(tenantCtx *tenant.Context, id string) (*c
 	}
 
 	s.logger.Content().Info("Successfully retrieved storyfragment by ID", "tenantId", tenantCtx.TenantID, "storyfragmentId", id, "found", storyFragment != nil, "duration", time.Since(start))
-	marker.SetSuccess(true)
-	s.logger.Perf().Info("Performance for GetStoryFragmentByID", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true, "storyFragmentId", id)
+	s.logger.Perf().Info("Performance for GetStoryFragmentByID", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "storyFragmentId", id)
 
 	return storyFragment, nil
 }
@@ -99,8 +89,6 @@ func (s *StoryFragmentService) GetByID(tenantCtx *tenant.Context, id string) (*c
 // GetByIDs returns multiple storyfragments by IDs (cache-first with bulk loading via repository)
 func (s *StoryFragmentService) GetByIDs(tenantCtx *tenant.Context, ids []string) ([]*content.StoryFragmentNode, error) {
 	start := time.Now()
-	marker := s.perfTracker.StartOperation("get_storyfragments_by_ids", tenantCtx.TenantID)
-	defer marker.Complete()
 	if len(ids) == 0 {
 		return []*content.StoryFragmentNode{}, nil
 	}
@@ -112,8 +100,7 @@ func (s *StoryFragmentService) GetByIDs(tenantCtx *tenant.Context, ids []string)
 	}
 
 	s.logger.Content().Info("Successfully retrieved storyfragments by IDs", "tenantId", tenantCtx.TenantID, "requestedCount", len(ids), "foundCount", len(storyFragments), "duration", time.Since(start))
-	marker.SetSuccess(true)
-	s.logger.Perf().Info("Performance for GetStoryFragmentsByIDs", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true, "requestedCount", len(ids))
+	s.logger.Perf().Info("Performance for GetStoryFragmentsByIDs", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "requestedCount", len(ids))
 
 	return storyFragments, nil
 }
@@ -121,8 +108,6 @@ func (s *StoryFragmentService) GetByIDs(tenantCtx *tenant.Context, ids []string)
 // GetBySlug returns a storyfragment by slug (cache-first via repository)
 func (s *StoryFragmentService) GetBySlug(tenantCtx *tenant.Context, slug string) (*content.StoryFragmentNode, error) {
 	start := time.Now()
-	marker := s.perfTracker.StartOperation("get_storyfragment_by_slug", tenantCtx.TenantID)
-	defer marker.Complete()
 	if slug == "" {
 		return nil, fmt.Errorf("storyfragment slug cannot be empty")
 	}
@@ -134,8 +119,7 @@ func (s *StoryFragmentService) GetBySlug(tenantCtx *tenant.Context, slug string)
 	}
 
 	s.logger.Content().Info("Successfully retrieved storyfragment by slug", "tenantId", tenantCtx.TenantID, "slug", slug, "found", storyFragment != nil, "duration", time.Since(start))
-	marker.SetSuccess(true)
-	s.logger.Perf().Info("Performance for GetStoryFragmentBySlug", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true, "slug", slug)
+	s.logger.Perf().Info("Performance for GetStoryFragmentBySlug", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "slug", slug)
 
 	return storyFragment, nil
 }
@@ -143,8 +127,6 @@ func (s *StoryFragmentService) GetBySlug(tenantCtx *tenant.Context, slug string)
 // GetFullPayloadBySlug returns a storyfragment with full editorial payload (cache-first)
 func (s *StoryFragmentService) GetFullPayloadBySlug(tenantCtx *tenant.Context, slug string) (*StoryFragmentFullPayload, error) {
 	start := time.Now()
-	marker := s.perfTracker.StartOperation("get_storyfragment_full_payload", tenantCtx.TenantID)
-	defer marker.Complete()
 	if slug == "" {
 		return nil, fmt.Errorf("storyfragment slug cannot be empty")
 	}
@@ -196,8 +178,7 @@ func (s *StoryFragmentService) GetFullPayloadBySlug(tenantCtx *tenant.Context, s
 	}
 
 	s.logger.Content().Info("Successfully retrieved storyfragment full payload by slug", "tenantId", tenantCtx.TenantID, "slug", slug, "hasMenu", payload.Menu != nil, "hasTractStack", payload.TractStack != nil, "paneCount", len(payload.Panes), "duration", time.Since(start))
-	marker.SetSuccess(true)
-	s.logger.Perf().Info("Performance for GetFullPayloadBySlug", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true, "slug", slug)
+	s.logger.Perf().Info("Performance for GetFullPayloadBySlug", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "slug", slug)
 
 	return payload, nil
 }
@@ -208,8 +189,6 @@ func (s *StoryFragmentService) GetHome(tenantCtx *tenant.Context, sessionID stri
 		return nil, fmt.Errorf("tenant context or configuration is not available")
 	}
 	start := time.Now()
-	marker := s.perfTracker.StartOperation("get_home_storyfragment", tenantCtx.TenantID)
-	defer marker.Complete()
 
 	homeSlug := tenantCtx.Config.BrandConfig.HomeSlug
 	if homeSlug == "" {
@@ -229,8 +208,7 @@ func (s *StoryFragmentService) GetHome(tenantCtx *tenant.Context, sessionID stri
 	}
 
 	s.logger.Content().Info("Successfully retrieved home storyfragment", "tenantId", tenantCtx.TenantID, "homeSlug", homeSlug, "found", storyFragment != nil, "duration", time.Since(start))
-	marker.SetSuccess(true)
-	s.logger.Perf().Info("Performance for GetHomeStoryFragment", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true)
+	s.logger.Perf().Info("Performance for GetHomeStoryFragment", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
 
 	return storyFragment, nil
 }
@@ -238,8 +216,6 @@ func (s *StoryFragmentService) GetHome(tenantCtx *tenant.Context, sessionID stri
 // Create creates a new storyfragment
 func (s *StoryFragmentService) Create(tenantCtx *tenant.Context, sf *content.StoryFragmentNode) error {
 	start := time.Now()
-	marker := s.perfTracker.StartOperation("create_storyfragment", tenantCtx.TenantID)
-	defer marker.Complete()
 	if sf.ID == "" {
 		sf.ID = security.GenerateULID()
 	}
@@ -286,8 +262,7 @@ func (s *StoryFragmentService) Create(tenantCtx *tenant.Context, sf *content.Sto
 	}
 
 	s.logger.Content().Info("Successfully created storyfragment", "tenantId", tenantCtx.TenantID, "storyfragmentId", sf.ID, "title", sf.Title, "slug", sf.Slug, "duration", time.Since(start))
-	marker.SetSuccess(true)
-	s.logger.Perf().Info("Performance for CreateStoryFragment", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true, "storyFragmentId", sf.ID)
+	s.logger.Perf().Info("Performance for CreateStoryFragment", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "storyFragmentId", sf.ID)
 
 	return nil
 }
@@ -295,8 +270,6 @@ func (s *StoryFragmentService) Create(tenantCtx *tenant.Context, sf *content.Sto
 // Update updates an existing storyfragment
 func (s *StoryFragmentService) Update(tenantCtx *tenant.Context, sf *content.StoryFragmentNode) error {
 	start := time.Now()
-	marker := s.perfTracker.StartOperation("update_storyfragment", tenantCtx.TenantID)
-	defer marker.Complete()
 	if sf == nil {
 		return fmt.Errorf("storyfragment cannot be nil")
 	}
@@ -336,8 +309,7 @@ func (s *StoryFragmentService) Update(tenantCtx *tenant.Context, sf *content.Sto
 	}
 
 	s.logger.Content().Info("Successfully updated storyfragment", "tenantId", tenantCtx.TenantID, "storyfragmentId", sf.ID, "title", sf.Title, "slug", sf.Slug, "duration", time.Since(start))
-	marker.SetSuccess(true)
-	s.logger.Perf().Info("Performance for UpdateStoryFragment", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true, "storyFragmentId", sf.ID)
+	s.logger.Perf().Info("Performance for UpdateStoryFragment", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "storyFragmentId", sf.ID)
 
 	s.logger.Content().Debug("Update service called",
 		"storyFragmentId", sf.ID,
@@ -350,8 +322,6 @@ func (s *StoryFragmentService) Update(tenantCtx *tenant.Context, sf *content.Sto
 // Delete deletes a storyfragment
 func (s *StoryFragmentService) Delete(tenantCtx *tenant.Context, id string) error {
 	start := time.Now()
-	marker := s.perfTracker.StartOperation("delete_storyfragment", tenantCtx.TenantID)
-	defer marker.Complete()
 	if id == "" {
 		return fmt.Errorf("storyfragment ID cannot be empty")
 	}
@@ -381,8 +351,7 @@ func (s *StoryFragmentService) Delete(tenantCtx *tenant.Context, id string) erro
 	}
 
 	s.logger.Content().Info("Successfully deleted storyfragment", "tenantId", tenantCtx.TenantID, "storyfragmentId", id, "duration", time.Since(start))
-	marker.SetSuccess(true)
-	s.logger.Perf().Info("Performance for DeleteStoryFragment", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true, "storyFragmentId", id)
+	s.logger.Perf().Info("Performance for DeleteStoryFragment", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "storyFragmentId", id)
 
 	return nil
 }
@@ -457,8 +426,6 @@ func (s *StoryFragmentService) EnrichWithMetadata(tenantCtx *tenant.Context, sto
 // GetImpressionsByPaneIDs retrieves interaction metrics for a specific set of panes.
 func (s *StoryFragmentService) GetImpressionsByPaneIDs(tenantCtx *tenant.Context, paneIDs []string) ([]map[string]any, error) {
 	start := time.Now()
-	marker := s.perfTracker.StartOperation("get_impressions_by_pane_ids", tenantCtx.TenantID)
-	defer marker.Complete()
 
 	s.logger.Content().Debug("=== IMPRESSIONS DEBUG START ===", "paneIDsCount", len(paneIDs), "paneIDs", paneIDs)
 
@@ -585,15 +552,12 @@ func (s *StoryFragmentService) GetImpressionsByPaneIDs(tenantCtx *tenant.Context
 		"finalImpressionCount", len(impressions),
 		"duration", time.Since(start))
 
-	marker.SetSuccess(true)
 	return impressions, nil
 }
 
 // UpdateComplete updates a storyfragment with complete payload including topics and description
 func (s *StoryFragmentService) UpdateComplete(tenantCtx *tenant.Context, payload *content.StoryFragmentCompletePayload) error {
 	start := time.Now()
-	marker := s.perfTracker.StartOperation("update_storyfragment_complete", tenantCtx.TenantID)
-	defer marker.Complete()
 
 	if payload == nil {
 		return fmt.Errorf("payload cannot be nil")
@@ -663,8 +627,7 @@ func (s *StoryFragmentService) UpdateComplete(tenantCtx *tenant.Context, payload
 	}
 
 	s.logger.Content().Info("Successfully updated storyfragment complete", "tenantId", tenantCtx.TenantID, "storyfragmentId", payload.ID, "title", payload.Title, "slug", payload.Slug, "duration", time.Since(start))
-	marker.SetSuccess(true)
-	s.logger.Perf().Info("Performance for UpdateStoryFragmentComplete", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true, "storyFragmentId", payload.ID)
+	s.logger.Perf().Info("Performance for UpdateStoryFragmentComplete", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "storyFragmentId", payload.ID)
 
 	return nil
 }

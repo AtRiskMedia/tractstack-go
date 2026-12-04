@@ -9,7 +9,6 @@ import (
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/types"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/utilities"
 )
@@ -55,23 +54,19 @@ type AvailableFilter struct {
 
 // EpinetAnalyticsService handles complex flow analysis and visualization data for Epinets.
 type EpinetAnalyticsService struct {
-	logger      *logging.ChanneledLogger
-	perfTracker *performance.Tracker
+	logger *logging.ChanneledLogger
 }
 
 // NewEpinetAnalyticsService creates a new instance of EpinetAnalyticsService.
-func NewEpinetAnalyticsService(logger *logging.ChanneledLogger, perfTracker *performance.Tracker) *EpinetAnalyticsService {
+func NewEpinetAnalyticsService(logger *logging.ChanneledLogger) *EpinetAnalyticsService {
 	return &EpinetAnalyticsService{
-		logger:      logger,
-		perfTracker: perfTracker,
+		logger: logger,
 	}
 }
 
 // ComputeEpinetSankey generates a Sankey diagram structure based on Epinet flow data and filters.
 func (s *EpinetAnalyticsService) ComputeEpinetSankey(tenantCtx *tenant.Context, epinetID string, filters *SankeyFilters) (*SankeyDiagram, []AvailableFilter, error) {
 	start := time.Now()
-	marker := s.perfTracker.StartOperation("compute_epinet_sankey", tenantCtx.TenantID)
-	defer marker.Complete()
 	var hourKeys []string
 	if filters != nil && filters.StartHour != nil && filters.EndHour != nil {
 		hourKeys = utilities.GetHourKeysForCustomRange(*filters.StartHour, *filters.EndHour)
@@ -451,7 +446,6 @@ func (s *EpinetAnalyticsService) ComputeEpinetSankey(tenantCtx *tenant.Context, 
 	}
 
 	s.logger.Analytics().Info("Successfully computed epinet sankey", "tenantId", tenantCtx.TenantID, "epinetId", epinetID, "nodeCount", len(finalNodes), "linkCount", len(finalLinks), "duration", time.Since(start))
-	marker.SetSuccess(true)
 
 	return &SankeyDiagram{
 		ID:    epinetID,

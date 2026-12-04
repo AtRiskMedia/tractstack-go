@@ -12,7 +12,6 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/types"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/email/templates"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 )
 
@@ -26,17 +25,15 @@ type EmailTemplate struct {
 
 // EmailTemplateService manages the storage, retrieval, and compilation of isolated email JSON schemas.
 type EmailTemplateService struct {
-	loader      tenant.EmailConfigLoader
-	logger      *logging.ChanneledLogger
-	perfTracker *performance.Tracker
+	loader tenant.EmailConfigLoader
+	logger *logging.ChanneledLogger
 }
 
 // NewEmailTemplateService creates a new instance of the email template service.
-func NewEmailTemplateService(loader tenant.EmailConfigLoader, logger *logging.ChanneledLogger, perfTracker *performance.Tracker) *EmailTemplateService {
+func NewEmailTemplateService(loader tenant.EmailConfigLoader, logger *logging.ChanneledLogger) *EmailTemplateService {
 	return &EmailTemplateService{
-		loader:      loader,
-		logger:      logger,
-		perfTracker: perfTracker,
+		loader: loader,
+		logger: logger,
 	}
 }
 
@@ -44,61 +41,47 @@ func NewEmailTemplateService(loader tenant.EmailConfigLoader, logger *logging.Ch
 // If a tenant corrupts or deletes their local override, the system automatically
 // degrades to the physical codebase template to guarantee transactional delivery.
 func (s *EmailTemplateService) GetTemplate(tenantID, category, templateName string) (*EmailTemplate, error) {
-	marker := s.perfTracker.StartOperation("email_template_get", tenantID)
-	defer marker.Complete()
 
 	filename := fmt.Sprintf("%s.json", templateName)
 
 	data, err := s.loader.ReadTemplate(tenantID, category, filename)
 	if err != nil {
-		marker.SetError(err)
 		return nil, fmt.Errorf("failed to read template data: %w", err)
 	}
 
 	var tmpl EmailTemplate
 	if err := json.Unmarshal(data, &tmpl); err != nil {
-		marker.SetError(err)
 		return nil, fmt.Errorf("failed to parse template JSON: %w", err)
 	}
 
-	marker.SetSuccess(true)
 	return &tmpl, nil
 }
 
 // SaveTemplate persists an EmailTemplate to the tenant's specific configuration directory,
 // functioning as an override to the codebase fallback.
 func (s *EmailTemplateService) SaveTemplate(tenantID, category, templateName string, template *EmailTemplate) error {
-	marker := s.perfTracker.StartOperation("email_template_save", tenantID)
-	defer marker.Complete()
 
 	data, err := json.MarshalIndent(template, "", "  ")
 	if err != nil {
-		marker.SetError(err)
 		return fmt.Errorf("failed to marshal template: %w", err)
 	}
 
 	filename := fmt.Sprintf("%s.json", templateName)
 	if err := s.loader.WriteTemplate(tenantID, category, filename, data); err != nil {
-		marker.SetError(err)
 		return fmt.Errorf("failed to write template file: %w", err)
 	}
 
-	marker.SetSuccess(true)
 	return nil
 }
 
 // ListTemplates returns merged system + tenant email manifests (administrative titles and names).
 func (s *EmailTemplateService) ListTemplates(tenantID string) (map[string][]tenant.EmailTemplateListEntry, error) {
-	marker := s.perfTracker.StartOperation("email_template_list", tenantID)
-	defer marker.Complete()
 
 	templates, err := s.loader.ListTemplates(tenantID)
 	if err != nil {
-		marker.SetError(err)
 		return nil, fmt.Errorf("failed to list templates via loader: %w", err)
 	}
 
-	marker.SetSuccess(true)
 	return templates, nil
 }
 

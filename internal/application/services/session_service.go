@@ -13,7 +13,6 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/types"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/messaging"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/security"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"golang.org/x/crypto/bcrypt"
@@ -23,15 +22,13 @@ import (
 type SessionService struct {
 	beliefBroadcaster *BeliefBroadcastService
 	logger            *logging.ChanneledLogger
-	perfTracker       *performance.Tracker
 }
 
 // NewSessionService creates a new instance of SessionService.
-func NewSessionService(beliefBroadcaster *BeliefBroadcastService, logger *logging.ChanneledLogger, perfTracker *performance.Tracker) *SessionService {
+func NewSessionService(beliefBroadcaster *BeliefBroadcastService, logger *logging.ChanneledLogger) *SessionService {
 	return &SessionService{
 		beliefBroadcaster: beliefBroadcaster,
 		logger:            logger,
-		perfTracker:       perfTracker,
 	}
 }
 

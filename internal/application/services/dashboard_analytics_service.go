@@ -5,7 +5,6 @@ import (
 	"time"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/utilities"
 )
@@ -56,23 +55,19 @@ type EpinetConfig struct {
 
 // DashboardAnalyticsService provides methods to aggregate and calculate data for the admin dashboard.
 type DashboardAnalyticsService struct {
-	logger      *logging.ChanneledLogger
-	perfTracker *performance.Tracker
+	logger *logging.ChanneledLogger
 }
 
 // NewDashboardAnalyticsService creates a new instance of DashboardAnalyticsService.
-func NewDashboardAnalyticsService(logger *logging.ChanneledLogger, perfTracker *performance.Tracker) *DashboardAnalyticsService {
+func NewDashboardAnalyticsService(logger *logging.ChanneledLogger) *DashboardAnalyticsService {
 	return &DashboardAnalyticsService{
-		logger:      logger,
-		perfTracker: perfTracker,
+		logger: logger,
 	}
 }
 
 // ComputeDashboard calculates all metrics required for the dashboard display.
 func (s *DashboardAnalyticsService) ComputeDashboard(tenantCtx *tenant.Context, startHour, endHour int) (*DashboardAnalytics, error) {
 	start := time.Now()
-	marker := s.perfTracker.StartOperation("compute_dashboard", tenantCtx.TenantID)
-	defer marker.Complete()
 	epinets, err := s.getEpinets(tenantCtx)
 	if err != nil {
 		return nil, err
@@ -97,8 +92,7 @@ func (s *DashboardAnalyticsService) ComputeDashboard(tenantCtx *tenant.Context, 
 	}
 
 	s.logger.Analytics().Info("Successfully computed dashboard analytics", "tenantId", tenantCtx.TenantID, "startHour", startHour, "endHour", endHour, "epinetCount", len(epinets), "duration", time.Since(start))
-	marker.SetSuccess(true)
-	s.logger.Perf().Info("Performance for ComputeDashboard", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true)
+	s.logger.Perf().Info("Performance for ComputeDashboard", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
 
 	return &DashboardAnalytics{
 		Stats:            stats,

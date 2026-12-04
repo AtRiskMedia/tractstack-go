@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 )
@@ -100,15 +99,14 @@ type SiteRestoreResult struct {
 
 // ExtendHistoryService manages Extend design history under config/<tenant>/extend-history/.
 type ExtendHistoryService struct {
-	logger      *logging.ChanneledLogger
-	perfTracker *performance.Tracker
-	cssService  *ExtendCustomCSSService
-	mu          sync.Map // tenantID -> *sync.Mutex
+	logger     *logging.ChanneledLogger
+	cssService *ExtendCustomCSSService
+	mu         sync.Map // tenantID -> *sync.Mutex
 }
 
 // NewExtendHistoryService creates the history service.
-func NewExtendHistoryService(logger *logging.ChanneledLogger, perfTracker *performance.Tracker) *ExtendHistoryService {
-	return &ExtendHistoryService{logger: logger, perfTracker: perfTracker}
+func NewExtendHistoryService(logger *logging.ChanneledLogger) *ExtendHistoryService {
+	return &ExtendHistoryService{logger: logger}
 }
 
 // SetCustomCSSService attaches the css writer used on restore (STYLES_VER bump).

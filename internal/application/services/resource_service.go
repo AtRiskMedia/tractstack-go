@@ -13,7 +13,6 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/repositories"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/media"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/security"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/AtRiskMedia/tractstack-go/pkg/config"
@@ -22,7 +21,6 @@ import (
 // ResourceService orchestrates resource operations with cache-first repository pattern
 type ResourceService struct {
 	logger            *logging.ChanneledLogger
-	perfTracker       *performance.Tracker
 	contentMapService *ContentMapService
 	imageFileService  *ImageFileService
 }
@@ -35,10 +33,9 @@ var legacyShopifyServiceFields = []string{
 }
 
 // NewResourceService creates a new resource service singleton
-func NewResourceService(logger *logging.ChanneledLogger, perfTracker *performance.Tracker, contentMapService *ContentMapService, imageFileService *ImageFileService) *ResourceService {
+func NewResourceService(logger *logging.ChanneledLogger, contentMapService *ContentMapService, imageFileService *ImageFileService) *ResourceService {
 	return &ResourceService{
 		logger:            logger,
-		perfTracker:       perfTracker,
 		contentMapService: contentMapService,
 		imageFileService:  imageFileService,
 	}
@@ -68,8 +65,6 @@ func getResourceCategory(resource *content.ResourceNode) string {
 // GetAll returns all resources for a tenant, leveraging the cache-first repository.
 func (s *ResourceService) GetAll(tenantCtx *tenant.Context) ([]*content.ResourceNode, error) {
 	start := time.Now()
-	marker := s.perfTracker.StartOperation("get_all_resources", tenantCtx.TenantID)
-	defer marker.Complete()
 	resourceRepo := tenantCtx.ResourceRepo()
 
 	resources, err := resourceRepo.FindAll(tenantCtx.TenantID)
@@ -78,15 +73,12 @@ func (s *ResourceService) GetAll(tenantCtx *tenant.Context) ([]*content.Resource
 	}
 
 	s.logger.Content().Info("Successfully retrieved all resources", "tenantId", tenantCtx.TenantID, "count", len(resources), "duration", time.Since(start))
-	marker.SetSuccess(true)
 	return resources, nil
 }
 
 // GetAllIDs returns all resource IDs for a tenant by leveraging the robust repository.
 func (s *ResourceService) GetAllIDs(tenantCtx *tenant.Context) ([]string, error) {
 	start := time.Now()
-	marker := s.perfTracker.StartOperation("get_all_resource_ids", tenantCtx.TenantID)
-	defer marker.Complete()
 	resourceRepo := tenantCtx.ResourceRepo()
 
 	// The repository's FindAll method is now the cache-aware entry point.
@@ -102,8 +94,7 @@ func (s *ResourceService) GetAllIDs(tenantCtx *tenant.Context) ([]string, error)
 	}
 
 	s.logger.Content().Info("Successfully retrieved all resource IDs", "tenantId", tenantCtx.TenantID, "count", len(ids), "duration", time.Since(start))
-	marker.SetSuccess(true)
-	s.logger.Perf().Info("Performance for GetAllResourceIDs", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true)
+	s.logger.Perf().Info("Performance for GetAllResourceIDs", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
 
 	return ids, nil
 }
@@ -111,8 +102,6 @@ func (s *ResourceService) GetAllIDs(tenantCtx *tenant.Context) ([]string, error)
 // GetByID returns a resource by ID (cache-first via repository)
 func (s *ResourceService) GetByID(tenantCtx *tenant.Context, id string) (*content.ResourceNode, error) {
 	start := time.Now()
-	marker := s.perfTracker.StartOperation("get_resource_by_id", tenantCtx.TenantID)
-	defer marker.Complete()
 	if id == "" {
 		return nil, fmt.Errorf("resource ID cannot be empty")
 	}
@@ -124,8 +113,7 @@ func (s *ResourceService) GetByID(tenantCtx *tenant.Context, id string) (*conten
 	}
 
 	s.logger.Content().Info("Successfully retrieved resource by ID", "tenantId", tenantCtx.TenantID, "resourceId", id, "found", resource != nil, "duration", time.Since(start))
-	marker.SetSuccess(true)
-	s.logger.Perf().Info("Performance for GetResourceByID", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true, "resourceId", id)
+	s.logger.Perf().Info("Performance for GetResourceByID", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "resourceId", id)
 
 	return resource, nil
 }
@@ -133,8 +121,6 @@ func (s *ResourceService) GetByID(tenantCtx *tenant.Context, id string) (*conten
 // GetByIDs returns multiple resources by IDs (cache-first with bulk loading via repository)
 func (s *ResourceService) GetByIDs(tenantCtx *tenant.Context, ids []string) ([]*content.ResourceNode, error) {
 	start := time.Now()
-	marker := s.perfTracker.StartOperation("get_resources_by_ids", tenantCtx.TenantID)
-	defer marker.Complete()
 	if len(ids) == 0 {
 		return []*content.ResourceNode{}, nil
 	}
@@ -146,8 +132,7 @@ func (s *ResourceService) GetByIDs(tenantCtx *tenant.Context, ids []string) ([]*
 	}
 
 	s.logger.Content().Info("Successfully retrieved resources by IDs", "tenantId", tenantCtx.TenantID, "requestedCount", len(ids), "foundCount", len(resources), "duration", time.Since(start))
-	marker.SetSuccess(true)
-	s.logger.Perf().Info("Performance for GetResourcesByIDs", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true, "requestedCount", len(ids))
+	s.logger.Perf().Info("Performance for GetResourcesByIDs", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "requestedCount", len(ids))
 
 	return resources, nil
 }
@@ -155,8 +140,6 @@ func (s *ResourceService) GetByIDs(tenantCtx *tenant.Context, ids []string) ([]*
 // GetBySlug returns a resource by slug (cache-first via repository)
 func (s *ResourceService) GetBySlug(tenantCtx *tenant.Context, slug string) (*content.ResourceNode, error) {
 	start := time.Now()
-	marker := s.perfTracker.StartOperation("get_resource_by_slug", tenantCtx.TenantID)
-	defer marker.Complete()
 	if slug == "" {
 		return nil, fmt.Errorf("resource slug cannot be empty")
 	}
@@ -168,8 +151,7 @@ func (s *ResourceService) GetBySlug(tenantCtx *tenant.Context, slug string) (*co
 	}
 
 	s.logger.Content().Info("Successfully retrieved resource by slug", "tenantId", tenantCtx.TenantID, "slug", slug, "found", resource != nil, "duration", time.Since(start))
-	marker.SetSuccess(true)
-	s.logger.Perf().Info("Performance for GetResourceBySlug", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true, "slug", slug)
+	s.logger.Perf().Info("Performance for GetResourceBySlug", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "slug", slug)
 
 	return resource, nil
 }
@@ -177,8 +159,6 @@ func (s *ResourceService) GetBySlug(tenantCtx *tenant.Context, slug string) (*co
 // GetByFilters returns resources by multiple filter criteria (cache-first via repository)
 func (s *ResourceService) GetByFilters(tenantCtx *tenant.Context, ids []string, categories []string, slugs []string) ([]*content.ResourceNode, error) {
 	start := time.Now()
-	marker := s.perfTracker.StartOperation("get_resources_by_filters", tenantCtx.TenantID)
-	defer marker.Complete()
 	if len(ids) == 0 && len(categories) == 0 && len(slugs) == 0 {
 		return []*content.ResourceNode{}, nil
 	}
@@ -190,8 +170,7 @@ func (s *ResourceService) GetByFilters(tenantCtx *tenant.Context, ids []string, 
 	}
 
 	s.logger.Content().Info("Successfully retrieved resources by filters", "tenantId", tenantCtx.TenantID, "idCount", len(ids), "categoryCount", len(categories), "slugCount", len(slugs), "foundCount", len(resources), "duration", time.Since(start))
-	marker.SetSuccess(true)
-	s.logger.Perf().Info("Performance for GetByFilters", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true)
+	s.logger.Perf().Info("Performance for GetByFilters", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
 
 	return resources, nil
 }
@@ -199,8 +178,6 @@ func (s *ResourceService) GetByFilters(tenantCtx *tenant.Context, ids []string, 
 // Create creates a new resource and links any associated files
 func (s *ResourceService) Create(tenantCtx *tenant.Context, resource *content.ResourceNode, fileIDs []string) error {
 	start := time.Now()
-	marker := s.perfTracker.StartOperation("create_resource", tenantCtx.TenantID)
-	defer marker.Complete()
 	if resource.ID == "" {
 		resource.ID = security.GenerateULID()
 	}
@@ -228,8 +205,7 @@ func (s *ResourceService) Create(tenantCtx *tenant.Context, resource *content.Re
 	}
 
 	s.logger.Content().Info("Successfully created resource", "tenantId", tenantCtx.TenantID, "resourceId", resource.ID, "title", resource.Title, "slug", resource.Slug, "duration", time.Since(start))
-	marker.SetSuccess(true)
-	s.logger.Perf().Info("Performance for CreateResource", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true, "resourceId", resource.ID)
+	s.logger.Perf().Info("Performance for CreateResource", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "resourceId", resource.ID)
 
 	return nil
 }
@@ -237,8 +213,6 @@ func (s *ResourceService) Create(tenantCtx *tenant.Context, resource *content.Re
 // Update updates an existing resource and links any associated files
 func (s *ResourceService) Update(tenantCtx *tenant.Context, resource *content.ResourceNode, fileIDs []string) error {
 	start := time.Now()
-	marker := s.perfTracker.StartOperation("update_resource", tenantCtx.TenantID)
-	defer marker.Complete()
 	if resource == nil {
 		return fmt.Errorf("resource cannot be nil")
 	}
@@ -274,8 +248,7 @@ func (s *ResourceService) Update(tenantCtx *tenant.Context, resource *content.Re
 	}
 
 	s.logger.Content().Info("Successfully updated resource", "tenantId", tenantCtx.TenantID, "resourceId", resource.ID, "title", resource.Title, "slug", resource.Slug, "duration", time.Since(start))
-	marker.SetSuccess(true)
-	s.logger.Perf().Info("Performance for UpdateResource", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true, "resourceId", resource.ID)
+	s.logger.Perf().Info("Performance for UpdateResource", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "resourceId", resource.ID)
 
 	return nil
 }
@@ -377,8 +350,6 @@ func (s *ResourceService) Delete(tenantCtx *tenant.Context, id string) error {
 
 func (s *ResourceService) deleteResourceByID(tenantCtx *tenant.Context, id string) error {
 	start := time.Now()
-	marker := s.perfTracker.StartOperation("delete_resource", tenantCtx.TenantID)
-	defer marker.Complete()
 
 	resourceRepo := tenantCtx.ResourceRepo()
 
@@ -415,8 +386,7 @@ func (s *ResourceService) deleteResourceByID(tenantCtx *tenant.Context, id strin
 	}
 
 	s.logger.Content().Info("Successfully deleted resource", "tenantId", tenantCtx.TenantID, "resourceId", id, "duration", time.Since(start))
-	marker.SetSuccess(true)
-	s.logger.Perf().Info("Performance for DeleteResource", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true, "resourceId", id)
+	s.logger.Perf().Info("Performance for DeleteResource", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "resourceId", id)
 
 	return nil
 }
@@ -431,8 +401,6 @@ func (s *ResourceService) SearchBodies(tenantCtx *tenant.Context, term string) (
 // This is required to support in-memory lookups for integrations.
 func (s *ResourceService) GetByCategory(tenantCtx *tenant.Context, category string) ([]*content.ResourceNode, error) {
 	start := time.Now()
-	marker := s.perfTracker.StartOperation("get_resources_by_category", tenantCtx.TenantID)
-	defer marker.Complete()
 
 	resourceRepo := tenantCtx.ResourceRepo()
 	resources, err := resourceRepo.FindByCategory(tenantCtx.TenantID, category)
@@ -446,14 +414,12 @@ func (s *ResourceService) GetByCategory(tenantCtx *tenant.Context, category stri
 		"count", len(resources),
 		"duration", time.Since(start))
 
-	marker.SetSuccess(true)
 	return resources, nil
 }
 
 // ExistsByShopifyGID checks if a Shopify resource is tracked locally without hydrating the full node.
 func (s *ResourceService) ExistsByShopifyGID(tenantCtx *tenant.Context, gid string) (bool, error) {
-	marker := s.perfTracker.StartOperation("exists_shopify_gid", tenantCtx.TenantID)
-	defer marker.Complete()
+	start := time.Now()
 
 	resourceRepo := tenantCtx.ResourceRepo()
 	exists, err := resourceRepo.ExistsByShopifyGID(tenantCtx.TenantID, gid)
@@ -461,8 +427,7 @@ func (s *ResourceService) ExistsByShopifyGID(tenantCtx *tenant.Context, gid stri
 		return false, fmt.Errorf("repository check for shopify gid failed: %w", err)
 	}
 
-	marker.SetSuccess(true)
-	s.logger.Perf().Info("Performance for ExistsByShopifyGID", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "exists", exists)
+	s.logger.Perf().Info("Performance for ExistsByShopifyGID", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "exists", exists)
 	return exists, nil
 }
 
@@ -470,8 +435,6 @@ func (s *ResourceService) ExistsByShopifyGID(tenantCtx *tenant.Context, gid stri
 // It merges fresh Shopify data with existing local metadata to preserve tracking keys like 'group' or 'serviceBound'.
 func (s *ResourceService) UpsertShopifyResource(tenantCtx *tenant.Context, resource *content.ResourceNode) (string, error) {
 	start := time.Now()
-	marker := s.perfTracker.StartOperation("upsert_shopify_resource", tenantCtx.TenantID)
-	defer marker.Complete()
 
 	// 1. Ensure cache is populated for lookup (in-memory scan)
 	products, err := s.GetByCategory(tenantCtx, "product")
@@ -683,7 +646,6 @@ func (s *ResourceService) UpsertShopifyResource(tenantCtx *tenant.Context, resou
 		"operation", operation,
 		"duration", time.Since(start))
 
-	marker.SetSuccess(true)
 	return operation, nil
 }
 
@@ -713,8 +675,6 @@ func hasUsableShopifyVariantSourceMap(raw string) bool {
 // It is idempotent: if the resource is not found, it returns "none" and no error.
 func (s *ResourceService) SyncShopifyDeletion(tenantCtx *tenant.Context, gid string) (string, error) {
 	start := time.Now()
-	marker := s.perfTracker.StartOperation("sync_shopify_deletion", tenantCtx.TenantID)
-	defer marker.Complete()
 
 	if gid == "" {
 		return "", fmt.Errorf("shopify GID cannot be empty for deletion")
@@ -750,7 +710,6 @@ func (s *ResourceService) SyncShopifyDeletion(tenantCtx *tenant.Context, gid str
 		s.logger.Content().Debug("Shopify resource not found for deletion; skipping",
 			"tenantId", tenantCtx.TenantID,
 			"gid", gid)
-		marker.SetSuccess(true)
 		return "none", nil
 	}
 
@@ -777,7 +736,6 @@ func (s *ResourceService) SyncShopifyDeletion(tenantCtx *tenant.Context, gid str
 		"serviceCount", len(linkedServices),
 		"duration", time.Since(start))
 
-	marker.SetSuccess(true)
 	return "updated", nil
 }
 
@@ -810,8 +768,6 @@ func (s *ResourceService) GetByBunnyGUID(tenantCtx *tenant.Context, guid string)
 // refresh is needed. The resources version is touched so cached bulk reads see the change.
 func (s *ResourceService) MergeSystemFields(tenantCtx *tenant.Context, resourceID string, partial map[string]any) error {
 	start := time.Now()
-	marker := s.perfTracker.StartOperation("merge_resource_system_fields", tenantCtx.TenantID)
-	defer marker.Complete()
 
 	if resourceID == "" {
 		return fmt.Errorf("resource ID cannot be empty")
@@ -842,7 +798,6 @@ func (s *ResourceService) MergeSystemFields(tenantCtx *tenant.Context, resourceI
 	}
 
 	s.logger.Content().Info("Merged resource system fields", "tenantId", tenantCtx.TenantID, "resourceId", resourceID, "fields", len(partial), "duration", time.Since(start))
-	marker.SetSuccess(true)
 	return nil
 }
 

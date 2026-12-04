@@ -11,7 +11,6 @@ import (
 
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/entities/content"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/security"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/AtRiskMedia/tractstack-go/pkg/config"
@@ -20,15 +19,13 @@ import (
 // ImageFileService orchestrates imagefile operations with cache-first repository pattern
 type ImageFileService struct {
 	logger            *logging.ChanneledLogger
-	perfTracker       *performance.Tracker
 	contentMapService *ContentMapService
 }
 
 // NewImageFileService creates a new imagefile service singleton
-func NewImageFileService(logger *logging.ChanneledLogger, perfTracker *performance.Tracker, contentMapService *ContentMapService) *ImageFileService {
+func NewImageFileService(logger *logging.ChanneledLogger, contentMapService *ContentMapService) *ImageFileService {
 	return &ImageFileService{
 		logger:            logger,
-		perfTracker:       perfTracker,
 		contentMapService: contentMapService,
 	}
 }
@@ -36,8 +33,6 @@ func NewImageFileService(logger *logging.ChanneledLogger, perfTracker *performan
 // GetAllIDs returns all imagefile IDs for a tenant by leveraging the robust repository.
 func (s *ImageFileService) GetAllIDs(tenantCtx *tenant.Context) ([]string, error) {
 	start := time.Now()
-	marker := s.perfTracker.StartOperation("get_all_imagefile_ids", tenantCtx.TenantID)
-	defer marker.Complete()
 	imageFileRepo := tenantCtx.ImageFileRepo()
 
 	// The repository's FindAll method is now the cache-aware entry point.
@@ -53,8 +48,7 @@ func (s *ImageFileService) GetAllIDs(tenantCtx *tenant.Context) ([]string, error
 	}
 
 	s.logger.Content().Info("Successfully retrieved all imagefile IDs", "tenantId", tenantCtx.TenantID, "count", len(ids), "duration", time.Since(start))
-	marker.SetSuccess(true)
-	s.logger.Perf().Info("Performance for GetAllImageFileIDs", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true)
+	s.logger.Perf().Info("Performance for GetAllImageFileIDs", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
 
 	return ids, nil
 }
@@ -62,8 +56,6 @@ func (s *ImageFileService) GetAllIDs(tenantCtx *tenant.Context) ([]string, error
 // GetByID returns an imagefile by ID (cache-first via repository)
 func (s *ImageFileService) GetByID(tenantCtx *tenant.Context, id string) (*content.ImageFileNode, error) {
 	start := time.Now()
-	marker := s.perfTracker.StartOperation("get_imagefile_by_id", tenantCtx.TenantID)
-	defer marker.Complete()
 	if id == "" {
 		return nil, fmt.Errorf("imagefile ID cannot be empty")
 	}
@@ -75,8 +67,7 @@ func (s *ImageFileService) GetByID(tenantCtx *tenant.Context, id string) (*conte
 	}
 
 	s.logger.Content().Info("Successfully retrieved imagefile by ID", "tenantId", tenantCtx.TenantID, "imagefileId", id, "found", imageFile != nil, "duration", time.Since(start))
-	marker.SetSuccess(true)
-	s.logger.Perf().Info("Performance for GetImageFileByID", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true, "imageFileId", id)
+	s.logger.Perf().Info("Performance for GetImageFileByID", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "imageFileId", id)
 
 	return imageFile, nil
 }
@@ -84,8 +75,6 @@ func (s *ImageFileService) GetByID(tenantCtx *tenant.Context, id string) (*conte
 // GetByIDs returns multiple imagefiles by IDs (cache-first with bulk loading via repository)
 func (s *ImageFileService) GetByIDs(tenantCtx *tenant.Context, ids []string) ([]*content.ImageFileNode, error) {
 	start := time.Now()
-	marker := s.perfTracker.StartOperation("get_imagefiles_by_ids", tenantCtx.TenantID)
-	defer marker.Complete()
 	if len(ids) == 0 {
 		return []*content.ImageFileNode{}, nil
 	}
@@ -97,8 +86,7 @@ func (s *ImageFileService) GetByIDs(tenantCtx *tenant.Context, ids []string) ([]
 	}
 
 	s.logger.Content().Info("Successfully retrieved imagefiles by IDs", "tenantId", tenantCtx.TenantID, "requestedCount", len(ids), "foundCount", len(imageFiles), "duration", time.Since(start))
-	marker.SetSuccess(true)
-	s.logger.Perf().Info("Performance for GetImageFilesByIDs", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true, "requestedCount", len(ids))
+	s.logger.Perf().Info("Performance for GetImageFilesByIDs", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "requestedCount", len(ids))
 
 	return imageFiles, nil
 }
@@ -106,8 +94,6 @@ func (s *ImageFileService) GetByIDs(tenantCtx *tenant.Context, ids []string) ([]
 // Create creates a new imagefile
 func (s *ImageFileService) Create(tenantCtx *tenant.Context, imageFile *content.ImageFileNode) error {
 	start := time.Now()
-	marker := s.perfTracker.StartOperation("create_imagefile", tenantCtx.TenantID)
-	defer marker.Complete()
 	if imageFile.ID == "" {
 		imageFile.ID = security.GenerateULID()
 	}
@@ -136,8 +122,7 @@ func (s *ImageFileService) Create(tenantCtx *tenant.Context, imageFile *content.
 	}
 
 	s.logger.Content().Info("Successfully created imagefile", "tenantId", tenantCtx.TenantID, "imagefileId", imageFile.ID, "filename", imageFile.Filename, "duration", time.Since(start))
-	marker.SetSuccess(true)
-	s.logger.Perf().Info("Performance for CreateImageFile", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true, "imageFileId", imageFile.ID)
+	s.logger.Perf().Info("Performance for CreateImageFile", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "imageFileId", imageFile.ID)
 
 	return nil
 }
@@ -145,8 +130,6 @@ func (s *ImageFileService) Create(tenantCtx *tenant.Context, imageFile *content.
 // Update updates an existing imagefile
 func (s *ImageFileService) Update(tenantCtx *tenant.Context, imageFile *content.ImageFileNode) error {
 	start := time.Now()
-	marker := s.perfTracker.StartOperation("update_imagefile", tenantCtx.TenantID)
-	defer marker.Complete()
 	if imageFile == nil {
 		return fmt.Errorf("imagefile cannot be nil")
 	}
@@ -183,8 +166,7 @@ func (s *ImageFileService) Update(tenantCtx *tenant.Context, imageFile *content.
 	}
 
 	s.logger.Content().Info("Successfully updated imagefile", "tenantId", tenantCtx.TenantID, "imagefileId", imageFile.ID, "filename", imageFile.Filename, "duration", time.Since(start))
-	marker.SetSuccess(true)
-	s.logger.Perf().Info("Performance for UpdateImageFile", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true, "imageFileId", imageFile.ID)
+	s.logger.Perf().Info("Performance for UpdateImageFile", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "imageFileId", imageFile.ID)
 
 	return nil
 }
@@ -192,8 +174,6 @@ func (s *ImageFileService) Update(tenantCtx *tenant.Context, imageFile *content.
 // Delete deletes an imagefile from the database and removes its associated physical files from disk.
 func (s *ImageFileService) Delete(tenantCtx *tenant.Context, id string) error {
 	start := time.Now()
-	marker := s.perfTracker.StartOperation("delete_imagefile", tenantCtx.TenantID)
-	defer marker.Complete()
 	if id == "" {
 		return fmt.Errorf("imagefile ID cannot be empty")
 	}
@@ -265,8 +245,7 @@ func (s *ImageFileService) Delete(tenantCtx *tenant.Context, id string) error {
 	}
 
 	s.logger.Content().Info("Successfully deleted imagefile", "tenantId", tenantCtx.TenantID, "imagefileId", id, "duration", time.Since(start))
-	marker.SetSuccess(true)
-	s.logger.Perf().Info("Performance for DeleteImageFile", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true, "imageFileId", id)
+	s.logger.Perf().Info("Performance for DeleteImageFile", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "imageFileId", id)
 
 	return nil
 }

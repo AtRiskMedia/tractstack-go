@@ -9,7 +9,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 )
@@ -37,7 +36,6 @@ func CustomCSSPath(backendPath, tenantID string) string {
 type ExtendCustomCSSService struct {
 	configService *ConfigService
 	logger        *logging.ChanneledLogger
-	perfTracker   *performance.Tracker
 	history       *ExtendHistoryService
 }
 
@@ -45,12 +43,10 @@ type ExtendCustomCSSService struct {
 func NewExtendCustomCSSService(
 	configService *ConfigService,
 	logger *logging.ChanneledLogger,
-	perfTracker *performance.Tracker,
 ) *ExtendCustomCSSService {
 	return &ExtendCustomCSSService{
 		configService: configService,
 		logger:        logger,
-		perfTracker:   perfTracker,
 	}
 }
 

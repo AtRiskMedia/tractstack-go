@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 )
@@ -20,7 +19,6 @@ type TailwindService struct {
 	paneService   *PaneService
 	configService *ConfigService
 	logger        *logging.ChanneledLogger
-	perfTracker   *performance.Tracker
 }
 
 // NewTailwindService creates a new tailwind service
@@ -28,21 +26,17 @@ func NewTailwindService(
 	paneService *PaneService,
 	configService *ConfigService,
 	logger *logging.ChanneledLogger,
-	perfTracker *performance.Tracker,
 ) *TailwindService {
 	return &TailwindService{
 		paneService:   paneService,
 		configService: configService,
 		logger:        logger,
-		perfTracker:   perfTracker,
 	}
 }
 
 // GetTailwindClasses extracts Tailwind classes from non-excluded panes plus static whitelist
 func (s *TailwindService) GetTailwindClasses(tenantCtx *tenant.Context, excludePaneIDs []string) ([]string, error) {
 	start := time.Now()
-	marker := s.perfTracker.StartOperation("get_tailwind_classes", tenantCtx.TenantID)
-	defer marker.Complete()
 
 	// Get all pane IDs
 	allPaneIDs, err := s.paneService.GetAllIDs(tenantCtx)
@@ -111,8 +105,7 @@ func (s *TailwindService) GetTailwindClasses(tenantCtx *tenant.Context, excludeP
 		"processedPanes", len(panes),
 		"extractedClasses", len(result),
 		"duration", time.Since(start))
-	marker.SetSuccess(true)
-	s.logger.Perf().Info("Performance for GetTailwindClasses", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true)
+	s.logger.Perf().Info("Performance for GetTailwindClasses", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
 
 	return result, nil
 }
@@ -120,8 +113,6 @@ func (s *TailwindService) GetTailwindClasses(tenantCtx *tenant.Context, excludeP
 // UpdateTailwindCSS writes frontend CSS file and updates styles version in brand config
 func (s *TailwindService) UpdateTailwindCSS(tenantCtx *tenant.Context, frontendCSS string) (int64, error) {
 	start := time.Now()
-	marker := s.perfTracker.StartOperation("update_tailwind_css", tenantCtx.TenantID)
-	defer marker.Complete()
 
 	// Get media path
 	mediaPath := filepath.Join(config.BackendPath, "config", tenantCtx.TenantID, "media")
@@ -165,8 +156,7 @@ func (s *TailwindService) UpdateTailwindCSS(tenantCtx *tenant.Context, frontendC
 		"frontendSize", len(frontendCSS),
 		"newStylesVer", newVersion,
 		"duration", time.Since(start))
-	marker.SetSuccess(true)
-	s.logger.Perf().Info("Performance for UpdateTailwindCSS", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true)
+	s.logger.Perf().Info("Performance for UpdateTailwindCSS", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
 
 	return newVersion, nil
 }

@@ -12,7 +12,6 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/user"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/messaging"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/security"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/AtRiskMedia/tractstack-go/internal/presentation/http/middleware"
@@ -26,7 +25,6 @@ type VisitHandlers struct {
 	authService    *services.AuthService
 	broadcaster    messaging.Broadcaster
 	logger         *logging.ChanneledLogger
-	perfTracker    *performance.Tracker
 }
 
 // ProfileRequest defines the payload for creating or updating a visitor profile.
@@ -75,13 +73,12 @@ type SSEMessage struct {
 }
 
 // NewVisitHandlers initializes a new VisitHandlers instance with required services.
-func NewVisitHandlers(sessionService *services.SessionService, authService *services.AuthService, broadcaster messaging.Broadcaster, logger *logging.ChanneledLogger, perfTracker *performance.Tracker) *VisitHandlers {
+func NewVisitHandlers(sessionService *services.SessionService, authService *services.AuthService, broadcaster messaging.Broadcaster, logger *logging.ChanneledLogger) *VisitHandlers {
 	return &VisitHandlers{
 		sessionService: sessionService,
 		authService:    authService,
 		broadcaster:    broadcaster,
 		logger:         logger,
-		perfTracker:    perfTracker,
 	}
 }
 
@@ -112,8 +109,6 @@ func (h *VisitHandlers) PostVisit(c *gin.Context) {
 	}
 
 	start := time.Now()
-	marker := h.perfTracker.StartOperation("post_visit_request", tenantCtx.TenantID)
-	defer marker.Complete()
 	h.logger.Auth().Debug("Received post visit request", "method", c.Request.Method, "path", c.Request.URL.Path, "tenantId", tenantCtx.TenantID)
 
 	var req services.VisitRequest
@@ -165,8 +160,7 @@ func (h *VisitHandlers) PostVisit(c *gin.Context) {
 			"tenantId", tenantCtx.TenantID,
 			"error", result.Error,
 			"duration", time.Since(start))
-		marker.SetSuccess(false)
-		h.logger.Perf().Info("Performance for PostVisit request", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", false)
+		h.logger.Perf().Info("Performance for PostVisit request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", false)
 
 		status := http.StatusInternalServerError
 		switch result.Error {
@@ -190,8 +184,7 @@ func (h *VisitHandlers) PostVisit(c *gin.Context) {
 		"wasRestored", result.Restored,
 		"duration", time.Since(start))
 
-	marker.SetSuccess(true)
-	h.logger.Perf().Info("Performance for PostVisit request", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true)
+	h.logger.Perf().Info("Performance for PostVisit request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
 
 	c.JSON(http.StatusOK, result)
 }
@@ -204,8 +197,7 @@ func (h *VisitHandlers) GetSSE(c *gin.Context) {
 		return
 	}
 
-	marker := h.perfTracker.StartOperation("get_sse_request", tenantCtx.TenantID)
-	defer marker.Complete()
+	start := time.Now()
 	h.logger.SSE().Debug("Received SSE connection request", "method", c.Request.Method, "path", c.Request.URL.Path, "tenantId", tenantCtx.TenantID)
 
 	sessionID := c.Query("sessionId")
@@ -257,8 +249,7 @@ func (h *VisitHandlers) GetSSE(c *gin.Context) {
 			"sessionId", sessionID,
 			"connectionDuration", time.Since(connectionStart),
 			"remainingConnections", atomic.LoadInt64(&activeSSEConnections))
-		marker.SetSuccess(true)
-		h.logger.Perf().Info("Performance for GetSSE request", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true)
+		h.logger.Perf().Info("Performance for GetSSE request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
 	}()
 
 	h.logger.SSE().Info("SSE connection established",
@@ -332,8 +323,6 @@ func (h *VisitHandlers) PostProfile(c *gin.Context) {
 		return
 	}
 
-	marker := h.perfTracker.StartOperation("post_profile_request", tenantCtx.TenantID)
-	defer marker.Complete()
 	h.logger.Auth().Debug("Received post profile request", "method", c.Request.Method, "path", c.Request.URL.Path, "tenantId", tenantCtx.TenantID)
 
 	var req ProfileRequest

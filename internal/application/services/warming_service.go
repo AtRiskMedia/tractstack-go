@@ -19,7 +19,6 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/interfaces"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/types"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/utilities"
 	"github.com/AtRiskMedia/tractstack-go/internal/presentation/templates"
@@ -43,7 +42,6 @@ type EpinetAnalysis struct {
 // WarmingService handles the pre-computation and caching of expensive data structures.
 type WarmingService struct {
 	logger                  *logging.ChanneledLogger
-	perfTracker             *performance.Tracker
 	beliefEvaluationService *BeliefEvaluationService
 	sessionBeliefService    *SessionBeliefService
 
@@ -62,7 +60,6 @@ type WarmingService struct {
 // NewWarmingService creates a new instance of WarmingService with required dependencies.
 func NewWarmingService(
 	logger *logging.ChanneledLogger,
-	perfTracker *performance.Tracker,
 	beliefEvaluationService *BeliefEvaluationService,
 	sessionBeliefService *SessionBeliefService,
 	tractStackService *TractStackService,
@@ -77,7 +74,6 @@ func NewWarmingService(
 ) *WarmingService {
 	return &WarmingService{
 		logger:                  logger,
-		perfTracker:             perfTracker,
 		beliefEvaluationService: beliefEvaluationService,
 		sessionBeliefService:    sessionBeliefService,
 		tractStackService:       tractStackService,

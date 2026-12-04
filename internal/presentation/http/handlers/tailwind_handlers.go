@@ -7,7 +7,6 @@ import (
 
 	"github.com/AtRiskMedia/tractstack-go/internal/application/services"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/internal/presentation/http/middleware"
 	"github.com/gin-gonic/gin"
 )
@@ -26,15 +25,13 @@ type TailwindUpdateRequest struct {
 type TailwindHandlers struct {
 	tailwindService *services.TailwindService
 	logger          *logging.ChanneledLogger
-	perfTracker     *performance.Tracker
 }
 
 // NewTailwindHandlers creates tailwind handlers with injected dependencies
-func NewTailwindHandlers(tailwindService *services.TailwindService, logger *logging.ChanneledLogger, perfTracker *performance.Tracker) *TailwindHandlers {
+func NewTailwindHandlers(tailwindService *services.TailwindService, logger *logging.ChanneledLogger) *TailwindHandlers {
 	return &TailwindHandlers{
 		tailwindService: tailwindService,
 		logger:          logger,
-		perfTracker:     perfTracker,
 	}
 }
 
@@ -47,8 +44,6 @@ func (h *TailwindHandlers) GetTailwindClasses(c *gin.Context) {
 	}
 
 	start := time.Now()
-	marker := h.perfTracker.StartOperation("get_tailwind_classes_request", tenantCtx.TenantID)
-	defer marker.Complete()
 	h.logger.System().Debug("Received get tailwind classes request", "method", c.Request.Method, "path", c.Request.URL.Path)
 
 	var req TailwindClassesRequest
@@ -64,8 +59,7 @@ func (h *TailwindHandlers) GetTailwindClasses(c *gin.Context) {
 	}
 
 	h.logger.System().Info("Get tailwind classes request completed", "excludedPanes", len(req.ExcludePaneIDs), "classCount", len(classes), "duration", time.Since(start))
-	marker.SetSuccess(true)
-	h.logger.Perf().Info("Performance for GetTailwindClasses request", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true)
+	h.logger.Perf().Info("Performance for GetTailwindClasses request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
 
 	c.JSON(http.StatusOK, gin.H{
 		"classes": classes,
@@ -82,8 +76,6 @@ func (h *TailwindHandlers) UpdateTailwindCSS(c *gin.Context) {
 	}
 
 	start := time.Now()
-	marker := h.perfTracker.StartOperation("update_tailwind_css_request", tenantCtx.TenantID)
-	defer marker.Complete()
 	h.logger.System().Debug("Received update tailwind CSS request", "method", c.Request.Method, "path", c.Request.URL.Path)
 
 	var req TailwindUpdateRequest
@@ -99,8 +91,7 @@ func (h *TailwindHandlers) UpdateTailwindCSS(c *gin.Context) {
 	}
 
 	h.logger.System().Info("Update tailwind CSS request completed", "frontendSize", len(req.FrontendCSS), "stylesVer", stylesVer, "duration", time.Since(start))
-	marker.SetSuccess(true)
-	h.logger.Perf().Info("Performance for UpdateTailwindCSS request", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true)
+	h.logger.Perf().Info("Performance for UpdateTailwindCSS request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
 
 	c.JSON(http.StatusOK, gin.H{
 		"success":   true,

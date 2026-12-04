@@ -7,7 +7,6 @@ import (
 
 	"github.com/AtRiskMedia/tractstack-go/internal/application/services"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/internal/presentation/http/middleware"
 	"github.com/gin-gonic/gin"
 )
@@ -16,19 +15,16 @@ import (
 type SaleHandlers struct {
 	saleService *services.SaleService
 	logger      *logging.ChanneledLogger
-	perfTracker *performance.Tracker
 }
 
 // NewSaleHandlers creates a new instance of SaleHandlers.
 func NewSaleHandlers(
 	saleService *services.SaleService,
 	logger *logging.ChanneledLogger,
-	perfTracker *performance.Tracker,
 ) *SaleHandlers {
 	return &SaleHandlers{
 		saleService: saleService,
 		logger:      logger,
-		perfTracker: perfTracker,
 	}
 }
 
@@ -39,9 +35,6 @@ func (h *SaleHandlers) HandleListSales(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
 		return
 	}
-
-	marker := h.perfTracker.StartOperation("sale_list", tenantCtx.TenantID)
-	defer marker.Complete()
 
 	limit, err := strconv.Atoi(c.DefaultQuery("limit", "50"))
 	if err != nil {
@@ -60,7 +53,6 @@ func (h *SaleHandlers) HandleListSales(c *gin.Context) {
 		return
 	}
 
-	marker.SetSuccess(true)
 	c.JSON(http.StatusOK, gin.H{
 		"data":       sales,
 		"totalCount": totalCount,
@@ -75,9 +67,6 @@ func (h *SaleHandlers) HandleGetMetrics(c *gin.Context) {
 		return
 	}
 
-	marker := h.perfTracker.StartOperation("sale_metrics", tenantCtx.TenantID)
-	defer marker.Complete()
-
 	metrics, err := h.saleService.GetMetrics(tenantCtx)
 	if err != nil {
 		h.logger.System().Error("Failed to get sales metrics", "error", err, "tenantId", tenantCtx.TenantID)
@@ -85,6 +74,5 @@ func (h *SaleHandlers) HandleGetMetrics(c *gin.Context) {
 		return
 	}
 
-	marker.SetSuccess(true)
 	c.JSON(http.StatusOK, metrics)
 }

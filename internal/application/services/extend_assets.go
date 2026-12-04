@@ -17,7 +17,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 )
 
@@ -86,14 +85,13 @@ func (e *AssetInUseError) Unwrap() error {
 
 // ExtendAssetService manages files under config/<tenant>/custom.
 type ExtendAssetService struct {
-	logger      *logging.ChanneledLogger
-	perfTracker *performance.Tracker
-	history     *ExtendHistoryService
+	logger  *logging.ChanneledLogger
+	history *ExtendHistoryService
 }
 
 // NewExtendAssetService creates the asset manager singleton.
-func NewExtendAssetService(logger *logging.ChanneledLogger, perfTracker *performance.Tracker) *ExtendAssetService {
-	return &ExtendAssetService{logger: logger, perfTracker: perfTracker}
+func NewExtendAssetService(logger *logging.ChanneledLogger) *ExtendAssetService {
+	return &ExtendAssetService{logger: logger}
 }
 
 // SetHistory attaches design-history snapshots for writes.

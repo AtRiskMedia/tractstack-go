@@ -9,7 +9,6 @@ import (
 
 	"github.com/AtRiskMedia/tractstack-go/internal/application/services"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/internal/presentation/http/middleware"
 	"github.com/gin-gonic/gin"
 )
@@ -27,7 +26,6 @@ type ShopifyHandlers struct {
 	resourceService *services.ResourceService
 	saleService     *services.SaleService
 	logger          *logging.ChanneledLogger
-	perfTracker     *performance.Tracker
 }
 
 // NewShopifyHandlers creates a new instance of ShopifyHandlers.
@@ -36,14 +34,12 @@ func NewShopifyHandlers(
 	resourceService *services.ResourceService,
 	saleService *services.SaleService,
 	logger *logging.ChanneledLogger,
-	perfTracker *performance.Tracker,
 ) *ShopifyHandlers {
 	return &ShopifyHandlers{
 		shopifyService:  shopifyService,
 		resourceService: resourceService,
 		saleService:     saleService,
 		logger:          logger,
-		perfTracker:     perfTracker,
 	}
 }
 
@@ -58,8 +54,6 @@ func (h *ShopifyHandlers) HandleGetProducts(c *gin.Context) {
 	}
 
 	start := time.Now()
-	marker := h.perfTracker.StartOperation("shopify_get_products", tenantCtx.TenantID)
-	defer marker.Complete()
 
 	queryStr := c.Query("q")
 	var cursor *string
@@ -79,7 +73,6 @@ func (h *ShopifyHandlers) HandleGetProducts(c *gin.Context) {
 	c.JSON(http.StatusOK, result)
 
 	h.logger.System().Info("Shopify products fetched successfully", "duration", time.Since(start))
-	marker.SetSuccess(true)
 }
 
 // HandleWebhook processes incoming webhooks from Shopify, directing product updates to the
@@ -92,8 +85,6 @@ func (h *ShopifyHandlers) HandleWebhook(c *gin.Context) {
 	}
 
 	start := time.Now()
-	marker := h.perfTracker.StartOperation("shopify_webhook", tenantCtx.TenantID)
-	defer marker.Complete()
 
 	topic := c.GetHeader("X-Shopify-Topic")
 	if topic == "" {
@@ -184,7 +175,6 @@ func (h *ShopifyHandlers) HandleWebhook(c *gin.Context) {
 		return
 	}
 
-	marker.SetSuccess(true)
 	c.Status(http.StatusOK)
 }
 
@@ -196,9 +186,6 @@ func (h *ShopifyHandlers) HandleCreateCheckout(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
 		return
 	}
-
-	marker := h.perfTracker.StartOperation("shopify_create_checkout", tenantCtx.TenantID)
-	defer marker.Complete()
 
 	var req CreateCheckoutRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -220,6 +207,5 @@ func (h *ShopifyHandlers) HandleCreateCheckout(c *gin.Context) {
 	}
 
 	h.logger.System().Info("Shopify checkout created", "url", checkoutURL, "tenantId", tenantCtx.TenantID)
-	marker.SetSuccess(true)
 	c.JSON(http.StatusOK, gin.H{"checkoutUrl": checkoutURL})
 }

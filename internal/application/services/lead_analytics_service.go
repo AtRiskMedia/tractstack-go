@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/utilities"
 )
@@ -23,23 +22,19 @@ type LeadMetrics struct {
 
 // LeadAnalyticsService handles analysis of lead generation and behavior.
 type LeadAnalyticsService struct {
-	logger      *logging.ChanneledLogger
-	perfTracker *performance.Tracker
+	logger *logging.ChanneledLogger
 }
 
 // NewLeadAnalyticsService creates a new instance of LeadAnalyticsService.
-func NewLeadAnalyticsService(logger *logging.ChanneledLogger, perfTracker *performance.Tracker) *LeadAnalyticsService {
+func NewLeadAnalyticsService(logger *logging.ChanneledLogger) *LeadAnalyticsService {
 	return &LeadAnalyticsService{
-		logger:      logger,
-		perfTracker: perfTracker,
+		logger: logger,
 	}
 }
 
 // ComputeLeadMetrics calculates lead-related metrics for a given time range.
 func (s *LeadAnalyticsService) ComputeLeadMetrics(tenantCtx *tenant.Context, startHour, endHour int) (*LeadMetrics, error) {
 	start := time.Now()
-	marker := s.perfTracker.StartOperation("compute_lead_metrics", tenantCtx.TenantID)
-	defer marker.Complete()
 	hourKeys := utilities.GetHourKeysForCustomRange(startHour, endHour)
 
 	totalVisitors := s.getTotalVisitors(tenantCtx, hourKeys)
@@ -56,8 +51,7 @@ func (s *LeadAnalyticsService) ComputeLeadMetrics(tenantCtx *tenant.Context, sta
 	attribution := s.getAttribution(tenantCtx)
 
 	s.logger.Analytics().Info("Successfully computed lead metrics", "tenantId", tenantCtx.TenantID, "startHour", startHour, "endHour", endHour, "totalLeads", totalLeads, "newLeads", newLeads, "conversionRate", conversionRate, "duration", time.Since(start))
-	marker.SetSuccess(true)
-	s.logger.Perf().Info("Performance for ComputeLeadMetrics", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true)
+	s.logger.Perf().Info("Performance for ComputeLeadMetrics", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
 
 	return &LeadMetrics{
 		TotalLeads:       totalLeads,

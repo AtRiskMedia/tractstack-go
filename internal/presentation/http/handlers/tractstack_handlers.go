@@ -8,7 +8,6 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/application/services"
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/entities/content"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/internal/presentation/http/middleware"
 	"github.com/gin-gonic/gin"
 )
@@ -22,15 +21,13 @@ type TractStackIDsRequest struct {
 type TractStackHandlers struct {
 	tractStackService *services.TractStackService
 	logger            *logging.ChanneledLogger
-	perfTracker       *performance.Tracker
 }
 
 // NewTractStackHandlers creates tractstack handlers with injected dependencies
-func NewTractStackHandlers(tractStackService *services.TractStackService, logger *logging.ChanneledLogger, perfTracker *performance.Tracker) *TractStackHandlers {
+func NewTractStackHandlers(tractStackService *services.TractStackService, logger *logging.ChanneledLogger) *TractStackHandlers {
 	return &TractStackHandlers{
 		tractStackService: tractStackService,
 		logger:            logger,
-		perfTracker:       perfTracker,
 	}
 }
 
@@ -43,8 +40,6 @@ func (h *TractStackHandlers) GetAllTractStackIDs(c *gin.Context) {
 	}
 
 	start := time.Now()
-	marker := h.perfTracker.StartOperation("get_all_tractstack_ids_request", tenantCtx.TenantID)
-	defer marker.Complete()
 	h.logger.Content().Debug("Received get all tractstack IDs request", "method", c.Request.Method, "path", c.Request.URL.Path)
 
 	tractStackIDs, err := h.tractStackService.GetAllIDs(tenantCtx)
@@ -54,8 +49,7 @@ func (h *TractStackHandlers) GetAllTractStackIDs(c *gin.Context) {
 	}
 
 	h.logger.Content().Info("Get all tractstack IDs request completed", "count", len(tractStackIDs), "duration", time.Since(start))
-	marker.SetSuccess(true)
-	h.logger.Perf().Info("Performance for GetAllTractStackIDs request", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true)
+	h.logger.Perf().Info("Performance for GetAllTractStackIDs request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
 
 	c.JSON(http.StatusOK, gin.H{
 		"tractStackIds": tractStackIDs,
@@ -72,8 +66,6 @@ func (h *TractStackHandlers) GetTractStacksByIDs(c *gin.Context) {
 	}
 
 	start := time.Now()
-	marker := h.perfTracker.StartOperation("get_tractstacks_by_ids_request", tenantCtx.TenantID)
-	defer marker.Complete()
 	h.logger.Content().Debug("Received get tractstacks by IDs request", "method", c.Request.Method, "path", c.Request.URL.Path)
 
 	var req TractStackIDsRequest
@@ -94,8 +86,7 @@ func (h *TractStackHandlers) GetTractStacksByIDs(c *gin.Context) {
 	}
 
 	h.logger.Content().Info("Get tractstacks by IDs request completed", "requestedCount", len(req.TractStackIDs), "foundCount", len(tractStacks), "duration", time.Since(start))
-	marker.SetSuccess(true)
-	h.logger.Perf().Info("Performance for GetTractStacksByIDs request", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true, "requestedCount", len(req.TractStackIDs))
+	h.logger.Perf().Info("Performance for GetTractStacksByIDs request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "requestedCount", len(req.TractStackIDs))
 
 	c.JSON(http.StatusOK, gin.H{
 		"tractStacks": tractStacks,
@@ -112,8 +103,6 @@ func (h *TractStackHandlers) GetTractStackByID(c *gin.Context) {
 	}
 
 	start := time.Now()
-	marker := h.perfTracker.StartOperation("get_tractstack_by_id_request", tenantCtx.TenantID)
-	defer marker.Complete()
 	h.logger.Content().Debug("Received get tractstack by ID request", "method", c.Request.Method, "path", c.Request.URL.Path, "tractStackId", c.Param("id"))
 
 	tractStackID := c.Param("id")
@@ -134,8 +123,7 @@ func (h *TractStackHandlers) GetTractStackByID(c *gin.Context) {
 	}
 
 	h.logger.Content().Info("Get tractstack by ID request completed", "tractStackId", tractStackID, "found", tractStackNode != nil, "duration", time.Since(start))
-	marker.SetSuccess(true)
-	h.logger.Perf().Info("Performance for GetTractStackByID request", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true, "tractStackId", tractStackID)
+	h.logger.Perf().Info("Performance for GetTractStackByID request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "tractStackId", tractStackID)
 
 	c.JSON(http.StatusOK, tractStackNode)
 }
@@ -149,8 +137,6 @@ func (h *TractStackHandlers) GetTractStackBySlug(c *gin.Context) {
 	}
 
 	start := time.Now()
-	marker := h.perfTracker.StartOperation("get_tractstack_by_slug_request", tenantCtx.TenantID)
-	defer marker.Complete()
 	h.logger.Content().Debug("Received get tractstack by slug request", "method", c.Request.Method, "path", c.Request.URL.Path, "slug", c.Param("slug"))
 
 	slug := c.Param("slug")
@@ -171,8 +157,7 @@ func (h *TractStackHandlers) GetTractStackBySlug(c *gin.Context) {
 	}
 
 	h.logger.Content().Info("Get tractstack by slug request completed", "slug", slug, "found", tractStackNode != nil, "duration", time.Since(start))
-	marker.SetSuccess(true)
-	h.logger.Perf().Info("Performance for GetTractStackBySlug request", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true, "slug", slug)
+	h.logger.Perf().Info("Performance for GetTractStackBySlug request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "slug", slug)
 
 	c.JSON(http.StatusOK, tractStackNode)
 }
@@ -181,8 +166,6 @@ func (h *TractStackHandlers) GetTractStackBySlug(c *gin.Context) {
 func (h *TractStackHandlers) CreateTractStack(c *gin.Context) {
 	tenantCtx, exists := middleware.GetTenantContext(c)
 	start := time.Now()
-	marker := h.perfTracker.StartOperation("create_tractstack_request", tenantCtx.TenantID)
-	defer marker.Complete()
 	h.logger.Content().Debug("Received create tractstack request", "method", c.Request.Method, "path", c.Request.URL.Path)
 	if !exists {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
@@ -201,8 +184,7 @@ func (h *TractStackHandlers) CreateTractStack(c *gin.Context) {
 	}
 
 	h.logger.Content().Info("Create tractstack request completed", "tractStackId", ts.ID, "title", ts.Title, "duration", time.Since(start))
-	marker.SetSuccess(true)
-	h.logger.Perf().Info("Performance for CreateTractStack request", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true, "tractStackId", ts.ID)
+	h.logger.Perf().Info("Performance for CreateTractStack request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "tractStackId", ts.ID)
 
 	c.JSON(http.StatusCreated, gin.H{
 		"message":      "tractstack created successfully",
@@ -214,8 +196,6 @@ func (h *TractStackHandlers) CreateTractStack(c *gin.Context) {
 func (h *TractStackHandlers) UpdateTractStack(c *gin.Context) {
 	tenantCtx, exists := middleware.GetTenantContext(c)
 	start := time.Now()
-	marker := h.perfTracker.StartOperation("update_tractstack_request", tenantCtx.TenantID)
-	defer marker.Complete()
 	h.logger.Content().Debug("Received update tractstack request", "method", c.Request.Method, "path", c.Request.URL.Path, "tractStackId", c.Param("id"))
 	if !exists {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
@@ -241,8 +221,7 @@ func (h *TractStackHandlers) UpdateTractStack(c *gin.Context) {
 	}
 
 	h.logger.Content().Info("Update tractstack request completed", "tractStackId", ts.ID, "title", ts.Title, "duration", time.Since(start))
-	marker.SetSuccess(true)
-	h.logger.Perf().Info("Performance for UpdateTractStack request", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true, "tractStackId", ts.ID)
+	h.logger.Perf().Info("Performance for UpdateTractStack request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "tractStackId", ts.ID)
 
 	c.JSON(http.StatusOK, gin.H{
 		"message":      "tractstack updated successfully",
@@ -254,8 +233,6 @@ func (h *TractStackHandlers) UpdateTractStack(c *gin.Context) {
 func (h *TractStackHandlers) DeleteTractStack(c *gin.Context) {
 	tenantCtx, exists := middleware.GetTenantContext(c)
 	start := time.Now()
-	marker := h.perfTracker.StartOperation("delete_tractstack_request", tenantCtx.TenantID)
-	defer marker.Complete()
 	h.logger.Content().Debug("Received delete tractstack request", "method", c.Request.Method, "path", c.Request.URL.Path, "tractStackId", c.Param("id"))
 	if !exists {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
@@ -274,8 +251,7 @@ func (h *TractStackHandlers) DeleteTractStack(c *gin.Context) {
 	}
 
 	h.logger.Content().Info("Delete tractstack request completed", "tractStackId", tractStackID, "duration", time.Since(start))
-	marker.SetSuccess(true)
-	h.logger.Perf().Info("Performance for DeleteTractStack request", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true, "tractStackId", tractStackID)
+	h.logger.Perf().Info("Performance for DeleteTractStack request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "tractStackId", tractStackID)
 
 	c.JSON(http.StatusOK, gin.H{
 		"message":      "tractstack deleted successfully",

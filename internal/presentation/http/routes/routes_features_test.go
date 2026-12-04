@@ -18,7 +18,6 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/application/container"
 	"github.com/AtRiskMedia/tractstack-go/internal/application/services"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/AtRiskMedia/tractstack-go/internal/presentation/http/handlers"
 	"github.com/AtRiskMedia/tractstack-go/pkg/config"
@@ -197,13 +196,11 @@ func newRoutesTestSiteWith(t *testing.T, env map[string]any, extend func(*contai
 	if err != nil {
 		t.Fatal(err)
 	}
-	perfTracker := performance.NewTracker(performance.DefaultTrackerConfig())
-	configService := services.NewConfigService(logger, perfTracker)
+	configService := services.NewConfigService(logger)
 	appContainer := &container.Container{
 		Logger:        logger,
-		PerfTracker:   perfTracker,
 		ConfigService: configService,
-		AuthService:   services.NewAuthService(logger, perfTracker, nil, configService),
+		AuthService:   services.NewAuthService(logger, nil, configService),
 	}
 	if extend != nil {
 		extend(appContainer)
@@ -245,7 +242,7 @@ func newRoutesTestSiteWith(t *testing.T, env map[string]any, extend func(*contai
 	registerTenantRoutes(
 		hooksAPI, api, appContainer,
 		handlers.NewSysOpHandlers(appContainer),
-		handlers.NewMultiTenantHandlers(nil, logger, perfTracker),
+		handlers.NewMultiTenantHandlers(nil, logger),
 	)
 	return site
 }

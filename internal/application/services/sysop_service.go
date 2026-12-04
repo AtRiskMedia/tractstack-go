@@ -8,7 +8,6 @@ import (
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/manager"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 )
 
@@ -18,7 +17,6 @@ type SysOpService struct {
 	tenantManager     *tenant.Manager
 	contentMapService *ContentMapService
 	logger            *logging.ChanneledLogger
-	perfTracker       *performance.Tracker
 }
 
 // NewSysOpService creates a new sysop service with injected dependencies
@@ -27,14 +25,12 @@ func NewSysOpService(
 	tenantManager *tenant.Manager,
 	contentMapService *ContentMapService,
 	logger *logging.ChanneledLogger,
-	perfTracker *performance.Tracker,
 ) *SysOpService {
 	return &SysOpService{
 		cacheManager:      cacheManager,
 		tenantManager:     tenantManager,
 		contentMapService: contentMapService,
 		logger:            logger,
-		perfTracker:       perfTracker,
 	}
 }
 
@@ -82,8 +78,6 @@ type GraphStats struct {
 // GetActivityGraph returns enhanced real-time session/fingerprint/belief graph data
 func (s *SysOpService) GetActivityGraph(tenantID string) (*ActivityGraphResponse, error) {
 	start := time.Now().UTC()
-	marker := s.perfTracker.StartOperation("get_activity_graph", tenantID)
-	defer marker.Complete()
 
 	s.logger.System().Debug("Starting activity graph generation", "tenantId", tenantID)
 

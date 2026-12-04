@@ -11,7 +11,6 @@ import (
 
 	"github.com/AtRiskMedia/tractstack-go/internal/application/services"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 	"github.com/gin-gonic/gin"
@@ -48,10 +47,9 @@ func newFeaturesTestSite(t *testing.T, env map[string]any, brand map[string]any)
 	if err != nil {
 		t.Fatal(err)
 	}
-	perfTracker := performance.NewTracker(performance.DefaultTrackerConfig())
-	configService := services.NewConfigService(logger, perfTracker)
-	configHandlers := NewConfigHandlers(configService, nil, logger, perfTracker)
-	googleHandlers := NewGoogleHandlers(nil, nil, configService, logger, perfTracker)
+	configService := services.NewConfigService(logger)
+	configHandlers := NewConfigHandlers(configService, nil, logger)
+	googleHandlers := NewGoogleHandlers(nil, nil, configService, logger)
 
 	site.router = gin.New()
 	site.router.Use(func(c *gin.Context) {

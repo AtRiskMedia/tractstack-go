@@ -8,7 +8,6 @@ import (
 
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/entities/content"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/security"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 )
@@ -16,15 +15,13 @@ import (
 // MenuService orchestrates menu operations with cache-first repository pattern
 type MenuService struct {
 	logger            *logging.ChanneledLogger
-	perfTracker       *performance.Tracker
 	contentMapService *ContentMapService
 }
 
 // NewMenuService creates a new menu service singleton
-func NewMenuService(logger *logging.ChanneledLogger, perfTracker *performance.Tracker, contentMapService *ContentMapService) *MenuService {
+func NewMenuService(logger *logging.ChanneledLogger, contentMapService *ContentMapService) *MenuService {
 	return &MenuService{
 		logger:            logger,
-		perfTracker:       perfTracker,
 		contentMapService: contentMapService,
 	}
 }
@@ -32,8 +29,6 @@ func NewMenuService(logger *logging.ChanneledLogger, perfTracker *performance.Tr
 // GetAllIDs returns all menu IDs for a tenant by leveraging the robust repository.
 func (s *MenuService) GetAllIDs(tenantCtx *tenant.Context) ([]string, error) {
 	start := time.Now()
-	marker := s.perfTracker.StartOperation("get_all_menu_ids", tenantCtx.TenantID)
-	defer marker.Complete()
 	menuRepo := tenantCtx.MenuRepo()
 
 	// The repository's FindAll method is now the cache-aware entry point.
@@ -53,8 +48,7 @@ func (s *MenuService) GetAllIDs(tenantCtx *tenant.Context) ([]string, error) {
 		"tenantId", tenantCtx.TenantID,
 		"count", len(ids),
 		"duration", time.Since(start))
-	marker.SetSuccess(true)
-	s.logger.Perf().Info("Performance for GetAllMenuIDs", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true)
+	s.logger.Perf().Info("Performance for GetAllMenuIDs", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
 
 	return ids, nil
 }
@@ -62,8 +56,6 @@ func (s *MenuService) GetAllIDs(tenantCtx *tenant.Context) ([]string, error) {
 // GetByID returns a menu by ID (cache-first via repository)
 func (s *MenuService) GetByID(tenantCtx *tenant.Context, id string) (*content.MenuNode, error) {
 	start := time.Now()
-	marker := s.perfTracker.StartOperation("get_menu_by_id", tenantCtx.TenantID)
-	defer marker.Complete()
 	if id == "" {
 		return nil, fmt.Errorf("menu ID cannot be empty")
 	}
@@ -79,8 +71,7 @@ func (s *MenuService) GetByID(tenantCtx *tenant.Context, id string) (*content.Me
 		"menuId", id,
 		"found", menu != nil,
 		"duration", time.Since(start))
-	marker.SetSuccess(true)
-	s.logger.Perf().Info("Performance for GetMenuByID", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true, "menuId", id)
+	s.logger.Perf().Info("Performance for GetMenuByID", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "menuId", id)
 
 	return menu, nil
 }
@@ -88,8 +79,6 @@ func (s *MenuService) GetByID(tenantCtx *tenant.Context, id string) (*content.Me
 // GetByIDs returns multiple menus by IDs (cache-first with bulk loading via repository)
 func (s *MenuService) GetByIDs(tenantCtx *tenant.Context, ids []string) ([]*content.MenuNode, error) {
 	start := time.Now()
-	marker := s.perfTracker.StartOperation("get_menus_by_ids", tenantCtx.TenantID)
-	defer marker.Complete()
 	if len(ids) == 0 {
 		return []*content.MenuNode{}, nil
 	}
@@ -101,8 +90,7 @@ func (s *MenuService) GetByIDs(tenantCtx *tenant.Context, ids []string) ([]*cont
 	}
 
 	s.logger.Content().Info("Successfully retrieved menus by IDs", "tenantId", tenantCtx.TenantID, "requestedCount", len(ids), "foundCount", len(menus), "duration", time.Since(start))
-	marker.SetSuccess(true)
-	s.logger.Perf().Info("Performance for GetMenusByIDs", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true, "requestedCount", len(ids))
+	s.logger.Perf().Info("Performance for GetMenusByIDs", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "requestedCount", len(ids))
 
 	return menus, nil
 }
@@ -110,8 +98,6 @@ func (s *MenuService) GetByIDs(tenantCtx *tenant.Context, ids []string) ([]*cont
 // Create creates a new menu
 func (s *MenuService) Create(tenantCtx *tenant.Context, menu *content.MenuNode) error {
 	start := time.Now()
-	marker := s.perfTracker.StartOperation("create_menu", tenantCtx.TenantID)
-	defer marker.Complete()
 	if menu.ID == "" {
 		menu.ID = security.GenerateULID()
 	}
@@ -137,8 +123,7 @@ func (s *MenuService) Create(tenantCtx *tenant.Context, menu *content.MenuNode) 
 	}
 
 	s.logger.Content().Info("Successfully created menu", "tenantId", tenantCtx.TenantID, "menuId", menu.ID, "title", menu.Title, "duration", time.Since(start))
-	marker.SetSuccess(true)
-	s.logger.Perf().Info("Performance for CreateMenu", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true, "menuId", menu.ID)
+	s.logger.Perf().Info("Performance for CreateMenu", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "menuId", menu.ID)
 
 	return nil
 }
@@ -146,8 +131,6 @@ func (s *MenuService) Create(tenantCtx *tenant.Context, menu *content.MenuNode) 
 // Update updates an existing menu
 func (s *MenuService) Update(tenantCtx *tenant.Context, menu *content.MenuNode) error {
 	start := time.Now()
-	marker := s.perfTracker.StartOperation("update_menu", tenantCtx.TenantID)
-	defer marker.Complete()
 	if menu == nil {
 		return fmt.Errorf("menu cannot be nil")
 	}
@@ -182,8 +165,7 @@ func (s *MenuService) Update(tenantCtx *tenant.Context, menu *content.MenuNode) 
 	}
 
 	s.logger.Content().Info("Successfully updated menu", "tenantId", tenantCtx.TenantID, "menuId", menu.ID, "title", menu.Title, "duration", time.Since(start))
-	marker.SetSuccess(true)
-	s.logger.Perf().Info("Performance for UpdateMenu", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true, "menuId", menu.ID)
+	s.logger.Perf().Info("Performance for UpdateMenu", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "menuId", menu.ID)
 
 	return nil
 }
@@ -191,8 +173,6 @@ func (s *MenuService) Update(tenantCtx *tenant.Context, menu *content.MenuNode) 
 // Delete deletes a menu
 func (s *MenuService) Delete(tenantCtx *tenant.Context, id string) error {
 	start := time.Now()
-	marker := s.perfTracker.StartOperation("delete_menu", tenantCtx.TenantID)
-	defer marker.Complete()
 	if id == "" {
 		return fmt.Errorf("menu ID cannot be empty")
 	}
@@ -223,8 +203,7 @@ func (s *MenuService) Delete(tenantCtx *tenant.Context, id string) error {
 	}
 
 	s.logger.Content().Info("Successfully deleted menu", "tenantId", tenantCtx.TenantID, "menuId", id, "duration", time.Since(start))
-	marker.SetSuccess(true)
-	s.logger.Perf().Info("Performance for DeleteMenu", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true, "menuId", id)
+	s.logger.Perf().Info("Performance for DeleteMenu", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "menuId", id)
 
 	return nil
 }

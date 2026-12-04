@@ -7,7 +7,6 @@ import (
 
 	"github.com/AtRiskMedia/tractstack-go/internal/application/services"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/internal/presentation/http/middleware"
 	"github.com/gin-gonic/gin"
 )
@@ -16,19 +15,16 @@ import (
 type PageRecipeHandlers struct {
 	pageRecipeService *services.PageRecipeService
 	logger            *logging.ChanneledLogger
-	perfTracker       *performance.Tracker
 }
 
 // NewPageRecipeHandlers creates a new instance of PageRecipeHandlers.
 func NewPageRecipeHandlers(
 	pageRecipeService *services.PageRecipeService,
 	logger *logging.ChanneledLogger,
-	perfTracker *performance.Tracker,
 ) *PageRecipeHandlers {
 	return &PageRecipeHandlers{
 		pageRecipeService: pageRecipeService,
 		logger:            logger,
-		perfTracker:       perfTracker,
 	}
 }
 
@@ -52,9 +48,6 @@ func (h *PageRecipeHandlers) HandleListRecipes(c *gin.Context) {
 		return
 	}
 
-	marker := h.perfTracker.StartOperation("handler_recipe_list", tenantCtx.TenantID)
-	defer marker.Complete()
-
 	recipes, err := h.pageRecipeService.ListRecipes(tenantCtx.TenantID)
 	if err != nil {
 		h.logger.System().Error("Failed to list page recipes", "error", err, "tenantId", tenantCtx.TenantID)
@@ -62,7 +55,6 @@ func (h *PageRecipeHandlers) HandleListRecipes(c *gin.Context) {
 		return
 	}
 
-	marker.SetSuccess(true)
 	c.JSON(http.StatusOK, gin.H{"data": recipes})
 }
 
@@ -80,9 +72,6 @@ func (h *PageRecipeHandlers) HandleGetRecipe(c *gin.Context) {
 		return
 	}
 
-	marker := h.perfTracker.StartOperation("handler_recipe_get", tenantCtx.TenantID)
-	defer marker.Complete()
-
 	recipe, err := h.pageRecipeService.GetRecipe(tenantCtx.TenantID, category, name)
 	if err != nil {
 		if services.IsRecipeNotFound(err) {
@@ -96,7 +85,6 @@ func (h *PageRecipeHandlers) HandleGetRecipe(c *gin.Context) {
 
 	validation := h.pageRecipeService.Validate(tenantCtx, category, name, recipe)
 
-	marker.SetSuccess(true)
 	c.JSON(http.StatusOK, gin.H{"data": gin.H{"recipe": recipe, "validation": validation}})
 }
 
@@ -113,9 +101,6 @@ func (h *PageRecipeHandlers) HandleSaveRecipe(c *gin.Context) {
 	if !ok {
 		return
 	}
-
-	marker := h.perfTracker.StartOperation("handler_recipe_save", tenantCtx.TenantID)
-	defer marker.Complete()
 
 	var recipe services.PageRecipe
 	if err := c.ShouldBindJSON(&recipe); err != nil {
@@ -139,7 +124,6 @@ func (h *PageRecipeHandlers) HandleSaveRecipe(c *gin.Context) {
 		return
 	}
 
-	marker.SetSuccess(true)
 	c.JSON(http.StatusOK, gin.H{"data": gin.H{"validation": validation}})
 }
 
@@ -156,9 +140,6 @@ func (h *PageRecipeHandlers) HandleDeleteRecipe(c *gin.Context) {
 		return
 	}
 
-	marker := h.perfTracker.StartOperation("handler_recipe_delete", tenantCtx.TenantID)
-	defer marker.Complete()
-
 	if err := h.pageRecipeService.DeleteRecipe(tenantCtx.TenantID, category, name); err != nil {
 		switch {
 		case services.IsDefaultRecipe(err):
@@ -172,7 +153,6 @@ func (h *PageRecipeHandlers) HandleDeleteRecipe(c *gin.Context) {
 		return
 	}
 
-	marker.SetSuccess(true)
 	c.JSON(http.StatusOK, gin.H{"success": true})
 }
 
@@ -184,9 +164,6 @@ func (h *PageRecipeHandlers) HandlePreviewSection(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
 		return
 	}
-
-	marker := h.perfTracker.StartOperation("handler_recipe_preview", tenantCtx.TenantID)
-	defer marker.Complete()
 
 	var req services.RecipePreviewRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -207,7 +184,6 @@ func (h *PageRecipeHandlers) HandlePreviewSection(c *gin.Context) {
 		return
 	}
 
-	marker.SetSuccess(true)
 	c.JSON(http.StatusOK, gin.H{"data": result})
 }
 
@@ -219,9 +195,6 @@ func (h *PageRecipeHandlers) HandleRunSection(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
 		return
 	}
-
-	marker := h.perfTracker.StartOperation("handler_recipe_run_section", tenantCtx.TenantID)
-	defer marker.Complete()
 
 	var req services.RecipeRunRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -242,6 +215,5 @@ func (h *PageRecipeHandlers) HandleRunSection(c *gin.Context) {
 		return
 	}
 
-	marker.SetSuccess(true)
 	c.JSON(http.StatusOK, gin.H{"data": result})
 }

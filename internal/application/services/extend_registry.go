@@ -9,7 +9,6 @@ import (
 	"strings"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 )
 
@@ -62,15 +61,14 @@ func RegistryJSONPath(tenantID string) string {
 
 // ExtendRegistryService serves GET /source/registry (discovery + read) and registry writes.
 type ExtendRegistryService struct {
-	logger      *logging.ChanneledLogger
-	perfTracker *performance.Tracker
-	usage       *ExtendUsageService
-	history     *ExtendHistoryService
+	logger  *logging.ChanneledLogger
+	usage   *ExtendUsageService
+	history *ExtendHistoryService
 }
 
 // NewExtendRegistryService creates the registry service.
-func NewExtendRegistryService(logger *logging.ChanneledLogger, perfTracker *performance.Tracker) *ExtendRegistryService {
-	return &ExtendRegistryService{logger: logger, perfTracker: perfTracker}
+func NewExtendRegistryService(logger *logging.ChanneledLogger) *ExtendRegistryService {
+	return &ExtendRegistryService{logger: logger}
 }
 
 // SetHistory attaches design-history snapshots for trunk writes.

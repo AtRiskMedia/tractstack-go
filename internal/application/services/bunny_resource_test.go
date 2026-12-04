@@ -11,7 +11,6 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/manager"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/types"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	_ "github.com/mattn/go-sqlite3"
 )
@@ -48,7 +47,6 @@ func setupBunnyResourceTest(t *testing.T) (*ResourceService, *tenant.Context) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	perfTracker := performance.NewTracker(nil)
 	cacheManager := manager.NewManager(logger)
 	cacheManager.InitializeTenant(bunnyTestTenant)
 
@@ -60,8 +58,8 @@ func setupBunnyResourceTest(t *testing.T) (*ResourceService, *tenant.Context) {
 		Logger:       logger,
 	}
 
-	contentMapService := NewContentMapService(logger, perfTracker)
-	resourceService := NewResourceService(logger, perfTracker, contentMapService, nil)
+	contentMapService := NewContentMapService(logger)
+	resourceService := NewResourceService(logger, contentMapService, nil)
 	return resourceService, tenantCtx
 }
 

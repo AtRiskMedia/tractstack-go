@@ -8,7 +8,6 @@ import (
 
 	"github.com/AtRiskMedia/tractstack-go/internal/application/services"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/AtRiskMedia/tractstack-go/internal/presentation/http/middleware"
 	"github.com/gin-gonic/gin"
@@ -29,37 +28,30 @@ type SetupRequest struct {
 
 // MultiTenantHandlers contains the logic for managing multi-tenant lifecycle and routing.
 type MultiTenantHandlers struct {
-	service     *services.MultiTenantService
-	logger      *logging.ChanneledLogger
-	perfTracker *performance.Tracker
+	service *services.MultiTenantService
+	logger  *logging.ChanneledLogger
 }
 
 // NewMultiTenantHandlers creates a new instance of MultiTenantHandlers with required dependencies.
 func NewMultiTenantHandlers(
 	service *services.MultiTenantService,
 	logger *logging.ChanneledLogger,
-	perfTracker *performance.Tracker,
 ) *MultiTenantHandlers {
 	return &MultiTenantHandlers{
-		service:     service,
-		logger:      logger,
-		perfTracker: perfTracker,
+		service: service,
+		logger:  logger,
 	}
 }
 
 // HandleGetCapacity returns the current system load and tenant capacity metrics.
 func (h *MultiTenantHandlers) HandleGetCapacity(c *gin.Context) {
-	marker := h.perfTracker.StartOperation("handler_get_capacity", "system")
-	defer marker.Complete()
 
 	capacity, err := h.service.GetCapacity()
 	if err != nil {
-		marker.SetError(err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to get capacity", "details": err.Error()})
 		return
 	}
 
-	marker.SetSuccess(true)
 	c.JSON(http.StatusOK, capacity)
 }
 
@@ -77,16 +69,12 @@ func (h *MultiTenantHandlers) HandleSetupInitialize(c *gin.Context) {
 		targetID = "default"
 	}
 
-	marker := h.perfTracker.StartOperation("handler_setup_initialize", targetID)
-	defer marker.Complete()
-
 	if targetID == "default" {
 		tenantManager := h.getTenantManager()
 		registry := tenantManager.GetDetector().GetRegistry()
 		defaultInfo, exists := registry.Tenants["default"]
 
 		if exists && defaultInfo.Status == "active" {
-			marker.SetError(fmt.Errorf("setup not available - tenant status: %s", defaultInfo.Status))
 			c.JSON(http.StatusConflict, gin.H{
 				"error":   "Setup not available",
 				"details": "System is already configured or not in fresh install state",
@@ -119,20 +107,17 @@ func (h *MultiTenantHandlers) HandleSetupInitialize(c *gin.Context) {
 	}
 
 	if err := h.service.ProvisionTenant(provisionReq); err != nil {
-		marker.SetError(err)
 		h.logger.System().Error("Setup provisioning failed", "error", err, "tenantId", targetID)
 		c.JSON(http.StatusConflict, gin.H{"error": "Setup failed", "details": err.Error()})
 		return
 	}
 
 	if err := h.service.ActivateTenant(targetID); err != nil {
-		marker.SetError(err)
 		h.logger.System().Error("Setup activation failed", "error", err, "tenantId", targetID)
 		c.JSON(http.StatusConflict, gin.H{"error": "Activation failed", "details": err.Error()})
 		return
 	}
 
-	marker.SetSuccess(true)
 	h.logger.System().Info("Tenant initialization completed successfully", "tenantId", targetID)
 
 	c.JSON(http.StatusOK, gin.H{
@@ -224,12 +209,8 @@ func (h *MultiTenantHandlers) HandleSetupComplete(c *gin.Context) {
 	// 2. Use the internal token for authorization
 	token := tenantCtx.Config.HydrationToken
 
-	marker := h.perfTracker.StartOperation("handler_setup_complete", tenantID)
-	defer marker.Complete()
-
 	// 3. CompleteSetup handles token verification (if any) and final removal from disk
 	if err := h.service.CompleteSetup(tenantID, token); err != nil {
-		marker.SetError(err)
 		h.logger.System().Error("Failed to complete setup", "error", err, "tenantId", tenantID)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to complete setup", "details": err.Error()})
 		return
@@ -239,6 +220,5 @@ func (h *MultiTenantHandlers) HandleSetupComplete(c *gin.Context) {
 		tenantCtx.Config.HydrationToken = ""
 	}
 
-	marker.SetSuccess(true)
 	c.JSON(http.StatusOK, gin.H{"success": true})
 }

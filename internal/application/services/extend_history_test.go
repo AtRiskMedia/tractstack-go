@@ -63,7 +63,7 @@ func TestSnapshotBeforeWrite_EpochIdempotent(t *testing.T) {
 	_, srcRoot, tenantID, cleanup := withHistoryFixture(t)
 	defer cleanup()
 
-	svc := NewExtendHistoryService(nil, nil)
+	svc := NewExtendHistoryService(nil)
 	path := filepath.Join(srcRoot, "src", "custom", "HeaderWidget.astro")
 	if err := os.WriteFile(path, []byte("v1"), 0o644); err != nil {
 		t.Fatal(err)
@@ -104,7 +104,7 @@ func TestSnapshotBeforeWrite_TombstoneAndPrune(t *testing.T) {
 	defer cleanup()
 	config.ExtendFileHistorySlots = 2
 
-	svc := NewExtendHistoryService(nil, nil)
+	svc := NewExtendHistoryService(nil)
 	path := filepath.Join(srcRoot, "src", "custom", "New.astro")
 	ns := HistoryNsSource("src/custom/New.astro")
 
@@ -148,7 +148,7 @@ func TestBeginCommitAbortSitePoint(t *testing.T) {
 	defer cleanup()
 	config.ExtendSiteHistorySlots = 2
 
-	svc := NewExtendHistoryService(nil, nil)
+	svc := NewExtendHistoryService(nil)
 	if err := os.WriteFile(filepath.Join(srcRoot, "src", "custom", "A.astro"), []byte("a"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -248,7 +248,7 @@ func TestRestoreSitePoint_SwapAndDeleteExtras(t *testing.T) {
 	_, srcRoot, tenantID, cleanup := withHistoryFixture(t)
 	defer cleanup()
 
-	svc := NewExtendHistoryService(nil, nil)
+	svc := NewExtendHistoryService(nil)
 	// minimal css service stub: leave nil and omit css from seal by not writing it... wait restore needs cssService only if css in manifest.
 	if err := os.WriteFile(filepath.Join(srcRoot, "src", "custom", "Keep.astro"), []byte("keep"), 0o644); err != nil {
 		t.Fatal(err)
@@ -299,7 +299,7 @@ func TestRestoreSitePoint_SwapAndDeleteExtras(t *testing.T) {
 func TestSnapshot_ExistedFalse(t *testing.T) {
 	_, srcRoot, tenantID, cleanup := withHistoryFixture(t)
 	defer cleanup()
-	svc := NewExtendHistoryService(nil, nil)
+	svc := NewExtendHistoryService(nil)
 	path := filepath.Join(srcRoot, "src", "custom", "Missing.astro")
 	ns := HistoryNsSource("src/custom/Missing.astro")
 	if err := svc.SnapshotBeforeWrite(tenantID, ns, path); err != nil {
