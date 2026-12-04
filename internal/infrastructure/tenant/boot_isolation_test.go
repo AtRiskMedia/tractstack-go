@@ -7,7 +7,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -37,17 +36,6 @@ func newBootManager(t *testing.T, multiTenant bool, tenants map[string]string) (
 	clock := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
 	m.now = func() time.Time { return clock }
 	return m, &clock
-}
-
-func closePoolsUnder(dir string) {
-	poolMutex.Lock()
-	defer poolMutex.Unlock()
-	for key, conn := range connectionPools {
-		if strings.Contains(key, dir) {
-			_ = conn.Close()
-			delete(connectionPools, key)
-		}
-	}
 }
 
 func writeGoodTenant(t *testing.T, tenantID string) {
@@ -172,8 +160,10 @@ func TestPreActivateAllTenantsIsolatesFailure(t *testing.T) {
 	if isCached(m, "broken") || isCached(m, "down") {
 		t.Fatal("a failed tenant left a cached context")
 	}
-	if !isCached(m, "ok") {
-		t.Fatal("the healthy reserved tenant was not pre-activated")
+	// "ok" passed (it is not in the unavailable set above); pre-activation caches no
+	// context, since the status changes right after the build (A06-4).
+	if isCached(m, "ok") {
+		t.Fatal("pre-activation cached a context")
 	}
 }
 

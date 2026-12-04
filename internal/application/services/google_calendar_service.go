@@ -54,36 +54,42 @@ func (s *GoogleCalendarService) IsConfigured(tenantCtx *tenant.Context) bool {
 	return tenant.ModuleConnected(tenantCtx.Config, tenant.ModuleCalendar)
 }
 
+// ensureAccessToken returns a valid Calendar access token, refreshing it when needed. It
+// reads the tenant's currently published config, not the caller's snapshot, so a long
+// pass on one context sees a token another call has just stored or cleared.
 func (s *GoogleCalendarService) ensureAccessToken(ctx context.Context, tenantCtx *tenant.Context) (string, error) {
-	if !s.IsConfigured(tenantCtx) {
+	cur := tenantCtx.CurrentConfig()
+	if !tenant.ModuleConnected(cur, tenant.ModuleCalendar) {
 		return "", fmt.Errorf("google sync not configured")
 	}
 
-	needsRefresh := tenantCtx.Config.GoogleAccessToken == ""
-	if !needsRefresh && tenantCtx.Config.GoogleTokenExpiry != "" {
-		expiry, err := time.Parse(time.RFC3339, tenantCtx.Config.GoogleTokenExpiry)
+	needsRefresh := cur.GoogleAccessToken == ""
+	if !needsRefresh && cur.GoogleTokenExpiry != "" {
+		expiry, err := time.Parse(time.RFC3339, cur.GoogleTokenExpiry)
 		if err != nil || time.Now().Add(config.GoogleOAuthRefreshLead).After(expiry) {
 			needsRefresh = true
 		}
 	}
 
 	if !needsRefresh {
-		return tenantCtx.Config.GoogleAccessToken, nil
+		return cur.GoogleAccessToken, nil
 	}
 
 	var payload *GoogleTokenPayload
 	var err error
 	for attempt := 1; attempt <= config.GoogleOAuthRefreshRetries; attempt++ {
-		payload, err = s.oauthService.RefreshAccessToken(ctx, tenantCtx, tenantCtx.Config.GoogleRefreshToken)
+		payload, err = s.oauthService.RefreshAccessToken(ctx, tenantCtx, cur.GoogleRefreshToken)
 		if err == nil {
 			break
 		}
 
 		if strings.Contains(err.Error(), "invalid_grant") {
-			tenantCtx.Config.GoogleAccessToken = ""
-			tenantCtx.Config.GoogleRefreshToken = ""
-			tenantCtx.Config.GoogleTokenExpiry = ""
-			_ = s.configService.SaveAdvancedConfig(tenantCtx)
+			_, _ = s.configService.UpdateAdvanced(tenantCtx, func(cfg *tenant.Config) error {
+				cfg.GoogleAccessToken = ""
+				cfg.GoogleRefreshToken = ""
+				cfg.GoogleTokenExpiry = ""
+				return nil
+			})
 			return "", fmt.Errorf("google oauth disconnected: %w", err)
 		}
 
@@ -100,10 +106,12 @@ func (s *GoogleCalendarService) ensureAccessToken(ctx context.Context, tenantCtx
 	}
 
 	expiry := time.Now().Add(time.Duration(payload.ExpiresIn) * time.Second).UTC()
-	tenantCtx.Config.GoogleAccessToken = payload.AccessToken
-	tenantCtx.Config.GoogleRefreshToken = payload.RefreshToken
-	tenantCtx.Config.GoogleTokenExpiry = expiry.Format(time.RFC3339)
-	if saveErr := s.configService.SaveAdvancedConfig(tenantCtx); saveErr != nil {
+	if _, saveErr := s.configService.UpdateAdvanced(tenantCtx, func(cfg *tenant.Config) error {
+		cfg.GoogleAccessToken = payload.AccessToken
+		cfg.GoogleRefreshToken = payload.RefreshToken
+		cfg.GoogleTokenExpiry = expiry.Format(time.RFC3339)
+		return nil
+	}); saveErr != nil {
 		s.logger.System().Warn("Failed to persist refreshed google token", "error", saveErr, "tenantId", tenantCtx.TenantID)
 	}
 

@@ -19,6 +19,10 @@ import (
 var (
 	connectionPools = make(map[string]*sql.DB)
 	poolMutex       = &sync.RWMutex{}
+
+	// poolCloseGrace is how long a pool retired by ReloadTenant stays open, so requests
+	// still holding the old context can finish.
+	poolCloseGrace = 2 * time.Minute
 )
 
 // Database represents a tenant-specific database connection and configuration.
@@ -27,10 +31,13 @@ type Database struct {
 	TenantID string
 	UseTurso bool
 	isPooled bool
+	poolKey  string
 	logger   *logging.ChanneledLogger
 }
 
-// NewDatabase initializes a new tenant database connection using the provided configuration.
+// NewDatabase returns the tenant's pooled database connection, opening it on first use.
+// A pooled connection is never closed here: a failed ping on it is logged and the pool
+// is returned anyway, since database/sql already discards broken driver connections.
 func NewDatabase(cfg *Config, logger *logging.ChanneledLogger) (*Database, error) {
 	start := time.Now()
 	logger.Database().Debug("Creating new database connection", "tenantID", cfg.TenantID, "tursoEnabled", cfg.TursoEnabled)
@@ -38,42 +45,35 @@ func NewDatabase(cfg *Config, logger *logging.ChanneledLogger) (*Database, error
 	poolKey := getPoolKey(cfg)
 
 	poolMutex.RLock()
-	if pooledConn, exists := connectionPools[poolKey]; exists {
-		poolMutex.RUnlock()
-
+	pooledConn, exists := connectionPools[poolKey]
+	poolMutex.RUnlock()
+	if exists {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 
-		if err := pooledConn.PingContext(ctx); err == nil {
+		if err := pooledConn.PingContext(ctx); err != nil {
+			logger.Database().Warn("Pooled connection failed ping; keeping the pool", "poolKey", poolKey, "tenantID", cfg.TenantID, "error", err)
+		} else {
 			logger.Database().Info("Reusing existing pooled database connection",
 				"tenantID", cfg.TenantID,
 				"poolKey", poolKey,
 				"useTurso", cfg.TursoDatabase != "",
 				"duration", time.Since(start))
-
-			duration := time.Since(start)
-			if duration > config.SlowQueryThreshold {
-				logger.LogSlowQuery("DATABASE_CONNECTION_REUSE", duration, cfg.TenantID)
-			}
-
-			return &Database{
-				Conn:     pooledConn,
-				TenantID: cfg.TenantID,
-				UseTurso: cfg.TursoDatabase != "",
-				isPooled: true,
-				logger:   logger,
-			}, nil
 		}
 
-		poolMutex.Lock()
-		logger.Database().Warn("Existing pooled connection failed ping, removing from pool", "poolKey", poolKey, "tenantID", cfg.TenantID)
-		if err := pooledConn.Close(); err != nil {
-			logger.Database().Error("Failed to close stale pooled connection", "error", err)
+		duration := time.Since(start)
+		if duration > config.SlowQueryThreshold {
+			logger.LogSlowQuery("DATABASE_CONNECTION_REUSE", duration, cfg.TenantID)
 		}
-		delete(connectionPools, poolKey)
-		poolMutex.Unlock()
-	} else {
-		poolMutex.RUnlock()
+
+		return &Database{
+			Conn:     pooledConn,
+			TenantID: cfg.TenantID,
+			UseTurso: cfg.TursoDatabase != "",
+			isPooled: true,
+			poolKey:  poolKey,
+			logger:   logger,
+		}, nil
 	}
 
 	var conn *sql.DB
@@ -142,7 +142,23 @@ func NewDatabase(cfg *Config, logger *logging.ChanneledLogger) (*Database, error
 	conn.SetConnMaxLifetime(time.Duration(config.DBConnMaxLifetimeMinutes) * time.Minute)
 	conn.SetConnMaxIdleTime(time.Duration(config.DBConnMaxIdleMinutes) * time.Minute)
 
+	// The open and ping ran without the lock: re-check, so a concurrent creator's pool
+	// wins and this handle is closed instead of orphaned.
 	poolMutex.Lock()
+	if existing, raced := connectionPools[poolKey]; raced {
+		poolMutex.Unlock()
+		if err := conn.Close(); err != nil {
+			logger.Database().Error("Failed to close a duplicate database connection", "error", err, "tenantID", cfg.TenantID)
+		}
+		return &Database{
+			Conn:     existing,
+			TenantID: cfg.TenantID,
+			UseTurso: useTurso,
+			isPooled: true,
+			poolKey:  poolKey,
+			logger:   logger,
+		}, nil
+	}
 	connectionPools[poolKey] = conn
 	poolMutex.Unlock()
 
@@ -164,8 +180,28 @@ func NewDatabase(cfg *Config, logger *logging.ChanneledLogger) (*Database, error
 		TenantID: cfg.TenantID,
 		UseTurso: useTurso,
 		isPooled: true,
+		poolKey:  poolKey,
 		logger:   logger,
 	}, nil
+}
+
+// retirePool takes a database's pool out of the pool map, if it is still there, and
+// closes it after poolCloseGrace. sql.DB.Close waits for queries already running.
+func retirePool(db *Database, logger *logging.ChanneledLogger) {
+	poolMutex.Lock()
+	if current, exists := connectionPools[db.poolKey]; exists && current == db.Conn {
+		delete(connectionPools, db.poolKey)
+	}
+	poolMutex.Unlock()
+
+	conn := db.Conn
+	key := db.poolKey
+	logger.Database().Info("Database pool retired; closing after the grace period", "poolKey", key, "tenantID", db.TenantID, "grace", poolCloseGrace)
+	time.AfterFunc(poolCloseGrace, func() {
+		if err := conn.Close(); err != nil {
+			logger.Database().Error("Failed to close a retired database pool", "poolKey", key, "error", err)
+		}
+	})
 }
 
 // pingNewTursoConnection pings a new Turso connection, and once more when the first
@@ -234,36 +270,4 @@ func GetPoolStats() map[string]int {
 	}
 
 	return stats
-}
-
-// CleanupPools closes and removes all idle or expired database connections from the global pool.
-func CleanupPools(logger *logging.ChanneledLogger) {
-	start := time.Now()
-	logger.Database().Debug("Starting database pool cleanup")
-
-	poolMutex.Lock()
-	defer poolMutex.Unlock()
-
-	removedCount := 0
-	for poolKey, conn := range connectionPools {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		if err := conn.PingContext(ctx); err != nil {
-			logger.Database().Warn("Removing stale connection from pool", "poolKey", poolKey, "error", err.Error())
-			if err := conn.Close(); err != nil {
-				logger.Database().Error("Failed to close stale connection during cleanup", "error", err)
-			}
-			delete(connectionPools, poolKey)
-			removedCount++
-		}
-		cancel()
-	}
-
-	logger.Database().Info("Database pool cleanup completed",
-		"removedConnections", removedCount,
-		"activeConnections", len(connectionPools))
-
-	duration := time.Since(start)
-	if duration > config.SlowQueryThreshold {
-		logger.LogSlowQuery("DATABASE_POOL_CLEANUP", duration, "system")
-	}
 }

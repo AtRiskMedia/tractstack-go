@@ -112,27 +112,22 @@ func (w *YouTubeWorker) isDue(tenantID string) bool {
 func (w *YouTubeWorker) youtubePassWork(tenantID string, tenantConfig *tenant.Config) (deletionPending, reconcileDue, renewPush bool) {
 	deletionPending = tenantConfig.YouTubeDisconnectedAt != ""
 	reconcileDue = tenant.ModuleConnected(tenantConfig, tenant.ModuleYouTube) && w.isDue(tenantID)
-	renewPush = reconcileDue && tenantFeatureEnabled(tenantID, tenant.FeatureYouTube, w.logger)
+	renewPush = reconcileDue && tenant.FeatureEnabled(tenantConfig, tenant.FeatureYouTube)
 	return deletionPending, reconcileDue, renewPush
 }
 
-// processTenant runs one pass for a tenant. The tenant's config is read first (a file
-// read), and a tenant with nothing to do is skipped before any context is built.
+// processTenant runs one pass for a tenant. The tenant's published config is read from
+// its cached context, and a tenant with nothing to do is skipped before any database
+// query or YouTube call.
 func (w *YouTubeWorker) processTenant(ctx context.Context, tenantID string) {
-	tenantConfig, err := tenant.LoadTenantConfig(tenantID, w.logger)
-	if err != nil {
-		w.logger.System().Error("Failed to load tenant config for YouTube worker", "tenantId", tenantID, "error", err)
-		return
-	}
-
-	deletionPending, reconcileDue, renewPush := w.youtubePassWork(tenantID, tenantConfig)
-	if !deletionPending && !reconcileDue {
-		return
-	}
-
 	tenantCtx, err := w.tenantManager.NewContextFromID(tenantID)
 	if err != nil {
 		w.logger.System().Error("Failed to get tenant context for YouTube worker", "tenantId", tenantID, "error", err)
+		return
+	}
+
+	deletionPending, reconcileDue, renewPush := w.youtubePassWork(tenantID, tenantCtx.Config)
+	if !deletionPending && !reconcileDue {
 		return
 	}
 
@@ -218,23 +213,17 @@ func (w *YouTubeWorker) runBroadcastPass(ctx context.Context) {
 }
 
 // trackTenantBroadcasts runs one tracking pass for a tenant. A tenant without the YouTube
-// feature, or with tracking off, makes no YouTube call and builds no context.
+// feature, or with tracking off, makes no database query and no YouTube call.
 func (w *YouTubeWorker) trackTenantBroadcasts(ctx context.Context, tenantID string) {
-	if !tenantFeatureEnabled(tenantID, tenant.FeatureYouTube, w.logger) {
+	if !tenantFeatureEnabled(w.tenantManager, tenantID, tenant.FeatureYouTube, w.logger) {
 		return
 	}
-	tenantConfig, err := tenant.LoadTenantConfig(tenantID, w.logger)
-	if err != nil {
-		w.logger.System().Error("Failed to load tenant config for YouTube broadcast tracking", "tenantId", tenantID, "error", err)
-		return
-	}
-	if !tenantConfig.YouTubeTrackBroadcasts {
-		return
-	}
-
 	tenantCtx, err := w.tenantManager.NewContextFromID(tenantID)
 	if err != nil {
 		w.logger.System().Error("Failed to get tenant context for YouTube broadcast tracking", "tenantId", tenantID, "error", err)
+		return
+	}
+	if !tenantCtx.Config.YouTubeTrackBroadcasts {
 		return
 	}
 

@@ -6,8 +6,10 @@ import (
 	"database/sql/driver"
 	"errors"
 	"log/slog"
+	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -134,5 +136,99 @@ func TestPingNewTursoConnection(t *testing.T) {
 				t.Fatalf("the driver was opened %d times, want %d", drv.opens, tc.wantOpens)
 			}
 		})
+	}
+}
+
+// pingFailsOnce is a driver whose connections fail their first ping.
+type pingFailsOnce struct {
+	mu     sync.Mutex
+	failed bool
+}
+
+var errPingFailed = errors.New("ping failed")
+
+func (d *pingFailsOnce) Open(string) (driver.Conn, error) { return &pingConn{d: d}, nil }
+
+type pingConn struct {
+	idleConn
+	d *pingFailsOnce
+}
+
+func (c *pingConn) Ping(context.Context) error {
+	c.d.mu.Lock()
+	defer c.d.mu.Unlock()
+	if !c.d.failed {
+		c.d.failed = true
+		return errPingFailed
+	}
+	return nil
+}
+
+var registerPingFailsOnce sync.Once
+
+// A failed ping on a pooled connection keeps the pool: it is returned, stays in the
+// pool map, and is not closed (A06-3).
+func TestNewDatabaseReuseKeepsPoolOnPingFailure(t *testing.T) {
+	registerPingFailsOnce.Do(func() { sql.Register("tenant-pingfailsonce", &pingFailsOnce{}) })
+	pooled, err := sql.Open("tenant-pingfailsonce", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &Config{TenantID: "ping-reuse-test", SQLitePath: filepath.Join(t.TempDir(), "tractstack.db")}
+	poolMutex.Lock()
+	connectionPools[getPoolKey(cfg)] = pooled
+	poolMutex.Unlock()
+	t.Cleanup(func() { dropFromPool(t, cfg) })
+
+	db, err := NewDatabase(cfg, quietLogger(t))
+	if err != nil {
+		t.Fatalf("a failed ping on a pooled connection returned %v", err)
+	}
+	if db.Conn != pooled {
+		t.Fatal("the pooled connection was replaced")
+	}
+	poolMutex.RLock()
+	inMap := connectionPools[getPoolKey(cfg)]
+	poolMutex.RUnlock()
+	if inMap != pooled {
+		t.Fatal("the pooled connection left the pool map")
+	}
+	if err := pooled.Ping(); err != nil {
+		t.Fatalf("the pooled connection was closed: %v", err)
+	}
+}
+
+// Concurrent first-time creators for one key end with one pool, which every caller gets.
+func TestNewDatabaseConcurrentCreateSinglePool(t *testing.T) {
+	cfg := &Config{TenantID: "concurrent-create-test", SQLitePath: filepath.Join(t.TempDir(), "tractstack.db")}
+	t.Cleanup(func() { dropFromPool(t, cfg) })
+	logger := quietLogger(t)
+
+	conns := make([]*sql.DB, 16)
+	var wg sync.WaitGroup
+	for i := range conns {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			db, err := NewDatabase(cfg, logger)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			conns[i] = db.Conn
+		}(i)
+	}
+	wg.Wait()
+
+	poolMutex.RLock()
+	inMap := connectionPools[getPoolKey(cfg)]
+	poolMutex.RUnlock()
+	for i, conn := range conns {
+		if conn != inMap {
+			t.Fatalf("caller %d got a connection that is not the pooled one", i)
+		}
+	}
+	if err := inMap.Ping(); err != nil {
+		t.Fatalf("the pooled connection does not work: %v", err)
 	}
 }

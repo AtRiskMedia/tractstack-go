@@ -137,30 +137,36 @@ func (s *YouTubeService) Subscribe(ctx context.Context, tenantCtx *tenant.Contex
 		return nil
 	}
 
-	cfg := tenantCtx.Config
+	// The hub is asked with what is stored: the published config, or the one this call
+	// stores when the address or the secret has to change.
+	cfg := tenantCtx.CurrentConfig()
 	if cfg.YouTubeChannelID == "" {
 		return fmt.Errorf("youtube channel not connected for tenant %s", tenantCtx.TenantID)
 	}
 
-	changed := false
-	if cfg.YouTubeWebhookBase != base {
-		// A subscription verified for another address says nothing about this one.
-		cfg.YouTubeWebhookBase = base
-		cfg.YouTubeWebSubExpiresAt = ""
-		changed = true
-	}
-	if cfg.YouTubeHubSecret == "" {
-		secret, err := security.GenerateSecureToken(32)
+	if cfg.YouTubeWebhookBase != base || cfg.YouTubeHubSecret == "" {
+		updated, err := s.configService.UpdateAdvanced(tenantCtx, func(next *tenant.Config) error {
+			if next.YouTubeChannelID == "" {
+				return fmt.Errorf("youtube channel not connected for tenant %s", tenantCtx.TenantID)
+			}
+			if next.YouTubeWebhookBase != base {
+				// A subscription verified for another address says nothing about this one.
+				next.YouTubeWebhookBase = base
+				next.YouTubeWebSubExpiresAt = ""
+			}
+			if next.YouTubeHubSecret == "" {
+				secret, err := security.GenerateSecureToken(32)
+				if err != nil {
+					return fmt.Errorf("failed to generate the youtube hub secret: %w", err)
+				}
+				next.YouTubeHubSecret = secret
+			}
+			return nil
+		})
 		if err != nil {
-			return fmt.Errorf("failed to generate the youtube hub secret: %w", err)
-		}
-		cfg.YouTubeHubSecret = secret
-		changed = true
-	}
-	if changed {
-		if err := s.configService.SaveAdvancedConfig(tenantCtx); err != nil {
 			return fmt.Errorf("failed to store the youtube push subscription: %w", err)
 		}
+		cfg = updated
 	}
 
 	form := url.Values{}
@@ -206,8 +212,11 @@ func (s *YouTubeService) VerifyWebSubIntent(tenantCtx *tenant.Context, mode, top
 		if err != nil || lease <= 0 {
 			lease = config.YouTubeWebSubLeaseSeconds
 		}
-		cfg.YouTubeWebSubExpiresAt = time.Now().Add(time.Duration(lease) * time.Second).UTC().Format(time.RFC3339)
-		if err := s.configService.SaveAdvancedConfig(tenantCtx); err != nil {
+		expiresAt := time.Now().Add(time.Duration(lease) * time.Second).UTC().Format(time.RFC3339)
+		if _, err := s.configService.UpdateAdvanced(tenantCtx, func(next *tenant.Config) error {
+			next.YouTubeWebSubExpiresAt = expiresAt
+			return nil
+		}); err != nil {
 			s.logger.System().Warn("Failed to persist the youtube push subscription expiry", "error", err, "tenantId", tenantCtx.TenantID)
 		}
 		return true
@@ -344,8 +353,11 @@ func (s *YouTubeService) HandleNotification(ctx context.Context, tenantCtx *tena
 	}
 
 	cfg := tenantCtx.Config
-	cfg.YouTubeWebSubLastNotice = time.Now().UTC().Format(time.RFC3339)
-	if err := s.configService.SaveAdvancedConfig(tenantCtx); err != nil {
+	noticeAt := time.Now().UTC().Format(time.RFC3339)
+	if _, err := s.configService.UpdateAdvanced(tenantCtx, func(next *tenant.Config) error {
+		next.YouTubeWebSubLastNotice = noticeAt
+		return nil
+	}); err != nil {
 		s.logger.System().Warn("Failed to persist the youtube notification time", "error", err, "tenantId", tenantCtx.TenantID)
 	}
 

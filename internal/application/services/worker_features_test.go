@@ -43,21 +43,47 @@ func workerTestEnv() map[string]any {
 	}
 }
 
-// writeWorkerTestTenant puts a tenant's config on disk in a new temp backend folder: the
-// env given, with the changes applied on top.
-func writeWorkerTestTenant(t *testing.T, env map[string]any, changes map[string]any) {
+// workerTestSite is a temp backend holding the test tenant, active in the registry,
+// and a tenant manager over it.
+type workerTestSite struct {
+	t       *testing.T
+	manager *tenant.Manager
+	dir     string
+}
+
+// newWorkerTestSite puts the test tenant on disk with workerTestEnv and the changes
+// given, and builds a manager over it.
+func newWorkerTestSite(t *testing.T, changes map[string]any) *workerTestSite {
 	t.Helper()
 	previous := config.BackendPath
 	config.BackendPath = t.TempDir()
 	t.Cleanup(func() { config.BackendPath = previous })
-	dir := filepath.Join(config.BackendPath, "config", workerTestTenant)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+
+	registry := filepath.Join(config.BackendPath, "config", "t8k", "tenants.json")
+	if err := os.MkdirAll(filepath.Dir(registry), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	merged := map[string]any{}
-	for key, value := range env {
-		merged[key] = value
+	if err := os.WriteFile(registry, []byte(`{"tenants":{"default":{"tenantId":"default","domains":["*"],"status":"active"}}}`), 0o644); err != nil {
+		t.Fatal(err)
 	}
+
+	site := &workerTestSite{t: t, dir: filepath.Join(config.BackendPath, "config", workerTestTenant)}
+	site.write(changes)
+	manager, err := tenant.NewManager(workerTestLogger(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	site.manager = manager
+	return site
+}
+
+// write puts the tenant's config on disk: workerTestEnv with the changes applied on top.
+func (s *workerTestSite) write(changes map[string]any) {
+	s.t.Helper()
+	if err := os.MkdirAll(s.dir, 0o755); err != nil {
+		s.t.Fatal(err)
+	}
+	merged := workerTestEnv()
 	for key, value := range changes {
 		merged[key] = value
 	}
@@ -67,12 +93,20 @@ func writeWorkerTestTenant(t *testing.T, env map[string]any, changes map[string]
 	} {
 		data, err := json.Marshal(value)
 		if err != nil {
-			t.Fatal(err)
+			s.t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(dir, name), data, 0o600); err != nil {
-			t.Fatal(err)
+		if err := os.WriteFile(filepath.Join(s.dir, name), data, 0o600); err != nil {
+			s.t.Fatal(err)
 		}
 	}
+}
+
+// rewrite puts a new config on disk and reloads the tenant: the manager caches the
+// context, so without the reload the workers would see the previous config.
+func (s *workerTestSite) rewrite(changes map[string]any) {
+	s.t.Helper()
+	s.write(changes)
+	s.manager.ReloadTenant(workerTestTenant)
 }
 
 func workerTestLogger(t *testing.T) *logging.ChanneledLogger {
@@ -87,13 +121,13 @@ func workerTestLogger(t *testing.T) *logging.ChanneledLogger {
 	return logger
 }
 
-// buildsTenantContext runs one worker pass for a tenant and reports whether it went on
-// to build a tenant context. The workers here have no tenant manager, so the pass that
-// is not skipped stops at the manager, before any database or vendor is touched.
-func buildsTenantContext(pass func()) (built bool) {
+// reachesWork runs one worker pass for a tenant and reports whether it went on to its
+// work. The workers here have nil services, so a pass that is not skipped panics at its
+// service call; a skipped pass makes no service call and no query.
+func reachesWork(pass func()) (reached bool) {
 	defer func() {
 		if recover() != nil {
-			built = true
+			reached = true
 		}
 	}()
 	pass()
@@ -102,10 +136,10 @@ func buildsTenantContext(pass func()) (built bool) {
 
 func TestTenantFeatureEnabled(t *testing.T) {
 	logger := workerTestLogger(t)
+	site := newWorkerTestSite(t, nil)
 
-	writeWorkerTestTenant(t, workerTestEnv(), nil)
 	for _, feature := range tenant.Features {
-		if !tenantFeatureEnabled(workerTestTenant, feature, logger) {
+		if !tenantFeatureEnabled(site.manager, workerTestTenant, feature, logger) {
 			t.Errorf("%s: want enabled with its switch on and its modules connected", feature)
 		}
 	}
@@ -116,9 +150,9 @@ func TestTenantFeatureEnabled(t *testing.T) {
 		tenant.FeatureVideo: "ENABLE_VIDEO", tenant.FeatureYouTube: "ENABLE_YOUTUBE",
 	}
 	for off, key := range switches {
-		writeWorkerTestTenant(t, workerTestEnv(), map[string]any{key: false})
+		site.rewrite(map[string]any{key: false})
 		for _, feature := range tenant.Features {
-			if got := tenantFeatureEnabled(workerTestTenant, feature, logger); got != (feature != off) {
+			if got := tenantFeatureEnabled(site.manager, workerTestTenant, feature, logger); got != (feature != off) {
 				t.Errorf("%s switched off: %s enabled = %v", off, feature, got)
 			}
 		}
@@ -130,33 +164,35 @@ func TestTenantFeatureEnabled(t *testing.T) {
 		tenant.FeatureVideo: "BUNNY_CDN_HOSTNAME", tenant.FeatureYouTube: "YOUTUBE_CHANNEL_ID",
 	}
 	for off, key := range disconnected {
-		writeWorkerTestTenant(t, workerTestEnv(), map[string]any{key: ""})
+		site.rewrite(map[string]any{key: ""})
 		for _, feature := range tenant.Features {
-			if got := tenantFeatureEnabled(workerTestTenant, feature, logger); got != (feature != off) {
+			if got := tenantFeatureEnabled(site.manager, workerTestTenant, feature, logger); got != (feature != off) {
 				t.Errorf("%s disconnected: %s enabled = %v", off, feature, got)
 			}
 		}
 	}
 
-	// A config file that cannot be read counts as off.
-	if err := os.WriteFile(filepath.Join(config.BackendPath, "config", workerTestTenant, "env.json"), []byte("{"), 0o600); err != nil {
+	// A context error counts as off: here, a config file that cannot be read.
+	if err := os.WriteFile(filepath.Join(site.dir, "env.json"), []byte("{"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	site.manager.ReloadTenant(workerTestTenant)
 	for _, feature := range tenant.Features {
-		if tenantFeatureEnabled(workerTestTenant, feature, logger) {
-			t.Errorf("%s: want off when the config cannot be read", feature)
+		if tenantFeatureEnabled(site.manager, workerTestTenant, feature, logger) {
+			t.Errorf("%s: want off when the tenant context cannot be had", feature)
 		}
 	}
 }
 
-// Each worker skips a tenant whose feature is off before it builds a tenant context,
-// and goes on to build one when the feature is on.
+// Each worker skips a tenant whose feature is off before any service call or query, and
+// goes on to its work when the feature is on. The booking worker queries its repository
+// directly; its case is TestBookingCleanupSkipsATenantWhoseFeatureIsOff (fts5 build).
 func TestWorkersSkipATenantWhoseFeatureIsOff(t *testing.T) {
 	logger := workerTestLogger(t)
-	bookingWorker := NewBookingReconciliationWorker(nil, logger)
-	shopifyWorker := NewShopifyReconciliationWorker(nil, nil, logger)
-	videoWorker := NewVideoPipelineWorker(nil, nil, logger)
-	youtubeWorker := NewYouTubeWorker(nil, nil, logger)
+	site := newWorkerTestSite(t, nil)
+	shopifyWorker := NewShopifyReconciliationWorker(nil, site.manager, logger)
+	videoWorker := NewVideoPipelineWorker(nil, site.manager, logger)
+	youtubeWorker := NewYouTubeWorker(nil, site.manager, logger)
 
 	passes := []struct {
 		name      string
@@ -164,31 +200,30 @@ func TestWorkersSkipATenantWhoseFeatureIsOff(t *testing.T) {
 		moduleKey string
 		pass      func()
 	}{
-		{"booking cleanup", "ENABLE_BOOKINGS", "RESEND_API_KEY", func() { bookingWorker.performCleanup(workerTestTenant) }},
 		{"shopify reconciliation", "ENABLE_STORE", "SHOPIFY_STOREFRONT_TOKEN", func() { shopifyWorker.performReconciliation(workerTestTenant) }},
 		{"video pipeline", "ENABLE_VIDEO", "BUNNY_LIBRARY_ID", func() { videoWorker.processTenant(workerTestTenant, false) }},
 		{"youtube broadcast tracking", "ENABLE_YOUTUBE", "YOUTUBE_REFRESH_TOKEN", func() { youtubeWorker.trackTenantBroadcasts(context.Background(), workerTestTenant) }},
 	}
 	for _, tc := range passes {
 		t.Run(tc.name, func(t *testing.T) {
-			writeWorkerTestTenant(t, workerTestEnv(), nil)
-			if !buildsTenantContext(tc.pass) {
+			site.rewrite(nil)
+			if !reachesWork(tc.pass) {
 				t.Errorf("feature on: the pass was skipped")
 			}
-			writeWorkerTestTenant(t, workerTestEnv(), map[string]any{tc.switchKey: false})
-			if buildsTenantContext(tc.pass) {
+			site.rewrite(map[string]any{tc.switchKey: false})
+			if reachesWork(tc.pass) {
 				t.Errorf("switch off: the pass was not skipped")
 			}
-			writeWorkerTestTenant(t, workerTestEnv(), map[string]any{tc.moduleKey: ""})
-			if buildsTenantContext(tc.pass) {
+			site.rewrite(map[string]any{tc.moduleKey: ""})
+			if reachesWork(tc.pass) {
 				t.Errorf("module disconnected: the pass was not skipped")
 			}
 		})
 	}
 
 	// Broadcast tracking also needs its own switch.
-	writeWorkerTestTenant(t, workerTestEnv(), map[string]any{"YOUTUBE_TRACK_BROADCASTS": false})
-	if buildsTenantContext(func() { youtubeWorker.trackTenantBroadcasts(context.Background(), workerTestTenant) }) {
+	site.rewrite(map[string]any{"YOUTUBE_TRACK_BROADCASTS": false})
+	if reachesWork(func() { youtubeWorker.trackTenantBroadcasts(context.Background(), workerTestTenant) }) {
 		t.Errorf("tracking off: the broadcast pass was not skipped")
 	}
 }
@@ -197,7 +232,9 @@ func TestWorkersSkipATenantWhoseFeatureIsOff(t *testing.T) {
 // feature is on; only the push renewal follows the feature.
 func TestYouTubeReconciliationFollowsTheModule(t *testing.T) {
 	logger := workerTestLogger(t)
-	disconnectedAt := time.Now().UTC().Format(time.RFC3339)
+	// Past the purge window, so a deletion pass goes on to delete (and reaches the
+	// service) instead of waiting.
+	disconnectedAt := time.Now().UTC().Add(-config.YouTubeRevokedPurgeAfter - time.Hour).Format(time.RFC3339)
 
 	cases := []struct {
 		name          string
@@ -214,22 +251,23 @@ func TestYouTubeReconciliationFollowsTheModule(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			writeWorkerTestTenant(t, workerTestEnv(), tc.changes)
-			tenantConfig, err := tenant.LoadTenantConfig(workerTestTenant, logger)
+			site := newWorkerTestSite(t, tc.changes)
+			tenantCtx, err := site.manager.NewContextFromID(workerTestTenant)
 			if err != nil {
 				t.Fatal(err)
 			}
+			tenantConfig := tenantCtx.Config
 
-			worker := NewYouTubeWorker(nil, nil, logger)
+			worker := NewYouTubeWorker(nil, site.manager, logger)
 			deletion, reconcile, renew := worker.youtubePassWork(workerTestTenant, tenantConfig)
 			if deletion != tc.wantDeletion || reconcile != tc.wantReconcile || renew != tc.wantRenew {
 				t.Errorf("deletion, reconcile, renew = %v, %v, %v; want %v, %v, %v",
 					deletion, reconcile, renew, tc.wantDeletion, tc.wantReconcile, tc.wantRenew)
 			}
-			// The pass builds a tenant context exactly when there is work.
-			wantContext := tc.wantDeletion || tc.wantReconcile
-			if got := buildsTenantContext(func() { worker.processTenant(context.Background(), workerTestTenant) }); got != wantContext {
-				t.Errorf("pass builds a tenant context = %v, want %v", got, wantContext)
+			// The pass reaches the YouTube service exactly when there is work.
+			wantWork := tc.wantDeletion || tc.wantReconcile
+			if got := reachesWork(func() { worker.processTenant(context.Background(), workerTestTenant) }); got != wantWork {
+				t.Errorf("pass reaches the YouTube service = %v, want %v", got, wantWork)
 			}
 
 			// Reconciled a moment ago: nothing is due, and nothing is renewed.

@@ -86,9 +86,9 @@ func (w *VideoPipelineWorker) runPass(ctx context.Context, afterStart bool) {
 }
 
 // processTenant runs one pass for a tenant. A tenant without Video is skipped before any
-// context is built or any database is touched; its jobs wait until Video is on again.
+// database query or vendor call; its jobs wait until Video is on again.
 func (w *VideoPipelineWorker) processTenant(tenantID string, afterStart bool) {
-	if !tenantFeatureEnabled(tenantID, tenant.FeatureVideo, w.logger) {
+	if !tenantFeatureEnabled(w.tenantManager, tenantID, tenant.FeatureVideo, w.logger) {
 		return
 	}
 

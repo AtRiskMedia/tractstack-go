@@ -209,15 +209,12 @@ func (h *MultiTenantHandlers) HandleSetupComplete(c *gin.Context) {
 	// 2. Use the internal token for authorization
 	token := tenantCtx.Config.HydrationToken
 
-	// 3. CompleteSetup handles token verification (if any) and final removal from disk
-	if err := h.service.CompleteSetup(tenantID, token); err != nil {
+	// 3. CompleteSetup verifies the token (if any) and clears it on disk and in the
+	// published config
+	if err := h.service.CompleteSetup(tenantCtx, token); err != nil {
 		h.logger.System().Error("Failed to complete setup", "error", err, "tenantId", tenantID)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to complete setup", "details": err.Error()})
 		return
-	}
-
-	if tenantCtx.Config != nil {
-		tenantCtx.Config.HydrationToken = ""
 	}
 
 	c.JSON(http.StatusOK, gin.H{"success": true})

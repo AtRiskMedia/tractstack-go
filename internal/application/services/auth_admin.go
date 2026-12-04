@@ -258,14 +258,15 @@ func (a *AuthService) ChangeOwnPassword(p *AdminPrincipal, current, next string,
 			return "", fmt.Errorf("config service unavailable")
 		}
 		req := &AdvancedConfigUpdateRequest{AdminPassword: next}
-		if err := a.configService.ProcessAdvancedConfigUpdate(req, tenantCtx); err != nil {
-			return "", err
-		}
-		if err := a.configService.SaveAdvancedConfig(tenantCtx); err != nil {
+		updated, err := a.configService.UpdateAdvanced(tenantCtx, func(cfg *tenant.Config) error {
+			return a.configService.ProcessAdvancedConfigUpdate(req, cfg)
+		})
+		if err != nil {
 			return "", err
 		}
 		a.InvalidateAdminPrincipalCache(tenantCtx, admin.ID)
-		np := principalFromAdmin(admin, tenantCtx.Config.AdminPasswordHash)
+		// The new hash is in the stored config; this request's context keeps the old one.
+		np := principalFromAdmin(admin, updated.AdminPasswordHash)
 		np.MustChangePassword = false
 		return a.mintAdminToken(np, tenantCtx)
 	}
@@ -379,10 +380,9 @@ func (a *AuthService) ConsumePasswordReset(raw, newPassword string, tenantCtx *t
 			return fmt.Errorf("config service unavailable")
 		}
 		req := &AdvancedConfigUpdateRequest{AdminPassword: newPassword}
-		if err := a.configService.ProcessAdvancedConfigUpdate(req, tenantCtx); err != nil {
-			return err
-		}
-		if err := a.configService.SaveAdvancedConfig(tenantCtx); err != nil {
+		if _, err := a.configService.UpdateAdvanced(tenantCtx, func(cfg *tenant.Config) error {
+			return a.configService.ProcessAdvancedConfigUpdate(req, cfg)
+		}); err != nil {
 			return err
 		}
 	} else {

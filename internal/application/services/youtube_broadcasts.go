@@ -68,9 +68,7 @@ func (s *YouTubeService) GetSettings(tenantCtx *tenant.Context) YouTubeSettings 
 // broadcasts, nothing is stored and the error carries YouTube's reason. Turning it off
 // stops the stored statuses being trusted at once.
 func (s *YouTubeService) UpdateSettings(ctx context.Context, tenantCtx *tenant.Context, settings YouTubeSettings) error {
-	cfg := tenantCtx.Config
-
-	if settings.TrackBroadcasts && !cfg.YouTubeTrackBroadcasts {
+	if settings.TrackBroadcasts && !tenantCtx.Config.YouTubeTrackBroadcasts {
 		if _, _, err := s.TrackBroadcasts(ctx, tenantCtx); err != nil {
 			var apiErr *youtubeAPIError
 			if errors.As(err, &apiErr) && (apiErr.Status == http.StatusForbidden || apiErr.Status == http.StatusBadRequest) {
@@ -83,10 +81,12 @@ func (s *YouTubeService) UpdateSettings(ctx context.Context, tenantCtx *tenant.C
 		tenantCtx.CacheManager.DeleteGeneric(tenantCtx.TenantID, youtubeBroadcastsTrackedKey)
 	}
 
-	cfg.YouTubeAutoImport = settings.AutoImport
-	cfg.YouTubeAutoImportGroup = strings.TrimSpace(settings.AutoImportGroup)
-	cfg.YouTubeTrackBroadcasts = settings.TrackBroadcasts
-	if err := s.configService.SaveAdvancedConfig(tenantCtx); err != nil {
+	if _, err := s.configService.UpdateAdvanced(tenantCtx, func(cfg *tenant.Config) error {
+		cfg.YouTubeAutoImport = settings.AutoImport
+		cfg.YouTubeAutoImportGroup = strings.TrimSpace(settings.AutoImportGroup)
+		cfg.YouTubeTrackBroadcasts = settings.TrackBroadcasts
+		return nil
+	}); err != nil {
 		return fmt.Errorf("failed to store the youtube settings: %w", err)
 	}
 	return nil

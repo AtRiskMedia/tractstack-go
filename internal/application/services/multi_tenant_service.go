@@ -23,6 +23,7 @@ import (
 type MultiTenantService struct {
 	tenantManager *tenant.Manager
 	emailService  email.Service
+	configService *ConfigService
 	logger        *logging.ChanneledLogger
 }
 
@@ -30,11 +31,13 @@ type MultiTenantService struct {
 func NewMultiTenantService(
 	tenantManager *tenant.Manager,
 	emailService email.Service,
+	configService *ConfigService,
 	logger *logging.ChanneledLogger,
 ) *MultiTenantService {
 	return &MultiTenantService{
 		tenantManager: tenantManager,
 		emailService:  emailService,
+		configService: configService,
 		logger:        logger,
 	}
 }
@@ -130,6 +133,10 @@ func (s *MultiTenantService) ProvisionTenant(req ProvisionRequest) error {
 		return err
 	}
 
+	// A context cached before this provisioning (re-initialising an inactive "default")
+	// holds the old config; activation must build from the files just written.
+	s.tenantManager.ReloadTenant(req.TenantID)
+
 	s.logger.Tenant().Info("Tenant successfully provisioned", "tenantId", req.TenantID)
 	return nil
 }
@@ -198,7 +205,7 @@ func (s *MultiTenantService) ActivateTenant(tenantID string) error {
 	if err := detector.RefreshRegistry(); err != nil {
 		return fmt.Errorf("failed to refresh tenant registry: %w", err)
 	}
-	s.tenantManager.InvalidateTenantContext(tenantID)
+	s.tenantManager.ReloadTenant(tenantID)
 
 	s.logger.Tenant().Info("Tenant successfully activated", "tenantId", tenantID)
 	return nil
@@ -396,37 +403,27 @@ func (s *MultiTenantService) saveInitialBrandConfig(tenantID, domain, adminEmail
 	return utilities.WriteFileAtomic(configPath, data, 0o644)
 }
 
-// CompleteSetup finalizes the setup process for a tenant.
-func (s *MultiTenantService) CompleteSetup(tenantID, hydrationToken string) error {
+// CompleteSetup finalizes the setup process for a tenant: it checks the hydration token
+// against the published config and clears it, in env.json and in the published config.
+func (s *MultiTenantService) CompleteSetup(tenantCtx *tenant.Context, hydrationToken string) error {
+	tenantID := tenantCtx.TenantID
+
+	// The inactive-tenant fallback context (no env.json yet) has no database and an
+	// empty config: refuse it, so nothing is written for a tenant that is not set up.
+	if tenantCtx.Database == nil {
+		return fmt.Errorf("tenant %s is not set up", tenantID)
+	}
 
 	// 1. Clear from env.json (The Source of Truth)
-	configPath := filepath.Join(pkgconfig.BackendPath, "config", tenantID, "env.json")
-
-	configData, err := os.ReadFile(configPath)
-	if err != nil {
-		return fmt.Errorf("failed to read tenant config: %w", err)
-	}
-
-	var cfg tenant.Config
-	if err := json.Unmarshal(configData, &cfg); err != nil {
-		return fmt.Errorf("failed to parse tenant config: %w", err)
-	}
-
-	// Validation: If a token was passed (internal lookup), match it.
-	if cfg.HydrationToken != "" && hydrationToken != "" && cfg.HydrationToken != hydrationToken {
-		return fmt.Errorf("invalid hydration token provided")
-	}
-
-	// Clear it
-	cfg.HydrationToken = ""
-
-	newData, err := json.MarshalIndent(cfg, "", "  ")
-	if err != nil {
-		return fmt.Errorf("failed to marshal updated config: %w", err)
-	}
-
-	if err := utilities.WriteFileAtomic(configPath, newData, 0o600); err != nil {
-		return fmt.Errorf("failed to save updated config: %w", err)
+	if _, err := s.configService.UpdateAdvanced(tenantCtx, func(cfg *tenant.Config) error {
+		// Validation: If a token was passed (internal lookup), match it.
+		if cfg.HydrationToken != "" && hydrationToken != "" && cfg.HydrationToken != hydrationToken {
+			return fmt.Errorf("invalid hydration token provided")
+		}
+		cfg.HydrationToken = ""
+		return nil
+	}); err != nil {
+		return err
 	}
 
 	// 2. Refresh Registry (to ensure status/domains are current, though token is gone)

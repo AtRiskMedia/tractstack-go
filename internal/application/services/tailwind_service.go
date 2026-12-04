@@ -133,23 +133,16 @@ func (s *TailwindService) UpdateTailwindCSS(tenantCtx *tenant.Context, frontendC
 	// Update styles version in brand config
 	newVersion := time.Now().Unix()
 
-	// Get current brand config
-	currentConfig := tenantCtx.Config.BrandConfig
-	if currentConfig == nil {
-		return 0, fmt.Errorf("brand configuration not loaded")
-	}
-
-	// Update version
-	updatedConfig := *currentConfig
-	updatedConfig.StylesVer = newVersion
-
-	// Save updated config
-	if err := s.configService.SaveBrandConfig(tenantCtx.TenantID, &updatedConfig); err != nil {
+	// Bump the version on the published brand config (UpdateBrand copies it)
+	if _, err := s.configService.UpdateBrand(tenantCtx, func(cfg *tenant.Config) error {
+		if cfg.BrandConfig == nil {
+			return fmt.Errorf("brand configuration not loaded")
+		}
+		cfg.BrandConfig.StylesVer = newVersion
+		return nil
+	}); err != nil {
 		return 0, fmt.Errorf("failed to update brand config: %w", err)
 	}
-
-	// Update in-memory config
-	tenantCtx.Config.BrandConfig = &updatedConfig
 
 	s.logger.System().Info("Successfully updated Tailwind CSS",
 		"tenantId", tenantCtx.TenantID,

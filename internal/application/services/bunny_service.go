@@ -379,25 +379,14 @@ func (s *BunnyService) ResolveLibrary(accountKey, libraryID string) (*BunnyResol
 	}, nil
 }
 
-// StoreResolvedLibrary applies a resolved library to the tenant's in-memory config.
-// The caller persists it with ConfigService.SaveAdvancedConfig.
-func (s *BunnyService) StoreResolvedLibrary(tenantCtx *tenant.Context, resolved *BunnyResolvedLibrary) {
-	tenantCtx.Config.BunnyLibraryID = resolved.LibraryID
-	tenantCtx.Config.BunnyLibraryName = resolved.LibraryName
-	tenantCtx.Config.BunnyLibraryAPIKey = resolved.LibraryAPIKey
-	tenantCtx.Config.BunnyReadOnlyAPIKey = resolved.ReadOnlyAPIKey
-	tenantCtx.Config.BunnyCDNHostname = resolved.CDNHostname
-}
-
-// ResolveAndStoreLibrary resolves a library and, only on success, applies it to the
-// tenant's in-memory config.
-func (s *BunnyService) ResolveAndStoreLibrary(tenantCtx *tenant.Context, accountKey, libraryID string) error {
-	resolved, err := s.ResolveLibrary(accountKey, libraryID)
-	if err != nil {
-		return err
-	}
-	s.StoreResolvedLibrary(tenantCtx, resolved)
-	return nil
+// StoreResolvedLibrary applies a resolved library to cfg. It is part of the body of an
+// UpdateAdvanced apply; the library is resolved before, outside the update.
+func (s *BunnyService) StoreResolvedLibrary(cfg *tenant.Config, resolved *BunnyResolvedLibrary) {
+	cfg.BunnyLibraryID = resolved.LibraryID
+	cfg.BunnyLibraryName = resolved.LibraryName
+	cfg.BunnyLibraryAPIKey = resolved.LibraryAPIKey
+	cfg.BunnyReadOnlyAPIKey = resolved.ReadOnlyAPIKey
+	cfg.BunnyCDNHostname = resolved.CDNHostname
 }
 
 // LibraryStatus reports the readiness flags of the tenant's selected library.

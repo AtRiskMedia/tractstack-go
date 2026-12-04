@@ -124,12 +124,13 @@ func (s *ExtendCustomCSSService) Put(tenantCtx *tenant.Context, content string) 
 	}
 
 	newVersion := time.Now().Unix()
-	updated := *tenantCtx.Config.BrandConfig
-	updated.StylesVer = newVersion
-	if err := s.configService.SaveBrandConfig(tenantCtx.TenantID, &updated); err != nil {
+	// Bump the version on the published brand config (UpdateBrand copies it)
+	if _, err := s.configService.UpdateBrand(tenantCtx, func(cfg *tenant.Config) error {
+		cfg.BrandConfig.StylesVer = newVersion
+		return nil
+	}); err != nil {
 		return 0, fmt.Errorf("update STYLES_VER: %w", err)
 	}
-	tenantCtx.Config.BrandConfig = &updated
 
 	return newVersion, nil
 }

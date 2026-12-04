@@ -88,9 +88,7 @@ func TestWarmAllTenantsSkipsUnavailableTenant(t *testing.T) {
 func TestSaveAdvancedConfigKeeps0600(t *testing.T) {
 	useResilienceBackend(t)
 	svc := NewConfigService(resilienceLogger(t))
-	tenantCtx := &tenant.Context{TenantID: "t1", Config: &tenant.Config{TenantID: "t1", JWTSecret: "s"}}
-
-	if err := svc.SaveAdvancedConfig(tenantCtx); err != nil {
+	if err := svc.saveAdvancedConfig(&tenant.Config{TenantID: "t1", JWTSecret: "s"}); err != nil {
 		t.Fatal(err)
 	}
 	path := filepath.Join(pkgconfig.BackendPath, "config", "t1", "env.json")
@@ -121,7 +119,7 @@ func TestSaveBrandConfigWritesValidJSON(t *testing.T) {
 		DesignLibrary:  &types.DesignLibraryConfig{},
 	}
 
-	if err := svc.SaveBrandConfig("t1", brand); err != nil {
+	if err := svc.saveBrandConfig("t1", brand); err != nil {
 		t.Fatal(err)
 	}
 	dir := filepath.Join(pkgconfig.BackendPath, "config", "t1")
@@ -153,7 +151,7 @@ func TestUpdateTenantRegistryReadsFileNotMemory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	svc := NewMultiTenantService(manager, nil, logger)
+	svc := NewMultiTenantService(manager, nil, NewConfigService(logger), logger)
 
 	// A row added to the file after the detector loaded it.
 	writeBackendFile(t, "t8k/tenants.json", `{"tenants":{"default":{"tenantId":"default","domains":["*"],"status":"active"},"handmade":{"tenantId":"handmade","domains":["h.example"],"status":"active"}}}`)

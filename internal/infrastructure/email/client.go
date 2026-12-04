@@ -14,18 +14,20 @@ type Service interface {
 }
 
 // ResendClient is the concrete implementation of the email Service using the Resend API.
-type ResendClient struct{}
+type ResendClient struct {
+	loadConfig func(tenantID string) (*tenant.Config, error)
+}
 
-// NewService creates a new email service client.
-// Tenant key and From address are resolved per send via LoadTenantConfig.
-func NewService() Service {
-	return &ResendClient{}
+// NewService creates a new email service client. Tenant key and From address are
+// resolved per send through loadConfig, which returns the tenant's published config.
+func NewService(loadConfig func(tenantID string) (*tenant.Config, error)) Service {
+	return &ResendClient{loadConfig: loadConfig}
 }
 
 // SendDynamicHTML dispatches a pre-compiled HTML payload via Resend.
 // It resolves the tenant-specific API key and From address at runtime.
 func (c *ResendClient) SendDynamicHTML(tenantID string, to []string, subject string, htmlBody string) error {
-	config, err := tenant.LoadTenantConfig(tenantID, nil)
+	config, err := c.loadConfig(tenantID)
 	if err != nil {
 		return fmt.Errorf("failed to load tenant config for email sending: %w", err)
 	}

@@ -2,6 +2,7 @@
 package handlers
 
 import (
+	"errors"
 	"net/http"
 	"path/filepath"
 	"regexp"
@@ -136,30 +137,25 @@ func (h *ConfigHandlers) UpdateBrandConfig(c *gin.Context) {
 		return
 	}
 
-	currentConfig := tenantCtx.Config.BrandConfig
-	if currentConfig == nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Brand configuration not loaded"})
-		return
-	}
-
 	// Get media path
 	mediaPath := filepath.Join(config.BackendPath, "config", tenantCtx.Config.TenantID, "media")
 
-	// Process brand config update through service
-	updatedConfig, err := h.configService.ProcessBrandConfigUpdate(mediaPath, &request, currentConfig)
-	if err != nil {
+	// The update is applied to the published brand config, and the asset and CSS files
+	// are written, inside UpdateBrand, which serialises brand saves.
+	if _, err := h.configService.UpdateBrand(tenantCtx, func(cfg *tenant.Config) error {
+		if cfg.BrandConfig == nil {
+			return errors.New("Brand configuration not loaded")
+		}
+		updatedConfig, err := h.configService.ProcessBrandConfigUpdate(mediaPath, &request, cfg.BrandConfig)
+		if err != nil {
+			return err
+		}
+		cfg.BrandConfig = updatedConfig
+		return nil
+	}); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-
-	// Save configuration through service
-	if err := h.configService.SaveBrandConfig(tenantCtx.Config.TenantID, updatedConfig); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-		return
-	}
-
-	// Update in-memory config
-	tenantCtx.Config.BrandConfig = updatedConfig
 
 	h.logger.System().Info("Update brand config request completed", "duration", time.Since(start))
 	h.logger.Perf().Info("Performance for UpdateBrandConfig request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
@@ -292,8 +288,8 @@ func (h *ConfigHandlers) UpdateAdvancedConfig(c *gin.Context) {
 		}
 	}
 
-	// Resolve the Bunny library before anything is applied to the shared in-memory
-	// config, so a failed lookup returns 400 with nothing applied and nothing saved.
+	// Resolve the Bunny library before the update, so a failed lookup returns 400 with
+	// nothing applied and nothing saved, and no network call runs inside it.
 	// Runs only when the request carries BUNNY_LIBRARY_ID.
 	var bunnyLibrary *services.BunnyResolvedLibrary
 	if request.BunnyLibraryID != "" {
@@ -310,60 +306,55 @@ func (h *ConfigHandlers) UpdateAdvancedConfig(c *gin.Context) {
 		bunnyLibrary = resolved
 	}
 
-	// Manually update new fields in context config
-	if request.ShopifyStorefrontToken != "" {
-		tenantCtx.Config.ShopifyStorefrontToken = request.ShopifyStorefrontToken
-	}
-	if request.ShopifyAPISecret != "" {
-		tenantCtx.Config.ShopifyAPISecret = request.ShopifyAPISecret
-	}
-	if request.ShopifyStoreDomain != "" {
-		tenantCtx.Config.ShopifyStoreDomain = request.ShopifyStoreDomain
-	}
-	if request.ShopifyAPIVersion != "" {
-		tenantCtx.Config.ShopifyAPIVersion = request.ShopifyAPIVersion
-	}
-	if request.ShopifyAdminSlug != "" {
-		tenantCtx.Config.ShopifyAdminSlug = request.ShopifyAdminSlug
-	}
-	tenantCtx.Config.UserSetupWebhooks = request.UserSetupWebhooks
-	// The acceptance cannot be withdrawn while a channel is stored; Disconnect YouTube
-	// clears it together with everything else.
-	if tenantCtx.Config.YouTubeChannelID == "" {
-		tenantCtx.Config.YouTubePrivacyAccepted = request.YouTubePrivacyAccepted
-	}
-	if request.ResendAPIKey != "" {
-		tenantCtx.Config.ResendAPIKey = request.ResendAPIKey
-	}
-	if request.GoogleOAuthClientID != "" {
-		tenantCtx.Config.GoogleOAuthClientID = request.GoogleOAuthClientID
-	}
-	if request.GoogleOAuthClientSecret != "" {
-		tenantCtx.Config.GoogleOAuthClientSecret = request.GoogleOAuthClientSecret
-	}
-	if request.GoogleCalendarID != "" {
-		tenantCtx.Config.GoogleCalendarID = request.GoogleCalendarID
-	}
+	// Every change is applied to a copy of the published config and saved in one write.
+	if _, err := h.configService.UpdateAdvanced(tenantCtx, func(cfg *tenant.Config) error {
+		if request.ShopifyStorefrontToken != "" {
+			cfg.ShopifyStorefrontToken = request.ShopifyStorefrontToken
+		}
+		if request.ShopifyAPISecret != "" {
+			cfg.ShopifyAPISecret = request.ShopifyAPISecret
+		}
+		if request.ShopifyStoreDomain != "" {
+			cfg.ShopifyStoreDomain = request.ShopifyStoreDomain
+		}
+		if request.ShopifyAPIVersion != "" {
+			cfg.ShopifyAPIVersion = request.ShopifyAPIVersion
+		}
+		if request.ShopifyAdminSlug != "" {
+			cfg.ShopifyAdminSlug = request.ShopifyAdminSlug
+		}
+		cfg.UserSetupWebhooks = request.UserSetupWebhooks
+		// The acceptance cannot be withdrawn while a channel is stored; Disconnect YouTube
+		// clears it together with everything else.
+		if cfg.YouTubeChannelID == "" {
+			cfg.YouTubePrivacyAccepted = request.YouTubePrivacyAccepted
+		}
+		if request.ResendAPIKey != "" {
+			cfg.ResendAPIKey = request.ResendAPIKey
+		}
+		if request.GoogleOAuthClientID != "" {
+			cfg.GoogleOAuthClientID = request.GoogleOAuthClientID
+		}
+		if request.GoogleOAuthClientSecret != "" {
+			cfg.GoogleOAuthClientSecret = request.GoogleOAuthClientSecret
+		}
+		if request.GoogleCalendarID != "" {
+			cfg.GoogleCalendarID = request.GoogleCalendarID
+		}
 
-	// Process legacy advanced config update through service
-	if err := h.configService.ProcessAdvancedConfigUpdate(&request.AdvancedConfigUpdateRequest, tenantCtx); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-		return
-	}
+		// Legacy advanced config fields
+		if err := h.configService.ProcessAdvancedConfigUpdate(&request.AdvancedConfigUpdateRequest, cfg); err != nil {
+			return err
+		}
 
-	// Store the resolved Bunny library fields alongside the two request fields
-	if bunnyLibrary != nil {
-		h.bunnyService.StoreResolvedLibrary(tenantCtx, bunnyLibrary)
-	}
+		// Store the resolved Bunny library fields alongside the two request fields
+		if bunnyLibrary != nil {
+			h.bunnyService.StoreResolvedLibrary(cfg, bunnyLibrary)
+		}
 
-	// Create the AssemblyAI webhook secret once Bunny is connected (video pipeline)
-	if err := h.configService.EnsureAAIWebhookSecret(tenantCtx); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-		return
-	}
-
-	// Save configuration through service
-	if err := h.configService.SaveAdvancedConfig(tenantCtx); err != nil {
+		// Create the AssemblyAI webhook secret once Bunny is connected (video pipeline)
+		return h.configService.EnsureAAIWebhookSecret(cfg)
+	}); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}

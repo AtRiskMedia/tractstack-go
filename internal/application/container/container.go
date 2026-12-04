@@ -127,7 +127,14 @@ func NewContainer(tenantManager *tenant.Manager, cacheManager *manager.Manager) 
 	}
 	logger.Startup().Info("Channeled logger initialized successfully", "logDirectory", loggerConfig.LogDirectory)
 
-	emailService := email.NewService()
+	// Each send reads the tenant's published config (a cached context, not a disk read).
+	emailService := email.NewService(func(tenantID string) (*tenant.Config, error) {
+		tenantCtx, err := tenantManager.NewContextFromID(tenantID)
+		if err != nil {
+			return nil, err
+		}
+		return tenantCtx.Config, nil
+	})
 	logger.Startup().Info("Email worker started; tenant email readiness checked at send time")
 
 	aaiService := services.NewAAIService(logger)
@@ -231,7 +238,7 @@ func NewContainer(tenantManager *tenant.Manager, cacheManager *manager.Manager) 
 
 	tailwindService := services.NewTailwindService(paneService, configService, logger)
 
-	multiTenantService := services.NewMultiTenantService(tenantManager, emailService, logger)
+	multiTenantService := services.NewMultiTenantService(tenantManager, emailService, configService, logger)
 	logBroadcaster := logging.GetBroadcaster()
 	broadcaster := messaging.NewSSEBroadcaster(logger)
 	sysOpService := services.NewSysOpService(

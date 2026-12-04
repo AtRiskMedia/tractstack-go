@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -75,32 +76,49 @@ func (h *ConfigHandlers) UpdateFeature(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request format"})
 		return
 	}
-	if *request.Enabled {
-		if missing := tenant.MissingModules(tenantCtx.Config, request.Feature); len(missing) > 0 {
-			names := make([]string, 0, len(missing))
-			for _, module := range missing {
-				names = append(names, string(module))
+
+	// The prerequisite check runs on the published config, inside the update. A refused
+	// or failed update stores and publishes nothing.
+	updated, err := h.configService.UpdateAdvanced(tenantCtx, func(cfg *tenant.Config) error {
+		if *request.Enabled {
+			if missing := tenant.MissingModules(cfg, request.Feature); len(missing) > 0 {
+				names := make([]string, 0, len(missing))
+				for _, module := range missing {
+					names = append(names, string(module))
+				}
+				return &featureRequestError{body: gin.H{
+					"error":   fmt.Sprintf("%s cannot be enabled: not connected: %s", request.Feature, strings.Join(names, ", ")),
+					"missing": missing,
+				}}
 			}
-			c.JSON(http.StatusBadRequest, gin.H{
-				"error":   fmt.Sprintf("%s cannot be enabled: not connected: %s", request.Feature, strings.Join(names, ", ")),
-				"missing": missing,
-			})
+		}
+		if err := tenant.SetFeatureSwitch(cfg, request.Feature, *request.Enabled); err != nil {
+			return &featureRequestError{body: gin.H{"error": err.Error()}}
+		}
+		return nil
+	})
+	if err != nil {
+		var requestErr *featureRequestError
+		if errors.As(err, &requestErr) {
+			c.JSON(http.StatusBadRequest, requestErr.body)
 			return
 		}
-	}
-
-	previous := tenant.FeatureSwitchOn(tenantCtx.Config, request.Feature)
-	if err := tenant.SetFeatureSwitch(tenantCtx.Config, request.Feature, *request.Enabled); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-		return
-	}
-	if err := h.configService.SaveAdvancedConfig(tenantCtx); err != nil {
-		// The switch on disk did not change, so the in-memory one goes back.
-		_ = tenant.SetFeatureSwitch(tenantCtx.Config, request.Feature, previous)
 		h.logger.System().Error("Failed to store a feature switch", "tenantId", tenantCtx.TenantID, "feature", request.Feature, "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to store the feature switch"})
 		return
 	}
 
-	c.JSON(http.StatusOK, buildFeaturesResponse(tenantCtx.Config))
+	c.JSON(http.StatusOK, buildFeaturesResponse(updated))
+}
+
+// featureRequestError is a refused feature switch, answered 400 with body.
+type featureRequestError struct {
+	body gin.H
+}
+
+func (e *featureRequestError) Error() string {
+	if message, ok := e.body["error"].(string); ok {
+		return message
+	}
+	return "feature switch refused"
 }

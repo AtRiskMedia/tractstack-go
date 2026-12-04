@@ -188,77 +188,77 @@ func (c *ConfigService) ProcessBrandConfigUpdate(
 	return finalConfig, nil
 }
 
-// ProcessAdvancedConfigUpdate processes advanced configuration updates
+// ProcessAdvancedConfigUpdate applies advanced configuration updates to cfg. It is
+// the body of an UpdateAdvanced apply.
 func (c *ConfigService) ProcessAdvancedConfigUpdate(
 	request *AdvancedConfigUpdateRequest,
-	tenantCtx *tenant.Context,
+	cfg *tenant.Config,
 ) error {
 	if request.TursoDatabaseURL != "" {
-		tenantCtx.Config.TursoDatabase = request.TursoDatabaseURL
+		cfg.TursoDatabase = request.TursoDatabaseURL
 	}
 	if request.TursoAuthToken != "" {
-		tenantCtx.Config.TursoToken = request.TursoAuthToken
+		cfg.TursoToken = request.TursoAuthToken
 	}
 	if request.AdminPassword != "" {
 		hash, err := bcrypt.GenerateFromPassword([]byte(request.AdminPassword), bcrypt.DefaultCost)
 		if err != nil {
 			return fmt.Errorf("failed to hash admin password: %w", err)
 		}
-		tenantCtx.Config.AdminPasswordHash = string(hash)
+		cfg.AdminPasswordHash = string(hash)
 	}
 	if request.AAIAPIKey != "" {
-		tenantCtx.Config.AAIAPIKey = request.AAIAPIKey
+		cfg.AAIAPIKey = request.AAIAPIKey
 	}
 	if request.ShopifyStorefrontToken != "" {
-		tenantCtx.Config.ShopifyStorefrontToken = request.ShopifyStorefrontToken
+		cfg.ShopifyStorefrontToken = request.ShopifyStorefrontToken
 	}
 	if request.ShopifyAPISecret != "" {
-		tenantCtx.Config.ShopifyAPISecret = request.ShopifyAPISecret
+		cfg.ShopifyAPISecret = request.ShopifyAPISecret
 	}
 	if request.ShopifyStoreDomain != "" {
-		tenantCtx.Config.ShopifyStoreDomain = request.ShopifyStoreDomain
+		cfg.ShopifyStoreDomain = request.ShopifyStoreDomain
 	}
 	if request.ShopifyAPIVersion != "" {
-		tenantCtx.Config.ShopifyAPIVersion = request.ShopifyAPIVersion
+		cfg.ShopifyAPIVersion = request.ShopifyAPIVersion
 	}
 	if request.ResendAPIKey != "" {
-		tenantCtx.Config.ResendAPIKey = request.ResendAPIKey
+		cfg.ResendAPIKey = request.ResendAPIKey
 	}
 	if request.GoogleOAuthClientID != "" {
-		tenantCtx.Config.GoogleOAuthClientID = request.GoogleOAuthClientID
+		cfg.GoogleOAuthClientID = request.GoogleOAuthClientID
 	}
 	if request.GoogleOAuthClientSecret != "" {
-		tenantCtx.Config.GoogleOAuthClientSecret = request.GoogleOAuthClientSecret
+		cfg.GoogleOAuthClientSecret = request.GoogleOAuthClientSecret
 	}
 	if request.GoogleCalendarID != "" {
-		tenantCtx.Config.GoogleCalendarID = request.GoogleCalendarID
+		cfg.GoogleCalendarID = request.GoogleCalendarID
 	}
 	if request.GoogleAccessToken != "" {
-		tenantCtx.Config.GoogleAccessToken = request.GoogleAccessToken
+		cfg.GoogleAccessToken = request.GoogleAccessToken
 	}
 	if request.GoogleRefreshToken != "" {
-		tenantCtx.Config.GoogleRefreshToken = request.GoogleRefreshToken
+		cfg.GoogleRefreshToken = request.GoogleRefreshToken
 	}
 	if request.GoogleTokenExpiry != "" {
-		tenantCtx.Config.GoogleTokenExpiry = request.GoogleTokenExpiry
+		cfg.GoogleTokenExpiry = request.GoogleTokenExpiry
 	}
 	if request.BunnyAPIKey != "" {
-		tenantCtx.Config.BunnyAPIKey = request.BunnyAPIKey
+		cfg.BunnyAPIKey = request.BunnyAPIKey
 	}
 	if request.BunnyLibraryID != "" {
-		tenantCtx.Config.BunnyLibraryID = request.BunnyLibraryID
+		cfg.BunnyLibraryID = request.BunnyLibraryID
 	}
 	if request.TursoEnabled != nil {
-		tenantCtx.Config.TursoEnabled = *request.TursoEnabled
+		cfg.TursoEnabled = *request.TursoEnabled
 	}
 	return nil
 }
 
 // EnsureAAIWebhookSecret creates the secret AssemblyAI sends back on its webhook, once,
-// when the tenant has a Bunny library and no secret yet. It only changes the in-memory
-// config; the caller saves it with SaveAdvancedConfig. No endpoint returns the secret.
-func (c *ConfigService) EnsureAAIWebhookSecret(tenantCtx *tenant.Context) error {
-	cfg := tenantCtx.Config
+// when the tenant has a Bunny library and no secret yet. It is the body of an
+// UpdateAdvanced apply. No endpoint returns the secret.
+func (c *ConfigService) EnsureAAIWebhookSecret(cfg *tenant.Config) error {
 	if cfg.AAIWebhookSecret != "" {
 		return nil
 	}
@@ -307,8 +307,24 @@ func (c *ConfigService) TestTursoConnection(databaseURL, authToken string) error
 	return nil
 }
 
-// SaveBrandConfig saves brand configuration to disk
-func (c *ConfigService) SaveBrandConfig(tenantID string, config *types.BrandConfig) error {
+// UpdateAdvanced changes the tenant's env.json settings through Context.UpdateConfig:
+// apply runs on a copy of the published config, the copy is written whole to env.json,
+// and only then published. It returns the stored config.
+func (c *ConfigService) UpdateAdvanced(tenantCtx *tenant.Context, apply func(*tenant.Config) error) (*tenant.Config, error) {
+	return tenantCtx.UpdateConfig(apply, c.saveAdvancedConfig)
+}
+
+// UpdateBrand changes the tenant's brand config through Context.UpdateConfig: apply
+// sets the copy's BrandConfig, which is written to brand.json, knownResources.json and
+// designLibrary.json, and only then published. It returns the stored config.
+func (c *ConfigService) UpdateBrand(tenantCtx *tenant.Context, apply func(*tenant.Config) error) (*tenant.Config, error) {
+	return tenantCtx.UpdateConfig(apply, func(cfg *tenant.Config) error {
+		return c.saveBrandConfig(cfg.TenantID, cfg.BrandConfig)
+	})
+}
+
+// saveBrandConfig saves brand configuration to disk. Callers go through UpdateBrand.
+func (c *ConfigService) saveBrandConfig(tenantID string, config *types.BrandConfig) error {
 	configPath := filepath.Join(pkgconfig.BackendPath, "config", tenantID)
 
 	// Ensure config directory exists
@@ -345,9 +361,9 @@ func (c *ConfigService) SaveBrandConfig(tenantID string, config *types.BrandConf
 	return nil
 }
 
-// SaveAdvancedConfig saves advanced configuration to disk
-func (c *ConfigService) SaveAdvancedConfig(tenantCtx *tenant.Context) error {
-	configPath := filepath.Join(pkgconfig.BackendPath, "config", tenantCtx.Config.TenantID, "env.json")
+// saveAdvancedConfig writes cfg whole to env.json. Callers go through UpdateAdvanced.
+func (c *ConfigService) saveAdvancedConfig(cfg *tenant.Config) error {
+	configPath := filepath.Join(pkgconfig.BackendPath, "config", cfg.TenantID, "env.json")
 
 	// Ensure config directory exists
 	if err := os.MkdirAll(filepath.Dir(configPath), 0o755); err != nil {
@@ -356,57 +372,57 @@ func (c *ConfigService) SaveAdvancedConfig(tenantCtx *tenant.Context) error {
 
 	// This matches the legacy pattern and prevents accidental exposure of computed fields
 	configData := map[string]any{
-		"TURSO_DATABASE_URL":                  tenantCtx.Config.TursoDatabase,
-		"TURSO_AUTH_TOKEN":                    tenantCtx.Config.TursoToken,
-		"ADMIN_PASSWORD_HASH":                 tenantCtx.Config.AdminPasswordHash,
-		"AAI_API_KEY":                         tenantCtx.Config.AAIAPIKey,
-		"AAI_WEBHOOK_SECRET":                  tenantCtx.Config.AAIWebhookSecret,
-		"JWT_SECRET":                          tenantCtx.Config.JWTSecret,
-		"AES_KEY":                             tenantCtx.Config.AESKey,
-		"TURSO_ENABLED":                       tenantCtx.Config.TursoEnabled,
-		"SHOPIFY_STOREFRONT_TOKEN":            tenantCtx.Config.ShopifyStorefrontToken,
-		"SHOPIFY_API_SECRET":                  tenantCtx.Config.ShopifyAPISecret,
-		"SHOPIFY_STORE_DOMAIN":                tenantCtx.Config.ShopifyStoreDomain,
-		"SHOPIFY_API_VERSION":                 tenantCtx.Config.ShopifyAPIVersion,
-		"SHOPIFY_ADMIN_SLUG":                  tenantCtx.Config.ShopifyAdminSlug,
-		"USER_SETUP_WEBHOOKS":                 tenantCtx.Config.UserSetupWebhooks,
-		"RESEND_API_KEY":                      tenantCtx.Config.ResendAPIKey,
-		"GOOGLE_OAUTH_CLIENT_ID":              tenantCtx.Config.GoogleOAuthClientID,
-		"GOOGLE_OAUTH_CLIENT_SECRET":          tenantCtx.Config.GoogleOAuthClientSecret,
-		"GOOGLE_CALENDAR_ID":                  tenantCtx.Config.GoogleCalendarID,
-		"GOOGLE_ACCESS_TOKEN":                 tenantCtx.Config.GoogleAccessToken,
-		"GOOGLE_REFRESH_TOKEN":                tenantCtx.Config.GoogleRefreshToken,
-		"GOOGLE_TOKEN_EXPIRY":                 tenantCtx.Config.GoogleTokenExpiry,
-		"YOUTUBE_ACCESS_TOKEN":                tenantCtx.Config.YouTubeAccessToken,
-		"YOUTUBE_REFRESH_TOKEN":               tenantCtx.Config.YouTubeRefreshToken,
-		"YOUTUBE_TOKEN_EXPIRY":                tenantCtx.Config.YouTubeTokenExpiry,
-		"YOUTUBE_CHANNEL_ID":                  tenantCtx.Config.YouTubeChannelID,
-		"YOUTUBE_UPLOADS_PLAYLIST_ID":         tenantCtx.Config.YouTubeUploadsPlaylist,
-		"YOUTUBE_CHANNEL_TITLE":               tenantCtx.Config.YouTubeChannelTitle,
-		"YOUTUBE_CHANNEL_AVATAR":              tenantCtx.Config.YouTubeChannelAvatar,
-		"YOUTUBE_PRIVACY_ACCEPTED":            tenantCtx.Config.YouTubePrivacyAccepted,
-		"YOUTUBE_DISCONNECTED_AT":             tenantCtx.Config.YouTubeDisconnectedAt,
-		"YOUTUBE_HUB_SECRET":                  tenantCtx.Config.YouTubeHubSecret,
-		"YOUTUBE_WEBHOOK_BASE":                tenantCtx.Config.YouTubeWebhookBase,
-		"YOUTUBE_WEBSUB_EXPIRES_AT":           tenantCtx.Config.YouTubeWebSubExpiresAt,
-		"YOUTUBE_WEBSUB_LAST_NOTIFICATION_AT": tenantCtx.Config.YouTubeWebSubLastNotice,
-		"YOUTUBE_AUTO_IMPORT":                 tenantCtx.Config.YouTubeAutoImport,
-		"YOUTUBE_AUTO_IMPORT_GROUP":           tenantCtx.Config.YouTubeAutoImportGroup,
-		"YOUTUBE_TRACK_BROADCASTS":            tenantCtx.Config.YouTubeTrackBroadcasts,
-		"BUNNY_API_KEY":                       tenantCtx.Config.BunnyAPIKey,
-		"BUNNY_LIBRARY_ID":                    tenantCtx.Config.BunnyLibraryID,
-		"BUNNY_LIBRARY_NAME":                  tenantCtx.Config.BunnyLibraryName,
-		"BUNNY_LIBRARY_API_KEY":               tenantCtx.Config.BunnyLibraryAPIKey,
-		"BUNNY_READONLY_API_KEY":              tenantCtx.Config.BunnyReadOnlyAPIKey,
-		"BUNNY_CDN_HOSTNAME":                  tenantCtx.Config.BunnyCDNHostname,
-		"ENABLE_STORE":                        tenantCtx.Config.EnableStore,
-		"ENABLE_BOOKINGS":                     tenantCtx.Config.EnableBookings,
-		"ENABLE_VIDEO":                        tenantCtx.Config.EnableVideo,
-		"ENABLE_YOUTUBE":                      tenantCtx.Config.EnableYouTube,
+		"TURSO_DATABASE_URL":                  cfg.TursoDatabase,
+		"TURSO_AUTH_TOKEN":                    cfg.TursoToken,
+		"ADMIN_PASSWORD_HASH":                 cfg.AdminPasswordHash,
+		"AAI_API_KEY":                         cfg.AAIAPIKey,
+		"AAI_WEBHOOK_SECRET":                  cfg.AAIWebhookSecret,
+		"JWT_SECRET":                          cfg.JWTSecret,
+		"AES_KEY":                             cfg.AESKey,
+		"TURSO_ENABLED":                       cfg.TursoEnabled,
+		"SHOPIFY_STOREFRONT_TOKEN":            cfg.ShopifyStorefrontToken,
+		"SHOPIFY_API_SECRET":                  cfg.ShopifyAPISecret,
+		"SHOPIFY_STORE_DOMAIN":                cfg.ShopifyStoreDomain,
+		"SHOPIFY_API_VERSION":                 cfg.ShopifyAPIVersion,
+		"SHOPIFY_ADMIN_SLUG":                  cfg.ShopifyAdminSlug,
+		"USER_SETUP_WEBHOOKS":                 cfg.UserSetupWebhooks,
+		"RESEND_API_KEY":                      cfg.ResendAPIKey,
+		"GOOGLE_OAUTH_CLIENT_ID":              cfg.GoogleOAuthClientID,
+		"GOOGLE_OAUTH_CLIENT_SECRET":          cfg.GoogleOAuthClientSecret,
+		"GOOGLE_CALENDAR_ID":                  cfg.GoogleCalendarID,
+		"GOOGLE_ACCESS_TOKEN":                 cfg.GoogleAccessToken,
+		"GOOGLE_REFRESH_TOKEN":                cfg.GoogleRefreshToken,
+		"GOOGLE_TOKEN_EXPIRY":                 cfg.GoogleTokenExpiry,
+		"YOUTUBE_ACCESS_TOKEN":                cfg.YouTubeAccessToken,
+		"YOUTUBE_REFRESH_TOKEN":               cfg.YouTubeRefreshToken,
+		"YOUTUBE_TOKEN_EXPIRY":                cfg.YouTubeTokenExpiry,
+		"YOUTUBE_CHANNEL_ID":                  cfg.YouTubeChannelID,
+		"YOUTUBE_UPLOADS_PLAYLIST_ID":         cfg.YouTubeUploadsPlaylist,
+		"YOUTUBE_CHANNEL_TITLE":               cfg.YouTubeChannelTitle,
+		"YOUTUBE_CHANNEL_AVATAR":              cfg.YouTubeChannelAvatar,
+		"YOUTUBE_PRIVACY_ACCEPTED":            cfg.YouTubePrivacyAccepted,
+		"YOUTUBE_DISCONNECTED_AT":             cfg.YouTubeDisconnectedAt,
+		"YOUTUBE_HUB_SECRET":                  cfg.YouTubeHubSecret,
+		"YOUTUBE_WEBHOOK_BASE":                cfg.YouTubeWebhookBase,
+		"YOUTUBE_WEBSUB_EXPIRES_AT":           cfg.YouTubeWebSubExpiresAt,
+		"YOUTUBE_WEBSUB_LAST_NOTIFICATION_AT": cfg.YouTubeWebSubLastNotice,
+		"YOUTUBE_AUTO_IMPORT":                 cfg.YouTubeAutoImport,
+		"YOUTUBE_AUTO_IMPORT_GROUP":           cfg.YouTubeAutoImportGroup,
+		"YOUTUBE_TRACK_BROADCASTS":            cfg.YouTubeTrackBroadcasts,
+		"BUNNY_API_KEY":                       cfg.BunnyAPIKey,
+		"BUNNY_LIBRARY_ID":                    cfg.BunnyLibraryID,
+		"BUNNY_LIBRARY_NAME":                  cfg.BunnyLibraryName,
+		"BUNNY_LIBRARY_API_KEY":               cfg.BunnyLibraryAPIKey,
+		"BUNNY_READONLY_API_KEY":              cfg.BunnyReadOnlyAPIKey,
+		"BUNNY_CDN_HOSTNAME":                  cfg.BunnyCDNHostname,
+		"ENABLE_STORE":                        cfg.EnableStore,
+		"ENABLE_BOOKINGS":                     cfg.EnableBookings,
+		"ENABLE_VIDEO":                        cfg.EnableVideo,
+		"ENABLE_YOUTUBE":                      cfg.EnableYouTube,
 	}
 	// HYDRATION_TOKEN is loaded with omitempty, so it is only written while it is set.
-	if tenantCtx.Config.HydrationToken != "" {
-		configData["HYDRATION_TOKEN"] = tenantCtx.Config.HydrationToken
+	if cfg.HydrationToken != "" {
+		configData["HYDRATION_TOKEN"] = cfg.HydrationToken
 	}
 
 	data, err := json.MarshalIndent(configData, "", "  ")

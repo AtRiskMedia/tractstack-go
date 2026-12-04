@@ -913,23 +913,25 @@ func (s *YouTubeService) deleteStoredYouTubeData(tenantCtx *tenant.Context) (int
 		return deleted, err
 	}
 
-	tenantCtx.Config.YouTubeAccessToken = ""
-	tenantCtx.Config.YouTubeRefreshToken = ""
-	tenantCtx.Config.YouTubeTokenExpiry = ""
-	tenantCtx.Config.YouTubeChannelID = ""
-	tenantCtx.Config.YouTubeUploadsPlaylist = ""
-	tenantCtx.Config.YouTubeChannelTitle = ""
-	tenantCtx.Config.YouTubeChannelAvatar = ""
-	tenantCtx.Config.YouTubePrivacyAccepted = false
-	tenantCtx.Config.YouTubeDisconnectedAt = ""
-	tenantCtx.Config.YouTubeHubSecret = ""
-	tenantCtx.Config.YouTubeWebhookBase = ""
-	tenantCtx.Config.YouTubeWebSubExpiresAt = ""
-	tenantCtx.Config.YouTubeWebSubLastNotice = ""
-	tenantCtx.Config.YouTubeAutoImport = false
-	tenantCtx.Config.YouTubeAutoImportGroup = ""
-	tenantCtx.Config.YouTubeTrackBroadcasts = false
-	if err := s.configService.SaveAdvancedConfig(tenantCtx); err != nil {
+	if _, err := s.configService.UpdateAdvanced(tenantCtx, func(cfg *tenant.Config) error {
+		cfg.YouTubeAccessToken = ""
+		cfg.YouTubeRefreshToken = ""
+		cfg.YouTubeTokenExpiry = ""
+		cfg.YouTubeChannelID = ""
+		cfg.YouTubeUploadsPlaylist = ""
+		cfg.YouTubeChannelTitle = ""
+		cfg.YouTubeChannelAvatar = ""
+		cfg.YouTubePrivacyAccepted = false
+		cfg.YouTubeDisconnectedAt = ""
+		cfg.YouTubeHubSecret = ""
+		cfg.YouTubeWebhookBase = ""
+		cfg.YouTubeWebSubExpiresAt = ""
+		cfg.YouTubeWebSubLastNotice = ""
+		cfg.YouTubeAutoImport = false
+		cfg.YouTubeAutoImportGroup = ""
+		cfg.YouTubeTrackBroadcasts = false
+		return nil
+	}); err != nil {
 		return deleted, fmt.Errorf("failed to clear the stored youtube connection: %w", err)
 	}
 	return deleted, nil

@@ -93,15 +93,28 @@ func (m *Manager) tenantMutex(tenantID string) *sync.Mutex {
 	return tenantMutexInterface.(*sync.Mutex)
 }
 
-// GetContext creates or retrieves a tenant context for the request
+// GetContext returns the tenant's published context for the request, building it on
+// first use.
 func (m *Manager) GetContext(c *gin.Context) (*Context, error) {
 	tenantID, err := m.detector.DetectTenant(c)
 	if err != nil {
 		return nil, fmt.Errorf("tenant detection failed: %w", err)
 	}
+	return m.getOrBuild(tenantID)
+}
 
-	// A tenant in the unavailable set is checked before the cached-context lookup, so a
-	// context being built by a retry is never served before its boot steps pass.
+// NewContextFromID returns the tenant's published context, building it on first use.
+// It does not re-read the config files: a published context changes only through
+// Context.UpdateConfig and ReloadTenant.
+func (m *Manager) NewContextFromID(tenantID string) (*Context, error) {
+	return m.getOrBuild(tenantID)
+}
+
+// getOrBuild returns the cached context, or builds, stores and returns one under the
+// tenant mutex. A failed build is not cached. A tenant in the unavailable set is checked
+// before the cached-context lookup, so a context being built by a retry is never served
+// before its boot steps pass. getOrBuild must not be called with the tenant mutex held.
+func (m *Manager) getOrBuild(tenantID string) (*Context, error) {
 	if m.isUnavailable(tenantID) {
 		tenantMutex := m.tenantMutex(tenantID)
 		tenantMutex.Lock()
@@ -109,42 +122,46 @@ func (m *Manager) GetContext(c *gin.Context) (*Context, error) {
 		return m.retryUnavailable(tenantID)
 	}
 
-	m.globalMutex.RLock()
-	if ctx, exists := m.contexts[tenantID]; exists {
-		m.globalMutex.RUnlock()
-		if ctx.Database != nil && ctx.Database.Conn != nil {
-			return ctx, nil
-		}
-	} else {
-		m.globalMutex.RUnlock()
+	if ctx := m.cachedContext(tenantID); ctx != nil {
+		return ctx, nil
 	}
 
 	tenantMutex := m.tenantMutex(tenantID)
 	tenantMutex.Lock()
 	defer tenantMutex.Unlock()
-
-	m.globalMutex.RLock()
-	if ctx, exists := m.contexts[tenantID]; exists {
-		m.globalMutex.RUnlock()
-		if ctx.Database != nil && ctx.Database.Conn != nil {
-			return ctx, nil
-		}
-	} else {
-		m.globalMutex.RUnlock()
-	}
-
-	return m.createContext(tenantID)
+	return m.cachedOrBuildLocked(tenantID)
 }
 
-// NewContextFromID creates a new tenant context from a tenant ID string.
-func (m *Manager) NewContextFromID(tenantID string) (*Context, error) {
-	if m.isUnavailable(tenantID) {
-		tenantMutex := m.tenantMutex(tenantID)
-		tenantMutex.Lock()
-		defer tenantMutex.Unlock()
-		return m.retryUnavailable(tenantID)
+// cachedContext returns the published context of a tenant, or nil when none is cached
+// or its database is not set.
+func (m *Manager) cachedContext(tenantID string) *Context {
+	m.globalMutex.RLock()
+	ctx, exists := m.contexts[tenantID]
+	m.globalMutex.RUnlock()
+	if exists && ctx.Database != nil && ctx.Database.Conn != nil {
+		return ctx
 	}
-	return m.createContext(tenantID)
+	return nil
+}
+
+// cachedOrBuildLocked runs with the tenant mutex held: it returns the cached context,
+// or builds one and stores it.
+func (m *Manager) cachedOrBuildLocked(tenantID string) (*Context, error) {
+	if ctx := m.cachedContext(tenantID); ctx != nil {
+		return ctx, nil
+	}
+	ctx, err := m.buildContext(tenantID)
+	if err != nil {
+		return nil, err
+	}
+	m.storeContext(ctx)
+	return ctx, nil
+}
+
+func (m *Manager) storeContext(ctx *Context) {
+	m.globalMutex.Lock()
+	m.contexts[ctx.TenantID] = ctx
+	m.globalMutex.Unlock()
 }
 
 func (m *Manager) isUnavailable(tenantID string) bool {
@@ -169,13 +186,7 @@ func (m *Manager) retryUnavailable(tenantID string) (*Context, error) {
 
 	if !exists {
 		// Another request's retry succeeded while this one waited for the mutex.
-		m.globalMutex.RLock()
-		ctx, cached := m.contexts[tenantID]
-		m.globalMutex.RUnlock()
-		if cached && ctx.Database != nil && ctx.Database.Conn != nil {
-			return ctx, nil
-		}
-		return m.createContext(tenantID)
+		return m.cachedOrBuildLocked(tenantID)
 	}
 
 	if m.now().Before(retryAt) {
@@ -254,8 +265,9 @@ func (m *Manager) AvailableActiveTenants() []string {
 	return ids
 }
 
-// createContext creates a new tenant context - FAST, no migrations
-func (m *Manager) createContext(tenantID string) (*Context, error) {
+// buildContext loads the tenant's config from disk, opens or reuses its pool and stamps
+// the registry's status and domains. It stores nothing.
+func (m *Manager) buildContext(tenantID string) (*Context, error) {
 	config, err := LoadTenantConfig(tenantID, m.logger)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load tenant config: %w", err)
@@ -284,20 +296,18 @@ func (m *Manager) createContext(tenantID string) (*Context, error) {
 		CacheManager: m.cacheManager,
 		Logger:       m.logger,
 		ftsService:   m.ftsService,
+		manager:      m,
 	}
-
-	m.globalMutex.Lock()
-	m.contexts[tenantID] = ctx
-	m.globalMutex.Unlock()
 
 	return ctx, nil
 }
 
 // migrateTenant runs one tenant's boot steps: build its context, create the schema,
-// seed the main admin row and prime the FTS index if it is empty. On any failure it
-// evicts the context it built, so it is never served (A05-5), and returns the error.
+// seed the main admin row and prime the FTS index if it is empty. Only when every step
+// passes is the context stored. On any failure the tenant's cached context is evicted,
+// so a half-built one is never served (A05-5), and the error is returned.
 func (m *Manager) migrateTenant(tenantID string) error {
-	ctx, err := m.createContext(tenantID)
+	ctx, err := m.buildContext(tenantID)
 	if err != nil {
 		m.InvalidateTenantContext(tenantID)
 		return fmt.Errorf("context: %w", err)
@@ -361,6 +371,7 @@ func (m *Manager) migrateTenant(tenantID string) error {
 		}
 	}
 
+	m.storeContext(ctx)
 	return nil
 }
 
@@ -391,9 +402,10 @@ func (m *Manager) RunStartupMigrations() {
 	}
 }
 
-// preActivateSingleTenant activates a single tenant during startup (status transition only)
+// preActivateSingleTenant activates a single tenant during startup (status transition
+// only). The context it builds is not cached, since its status changes right after.
 func (m *Manager) preActivateSingleTenant(tenantID string) error {
-	ctx, err := m.createContext(tenantID)
+	ctx, err := m.buildContext(tenantID)
 	if err != nil {
 		return fmt.Errorf("failed to create context for tenant %s: %w", tenantID, err)
 	}
@@ -475,6 +487,35 @@ func (m *Manager) InvalidateTenantContext(tenantID string) {
 		delete(m.contexts, tenantID)
 		m.logger.Tenant().Debug("Tenant context invalidated", "tenantId", tenantID)
 	}
+}
+
+// ReloadTenant drops the tenant's cached context, so the next get builds it from disk.
+// It is for changes made outside Context.UpdateConfig: provisioning, activation and
+// status changes. When the config on disk maps to a different pool than the cached
+// context's, the old pool is taken out of the pool map and closed after poolCloseGrace,
+// so requests still holding the old context can finish. It takes the tenant mutex.
+func (m *Manager) ReloadTenant(tenantID string) {
+	tenantMutex := m.tenantMutex(tenantID)
+	tenantMutex.Lock()
+	defer tenantMutex.Unlock()
+
+	m.globalMutex.Lock()
+	old, exists := m.contexts[tenantID]
+	delete(m.contexts, tenantID)
+	m.globalMutex.Unlock()
+
+	if !exists || old.Database == nil || old.Database.Conn == nil {
+		return
+	}
+	cfg, err := LoadTenantConfig(tenantID, m.logger)
+	if err != nil {
+		m.logger.Tenant().Warn("Tenant reloaded without a readable config; its pool is kept", "tenantId", tenantID, "error", err)
+		return
+	}
+	if getPoolKey(cfg) != old.Database.poolKey {
+		retirePool(old.Database, m.logger)
+	}
+	m.logger.Tenant().Debug("Tenant context reloaded", "tenantId", tenantID)
 }
 
 // GetActiveTenantCount returns the number of active tenants

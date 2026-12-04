@@ -92,18 +92,22 @@ func (h *GoogleHandlers) HandleOAuthStart(c *gin.Context) {
 
 	// Connect YouTube carries the owner's acceptance of the privacy policy when the switch
 	// is on but not yet saved, so accepting and connecting is one click.
-	if purpose == services.GoogleOAuthPurposeYouTube && c.Query("privacyAccepted") == "true" && !tenantCtx.Config.YouTubePrivacyAccepted {
-		tenantCtx.Config.YouTubePrivacyAccepted = true
-		if err := h.configService.SaveAdvancedConfig(tenantCtx); err != nil {
-			tenantCtx.Config.YouTubePrivacyAccepted = false
+	privacyAccepted := tenantCtx.Config.YouTubePrivacyAccepted
+	if purpose == services.GoogleOAuthPurposeYouTube && c.Query("privacyAccepted") == "true" && !privacyAccepted {
+		updated, err := h.configService.UpdateAdvanced(tenantCtx, func(cfg *tenant.Config) error {
+			cfg.YouTubePrivacyAccepted = true
+			return nil
+		})
+		if err != nil {
 			h.logger.System().Error("Failed to persist YouTube privacy acceptance", "tenantId", tenantCtx.TenantID, "error", err)
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to save the privacy policy acceptance"})
 			return
 		}
+		privacyAccepted = updated.YouTubePrivacyAccepted
 	}
 
 	// YouTube is not connected until the owner has accepted the privacy policy.
-	if purpose == services.GoogleOAuthPurposeYouTube && !tenantCtx.Config.YouTubePrivacyAccepted {
+	if purpose == services.GoogleOAuthPurposeYouTube && !privacyAccepted {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "accept the privacy policy before connecting YouTube"})
 		return
 	}
@@ -185,16 +189,18 @@ func (h *GoogleHandlers) HandleOAuthCallback(c *gin.Context) {
 			return
 		}
 
-		tenantCtx.Config.YouTubeAccessToken = payload.AccessToken
-		tenantCtx.Config.YouTubeRefreshToken = payload.RefreshToken
-		tenantCtx.Config.YouTubeTokenExpiry = tokenExpiry
-		tenantCtx.Config.YouTubeChannelID = channel.ID
-		tenantCtx.Config.YouTubeUploadsPlaylist = channel.UploadsPlaylistID
-		tenantCtx.Config.YouTubeChannelTitle = channel.Title
-		tenantCtx.Config.YouTubeChannelAvatar = channel.Avatar
-		// Connecting again cancels the pending deletion of the imported videos.
-		tenantCtx.Config.YouTubeDisconnectedAt = ""
-		if err := h.configService.SaveAdvancedConfig(tenantCtx); err != nil {
+		if _, err := h.configService.UpdateAdvanced(tenantCtx, func(cfg *tenant.Config) error {
+			cfg.YouTubeAccessToken = payload.AccessToken
+			cfg.YouTubeRefreshToken = payload.RefreshToken
+			cfg.YouTubeTokenExpiry = tokenExpiry
+			cfg.YouTubeChannelID = channel.ID
+			cfg.YouTubeUploadsPlaylist = channel.UploadsPlaylistID
+			cfg.YouTubeChannelTitle = channel.Title
+			cfg.YouTubeChannelAvatar = channel.Avatar
+			// Connecting again cancels the pending deletion of the imported videos.
+			cfg.YouTubeDisconnectedAt = ""
+			return nil
+		}); err != nil {
 			h.logger.System().Error("Failed to persist YouTube OAuth tokens", "tenantId", tenantCtx.TenantID, "error", err)
 			c.Redirect(http.StatusFound, storyKeepRedirect(purpose, "persist_failed"))
 			return
@@ -204,10 +210,12 @@ func (h *GoogleHandlers) HandleOAuthCallback(c *gin.Context) {
 		return
 	}
 
-	tenantCtx.Config.GoogleAccessToken = payload.AccessToken
-	tenantCtx.Config.GoogleRefreshToken = payload.RefreshToken
-	tenantCtx.Config.GoogleTokenExpiry = tokenExpiry
-	if err := h.configService.SaveAdvancedConfig(tenantCtx); err != nil {
+	if _, err := h.configService.UpdateAdvanced(tenantCtx, func(cfg *tenant.Config) error {
+		cfg.GoogleAccessToken = payload.AccessToken
+		cfg.GoogleRefreshToken = payload.RefreshToken
+		cfg.GoogleTokenExpiry = tokenExpiry
+		return nil
+	}); err != nil {
 		h.logger.System().Error("Failed to persist Google OAuth tokens", "tenantId", tenantCtx.TenantID, "error", err)
 		c.Redirect(http.StatusFound, storyKeepRedirect(purpose, "persist_failed"))
 		return
@@ -278,10 +286,12 @@ func (h *GoogleHandlers) HandleOAuthDisconnect(c *gin.Context) {
 		return
 	}
 
-	tenantCtx.Config.GoogleAccessToken = ""
-	tenantCtx.Config.GoogleRefreshToken = ""
-	tenantCtx.Config.GoogleTokenExpiry = ""
-	if err := h.configService.SaveAdvancedConfig(tenantCtx); err != nil {
+	if _, err := h.configService.UpdateAdvanced(tenantCtx, func(cfg *tenant.Config) error {
+		cfg.GoogleAccessToken = ""
+		cfg.GoogleRefreshToken = ""
+		cfg.GoogleTokenExpiry = ""
+		return nil
+	}); err != nil {
 		h.logger.System().Error("Failed to disconnect google oauth", "tenantId", tenantCtx.TenantID, "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to disconnect google integration"})
 		return

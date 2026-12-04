@@ -19,7 +19,8 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/videopipeline"
 )
 
-// Context holds tenant-specific request context
+// Context holds tenant-specific request context. A context the manager publishes is
+// never changed: config changes go through UpdateConfig, which publishes a new one.
 type Context struct {
 	TenantID     string
 	Config       *Config
@@ -29,6 +30,9 @@ type Context struct {
 	Logger       *logging.ChanneledLogger
 	ftsService   *fts.Service
 	Domains      []string
+
+	// manager publishes config changes (UpdateConfig); nil for contexts built by hand.
+	manager *Manager
 }
 
 // Close cleans up the tenant context

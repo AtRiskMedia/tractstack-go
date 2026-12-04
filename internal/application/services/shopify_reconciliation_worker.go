@@ -104,9 +104,9 @@ func (w *ShopifyReconciliationWorker) isDue(tenantID string) bool {
 }
 
 // performReconciliation executes the actual sync via ShopifyService and logs results. A
-// tenant without Store is skipped before any context is built.
+// tenant without Store is skipped before any database query or Shopify call.
 func (w *ShopifyReconciliationWorker) performReconciliation(tenantID string) {
-	if !tenantFeatureEnabled(tenantID, tenant.FeatureStore, w.logger) {
+	if !tenantFeatureEnabled(w.tenantManager, tenantID, tenant.FeatureStore, w.logger) {
 		return
 	}
 

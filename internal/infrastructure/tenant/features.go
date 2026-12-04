@@ -122,8 +122,8 @@ func FeatureSwitchOn(cfg *Config, f Feature) bool {
 	return stored != nil && *stored
 }
 
-// SetFeatureSwitch sets the stored switch of a feature in the in-memory config. The
-// caller persists it with ConfigService.SaveAdvancedConfig.
+// SetFeatureSwitch sets the stored switch of a feature in cfg. It is the body of a
+// ConfigService.UpdateAdvanced apply, which persists and publishes it.
 func SetFeatureSwitch(cfg *Config, f Feature, on bool) error {
 	stored := featureSwitch(cfg, f)
 	if stored == nil {
