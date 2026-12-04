@@ -16,6 +16,9 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/presentation/templates"
 )
 
+// MaxPreviewPaneNodes is the most nodes one pane of a preview request may carry.
+const MaxPreviewPaneNodes = 5000
+
 // FragmentService orchestrates fragment generation with personalization
 type FragmentService struct {
 	widgetContextService    *WidgetContextService
@@ -398,6 +401,10 @@ func (s *FragmentService) convertStringMapToInterfaceMap(input map[string]string
 // GenerateHTMLFromPayload generates HTML directly from OptionsPayload without database persistence
 // This bypasses all belief-based visibility and personalization for preview purposes
 func (s *FragmentService) GenerateHTMLFromPayload(tenantCtx *tenant.Context, paneID string, optionsPayload map[string]any) (string, error) {
+	if count := PayloadNodeCount(optionsPayload); count > MaxPreviewPaneNodes {
+		return "", fmt.Errorf("pane has %d nodes; the limit is %d", count, MaxPreviewPaneNodes)
+	}
+
 	var bgColour *string
 	var isDecorative bool
 
@@ -418,7 +425,7 @@ func (s *FragmentService) GenerateHTMLFromPayload(tenantCtx *tenant.Context, pan
 		OptionsPayload: optionsPayload,
 	}
 
-	nodesData, parentChildMap, err := templates.ExtractNodesFromPane(tempPane)
+	nodesData, parentChildMap, treeCuts, err := templates.ExtractNodesFromPane(tempPane)
 	if err != nil {
 		return "", fmt.Errorf("failed to extract nodes from payload: %w", err)
 	}
@@ -447,7 +454,26 @@ func (s *FragmentService) GenerateHTMLFromPayload(tenantCtx *tenant.Context, pan
 	}
 
 	generator := templates.NewGenerator(renderCtx)
-	return generator.RenderPaneFragment(paneID), nil
+	html := generator.RenderPaneFragment(paneID)
+	logTreeCuts(s.logger, paneID, treeCuts, generator.Cuts())
+	return html, nil
+}
+
+// PayloadNodeCount is the length of a pane payload's nodes array, or 0 if it has none.
+func PayloadNodeCount(optionsPayload map[string]any) int {
+	nodes, _ := optionsPayload["nodes"].([]any)
+	return len(nodes)
+}
+
+// logTreeCuts logs what the parser left out of a pane's nodes and the render edges the
+// renderer did not follow, one Warn line each on the content channel.
+func logTreeCuts(logger *logging.ChanneledLogger, paneID string, parsed, rendered []templates.TreeCut) {
+	for _, cut := range parsed {
+		logger.Content().Warn("Pane node left out of render", "paneId", paneID, "nodeId", cut.NodeID, "reason", cut.Reason)
+	}
+	for _, cut := range rendered {
+		logger.Content().Warn("Pane render edge cut", "paneId", paneID, "nodeId", cut.NodeID, "reason", cut.Reason)
+	}
 }
 
 // extractHTMLAST safely extracts and type-casts the HTMLAST from the options payload
@@ -484,7 +510,7 @@ func (s *FragmentService) generateFreshHTMLWithWidgets(
 	sessionID, storyfragmentID string,
 	widgetCtx *widgets.WidgetContext,
 ) string {
-	nodesData, parentChildMap, err := templates.ExtractNodesFromPane(pane)
+	nodesData, parentChildMap, treeCuts, err := templates.ExtractNodesFromPane(pane)
 	if err != nil {
 		s.logger.Content().Error("Failed to extract nodes", "error", err.Error(), "paneId", pane.ID)
 		return fmt.Sprintf(`<div>Error extracting nodes for pane %s</div>`, pane.ID)
@@ -519,12 +545,14 @@ func (s *FragmentService) generateFreshHTMLWithWidgets(
 	}
 
 	generator := templates.NewGenerator(renderCtx)
-	return generator.RenderPaneFragment(pane.ID)
+	html := generator.RenderPaneFragment(pane.ID)
+	logTreeCuts(s.logger, pane.ID, treeCuts, generator.Cuts())
+	return html
 }
 
 // generateBaseHTML creates non-personalized HTML for caching
 func (s *FragmentService) generateBaseHTML(tenantCtx *tenant.Context, pane *content.PaneNode) (string, error) {
-	nodesData, parentChildMap, err := templates.ExtractNodesFromPane(pane)
+	nodesData, parentChildMap, treeCuts, err := templates.ExtractNodesFromPane(pane)
 	if err != nil {
 		return "", fmt.Errorf("failed to extract nodes: %w", err)
 	}
@@ -558,7 +586,9 @@ func (s *FragmentService) generateBaseHTML(tenantCtx *tenant.Context, pane *cont
 	}
 
 	generator := templates.NewGenerator(renderCtx)
-	return generator.RenderPaneFragment(pane.ID), nil
+	html := generator.RenderPaneFragment(pane.ID)
+	logTreeCuts(s.logger, pane.ID, treeCuts, generator.Cuts())
+	return html, nil
 }
 
 // GenerateHTMLFromAST generates HTML directly from a provided AST without database persistence
@@ -572,7 +602,7 @@ func (s *FragmentService) GenerateHTMLFromAST(tenantCtx *tenant.Context, paneID 
 		HTMLAST:      htmlAst,
 	}
 
-	nodesData, parentChildMap, err := templates.ExtractNodesFromPane(tempPane)
+	nodesData, parentChildMap, treeCuts, err := templates.ExtractNodesFromPane(tempPane)
 	if err != nil {
 		return "", fmt.Errorf("failed to extract nodes from payload: %w", err)
 	}
@@ -603,6 +633,7 @@ func (s *FragmentService) GenerateHTMLFromAST(tenantCtx *tenant.Context, paneID 
 	}
 
 	generator := templates.NewGenerator(renderCtx)
-
-	return generator.RenderPaneFragment(paneID), nil
+	html := generator.RenderPaneFragment(paneID)
+	logTreeCuts(s.logger, paneID, treeCuts, generator.Cuts())
+	return html, nil
 }

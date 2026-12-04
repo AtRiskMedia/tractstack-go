@@ -454,7 +454,7 @@ func (ws *WarmingService) WarmHTMLFragmentWithBeliefEvaluation(
 	start := time.Now()
 
 	// Generate base HTML (same as legacy warmHTMLFragmentForPane)
-	nodesData, parentChildMap, err := templates.ExtractNodesFromPane(paneNode)
+	nodesData, parentChildMap, treeCuts, err := templates.ExtractNodesFromPane(paneNode)
 	if err != nil {
 		ws.logger.Cache().Warn("Failed to parse pane nodes during warming", "paneId", paneNode.ID, "error", err)
 		return
@@ -488,6 +488,7 @@ func (ws *WarmingService) WarmHTMLFragmentWithBeliefEvaluation(
 
 	generator := templates.NewGenerator(renderCtx)
 	htmlContent := generator.RenderPaneFragment(paneNode.ID)
+	logTreeCuts(ws.logger, paneNode.ID, treeCuts, generator.Cuts())
 
 	if beliefRegistry != nil {
 		if paneBeliefs, exists := beliefRegistry.PaneBeliefPayloads[paneNode.ID]; exists {

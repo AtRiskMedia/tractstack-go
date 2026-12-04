@@ -36,6 +36,12 @@ func (g *Generator) RenderPaneFragment(paneID string) string {
 	return g.renderer.RenderNode(paneID)
 }
 
+// Cuts returns the render edges the renderer did not follow: a node inside itself, or
+// one deeper than MaxRenderDepth.
+func (g *Generator) Cuts() []TreeCut {
+	return g.renderer.cuts
+}
+
 // getRootNodeID gets the root node ID from context, defaulting to empty string
 func (g *Generator) getRootNodeID() string {
 	// For Stage 2, return empty string - will integrate with actual context in Stage 4

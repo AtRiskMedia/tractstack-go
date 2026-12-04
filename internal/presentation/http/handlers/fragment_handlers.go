@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"fmt"
 	"net/http"
 	"time"
 
@@ -10,6 +11,23 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/presentation/http/middleware"
 	"github.com/gin-gonic/gin"
 )
+
+// Caps on the preview and batch routes; the per-pane node cap is services.MaxPreviewPaneNodes.
+const (
+	maxPreviewPanes      = 200
+	maxPreviewTotalNodes = 50000
+	maxBatchPaneIDs      = 200
+)
+
+// requireJSON answers 415 unless the request says it is JSON. A cross-site HTML form
+// cannot send application/json, and ShouldBindJSON would parse its body anyway.
+func requireJSON(c *gin.Context) bool {
+	if c.ContentType() != "application/json" {
+		c.JSON(http.StatusUnsupportedMediaType, gin.H{"error": "Content-Type must be application/json"})
+		return false
+	}
+	return true
+}
 
 // FragmentHandlers handles HTTP requests for fragment endpoints
 // This is a thin wrapper around FragmentService following the established pattern
@@ -114,6 +132,10 @@ func (h *FragmentHandlers) GetPaneFragmentBatch(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "At least one pane ID is required"})
 		return
 	}
+	if len(req.PaneIDs) > maxBatchPaneIDs {
+		c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("At most %d pane IDs are allowed", maxBatchPaneIDs)})
+		return
+	}
 
 	// Extract headers for personalization context
 	sessionID := c.GetHeader("X-TractStack-Session-ID")
@@ -189,6 +211,10 @@ func (h *FragmentHandlers) GeneratePreviewFromPayload(c *gin.Context) {
 
 	start := time.Now()
 
+	if !requireJSON(c) {
+		return
+	}
+
 	var req PreviewFromPayloadRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body", "details": err.Error()})
@@ -197,6 +223,18 @@ func (h *FragmentHandlers) GeneratePreviewFromPayload(c *gin.Context) {
 
 	if len(req.Panes) == 0 {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "at least one pane is required"})
+		return
+	}
+	if len(req.Panes) > maxPreviewPanes {
+		c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("at most %d panes are allowed", maxPreviewPanes)})
+		return
+	}
+	totalNodes := 0
+	for _, paneData := range req.Panes {
+		totalNodes += services.PayloadNodeCount(paneData.OptionsPayload)
+	}
+	if totalNodes > maxPreviewTotalNodes {
+		c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("at most %d nodes are allowed in one request", maxPreviewTotalNodes)})
 		return
 	}
 
@@ -234,6 +272,10 @@ func (h *FragmentHandlers) GenerateASTPreview(c *gin.Context) {
 	}
 
 	start := time.Now()
+
+	if !requireJSON(c) {
+		return
+	}
 
 	// Use the new struct that expects "tree"
 	var req PreviewCreativePaneData

@@ -455,8 +455,9 @@ func registerTenantRoutes(
 		fragments.GET("/panes/:id", fragmentHandlers.GetPaneFragment)
 		fragments.GET("/panes/:id/static", fragmentHandlers.GetPaneFragmentStatic)
 		fragments.POST("/panes", fragmentHandlers.GetPaneFragmentBatch)
-		fragments.POST("/preview", fragmentHandlers.GeneratePreviewFromPayload)
-		fragments.POST("/ast-preview", fragmentHandlers.GenerateASTPreview)
+		// Editor previews: a StoryKeep session, or the /sandbox proxy's shared secret.
+		fragments.POST("/preview", authHandlers.AaiAuthMiddleware(), fragmentHandlers.GeneratePreviewFromPayload)
+		fragments.POST("/ast-preview", authHandlers.AaiAuthMiddleware(), fragmentHandlers.GenerateASTPreview)
 	}
 
 	// Search endpoints
