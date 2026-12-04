@@ -14,18 +14,19 @@ import (
 // EnsureMainAdmin inserts the main admin identity row if one does not exist.
 // password_hash is a random bcrypt distractor — never used for authentication.
 // The real main password lives only in env.json ADMIN_PASSWORD_HASH.
+// An existing main admin row is enough: the email is required only to seed one.
 func EnsureMainAdmin(db *sql.DB, adminEmail string) error {
-	email := strings.ToLower(strings.TrimSpace(adminEmail))
-	if email == "" {
-		return fmt.Errorf("ADMIN_EMAIL is required to seed the main admin row")
-	}
-
 	var count int
 	if err := db.QueryRow(`SELECT COUNT(*) FROM admins WHERE is_main = 1`).Scan(&count); err != nil {
 		return fmt.Errorf("failed to check main admin: %w", err)
 	}
 	if count > 0 {
 		return nil
+	}
+
+	email := strings.ToLower(strings.TrimSpace(adminEmail))
+	if email == "" {
+		return fmt.Errorf("ADMIN_EMAIL is required to seed the main admin row")
 	}
 
 	distractor, err := randomDistractorHash()

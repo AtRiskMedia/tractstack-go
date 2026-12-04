@@ -3,9 +3,12 @@
 package tenant
 
 import (
+	"errors"
 	"fmt"
 	"log"
+	"sort"
 	"sync"
+	"time"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/manager"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/database"
@@ -14,6 +17,41 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 	"github.com/gin-gonic/gin"
 )
+
+// Back-off for a tenant that failed its boot steps: the first retry is allowed this
+// long after the failure, and each failed retry doubles the wait up to the cap.
+const (
+	unavailableInitialBackoff = 30 * time.Second
+	unavailableMaxBackoff     = 10 * time.Minute
+)
+
+// ErrTenantUnavailable is matched (errors.Is) by the error GetContext and
+// NewContextFromID return for a tenant that failed its boot steps and is waiting
+// for its next retry. The error is an *UnavailableError.
+var ErrTenantUnavailable = errors.New("tenant unavailable")
+
+// UnavailableError reports a tenant in the unavailable set and when it is next retried.
+type UnavailableError struct {
+	TenantID string
+	RetryAt  time.Time
+}
+
+func (e *UnavailableError) Error() string {
+	return fmt.Sprintf("tenant %s is unavailable until %s", e.TenantID, e.RetryAt.UTC().Format(time.RFC3339))
+}
+
+// Unwrap lets errors.Is(err, ErrTenantUnavailable) match.
+func (e *UnavailableError) Unwrap() error {
+	return ErrTenantUnavailable
+}
+
+// unavailableEntry records a tenant whose boot steps failed. It lives only in memory:
+// it is never written to tenants.json or Info.Status.
+type unavailableEntry struct {
+	since     time.Time
+	nextRetry time.Time
+	attempts  int
+}
 
 // Manager coordinates tenant detection and context creation
 type Manager struct {
@@ -24,13 +62,18 @@ type Manager struct {
 	globalMutex    sync.RWMutex
 	logger         *logging.ChanneledLogger
 	ftsService     *fts.Service
+
+	unavailableMu sync.RWMutex
+	unavailable   map[string]*unavailableEntry
+	now           func() time.Time
 }
 
-// NewManager creates and initializes a new tenant manager.
-func NewManager(logger *logging.ChanneledLogger) *Manager {
+// NewManager creates and initializes a new tenant manager. It fails when the tenant
+// registry cannot be read.
+func NewManager(logger *logging.ChanneledLogger) (*Manager, error) {
 	detector, err := NewDetector(logger)
 	if err != nil {
-		panic(fmt.Sprintf("Failed to initialize tenant detector: %v", err))
+		return nil, fmt.Errorf("failed to initialize tenant detector: %w", err)
 	}
 
 	cacheManager := manager.NewManager(logger)
@@ -40,7 +83,14 @@ func NewManager(logger *logging.ChanneledLogger) *Manager {
 		cacheManager: cacheManager,
 		contexts:     make(map[string]*Context),
 		logger:       logger,
-	}
+		unavailable:  make(map[string]*unavailableEntry),
+		now:          time.Now,
+	}, nil
+}
+
+func (m *Manager) tenantMutex(tenantID string) *sync.Mutex {
+	tenantMutexInterface, _ := m.contextMutexes.LoadOrStore(tenantID, &sync.Mutex{})
+	return tenantMutexInterface.(*sync.Mutex)
 }
 
 // GetContext creates or retrieves a tenant context for the request
@@ -48,6 +98,15 @@ func (m *Manager) GetContext(c *gin.Context) (*Context, error) {
 	tenantID, err := m.detector.DetectTenant(c)
 	if err != nil {
 		return nil, fmt.Errorf("tenant detection failed: %w", err)
+	}
+
+	// A tenant in the unavailable set is checked before the cached-context lookup, so a
+	// context being built by a retry is never served before its boot steps pass.
+	if m.isUnavailable(tenantID) {
+		tenantMutex := m.tenantMutex(tenantID)
+		tenantMutex.Lock()
+		defer tenantMutex.Unlock()
+		return m.retryUnavailable(tenantID)
 	}
 
 	m.globalMutex.RLock()
@@ -60,9 +119,7 @@ func (m *Manager) GetContext(c *gin.Context) (*Context, error) {
 		m.globalMutex.RUnlock()
 	}
 
-	tenantMutexInterface, _ := m.contextMutexes.LoadOrStore(tenantID, &sync.Mutex{})
-	tenantMutex := tenantMutexInterface.(*sync.Mutex)
-
+	tenantMutex := m.tenantMutex(tenantID)
 	tenantMutex.Lock()
 	defer tenantMutex.Unlock()
 
@@ -81,7 +138,120 @@ func (m *Manager) GetContext(c *gin.Context) (*Context, error) {
 
 // NewContextFromID creates a new tenant context from a tenant ID string.
 func (m *Manager) NewContextFromID(tenantID string) (*Context, error) {
+	if m.isUnavailable(tenantID) {
+		tenantMutex := m.tenantMutex(tenantID)
+		tenantMutex.Lock()
+		defer tenantMutex.Unlock()
+		return m.retryUnavailable(tenantID)
+	}
 	return m.createContext(tenantID)
+}
+
+func (m *Manager) isUnavailable(tenantID string) bool {
+	m.unavailableMu.RLock()
+	defer m.unavailableMu.RUnlock()
+	_, exists := m.unavailable[tenantID]
+	return exists
+}
+
+// retryUnavailable runs with the tenant mutex held. Inside the back-off window it
+// returns an *UnavailableError without touching disk or database. After it, it re-runs
+// the tenant's boot steps: on success the entry is cleared and the migrated context is
+// returned; on failure the back-off doubles.
+func (m *Manager) retryUnavailable(tenantID string) (*Context, error) {
+	m.unavailableMu.RLock()
+	entry, exists := m.unavailable[tenantID]
+	var retryAt time.Time
+	if exists {
+		retryAt = entry.nextRetry
+	}
+	m.unavailableMu.RUnlock()
+
+	if !exists {
+		// Another request's retry succeeded while this one waited for the mutex.
+		m.globalMutex.RLock()
+		ctx, cached := m.contexts[tenantID]
+		m.globalMutex.RUnlock()
+		if cached && ctx.Database != nil && ctx.Database.Conn != nil {
+			return ctx, nil
+		}
+		return m.createContext(tenantID)
+	}
+
+	if m.now().Before(retryAt) {
+		return nil, &UnavailableError{TenantID: tenantID, RetryAt: retryAt}
+	}
+
+	if err := m.migrateTenant(tenantID); err != nil {
+		next := m.markUnavailable(tenantID, err)
+		return nil, &UnavailableError{TenantID: tenantID, RetryAt: next}
+	}
+
+	m.unavailableMu.Lock()
+	delete(m.unavailable, tenantID)
+	m.unavailableMu.Unlock()
+	m.logger.System().Info("Tenant recovered after failing its boot steps", "tenantId", tenantID)
+
+	m.globalMutex.RLock()
+	ctx := m.contexts[tenantID]
+	m.globalMutex.RUnlock()
+	return ctx, nil
+}
+
+// markUnavailable records a failed boot step for a tenant and returns its next retry
+// time. The first failure waits unavailableInitialBackoff; each later one doubles the
+// wait, up to unavailableMaxBackoff. The full error goes to the log only.
+func (m *Manager) markUnavailable(tenantID string, cause error) time.Time {
+	now := m.now()
+
+	m.unavailableMu.Lock()
+	entry, exists := m.unavailable[tenantID]
+	if !exists {
+		entry = &unavailableEntry{since: now}
+		m.unavailable[tenantID] = entry
+	}
+	entry.attempts++
+	backoff := unavailableInitialBackoff
+	for i := 1; i < entry.attempts && backoff < unavailableMaxBackoff; i++ {
+		backoff *= 2
+	}
+	backoff = min(backoff, unavailableMaxBackoff)
+	entry.nextRetry = now.Add(backoff)
+	attempts := entry.attempts
+	next := entry.nextRetry
+	m.unavailableMu.Unlock()
+
+	m.logger.System().Error("Tenant unavailable: boot steps failed",
+		"tenantId", tenantID, "error", cause, "attempts", attempts, "retryAt", next)
+	return next
+}
+
+// UnavailableTenants returns the tenants that failed their boot steps and are waiting
+// for a retry, sorted.
+func (m *Manager) UnavailableTenants() []string {
+	m.unavailableMu.RLock()
+	defer m.unavailableMu.RUnlock()
+	ids := make([]string, 0, len(m.unavailable))
+	for id := range m.unavailable {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+// AvailableActiveTenants returns the tenants whose registry status is "active" and
+// that are not in the unavailable set.
+func (m *Manager) AvailableActiveTenants() []string {
+	registry := m.detector.GetRegistry()
+	ids := make([]string, 0, len(registry.Tenants))
+	for tenantID, info := range registry.Tenants {
+		if info.Status != "active" || m.isUnavailable(tenantID) {
+			continue
+		}
+		ids = append(ids, tenantID)
+	}
+	sort.Strings(ids)
+	return ids
 }
 
 // createContext creates a new tenant context - FAST, no migrations
@@ -123,111 +293,102 @@ func (m *Manager) createContext(tenantID string) (*Context, error) {
 	return ctx, nil
 }
 
-// RunStartupMigrations ensures all tenants have correct schema and FTS indexes during startup
-func (m *Manager) RunStartupMigrations() error {
-	detector := m.GetDetector()
-	registry := detector.GetRegistry()
-
-	if len(registry.Tenants) == 0 {
-		return nil
+// migrateTenant runs one tenant's boot steps: build its context, create the schema,
+// seed the main admin row and prime the FTS index if it is empty. On any failure it
+// evicts the context it built, so it is never served (A05-5), and returns the error.
+func (m *Manager) migrateTenant(tenantID string) error {
+	ctx, err := m.createContext(tenantID)
+	if err != nil {
+		m.InvalidateTenantContext(tenantID)
+		return fmt.Errorf("context: %w", err)
 	}
 
-	var failedTenants []string
+	// 1. Run schema migrations to ensure all tables and indexes exist (idempotent)
+	tableCreator := database.NewTableCreator()
+	if err := tableCreator.CreateSchema(ctx.Database.Conn); err != nil {
+		m.InvalidateTenantContext(tenantID)
+		return fmt.Errorf("schema: %w", err)
+	}
 
-	for tenantID, tenantInfo := range registry.Tenants {
-		// Skip inactive tenants - they don't have config files yet
-		if tenantInfo.Status == "inactive" {
-			log.Printf("[MIGRATION] Skipping inactive tenant: %s", tenantID)
+	adminEmail := ""
+	if ctx.Config != nil && ctx.Config.BrandConfig != nil {
+		adminEmail = ctx.Config.BrandConfig.AdminEmail
+	}
+	if err := database.EnsureMainAdmin(ctx.Database.Conn, adminEmail); err != nil {
+		m.InvalidateTenantContext(tenantID)
+		return fmt.Errorf("main admin: %w", err)
+	}
+
+	// 2. Check if FTS tables are populated
+	var paneCount, sfCount int
+
+	err = ctx.Database.Conn.QueryRow("SELECT count(*) FROM pane_content_fts").Scan(&paneCount)
+	if err != nil {
+		m.logger.System().Debug("Could not query pane_content_fts table, assuming re-index is needed", "error", err, "tenantId", tenantID)
+		paneCount = 0
+	}
+
+	err = ctx.Database.Conn.QueryRow("SELECT count(*) FROM storyfragment_metadata_fts").Scan(&sfCount)
+	if err != nil {
+		m.logger.System().Debug("Could not query storyfragment_metadata_fts table, assuming re-index is needed", "error", err, "tenantId", tenantID)
+		sfCount = 0
+	}
+
+	needsReindex := false
+	if paneCount == 0 || sfCount == 0 {
+		needsReindex = true
+	}
+
+	// Only check resource_body_fts if COLLECTION_ROUTES is configured
+	if len(config.CollectionRoutes) > 0 {
+		var resourceCount int
+		err = ctx.Database.Conn.QueryRow("SELECT count(*) FROM resource_body_fts").Scan(&resourceCount)
+		if err != nil {
+			m.logger.System().Debug("Could not query resource_body_fts table, assuming re-index is needed", "error", err, "tenantId", tenantID)
+			resourceCount = 0
+		}
+		if resourceCount == 0 {
+			needsReindex = true
+		}
+	}
+
+	// 3. If any FTS tables are empty, trigger a one-time re-index
+	if needsReindex {
+		log.Printf("    %s▒▓ Priming FTS Index for: %s%s", "\033[35;1m", tenantID, "\033[0m")
+		if err := database.ReindexFTSTables(ctx.Database.Conn, m.ftsService, m.logger); err != nil {
+			// Log as a warning but don't prevent startup for FTS failure
+			m.logger.System().Warn("FTS re-indexing failed for tenant", "error", err, "tenantId", tenantID)
+		}
+	}
+
+	return nil
+}
+
+// RunStartupMigrations runs every active or reserved tenant's boot steps. A tenant
+// that fails is logged at Error, evicted and put in the unavailable set; the others
+// carry on. Any other status is skipped.
+func (m *Manager) RunStartupMigrations() {
+	registry := m.GetDetector().GetRegistry()
+
+	tenantIDs := make([]string, 0, len(registry.Tenants))
+	for tenantID := range registry.Tenants {
+		tenantIDs = append(tenantIDs, tenantID)
+	}
+	sort.Strings(tenantIDs)
+
+	for _, tenantID := range tenantIDs {
+		status := registry.Tenants[tenantID].Status
+		if status != "active" && status != "reserved" {
+			log.Printf("[MIGRATION] Skipping %s tenant: %s", status, tenantID)
 			continue
 		}
 
 		log.Printf("[MIGRATION] Processing tenant: %s", tenantID)
 
-		// Create a temporary context for migration (will be discarded)
-		ctx, err := m.createContext(tenantID)
-		if err != nil {
-			m.logger.System().Warn("Failed to create context for migration", "error", err, "tenantId", tenantID)
-			failedTenants = append(failedTenants, tenantID)
-			continue
-		}
-
-		// 1. Run schema migrations to ensure all tables and indexes exist (idempotent)
-		tableCreator := database.NewTableCreator()
-		if err := tableCreator.CreateSchema(ctx.Database.Conn); err != nil {
-			m.logger.System().Error("Schema migration failed for tenant", "error", err, "tenantId", tenantID)
-			if closeErr := ctx.Close(); closeErr != nil {
-				m.logger.System().Warn("Failed to close context after schema error", "error", closeErr, "tenantId", tenantID)
-			}
-			failedTenants = append(failedTenants, tenantID)
-			continue
-		}
-
-		adminEmail := ""
-		if ctx.Config != nil && ctx.Config.BrandConfig != nil {
-			adminEmail = ctx.Config.BrandConfig.AdminEmail
-		}
-		if err := database.EnsureMainAdmin(ctx.Database.Conn, adminEmail); err != nil {
-			m.logger.System().Error("EnsureMainAdmin failed for tenant", "error", err, "tenantId", tenantID)
-			if closeErr := ctx.Close(); closeErr != nil {
-				m.logger.System().Warn("Failed to close context after EnsureMainAdmin error", "error", closeErr, "tenantId", tenantID)
-			}
-			failedTenants = append(failedTenants, tenantID)
-			continue
-		}
-
-		// 2. Check if FTS tables are populated
-		var paneCount, sfCount int
-
-		err = ctx.Database.Conn.QueryRow("SELECT count(*) FROM pane_content_fts").Scan(&paneCount)
-		if err != nil {
-			m.logger.System().Debug("Could not query pane_content_fts table, assuming re-index is needed", "error", err, "tenantId", tenantID)
-			paneCount = 0
-		}
-
-		err = ctx.Database.Conn.QueryRow("SELECT count(*) FROM storyfragment_metadata_fts").Scan(&sfCount)
-		if err != nil {
-			m.logger.System().Debug("Could not query storyfragment_metadata_fts table, assuming re-index is needed", "error", err, "tenantId", tenantID)
-			sfCount = 0
-		}
-
-		needsReindex := false
-		if paneCount == 0 || sfCount == 0 {
-			needsReindex = true
-		}
-
-		// Only check resource_body_fts if COLLECTION_ROUTES is configured
-		if len(config.CollectionRoutes) > 0 {
-			var resourceCount int
-			err = ctx.Database.Conn.QueryRow("SELECT count(*) FROM resource_body_fts").Scan(&resourceCount)
-			if err != nil {
-				m.logger.System().Debug("Could not query resource_body_fts table, assuming re-index is needed", "error", err, "tenantId", tenantID)
-				resourceCount = 0
-			}
-			if resourceCount == 0 {
-				needsReindex = true
-			}
-		}
-
-		// 3. If any FTS tables are empty, trigger a one-time re-index
-		if needsReindex {
-			log.Printf("    %s▒▓ Priming FTS Index for: %s%s", "\033[35;1m", tenantID, "\033[0m")
-			if err := database.ReindexFTSTables(ctx.Database.Conn, m.ftsService, m.logger); err != nil {
-				// Log as a warning but don't prevent startup for FTS failure
-				m.logger.System().Warn("FTS re-indexing failed for tenant", "error", err, "tenantId", tenantID)
-			}
-		}
-
-		// Close the temporary context
-		if err := ctx.Close(); err != nil {
-			m.logger.System().Warn("Failed to close temporary migration context", "error", err, "tenantId", tenantID)
+		if err := m.migrateTenant(tenantID); err != nil {
+			m.markUnavailable(tenantID, err)
 		}
 	}
-
-	if len(failedTenants) > 0 {
-		return fmt.Errorf("migration failed for tenants: %v", failedTenants)
-	}
-
-	return nil
 }
 
 // preActivateSingleTenant activates a single tenant during startup (status transition only)
@@ -373,7 +534,9 @@ func (m *Manager) ValidatePreActivation() error {
 	return nil
 }
 
-// PreActivateAllTenants activates all tenants in the registry during startup
+// PreActivateAllTenants activates all tenants in the registry during startup. A
+// reserved tenant that fails is logged, evicted and put in the unavailable set; a
+// tenant already in that set is skipped. Only a registry refresh failure is returned.
 func (m *Manager) PreActivateAllTenants() error {
 	detector := m.GetDetector()
 	registry := detector.GetRegistry()
@@ -382,30 +545,20 @@ func (m *Manager) PreActivateAllTenants() error {
 		return nil
 	}
 
-	var failedTenants []string
-
 	for tenantID, tenantInfo := range registry.Tenants {
-		if tenantInfo.Status == "active" {
-			continue // Skip already active tenants
-		}
-
-		if tenantInfo.Status == "inactive" {
-			continue // Skip inactive tenants (no config files yet)
-		}
-
-		// Only try to pre-activate "reserved" tenants (which have config files)
-		if err := m.preActivateSingleTenant(tenantID); err != nil {
-			failedTenants = append(failedTenants, tenantID)
+		// Only "reserved" tenants (which have config files) are pre-activated.
+		if tenantInfo.Status != "reserved" || m.isUnavailable(tenantID) {
 			continue
+		}
+
+		if err := m.preActivateSingleTenant(tenantID); err != nil {
+			m.InvalidateTenantContext(tenantID)
+			m.markUnavailable(tenantID, err)
 		}
 	}
 
 	if err := detector.RefreshRegistry(); err != nil {
 		return fmt.Errorf("failed to refresh detector registry: %w", err)
-	}
-
-	if len(failedTenants) > 0 {
-		return fmt.Errorf("pre-activation failed for tenants: %v", failedTenants)
 	}
 
 	return nil

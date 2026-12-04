@@ -89,13 +89,11 @@ func NewWarmingService(
 }
 
 // WarmAllTenants iterates through all active tenants and triggers pre-computation for their data.
+// Tenants in the manager's unavailable set are skipped; a tenant that fails to warm is logged.
 func (ws *WarmingService) WarmAllTenants(tenantManager *tenant.Manager, cache interfaces.Cache, contentMapSvc *ContentMapService, beliefRegistrySvc *BeliefRegistryService, reporter *cleanup.Reporter) error {
 	start := time.Now()
 
-	tenants, err := ws.getActiveTenants()
-	if err != nil {
-		return fmt.Errorf("failed to get active tenants: %w", err)
-	}
+	tenants := tenantManager.AvailableActiveTenants()
 
 	reporter.LogHeader(fmt.Sprintf("Cache Warming %d Tenants", len(tenants)))
 
@@ -225,20 +223,6 @@ func (ws *WarmingService) warmContentMap(tenantCtx *tenant.Context, contentMapSv
 		return fmt.Errorf("failed to warm content map: %w", err)
 	}
 	return nil
-}
-
-func (ws *WarmingService) getActiveTenants() ([]string, error) {
-	registry, err := tenant.LoadTenantRegistry()
-	if err != nil {
-		return nil, err
-	}
-	activeTenants := make([]string, 0)
-	for tenantID, tenantInfo := range registry.Tenants {
-		if tenantInfo.Status == "active" {
-			activeTenants = append(activeTenants, tenantID)
-		}
-	}
-	return activeTenants, nil
 }
 
 type hourlyEvents struct {

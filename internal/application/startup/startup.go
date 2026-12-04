@@ -49,32 +49,25 @@ func Initialize() error {
   made by At Risk Media
 ` + reset)
 
-	// --- Step 1: Initialize Core Systems ---
+	// --- Step 1: Load Tenant Registry ---
+	// The registry is read (and, on a fresh install only, seeded) before the tenant
+	// manager is built, so the detector starts with it. A missing or unreadable
+	// registry is the only startup error a tenant problem can cause.
 	stepStart := time.Now()
-	tenantManager := tenant.NewManager(nil)
-	cacheManager := tenantManager.GetCacheManager()
-	log.Printf("%s✓ Core Systems Initialized %s(%s)%s", cyan, darkGrey, time.Since(stepStart), reset)
-
-	// --- Step 2: Load Tenant Registry ---
-	stepStart = time.Now()
-	registry, err := tenant.LoadTenantRegistry()
+	registry, err := tenant.EnsureTenantRegistry()
 	if err != nil {
 		return fmt.Errorf("failed to load tenant registry: %w", err)
 	}
-	// This is the sole legitimate caller of tenant.RegisterTenant. It only fires
-	// when tenants.json exists but has an empty tenants map (LoadTenantRegistry
-	// already seeds default when the file is absent), seeding the default tenant.
-	if len(registry.Tenants) == 0 {
-		log.Println("No tenants found in registry - creating default tenant")
-		if err := tenant.RegisterTenant("default"); err != nil {
-			return fmt.Errorf("failed to register default tenant: %w", err)
-		}
-		registry, err = tenant.LoadTenantRegistry()
-		if err != nil {
-			return fmt.Errorf("failed to reload registry: %w", err)
-		}
-	}
 	log.Printf("%s✓ Tenant Registry Loaded   %s(%d tenants in %s)%s", cyan, darkGrey, len(registry.Tenants), time.Since(stepStart), reset)
+
+	// --- Step 2: Initialize Core Systems ---
+	stepStart = time.Now()
+	tenantManager, err := tenant.NewManager(nil)
+	if err != nil {
+		return fmt.Errorf("failed to initialize tenant manager: %w", err)
+	}
+	cacheManager := tenantManager.GetCacheManager()
+	log.Printf("%s✓ Core Systems Initialized %s(%s)%s", cyan, darkGrey, time.Since(stepStart), reset)
 
 	// --- Step 3: Create Dependency Injection Container ---
 	stepStart = time.Now()
@@ -102,9 +95,7 @@ func Initialize() error {
 	// --- Step 4: Run Startup Migrations for ALL Tenants ---
 	stepStart = time.Now()
 	log.Printf("\n%s✓ RUNNING STARTUP MIGRATIONS FOR ALL TENANTS%s", purple, reset)
-	if err := tenantManager.RunStartupMigrations(); err != nil {
-		return fmt.Errorf("startup migrations failed: %w", err)
-	}
+	tenantManager.RunStartupMigrations()
 	log.Printf("%s✓ Migrations Complete      %s(%s)%s", cyan, darkGrey, time.Since(stepStart), reset)
 
 	// --- Step 5: Activate Reserved Tenants ---
@@ -115,19 +106,22 @@ func Initialize() error {
 	}
 	activeCount, err := tenantManager.GetActiveTenantCount()
 	if err != nil {
-		return fmt.Errorf("failed to get active tenant count: %w", err)
+		log.Printf("%s✗ Active tenant count failed: %v%s", yellow, err, reset)
 	}
 	log.Printf("%s✓ Activation Complete      %s(%d active in %s)%s", cyan, darkGrey, activeCount, time.Since(stepStart), reset)
+	if unavailable := tenantManager.UnavailableTenants(); len(unavailable) > 0 {
+		log.Printf("%s✗ Tenants unavailable (retried on request): %v%s", yellow, unavailable, reset)
+	}
 
 	// --- Step 6: Initialize and Warm Tenant Caches ---
 	stepStart = time.Now()
 	log.Printf("\n%s✓ WARMING CACHE FOR %d TENANTS%s", purple, activeCount, reset)
 	reporter := cleanup.NewReporter(cacheManager)
 	if err := appContainer.WarmingService.WarmAllTenants(tenantManager, cacheManager, appContainer.ContentMapService, appContainer.BeliefRegistryService, reporter); err != nil {
-		log.Printf("%s✗ Cache warming failed for %d tenants%s", yellow, activeCount, reset)
-		return fmt.Errorf("cache warming failed: %w", err)
+		log.Printf("%s✗ Cache warming failed: %v%s", yellow, err, reset)
+	} else {
+		log.Printf("%s✓ Caches Warmed          %s(%s)%s", cyan, darkGrey, time.Since(stepStart), reset)
 	}
-	log.Printf("%s✓ Caches Warmed          %s(%s)%s", cyan, darkGrey, time.Since(stepStart), reset)
 
 	// --- Step 7: Start Background Services ---
 	stepStart = time.Now()

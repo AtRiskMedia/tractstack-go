@@ -2,8 +2,11 @@
 package middleware
 
 import (
+	"errors"
 	"fmt"
+	"math"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -86,6 +89,18 @@ func TenantMiddleware(tenantManager *tenant.Manager) gin.HandlerFunc {
 
 		tenantCtx, err := tenantManager.GetContext(c)
 		if err != nil {
+			// A tenant that failed its boot steps waits for its next retry: 503 with
+			// Retry-After, and no error detail in the response.
+			var unavailable *tenant.UnavailableError
+			if errors.As(err, &unavailable) {
+				retryAfter := max(1, int(math.Ceil(time.Until(unavailable.RetryAt).Seconds())))
+				logger.Tenant().Warn("Tenant unavailable", "tenantId", tenantID, "retryAfterSeconds", retryAfter)
+				c.Header("Retry-After", strconv.Itoa(retryAfter))
+				c.JSON(http.StatusServiceUnavailable, gin.H{"error": "tenant unavailable"})
+				c.Abort()
+				return
+			}
+
 			if tenantID == "default" {
 				detector := tenantManager.GetDetector()
 				if detector.GetTenantStatus("default") == "inactive" {

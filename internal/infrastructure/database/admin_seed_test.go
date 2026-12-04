@@ -95,3 +95,16 @@ func TestEnsureMainAdmin_RequiresEmail(t *testing.T) {
 		t.Fatal("expected error for empty email")
 	}
 }
+
+func TestEnsureMainAdmin_ExistingMainIgnoresBlankEmail(t *testing.T) {
+	db := setupAdminsDB(t)
+	defer db.Close()
+	if err := EnsureMainAdmin(db, "a@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	for _, blank := range []string{"", "   "} {
+		if err := EnsureMainAdmin(db, blank); err != nil {
+			t.Fatalf("existing main admin with email %q: %v", blank, err)
+		}
+	}
+}

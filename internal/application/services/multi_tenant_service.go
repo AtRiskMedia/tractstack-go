@@ -14,6 +14,7 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/security"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/utilities"
 	pkgconfig "github.com/AtRiskMedia/tractstack-go/pkg/config"
 	"golang.org/x/crypto/bcrypt"
 )
@@ -233,42 +234,30 @@ func (s *MultiTenantService) saveTenantConfig(config *tenant.Config) error {
 		return fmt.Errorf("failed to marshal config: %w", err)
 	}
 
-	return os.WriteFile(configPath, configData, 0o600)
+	return utilities.WriteFileAtomic(configPath, configData, 0o600)
 }
 
+// updateTenantRegistry sets one tenant's row in tenants.json, read from disk under the
+// registry lock and written atomically, then hands the written registry to the detector.
 func (s *MultiTenantService) updateTenantRegistry(tenantID, status string, domains []string) error {
-	registryPath := filepath.Join(pkgconfig.BackendPath, "config", "t8k", "tenants.json")
-
-	detector := s.tenantManager.GetDetector()
-	registry := detector.GetRegistry()
-
-	registryCopy := &tenant.Registry{
-		Tenants: make(map[string]tenant.Info),
-	}
-	for k, v := range registry.Tenants {
-		registryCopy.Tenants[k] = v
-	}
-
-	info, exists := registryCopy.Tenants[tenantID]
-	if !exists {
-		info = tenant.Info{TenantID: tenantID}
-	}
-	info.Status = status
-	if domains != nil {
-		info.Domains = domains
-	}
-	registryCopy.Tenants[tenantID] = info
-
-	registryData, err := json.MarshalIndent(registryCopy, "", "  ")
+	registry, err := tenant.UpdateRegistry(func(r *tenant.Registry) error {
+		info, exists := r.Tenants[tenantID]
+		if !exists {
+			info = tenant.Info{TenantID: tenantID}
+		}
+		info.Status = status
+		if domains != nil {
+			info.Domains = domains
+		}
+		r.Tenants[tenantID] = info
+		return nil
+	})
 	if err != nil {
-		return fmt.Errorf("failed to marshal registry: %w", err)
+		return fmt.Errorf("failed to update registry: %w", err)
 	}
 
-	if err := os.WriteFile(registryPath, registryData, 0o644); err != nil {
-		return fmt.Errorf("failed to write registry: %w", err)
-	}
-
-	return detector.RefreshRegistry()
+	s.tenantManager.GetDetector().SetRegistry(registry)
+	return nil
 }
 
 // GetTenantManager returns the tenant manager instance
@@ -376,7 +365,11 @@ func (s *MultiTenantService) HasEmailService() bool {
 func (s *MultiTenantService) copyDefaultDesigns(tenantID string) error {
 	sourcePath := filepath.Join("pkg", "designs", "designLibrary.json")
 	targetPath := filepath.Join(pkgconfig.BackendPath, "config", tenantID, "designLibrary.json")
-	return copyFile(sourcePath, targetPath)
+	data, err := os.ReadFile(sourcePath)
+	if err != nil {
+		return err
+	}
+	return utilities.WriteFileAtomic(targetPath, data, 0o644)
 }
 
 func (s *MultiTenantService) saveInitialBrandConfig(tenantID, domain, adminEmail string) error {
@@ -400,7 +393,7 @@ func (s *MultiTenantService) saveInitialBrandConfig(tenantID, domain, adminEmail
 		return fmt.Errorf("failed to marshal initial brand config: %w", err)
 	}
 
-	return os.WriteFile(configPath, data, 0o644)
+	return utilities.WriteFileAtomic(configPath, data, 0o644)
 }
 
 // CompleteSetup finalizes the setup process for a tenant.
@@ -432,7 +425,7 @@ func (s *MultiTenantService) CompleteSetup(tenantID, hydrationToken string) erro
 		return fmt.Errorf("failed to marshal updated config: %w", err)
 	}
 
-	if err := os.WriteFile(configPath, newData, 0o600); err != nil {
+	if err := utilities.WriteFileAtomic(configPath, newData, 0o600); err != nil {
 		return fmt.Errorf("failed to save updated config: %w", err)
 	}
 

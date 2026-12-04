@@ -18,6 +18,7 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/tursoretry"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/security"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/utilities"
 	pkgconfig "github.com/AtRiskMedia/tractstack-go/pkg/config"
 
 	"golang.org/x/crypto/bcrypt"
@@ -337,7 +338,7 @@ func (c *ConfigService) SaveBrandConfig(tenantID string, config *types.BrandConf
 		return fmt.Errorf("failed to marshal brand config: %w", err)
 	}
 
-	if err := os.WriteFile(brandPath, data, 0o644); err != nil {
+	if err := utilities.WriteFileAtomic(brandPath, data, 0o644); err != nil {
 		return fmt.Errorf("failed to write brand config: %w", err)
 	}
 
@@ -413,7 +414,7 @@ func (c *ConfigService) SaveAdvancedConfig(tenantCtx *tenant.Context) error {
 		return fmt.Errorf("failed to marshal config: %w", err)
 	}
 
-	if err := os.WriteFile(configPath, data, 0o600); err != nil {
+	if err := utilities.WriteFileAtomic(configPath, data, 0o600); err != nil {
 		return fmt.Errorf("failed to write config: %w", err)
 	}
 
@@ -749,7 +750,7 @@ func (c *ConfigService) saveKnownResources(tenantID string, knownResources *type
 		return fmt.Errorf("failed to marshal known resources config: %w", err)
 	}
 
-	if err := os.WriteFile(knownResourcesPath, data, 0o644); err != nil {
+	if err := utilities.WriteFileAtomic(knownResourcesPath, data, 0o644); err != nil {
 		return fmt.Errorf("failed to write known resources config: %w", err)
 	}
 
@@ -775,7 +776,7 @@ func (c *ConfigService) saveDesignLibrary(tenantID string, designLibrary *types.
 		return fmt.Errorf("failed to marshal design library config: %w", err)
 	}
 
-	if err := os.WriteFile(designLibraryPath, data, 0o644); err != nil {
+	if err := utilities.WriteFileAtomic(designLibraryPath, data, 0o644); err != nil {
 		return fmt.Errorf("failed to write design library config: %w", err)
 	}
 
