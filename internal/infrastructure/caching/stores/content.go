@@ -538,8 +538,13 @@ func (cs *ContentStore) SetBelief(tenantID string, node *content.BeliefNode) {
 	cache.Mu.Lock()
 	defer cache.Mu.Unlock()
 
+	// Belief slugs are keyed "belief:"+slug, as GetContentBySlug's callers and
+	// InvalidateBelief use them. A renamed belief's old slug stops resolving.
+	if old, ok := cache.Beliefs[node.ID]; ok && old.Slug != node.Slug {
+		delete(cache.SlugToID, "belief:"+old.Slug)
+	}
 	cache.Beliefs[node.ID] = node
-	cache.SlugToID[node.Slug] = node.ID
+	cache.SlugToID["belief:"+node.Slug] = node.ID
 	cache.LastUpdated = time.Now().UTC()
 
 	if cs.logger != nil {

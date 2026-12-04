@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/manager"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/gorilla/websocket"
 )
 
@@ -48,18 +47,16 @@ type SysOpBroadcaster struct {
 	register      chan *SysOpClient
 	unregister    chan *SysOpClient
 	cacheManager  *manager.Manager
-	tenantManager *tenant.Manager
 	mu            sync.RWMutex
 }
 
 // NewSysOpBroadcaster creates a new broadcaster instance.
-func NewSysOpBroadcaster(tm *tenant.Manager, cm *manager.Manager) *SysOpBroadcaster {
+func NewSysOpBroadcaster(cm *manager.Manager) *SysOpBroadcaster {
 	return &SysOpBroadcaster{
 		tenantClients: make(map[string]map[*SysOpClient]bool),
 		register:      make(chan *SysOpClient),
 		unregister:    make(chan *SysOpClient),
 		cacheManager:  cm,
-		tenantManager: tm,
 	}
 }
 
@@ -142,33 +139,18 @@ func (b *SysOpBroadcaster) broadcastSessionMaps() {
 }
 
 // getSessionStatesForTenant is the core logic for calculating the state of each session.
+// It holds at most one user-state lock at a time (single-lock getters), so it can
+// never take the sessions and fingerprints locks in the reverse of the store's order.
 func (b *SysOpBroadcaster) getSessionStatesForTenant(tenantID string) []SessionState {
-	ctx, err := b.tenantManager.NewContextFromID(tenantID)
-	if err != nil {
-		log.Printf("SysOp broadcaster could not create context for tenant %s: %v", tenantID, err)
-		return []SessionState{}
-	}
-	defer func() {
-		if err := ctx.Close(); err != nil {
-			log.Printf("Failed to close tenant context in getSessionStatesForTenant: %v", err)
+	sessionIDs := b.cacheManager.GetAllSessionIDs(tenantID)
+	states := make([]SessionState, 0, len(sessionIDs))
+	for _, sessionID := range sessionIDs {
+		session, exists := b.cacheManager.GetSession(tenantID, sessionID)
+		if !exists {
+			continue
 		}
-	}()
-
-	userCache, err := ctx.CacheManager.GetTenantUserStateCache(tenantID)
-	if err != nil {
-		log.Printf("SysOp broadcaster could not get user state cache for tenant %s: %v", tenantID, err)
-		return []SessionState{}
-	}
-
-	userCache.SessionsMu.RLock()
-	userCache.FingerprintsMu.RLock()
-	defer userCache.FingerprintsMu.RUnlock()
-	defer userCache.SessionsMu.RUnlock()
-
-	states := make([]SessionState, 0, len(userCache.SessionStates))
-	for _, session := range userCache.SessionStates {
 		hasBeliefs := false
-		if fpState, exists := userCache.FingerprintStates[session.FingerprintID]; exists {
+		if fpState, exists := b.cacheManager.GetFingerprintState(tenantID, session.FingerprintID); exists {
 			hasBeliefs = len(fpState.HeldBeliefs) > 0
 		}
 		states = append(states, SessionState{

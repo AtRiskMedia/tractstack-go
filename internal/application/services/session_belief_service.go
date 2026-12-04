@@ -33,11 +33,18 @@ func (s *SessionBeliefService) GetSessionBeliefContext(
 		return nil, nil
 	}
 
+	// The cached context holds no beliefs: read the visitor's current ones, so a
+	// context made before a belief click never shows the old beliefs.
+	userBeliefs, err := s.GetUserBeliefs(tenantCtx, sessionID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get user beliefs: %w", err)
+	}
+
 	// Convert from types to our domain entity
 	domainCtx := &session.BeliefContext{
 		SessionID:       sessionBeliefCtx.SessionID,
 		StoryfragmentID: sessionBeliefCtx.StoryfragmentID,
-		UserBeliefs:     sessionBeliefCtx.UserBeliefs,
+		UserBeliefs:     userBeliefs,
 		BeliefStates:    make(map[string]*session.BeliefState),
 		LastEvaluation:  sessionBeliefCtx.LastEvaluation,
 	}
@@ -69,7 +76,8 @@ func (s *SessionBeliefService) GetUserBeliefs(
 		return make(map[string][]string), nil
 	}
 
-	// Step 3: Return the held beliefs map
+	// Step 3: Return the held beliefs map. It is shared and read-only: the store
+	// replaces it on every change (UpdateFingerprintState) and never edits it.
 	return fingerprintState.HeldBeliefs, nil
 }
 
@@ -105,7 +113,6 @@ func (s *SessionBeliefService) CreateSessionBeliefContext(
 		TenantID:        tenantCtx.TenantID,
 		SessionID:       sessionID,
 		StoryfragmentID: storyfragmentID,
-		UserBeliefs:     userBeliefs,
 		LastEvaluation:  ctx.LastEvaluation,
 	}
 

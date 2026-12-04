@@ -78,11 +78,10 @@ type SessionData struct {
 // SessionBeliefContext represents belief evaluation context for a session+storyfragment.
 // This enables personalized content filtering based on user's held beliefs.
 type SessionBeliefContext struct {
-	TenantID        string              `json:"tenantId"`
-	SessionID       string              `json:"sessionId"`
-	StoryfragmentID string              `json:"storyfragmentId"`
-	UserBeliefs     map[string][]string `json:"userBeliefs"`
-	LastEvaluation  time.Time           `json:"lastEvaluation"`
+	TenantID        string    `json:"tenantId"`
+	SessionID       string    `json:"sessionId"`
+	StoryfragmentID string    `json:"storyfragmentId"`
+	LastEvaluation  time.Time `json:"lastEvaluation"`
 }
 
 // Referrer contains tracking information for visit attribution

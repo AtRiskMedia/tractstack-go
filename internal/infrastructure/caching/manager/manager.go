@@ -671,6 +671,12 @@ func (m *Manager) SetFingerprintState(tenantID string, state *types.FingerprintS
 	m.sessionsStore.SetFingerprintState(tenantID, state)
 }
 
+// UpdateFingerprintState changes a cached fingerprint state by copy and swap under the store lock.
+// fn runs under that lock and must not call the cache manager or the database.
+func (m *Manager) UpdateFingerprintState(tenantID, fingerprintID string, fn func(next *types.FingerprintState) bool) bool {
+	return m.sessionsStore.UpdateFingerprintState(tenantID, fingerprintID, fn)
+}
+
 // IsKnownFingerprint checks if a visitor fingerprint has been previously recorded by the system.
 func (m *Manager) IsKnownFingerprint(tenantID, fingerprintID string) bool {
 	return m.sessionsStore.IsKnownFingerprint(tenantID, fingerprintID)
@@ -789,15 +795,6 @@ func (m *Manager) InvalidateTenant(tenantID string) {
 // GetMemoryStats returns global memory usage information for the caching system.
 func (m *Manager) GetMemoryStats() map[string]any {
 	return make(map[string]any)
-}
-
-// InvalidateAll clears all cached data for all tenants across the entire system.
-func (m *Manager) InvalidateAll() {
-	m.Mu.Lock()
-	defer m.Mu.Unlock()
-	for _, tenantID := range m.contentStore.GetAllTenantIDs() {
-		m.InvalidateTenant(tenantID)
-	}
 }
 
 // Health returns the current operational status of the cache manager and its sub-stores.

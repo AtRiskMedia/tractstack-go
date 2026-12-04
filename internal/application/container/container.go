@@ -240,7 +240,7 @@ func NewContainer(tenantManager *tenant.Manager, cacheManager *manager.Manager) 
 		contentMapService,
 		logger,
 	)
-	sysOpBroadcaster := messaging.NewSysOpBroadcaster(tenantManager, cacheManager)
+	sysOpBroadcaster := messaging.NewSysOpBroadcaster(cacheManager)
 	go sysOpBroadcaster.Run()
 
 	extendAssetService := services.NewExtendAssetService(logger)

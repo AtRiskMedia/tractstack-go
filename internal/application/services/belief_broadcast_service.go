@@ -72,14 +72,21 @@ func (b *BeliefBroadcastService) computeScrollTarget(
 	beforeSnapshot map[string]bool,
 	affectedPanes []string,
 ) *string {
-	sessionContext, exists := b.cacheManager.GetSessionBeliefContext(tenantID, sessionID, storyfragmentID)
-	if !exists {
+	if _, exists := b.cacheManager.GetSessionBeliefContext(tenantID, sessionID, storyfragmentID); !exists {
 		return nil
 	}
 
 	registry, exists := b.cacheManager.GetStoryfragmentBeliefRegistry(tenantID, storyfragmentID)
 	if !exists {
 		return nil
+	}
+
+	// Judge "now visible" against the visitor's current beliefs (in memory).
+	userBeliefs := map[string][]string{}
+	if sessionData, ok := b.cacheManager.GetSession(tenantID, sessionID); ok {
+		if fpState, ok := b.cacheManager.GetFingerprintState(tenantID, sessionData.FingerprintID); ok && fpState.HeldBeliefs != nil {
+			userBeliefs = fpState.HeldBeliefs
+		}
 	}
 	var newlyRevealed []string
 	beliefEngine := NewBeliefEvaluationService()
@@ -91,7 +98,7 @@ func (b *BeliefBroadcastService) computeScrollTarget(
 			continue
 		}
 
-		visibilityResult := beliefEngine.EvaluatePaneVisibility(paneBeliefs, sessionContext.UserBeliefs)
+		visibilityResult := beliefEngine.EvaluatePaneVisibility(paneBeliefs, userBeliefs)
 		isVisible := (visibilityResult == "visible")
 
 		if !wasVisible && isVisible {
@@ -131,24 +138,19 @@ func (b *BeliefBroadcastService) BroadcastBeliefChange(tenantID, sessionID, stor
 		return
 	}
 
-	for _, targetSessionID := range allSessionIDs {
-		for affectedStoryfragmentID, affectedPanes := range affectedStoryfragments {
-			var scrollTarget *string
-
-			// Calculate scroll target BEFORE invalidating the context.
-			if targetSessionID == sessionID && affectedStoryfragmentID == storyfragmentID {
-				if visibilitySnapshot != nil && currentPaneID != "" && gotoPaneID == "" {
-					scrollTarget = b.computeScrollTarget(tenantID, sessionID, storyfragmentID, visibilitySnapshot[storyfragmentID], affectedPanes)
-				} else if gotoPaneID != "" {
-					scrollTarget = &gotoPaneID
-				}
-			}
-
-			codeHookVisibility := b.calculateSSECodeHookVisibility(tenantID, targetSessionID, affectedStoryfragmentID, affectedPanes)
-			broadcaster.BroadcastToSpecificSession(tenantID, targetSessionID, affectedStoryfragmentID, affectedPanes, scrollTarget, codeHookVisibility)
+	// Compute the clicking session's scroll target first: computeScrollTarget
+	// needs that session's belief context, which the invalidation below removes.
+	var scrollTarget *string
+	if _, exists := affectedStoryfragments[storyfragmentID]; exists {
+		if visibilitySnapshot != nil && currentPaneID != "" && gotoPaneID == "" {
+			scrollTarget = b.computeScrollTarget(tenantID, sessionID, storyfragmentID, visibilitySnapshot[storyfragmentID], affectedStoryfragments[storyfragmentID])
+		} else if gotoPaneID != "" {
+			scrollTarget = &gotoPaneID
 		}
 	}
 
+	// Invalidate before notifying (as processProfileUnlock does), so a pane
+	// refetch triggered by the SSE never reads a context made before the change.
 	var invalidationTargets []types.SessionBeliefTarget
 	for _, targetSessionID := range allSessionIDs {
 		for affectedStoryfragmentID := range affectedStoryfragments {
@@ -159,6 +161,18 @@ func (b *BeliefBroadcastService) BroadcastBeliefChange(tenantID, sessionID, stor
 		}
 	}
 	b.cacheManager.BatchInvalidateSessionBeliefContexts(tenantID, invalidationTargets)
+
+	for _, targetSessionID := range allSessionIDs {
+		for affectedStoryfragmentID, affectedPanes := range affectedStoryfragments {
+			var target *string
+			if targetSessionID == sessionID && affectedStoryfragmentID == storyfragmentID {
+				target = scrollTarget
+			}
+
+			codeHookVisibility := b.calculateSSECodeHookVisibility(tenantID, targetSessionID, affectedStoryfragmentID, affectedPanes)
+			broadcaster.BroadcastToSpecificSession(tenantID, targetSessionID, affectedStoryfragmentID, affectedPanes, target, codeHookVisibility)
+		}
+	}
 }
 
 func (b *BeliefBroadcastService) calculateSSECodeHookVisibility(tenantID, sessionID, storyfragmentID string, affectedPanes []string) map[string]any {

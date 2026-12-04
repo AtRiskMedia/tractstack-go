@@ -107,6 +107,12 @@ func (s *BeliefService) GetBySlug(tenantCtx *tenant.Context, slug string) (*cont
 	return belief, nil
 }
 
+// MaxBeliefValueLength caps, in bytes, a belief custom value (validateBelief)
+// and a visitor's belief verb or IDENTIFY_AS object (processBelief), so every
+// value the editor accepts is also accepted from a visitor. The frontend's
+// MAX_BELIEF_VALUE_LENGTH (utils/api/beliefHelpers.ts) must match.
+const MaxBeliefValueLength = 128
+
 // validateBelief performs validation on a belief's fields.
 func (s *BeliefService) validateBelief(belief *content.BeliefNode) error {
 	// Slug must be alphabetic only
@@ -119,6 +125,9 @@ func (s *BeliefService) validateBelief(belief *content.BeliefNode) error {
 	if belief.Scale == "custom" {
 		valueRegex := regexp.MustCompile("^[a-zA-Z][a-zA-Z0-9?!]*( [a-zA-Z0-9?!]+)*$")
 		for _, value := range belief.CustomValues {
+			if len(value) > MaxBeliefValueLength {
+				return fmt.Errorf("custom value '%s' is too long: at most %d characters", value, MaxBeliefValueLength)
+			}
 			if !valueRegex.MatchString(value) {
 				return fmt.Errorf("custom value '%s' is invalid: must start with a letter and use only letters, numbers, !, ?, and single spaces (no trailing space)", value)
 			}

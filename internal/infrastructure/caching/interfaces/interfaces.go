@@ -86,6 +86,7 @@ type UserStateCache interface {
 	SetVisitState(tenantID string, state *types.VisitState)
 	GetFingerprintState(tenantID, fingerprintID string) (*types.FingerprintState, bool)
 	SetFingerprintState(tenantID string, state *types.FingerprintState)
+	UpdateFingerprintState(tenantID, fingerprintID string, fn func(next *types.FingerprintState) bool) bool
 	IsKnownFingerprint(tenantID, fingerprintID string) bool
 	SetKnownFingerprint(tenantID, fingerprintID string, isKnown bool)
 	LoadKnownFingerprints(tenantID string, fingerprints map[string]bool)
@@ -144,7 +145,6 @@ type Cache interface {
 	AnalyticsCache
 	InvalidateTenant(tenantID string)
 	GetMemoryStats() map[string]any
-	InvalidateAll()
 	Health() map[string]any
 }
 

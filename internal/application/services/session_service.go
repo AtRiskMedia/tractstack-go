@@ -708,13 +708,16 @@ func (s *SessionService) HandleProfileSession(tenantCtx *tenant.Context, profile
 		"fingerprintId", fingerprintID,
 		"visitId", visitID)
 
-	var fingerprintState *types.FingerprintState
-	if existingFpState, exists := tenantCtx.CacheManager.GetFingerprintState(tenantCtx.TenantID, fingerprintID); exists {
-		fingerprintState = existingFpState
-		fingerprintState.LastActivity = time.Now().UTC()
+	heldBeliefsCount := 0
+	touched := tenantCtx.CacheManager.UpdateFingerprintState(tenantCtx.TenantID, fingerprintID, func(next *types.FingerprintState) bool {
+		next.LastActivity = time.Now().UTC()
+		heldBeliefsCount = len(next.HeldBeliefs)
+		return true
+	})
+	if touched {
 		s.logger.Auth().Debug("HandleProfileSession PRESERVED_EXISTING_BELIEFS",
 			"fingerprintId", fingerprintID,
-			"existingBeliefCount", len(existingFpState.HeldBeliefs))
+			"existingBeliefCount", heldBeliefsCount)
 	} else {
 		// Cache miss - load beliefs from database if this is an existing user
 		beliefs := make(map[string][]string)
@@ -733,21 +736,21 @@ func (s *SessionService) HandleProfileSession(tenantCtx *tenant.Context, profile
 			}
 		}
 
-		fingerprintState = &types.FingerprintState{
+		tenantCtx.CacheManager.SetFingerprintState(tenantCtx.TenantID, &types.FingerprintState{
 			FingerprintID: fingerprintID,
 			LeadID:        &profile.LeadID,
 			HeldBeliefs:   beliefs,
 			HeldBadges:    make(map[string]string),
 			LastActivity:  time.Now().UTC(),
-		}
+		})
+		heldBeliefsCount = len(beliefs)
 	}
 
-	tenantCtx.CacheManager.SetFingerprintState(tenantCtx.TenantID, fingerprintState)
 	s.logger.Auth().Debug("HandleProfileSession FINGERPRINT_CACHE_UPDATED",
 		"sessionId", sessionID,
 		"leadId", profile.LeadID,
 		"fingerprintId", fingerprintID,
-		"heldBeliefsCount", len(fingerprintState.HeldBeliefs))
+		"heldBeliefsCount", heldBeliefsCount)
 
 	visitState := &types.VisitState{
 		VisitID:       visitID,
@@ -791,11 +794,11 @@ func (s *SessionService) updateCacheStates(tenantCtx *tenant.Context, sessionID,
 
 	cacheManager.SetSession(tenantCtx.TenantID, sessionData)
 
-	var fingerprintState *types.FingerprintState
-	if existingFpState, exists := cacheManager.GetFingerprintState(tenantCtx.TenantID, fingerprintID); exists {
-		fingerprintState = existingFpState
-		fingerprintState.LastActivity = time.Now().UTC()
-	} else {
+	touched := cacheManager.UpdateFingerprintState(tenantCtx.TenantID, fingerprintID, func(next *types.FingerprintState) bool {
+		next.LastActivity = time.Now().UTC()
+		return true
+	})
+	if !touched {
 		// Cache miss - load beliefs from database if this is an existing user
 		beliefs := make(map[string][]string)
 		if leadID != nil {
@@ -813,15 +816,14 @@ func (s *SessionService) updateCacheStates(tenantCtx *tenant.Context, sessionID,
 			}
 		}
 
-		fingerprintState = &types.FingerprintState{
+		cacheManager.SetFingerprintState(tenantCtx.TenantID, &types.FingerprintState{
 			FingerprintID: fingerprintID,
 			LeadID:        leadID,
 			HeldBeliefs:   beliefs,
 			HeldBadges:    make(map[string]string),
 			LastActivity:  time.Now().UTC(),
-		}
+		})
 	}
-	cacheManager.SetFingerprintState(tenantCtx.TenantID, fingerprintState)
 
 	visitState := &types.VisitState{
 		VisitID:       visitID,
