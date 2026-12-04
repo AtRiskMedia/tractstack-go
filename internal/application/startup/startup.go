@@ -14,11 +14,15 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/cleanup"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/AtRiskMedia/tractstack-go/internal/presentation/http/server"
+	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 	"github.com/gin-gonic/gin"
 )
 
 // Initialize performs the complete multi-tenant startup sequence
 func Initialize() error {
+	if err := config.Err(); err != nil {
+		return fmt.Errorf("invalid configuration (.env or environment):\n%w", err)
+	}
 	setupLogging()
 
 	// --- One Dark ANSI Color Codes ---

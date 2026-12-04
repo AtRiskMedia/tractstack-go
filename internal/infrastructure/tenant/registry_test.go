@@ -22,6 +22,14 @@ func useTestBackend(t *testing.T) string {
 	return pkgconfig.BackendPath
 }
 
+// useMultiTenant sets config.EnableMultiTenant, which the detector reads, for one test.
+func useMultiTenant(t *testing.T, enabled bool) {
+	t.Helper()
+	previous := pkgconfig.EnableMultiTenant
+	pkgconfig.EnableMultiTenant = enabled
+	t.Cleanup(func() { pkgconfig.EnableMultiTenant = previous })
+}
+
 func writeRawRegistry(t *testing.T, content string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(registryPath()), 0o755); err != nil {

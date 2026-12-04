@@ -32,7 +32,7 @@ func newCacheManager(t *testing.T, env string) *Manager {
 	t.Helper()
 	backend := useTestBackend(t)
 	t.Cleanup(func() { closePoolsUnder(backend) })
-	t.Setenv("ENABLE_MULTI_TENANT", "true")
+	useMultiTenant(t, true)
 	writeTestRegistry(t, map[string]string{"t1": "active"})
 	writeTenantFile(t, "t1", "env.json", env)
 	writeTenantFile(t, "t1", "brand.json", `{"ADMIN_EMAIL":"admin@example.com","SLOGAN":"before"}`)
@@ -148,7 +148,7 @@ func TestReloadTenantPicksUpDiskChange(t *testing.T) {
 func TestPreActivateDoesNotCacheStaleStatus(t *testing.T) {
 	backend := useTestBackend(t)
 	t.Cleanup(func() { closePoolsUnder(backend) })
-	t.Setenv("ENABLE_MULTI_TENANT", "true")
+	useMultiTenant(t, true)
 	writeTestRegistry(t, map[string]string{"r1": "reserved"})
 	writeTenantFile(t, "r1", "env.json", `{}`)
 	m, err := NewManager(quietLogger(t))

@@ -3,6 +3,9 @@ package config
 
 import (
 	"bufio"
+	"errors"
+	"fmt"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -13,6 +16,73 @@ import (
 )
 
 var envLoaded sync.Once
+
+// envPair is one KEY=value line read from a .env file.
+type envPair struct {
+	Key   string
+	Value string
+}
+
+// parseEnv reads .env content. It returns the key/value pairs in file order and a
+// warning for every non-blank, non-comment line that has no "=" (line number only,
+// never the content).
+//
+// Values: an unquoted value ends at a "#" that starts the value or follows a space or
+// tab (an inline comment), and is then trimmed, so "abc#123" is kept whole. A value
+// that starts with a double or single quote ends at the matching closing quote; a "#"
+// inside is kept and anything after the closing quote is ignored. A quote that is
+// never closed is part of an unquoted value.
+func parseEnv(r io.Reader) ([]envPair, []string, error) {
+	var pairs []envPair
+	var warnings []string
+	scanner := bufio.NewScanner(r)
+	lineNumber := 0
+	for scanner.Scan() {
+		lineNumber++
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		key, rawValue, found := strings.Cut(line, "=")
+		if !found {
+			warnings = append(warnings, fmt.Sprintf(".env line %d has no '=' and was skipped", lineNumber))
+			continue
+		}
+		pairs = append(pairs, envPair{Key: strings.TrimSpace(key), Value: parseEnvValue(rawValue)})
+	}
+	return pairs, warnings, scanner.Err()
+}
+
+// parseEnvValue applies the quoting and inline-comment rules of parseEnv to the text
+// after the first "=".
+func parseEnvValue(raw string) string {
+	raw = strings.TrimLeft(raw, " \t")
+	if raw != "" && (raw[0] == '"' || raw[0] == '\'') {
+		if end := strings.IndexByte(raw[1:], raw[0]); end >= 0 {
+			return raw[1 : end+1]
+		}
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] == '#' && (i == 0 || raw[i-1] == ' ' || raw[i-1] == '\t') {
+			raw = raw[:i]
+			break
+		}
+	}
+	return strings.TrimSpace(raw)
+}
+
+// applyEnv sets each pair in the process environment unless the key already has a
+// non-empty value there, so the real environment wins and the first copy of a
+// duplicated key is kept.
+func applyEnv(pairs []envPair) {
+	for _, pair := range pairs {
+		if os.Getenv(pair.Key) == "" {
+			if setErr := os.Setenv(pair.Key, pair.Value); setErr != nil {
+				log.Printf("Warning: Failed to set environment variable %s: %v", pair.Key, setErr)
+			}
+		}
+	}
+}
 
 func loadEnvFile() {
 	envLoaded.Do(func() {
@@ -27,94 +97,141 @@ func loadEnvFile() {
 		}()
 
 		log.Println("Loading configuration overrides from .env file...")
-		scanner := bufio.NewScanner(file)
-		for scanner.Scan() {
-			line := strings.TrimSpace(scanner.Text())
-
-			if line == "" || strings.HasPrefix(line, "#") {
-				continue
-			}
-
-			parts := strings.SplitN(line, "=", 2)
-			if len(parts) != 2 {
-				continue
-			}
-
-			key := strings.TrimSpace(parts[0])
-			value := strings.Trim(strings.TrimSpace(parts[1]), `"'`)
-
-			if os.Getenv(key) == "" {
-				if setErr := os.Setenv(key, value); setErr != nil {
-					log.Printf("Warning: Failed to set environment variable %s: %v", key, setErr)
-				}
-			}
+		pairs, warnings, scanErr := parseEnv(file)
+		for _, warning := range warnings {
+			log.Printf("Warning: %s", warning)
 		}
-		if scanErr := scanner.Err(); scanErr != nil {
+		if scanErr != nil {
 			log.Printf("Warning: Error reading .env file: %v", scanErr)
 		}
+		applyEnv(pairs)
 	})
 }
 
-func getEnvInt(key string, defaultValue int) int {
-	if valStr := os.Getenv(key); valStr != "" {
-		if val, err := strconv.Atoi(valStr); err == nil {
-			if val != defaultValue {
-				if strings.Contains(strings.ToUpper(key), "SECRET") {
-					log.Printf("Config override: %s is set", key)
-				} else {
-					log.Printf("Config override: %s=%d (default: %d)", key, val, defaultValue)
-				}
-			}
-			return val
+var (
+	// loadErrors collects every setting that failed to parse or is out of range.
+	loadErrors []error
+	// knownKeys holds every key the helpers read.
+	knownKeys map[string]struct{}
+)
+
+// Err reports every invalid setting found when the configuration was loaded, or nil.
+// startup.Initialize returns it before doing anything else.
+func Err() error {
+	return errors.Join(loadErrors...)
+}
+
+// isSecretKey reports whether a key's value must never be logged.
+func isSecretKey(key string) bool {
+	upper := strings.ToUpper(key)
+	for _, word := range []string{"SECRET", "PASSWORD", "TOKEN", "KEY"} {
+		if strings.Contains(upper, word) {
+			return true
 		}
 	}
-	return defaultValue
+	return false
+}
+
+// recordInvalid adds an error naming the key and, unless the key is secret, its value.
+func recordInvalid(key, value, problem string) {
+	if isSecretKey(key) {
+		loadErrors = append(loadErrors, fmt.Errorf("%s: %s (value hidden)", key, problem))
+		return
+	}
+	loadErrors = append(loadErrors, fmt.Errorf("%s=%q: %s", key, value, problem))
+}
+
+// logOverride logs a value that differs from its default, hiding secret values.
+func logOverride(key string, value, defaultValue any) {
+	if isSecretKey(key) {
+		log.Printf("Config override: %s is set", key)
+		return
+	}
+	log.Printf("Config override: %s=%v (default: %v)", key, value, defaultValue)
+}
+
+func getEnvInt(key string, defaultValue int) int {
+	knownKeys[key] = struct{}{}
+	valStr := os.Getenv(key)
+	if valStr == "" {
+		return defaultValue
+	}
+	val, err := strconv.Atoi(valStr)
+	if err != nil {
+		recordInvalid(key, valStr, "not a whole number")
+		return defaultValue
+	}
+	if val != defaultValue {
+		logOverride(key, val, defaultValue)
+	}
+	return val
 }
 
 func getEnvString(key string, defaultValue string) string {
-	if val := os.Getenv(key); val != "" {
-		if val != defaultValue {
-			if strings.Contains(strings.ToUpper(key), "SECRET") {
-				log.Printf("Config override: %s is set", key)
-			} else {
-				log.Printf("Config override: %s=%s (default: %s)", key, val, defaultValue)
-			}
-		}
-		return val
+	knownKeys[key] = struct{}{}
+	val := os.Getenv(key)
+	if val == "" {
+		return defaultValue
 	}
-	return defaultValue
+	if val != defaultValue {
+		logOverride(key, val, defaultValue)
+	}
+	return val
 }
 
 func getEnvBool(key string, defaultValue bool) bool {
-	if valStr := os.Getenv(key); valStr != "" {
-		if val, err := strconv.ParseBool(valStr); err == nil {
-			if val != defaultValue {
-				if strings.Contains(strings.ToUpper(key), "SECRET") {
-					log.Printf("Config override: %s is set", key)
-				} else {
-					log.Printf("Config override: %s=%t (default: %t)", key, val, defaultValue)
-				}
-			}
-			return val
-		}
+	knownKeys[key] = struct{}{}
+	valStr := os.Getenv(key)
+	if valStr == "" {
+		return defaultValue
 	}
-	return defaultValue
+	val, err := strconv.ParseBool(valStr)
+	if err != nil {
+		recordInvalid(key, valStr, "not true or false")
+		return defaultValue
+	}
+	if val != defaultValue {
+		logOverride(key, val, defaultValue)
+	}
+	return val
 }
 
 func getEnvDuration(key string, defaultValue time.Duration) time.Duration {
-	if valStr := os.Getenv(key); valStr != "" {
-		if val, err := time.ParseDuration(valStr); err == nil {
-			if val != defaultValue {
-				if strings.Contains(strings.ToUpper(key), "SECRET") {
-					log.Printf("Config override: %s is set", key)
-				} else {
-					log.Printf("Config override: %s=%s (default: %s)", key, val, defaultValue)
-				}
-			}
-			return val
-		}
+	knownKeys[key] = struct{}{}
+	valStr := os.Getenv(key)
+	if valStr == "" {
+		return defaultValue
 	}
-	return defaultValue
+	val, err := time.ParseDuration(valStr)
+	if err != nil {
+		recordInvalid(key, valStr, "not a duration such as 30s or 5m")
+		return defaultValue
+	}
+	if val != defaultValue {
+		logOverride(key, val, defaultValue)
+	}
+	return val
+}
+
+// getEnvPositiveInt is getEnvInt for a setting that drives a ticker or a timeout,
+// where zero or less would crash or stop the work.
+func getEnvPositiveInt(key string, defaultValue int) int {
+	val := getEnvInt(key, defaultValue)
+	if val <= 0 {
+		recordInvalid(key, os.Getenv(key), "must be greater than zero")
+		return defaultValue
+	}
+	return val
+}
+
+// getEnvPositiveDuration is getEnvDuration for a setting that drives a ticker.
+func getEnvPositiveDuration(key string, defaultValue time.Duration) time.Duration {
+	val := getEnvDuration(key, defaultValue)
+	if val <= 0 {
+		recordInvalid(key, os.Getenv(key), "must be greater than zero")
+		return defaultValue
+	}
+	return val
 }
 
 var (
@@ -168,9 +285,8 @@ var (
 
 	// MaxTenants sets the maximum number of tenants allowed in memory.
 	MaxTenants int
-	// MaxMemoryMB sets the soft memory limit for the application in megabytes.
-	MaxMemoryMB int
-	// MaxSessionsPerTenant is the limit on active sessions allowed for a single tenant.
+	// MaxSessionsPerTenant is the limit on open SSE streams for a single tenant. Not
+	// enforced yet: it is kept, unused, for the per-tenant SSE cap.
 	MaxSessionsPerTenant int
 
 	// DBMaxOpenConns sets the maximum number of open connections to the database.
@@ -184,16 +300,10 @@ var (
 	// SlowQueryThreshold defines the duration after which a database query is logged as a slow operation.
 	SlowQueryThreshold time.Duration
 
-	// MaxSessionsPerClient is the limit on active sessions allowed from a single client IP.
-	MaxSessionsPerClient int
-	// MaxSessionConnections defines the maximum number of concurrent active session connections allowed globally.
-	MaxSessionConnections int
 	// SSEConnectionTimeoutMinutes defines the maximum duration in minutes that a Server-Sent Events connection is allowed to remain open before being cycled.
 	SSEConnectionTimeoutMinutes int
 	// SSEHeartbeatIntervalSeconds defines the frequency at which keep-alive signals are sent over SSE connections.
 	SSEHeartbeatIntervalSeconds int
-	// SSEInactivityTimeoutMinutes defines the duration a Server-Sent Events connection can remain idle before being closed.
-	SSEInactivityTimeoutMinutes int
 
 	// ContentCacheTTL is the time-to-live for cached content items.
 	ContentCacheTTL time.Duration
@@ -205,10 +315,6 @@ var (
 	AnalyticsBinTTL time.Duration
 	// CurrentHourTTL defines the time-to-live duration for analytics data pertaining to the current active hour.
 	CurrentHourTTL time.Duration
-	// LeadMetricsTTL defines the duration that calculated lead performance metrics remain valid in the cache.
-	LeadMetricsTTL time.Duration
-	// DashboardTTL defines the duration that aggregated dashboard data remains valid in the cache.
-	DashboardTTL time.Duration
 
 	// BookingHoldTimeout defines how long a pending booking is held
 	BookingHoldTimeout time.Duration
@@ -247,15 +353,7 @@ var (
 	// YouTubeNewUploadWindow is how long after it was published an upload that is not imported is marked New
 	YouTubeNewUploadWindow time.Duration
 
-	// CleanupInterval specifies how often background cleanup tasks run.
-	CleanupInterval time.Duration
-	// TenantTimeout is the duration of inactivity after which a tenant's resources are unloaded from memory.
-	TenantTimeout time.Duration
-	// SSECleanupInterval is the frequency at which the system checks for and removes stale SSE connections.
-	SSECleanupInterval time.Duration
-	// DBPoolCleanupInterval is the frequency at which the system performs maintenance on the database connection pool.
-	DBPoolCleanupInterval time.Duration
-	// RepositoryCleanupInterval is the frequency at which the system performs garbage collection on repository caches.
+	// RepositoryCleanupInterval is how often the cache cleanup worker runs.
 	RepositoryCleanupInterval time.Duration
 	// RepositoryCleanupVerbose determines if detailed logs should be emitted during repository cleanup operations.
 	RepositoryCleanupVerbose bool
@@ -303,6 +401,14 @@ func parseCollectionRoutes(value string) []string {
 
 func init() {
 	loadEnvFile()
+	load()
+}
+
+// load reads every setting from the environment. It resets the collected errors and
+// known keys, so tests can call it again after changing the environment.
+func load() {
+	loadErrors = nil
+	knownKeys = make(map[string]struct{})
 
 	// Folder location
 	homeDir, _ := os.UserHomeDir()
@@ -330,7 +436,7 @@ func init() {
 
 	// Video pipeline (upload, encode, transcribe)
 	AAITranscriptRequestTimeout = getEnvDuration("AAI_TRANSCRIPT_REQUEST_TIMEOUT", 60*time.Second)
-	VideoPipelineTick = getEnvDuration("VIDEO_PIPELINE_TICK", 60*time.Second)
+	VideoPipelineTick = getEnvPositiveDuration("VIDEO_PIPELINE_TICK", 60*time.Second)
 	VideoPipelineStartupDelay = getEnvDuration("VIDEO_PIPELINE_STARTUP_DELAY", 30*time.Second)
 	VideoPipelineBackoffBase = getEnvDuration("VIDEO_PIPELINE_BACKOFF_BASE", 60*time.Second)
 	VideoPipelineBackoffCap = getEnvDuration("VIDEO_PIPELINE_BACKOFF_CAP", 30*time.Minute)
@@ -340,7 +446,6 @@ func init() {
 
 	// Memory Management
 	MaxTenants = getEnvInt("MAX_TENANTS", 0)
-	MaxMemoryMB = getEnvInt("MAX_MEMORY_MB", 512)
 	MaxSessionsPerTenant = getEnvInt("MAX_SESSIONS_PER_TENANT", 5000)
 
 	// Database Pool
@@ -366,18 +471,15 @@ func init() {
 	YouTubeReconcileStartupDelay = time.Duration(getEnvInt("YOUTUBE_RECONCILE_STARTUP_DELAY_MINUTES", 10)) * time.Minute
 	YouTubeUploadsIndexTTL = time.Duration(getEnvInt("YOUTUBE_UPLOADS_INDEX_TTL_MINUTES", 10)) * time.Minute
 	YouTubeRevokedPurgeAfter = time.Duration(getEnvInt("YOUTUBE_REVOKED_PURGE_DAYS", 30)) * 24 * time.Hour
-	YouTubeBroadcastPollInterval = getEnvDuration("YOUTUBE_BROADCAST_POLL_INTERVAL", 60*time.Second)
+	YouTubeBroadcastPollInterval = getEnvPositiveDuration("YOUTUBE_BROADCAST_POLL_INTERVAL", 60*time.Second)
 	YouTubeBroadcastFreshFor = getEnvDuration("YOUTUBE_BROADCAST_FRESH_FOR", 3*time.Minute)
 	YouTubeWebSubLeaseSeconds = getEnvInt("YOUTUBE_WEBSUB_LEASE_SECONDS", 432000)
 	YouTubeWebSubRenewLead = time.Duration(getEnvInt("YOUTUBE_WEBSUB_RENEW_LEAD_HOURS", 48)) * time.Hour
 	YouTubeNewUploadWindow = time.Duration(getEnvInt("YOUTUBE_NEW_UPLOAD_DAYS", 7)) * 24 * time.Hour
 
 	// SSE Configuration
-	MaxSessionsPerClient = getEnvInt("MAX_SESSIONS_PER_CLIENT", 10000)
-	MaxSessionConnections = getEnvInt("MAX_SESSION_CONNECTIONS", 3)
-	SSEConnectionTimeoutMinutes = getEnvInt("SSE_CONNECTION_TIMEOUT_MINUTES", 30)
-	SSEHeartbeatIntervalSeconds = getEnvInt("SSE_HEARTBEAT_INTERVAL_SECONDS", 30)
-	SSEInactivityTimeoutMinutes = getEnvInt("SSE_INACTIVITY_TIMEOUT_MINUTES", 5)
+	SSEConnectionTimeoutMinutes = getEnvPositiveInt("SSE_CONNECTION_TIMEOUT_MINUTES", 30)
+	SSEHeartbeatIntervalSeconds = getEnvPositiveInt("SSE_HEARTBEAT_INTERVAL_SECONDS", 30)
 
 	// TTL Configuration
 	ContentCacheTTL = time.Duration(getEnvInt("CONTENT_CACHE_TTL_HOURS", 24)) * time.Hour
@@ -385,16 +487,10 @@ func init() {
 	HTMLChunkTTL = time.Duration(getEnvInt("HTML_CHUNK_TTL_HOURS", 1)) * time.Hour
 	AnalyticsBinTTL = time.Duration(getEnvInt("ANALYTICS_BIN_TTL_DAYS", 28)) * 24 * time.Hour
 	CurrentHourTTL = time.Duration(getEnvInt("CURRENT_HOUR_TTL_MINUTES", 5)) * time.Minute
-	LeadMetricsTTL = time.Duration(getEnvInt("LEAD_METRICS_TTL_MINUTES", 5)) * time.Minute
-	DashboardTTL = time.Duration(getEnvInt("DASHBOARD_TTL_MINUTES", 10)) * time.Minute
 
 	// Cleanup Intervals
-	CleanupInterval = time.Duration(getEnvInt("CACHE_CLEANUP_INTERVAL_MINUTES", 30)) * time.Minute
-	TenantTimeout = time.Duration(getEnvInt("TENANT_TIMEOUT_HOURS", 4)) * time.Hour
-	SSECleanupInterval = time.Duration(getEnvInt("SSE_CLEANUP_INTERVAL_MINUTES", 5)) * time.Minute
-	DBPoolCleanupInterval = time.Duration(getEnvInt("DB_POOL_CLEANUP_INTERVAL_MINUTES", 5)) * time.Minute
-	RepositoryCleanupInterval = time.Duration(getEnvInt("REPOSITORY_CLEANUP_INTERVAL", 30)) * time.Minute
-	RepositoryCleanupVerbose = getEnvString("REPOSITORY_CLEANUP_VERBOSE", "true") == "false"
+	RepositoryCleanupInterval = time.Duration(getEnvPositiveInt("REPOSITORY_CLEANUP_INTERVAL", 30)) * time.Minute
+	RepositoryCleanupVerbose = getEnvBool("REPOSITORY_CLEANUP_VERBOSE", false)
 
 	// SSL Configuration
 	SSLEnabled = getEnvBool("SSL_ENABLED", false)

@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync/atomic"
 
@@ -29,13 +28,8 @@ func NewDetector(logger *logging.ChanneledLogger) (*Detector, error) {
 		return nil, fmt.Errorf("failed to load tenant registry: %w", err)
 	}
 
-	multiTenant := false
-	if val := os.Getenv("ENABLE_MULTI_TENANT"); val != "" {
-		multiTenant, _ = strconv.ParseBool(val)
-	}
-
 	d := &Detector{
-		multiTenant: multiTenant,
+		multiTenant: config.EnableMultiTenant,
 		logger:      logger,
 	}
 	d.registry.Store(registry)

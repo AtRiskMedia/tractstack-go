@@ -22,11 +22,7 @@ func newBootManager(t *testing.T, multiTenant bool, tenants map[string]string) (
 	t.Helper()
 	backend := useTestBackend(t)
 	t.Cleanup(func() { closePoolsUnder(backend) })
-	if multiTenant {
-		t.Setenv("ENABLE_MULTI_TENANT", "true")
-	} else {
-		t.Setenv("ENABLE_MULTI_TENANT", "false")
-	}
+	useMultiTenant(t, multiTenant)
 	writeTestRegistry(t, tenants)
 
 	m, err := NewManager(quietLogger(t))

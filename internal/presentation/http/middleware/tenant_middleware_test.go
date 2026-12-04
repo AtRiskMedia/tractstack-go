@@ -22,7 +22,9 @@ func TestTenantMiddlewareUnavailableReturns503(t *testing.T) {
 	previous := pkgconfig.BackendPath
 	pkgconfig.BackendPath = t.TempDir()
 	t.Cleanup(func() { pkgconfig.BackendPath = previous })
-	t.Setenv("ENABLE_MULTI_TENANT", "true")
+	previousMultiTenant := pkgconfig.EnableMultiTenant
+	pkgconfig.EnableMultiTenant = true
+	t.Cleanup(func() { pkgconfig.EnableMultiTenant = previousMultiTenant })
 
 	write := func(rel, content string) {
 		path := filepath.Join(pkgconfig.BackendPath, "config", rel)

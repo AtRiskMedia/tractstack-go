@@ -418,7 +418,6 @@ EOF
     cat <<EOF | sudo -u t8k tee -a "${src_dir}/tractstack-go/.env" >/dev/null
 ENABLE_MULTI_TENANT=true
 MAX_TENANTS=100
-MAX_MEMORY_MB=2048
 MAX_SESSIONS_PER_TENANT=1000
 SSE_HEARTBEAT_INTERVAL_SECONDS=60
 EOF

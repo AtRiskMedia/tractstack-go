@@ -7,6 +7,7 @@ import (
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/types"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
+	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 )
 
 // FragmentsStore implements HTML fragment caching operations with tenant isolation
@@ -86,8 +87,8 @@ func (fs *FragmentsStore) GetHTMLChunk(tenantID, paneID string, variant types.Pa
 		return nil, false
 	}
 
-	// Check if chunk is expired (1 hour TTL for HTML fragments)
-	if time.Since(chunk.LastUpdated) > time.Hour {
+	// Check if chunk is expired (HTML_CHUNK_TTL_HOURS)
+	if time.Since(chunk.LastUpdated) > config.HTMLChunkTTL {
 		if fs.logger != nil {
 			fs.logger.Cache().Debug("Cache operation", "operation", "get", "type", "html_chunk", "tenantId", tenantID, "paneId", paneID, "chunkKey", chunkKey, "hit", false, "reason", "expired", "duration", time.Since(start))
 		}
@@ -373,7 +374,7 @@ func (fs *FragmentsStore) GetChunksByPaneID(tenantID, paneID string) map[string]
 	for chunkKey, chunk := range cache.Chunks {
 		if len(chunkKey) >= len(panePrefix) && chunkKey[:len(panePrefix)] == panePrefix {
 			// Check if chunk is not expired
-			if time.Since(chunk.LastUpdated) <= time.Hour {
+			if time.Since(chunk.LastUpdated) <= config.HTMLChunkTTL {
 				result[chunkKey] = chunk
 			}
 		}
@@ -404,7 +405,7 @@ func (fs *FragmentsStore) GetHTMLChunkSummary(tenantID string) map[string]any {
 	now := time.Now().UTC()
 
 	for _, chunk := range cache.Chunks {
-		if time.Since(chunk.LastUpdated) <= time.Hour {
+		if time.Since(chunk.LastUpdated) <= config.HTMLChunkTTL {
 			activeChunks++
 		} else {
 			expiredChunks++
@@ -445,7 +446,7 @@ func (fs *FragmentsStore) PurgeExpiredChunks(tenantID string) int {
 
 	// Find expired chunks
 	for chunkKey, chunk := range cache.Chunks {
-		if time.Since(chunk.LastUpdated) > time.Hour {
+		if time.Since(chunk.LastUpdated) > config.HTMLChunkTTL {
 			expiredKeys = append(expiredKeys, chunkKey)
 		}
 	}
