@@ -12,10 +12,10 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/entities/content"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/media"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/security"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/AtRiskMedia/tractstack-go/internal/presentation/http/middleware"
 	"github.com/gin-gonic/gin"
-	"github.com/oklog/ulid/v2"
 )
 
 // OGImageUploadRequest represents the request body for OG image uploads
@@ -164,7 +164,7 @@ func (h *ImageFileHandlers) CreateFile(c *gin.Context) {
 	}
 
 	// Generate ULID for fileId
-	fileID := ulid.Make().String()
+	fileID := security.GenerateULID()
 
 	// Get tenant's media path and create ImageProcessor
 	mediaPath := tenant.MediaPath(tenantCtx.TenantID)

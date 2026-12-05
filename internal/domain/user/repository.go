@@ -14,7 +14,6 @@ type Lead struct {
 	PasswordHash   string    `json:"-"` // Never serialize password hash
 	ContactPersona string    `json:"contactPersona"`
 	ShortBio       string    `json:"shortBio"`
-	EncryptedCode  string    `json:"-"` // Never serialize encrypted code
 	EncryptedEmail string    `json:"-"` // Never serialize encrypted email
 	CreatedAt      time.Time `json:"createdAt"`
 	Changed        time.Time `json:"changed"`

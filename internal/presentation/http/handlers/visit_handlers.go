@@ -3,6 +3,7 @@ package handlers
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"sync/atomic"
@@ -52,16 +53,6 @@ type ProfileResponse struct {
 	HasProfile     bool          `json:"hasProfile"`
 	Consent        string        `json:"consent,omitempty"`
 	Error          string        `json:"error,omitempty"`
-}
-
-// VisitResponse defines the tracking data returned after processing a visit.
-type VisitResponse struct {
-	Fingerprint string        `json:"fingerprint"`
-	VisitID     string        `json:"visitId"`
-	HasProfile  bool          `json:"hasProfile"`
-	Profile     *user.Profile `json:"profile,omitempty"`
-	Token       string        `json:"token,omitempty"`
-	Consent     string        `json:"consent"`
 }
 
 // SSEMessage defines the structure for data pushed via Server-Sent Events.
@@ -120,18 +111,6 @@ func (h *VisitHandlers) PostVisit(c *gin.Context) {
 		}
 	}
 
-	// Hybrid Restoration: Inject fingerprint from cookie if available
-	// This ensures that if the middleware found a valid fingerprint (persistence)
-	// but no valid session (memory), we try to bind the new session to that
-	// existing fingerprint instead of generating a random one (Warming).
-	if cookieFingerprint, ok := c.Get("fingerprint_id"); ok {
-		fpStr := cookieFingerprint.(string)
-		// Only suggest the cookie fingerprint if the client isn't explicitly claiming one
-		if req.FingerprintID == nil {
-			req.FingerprintID = &fpStr
-		}
-	}
-
 	storyfragmentID := "unknown"
 	if req.StoryfragmentID != nil {
 		storyfragmentID = *req.StoryfragmentID
@@ -141,17 +120,16 @@ func (h *VisitHandlers) PostVisit(c *gin.Context) {
 		newSessionID := security.GenerateULID()
 		req.SessionID = &newSessionID
 		h.logger.Auth().Debug("No session ID in request, generated new one for warming", "sessionId", newSessionID, "tenantId", tenantCtx.TenantID)
+	} else if !security.ValidSessionID(*req.SessionID) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid session ID", "success": false})
+		return
 	}
 
 	h.logger.Auth().Debug("Processing visit request",
 		"tenantId", tenantCtx.TenantID,
 		"storyfragmentId", storyfragmentID,
 		"hasSessionId", req.SessionID != nil,
-		"hasEncryptedEmail", req.EncryptedEmail != nil,
-		"hasEncryptedCode", req.EncryptedCode != nil,
-		"hasCloneRequest", req.TractStackSessionID != nil,
-		"hasConsent", req.Consent != nil,
-		"hasFingerprintId", req.FingerprintID != nil)
+		"hasConsent", req.Consent != nil)
 
 	result := h.sessionService.ProcessVisitRequest(&req, storyfragmentID, tenantCtx)
 
@@ -163,12 +141,7 @@ func (h *VisitHandlers) PostVisit(c *gin.Context) {
 		h.logger.Perf().Info("Performance for PostVisit request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", false)
 
 		status := http.StatusInternalServerError
-		switch result.Error {
-		case "session ID required":
-			status = http.StatusBadRequest
-		case "invalid credentials":
-			status = http.StatusUnauthorized
-		case "failed to decrypt email", "failed to decrypt code":
+		if result.Error == "session ID required" {
 			status = http.StatusBadRequest
 		}
 		c.JSON(status, gin.H{"error": result.Error, "success": false})
@@ -180,7 +153,6 @@ func (h *VisitHandlers) PostVisit(c *gin.Context) {
 		"sessionId", result.SessionID,
 		"fingerprintId", result.FingerprintID,
 		"visitId", result.VisitID,
-		"hasProfile", result.HasProfile,
 		"wasRestored", result.Restored,
 		"duration", time.Since(start))
 
@@ -204,6 +176,10 @@ func (h *VisitHandlers) GetSSE(c *gin.Context) {
 	if sessionID == "" {
 		h.logger.SSE().Error("SSE connection request missing session ID", "tenantId", tenantCtx.TenantID)
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Session ID required for SSE connection"})
+		return
+	}
+	if !security.ValidSessionID(sessionID) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid session ID"})
 		return
 	}
 
@@ -368,12 +344,14 @@ func (h *VisitHandlers) PostProfile(c *gin.Context) {
 		}
 
 		result, err := h.authService.CreateLead(req.FirstName, req.Email, req.Codeword, req.ContactPersona, req.ShortBio, tenantCtx)
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		if errors.Is(err, services.ErrLeadExists) {
+			// The same answer as any unique-email signup; no lead id, profile or token.
+			c.JSON(http.StatusConflict, gin.H{"error": "profile could not be created"})
 			return
 		}
-		if !result.Success {
-			c.JSON(http.StatusConflict, gin.H{"error": result.Error})
+		if err != nil {
+			h.logger.Auth().Error("Profile creation failed", "tenantId", tenantCtx.TenantID, "error", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "profile could not be created"})
 			return
 		}
 
@@ -465,6 +443,16 @@ func (h *VisitHandlers) handleProfileUpdate(req *ProfileRequest, tenantCtx *tena
 		ShortBio:       lead.ShortBio,
 	}
 
+	// The browser's fast-pass copy is made from the codeword just checked; the server
+	// keeps no reversible copy of it.
+	encryptedCode, err := security.Encrypt(req.Codeword, tenantCtx.Config.AESKey)
+	if err != nil {
+		return &ProfileResponse{
+			Success: false,
+			Error:   "Credential encryption failed",
+		}
+	}
+
 	sessionResponse, err := h.sessionService.HandleProfileSession(tenantCtx, profile, *req.SessionID)
 	if err != nil {
 		return &ProfileResponse{
@@ -495,7 +483,7 @@ func (h *VisitHandlers) handleProfileUpdate(req *ProfileRequest, tenantCtx *tena
 		Profile:        profile,
 		Token:          token,
 		EncryptedEmail: lead.EncryptedEmail,
-		EncryptedCode:  lead.EncryptedCode,
+		EncryptedCode:  encryptedCode,
 		Fingerprint:    sessionResponse.Fingerprint,
 		VisitID:        sessionResponse.VisitID,
 		HasProfile:     true,

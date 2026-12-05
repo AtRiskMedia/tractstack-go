@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/types"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/security"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/gin-gonic/gin"
 )
@@ -134,14 +135,17 @@ func TenantMiddleware(tenantManager *tenant.Manager) gin.HandlerFunc {
 			return
 		}
 
-		// Hybrid Restoration: Check for persistence cookie if memory is empty
+		// Hybrid Restoration: a session missing from memory is restored from the
+		// fingerprint cookie, but only when the cookie is the fingerprint id signed for
+		// this tenant. An unsigned or tampered value is ignored: no query, nothing set.
 		cookieSessionID, _ := c.Cookie("tractstack_session_id")
-		cookieFingerprintID, _ := c.Cookie("tractstack_fingerprint")
+		cookieFingerprint, _ := c.Cookie("tractstack_fingerprint")
 
-		if cookieFingerprintID != "" && tenantCtx.Database != nil {
+		if cookieFingerprint != "" && cookieSessionID != "" && tenantCtx.Database != nil && tenantCtx.Config != nil {
+			cookieFingerprintID, signed := security.VerifyFingerprintToken(tenantCtx.TenantID, cookieFingerprint, tenantCtx.Config.JWTSecret)
 			_, sessionExists := tenantCtx.CacheManager.GetSession(tenantCtx.TenantID, cookieSessionID)
 
-			if !sessionExists && cookieSessionID != "" {
+			if signed && !sessionExists {
 				var dbFingerprintID string
 				var latestVisitID string
 
@@ -174,8 +178,6 @@ func TenantMiddleware(tenantManager *tenant.Manager) gin.HandlerFunc {
 						"tenantId", tenantCtx.TenantID)
 				}
 			}
-
-			c.Set("fingerprint_id", cookieFingerprintID)
 		}
 
 		logger.Tenant().Debug("Tenant context resolved successfully",

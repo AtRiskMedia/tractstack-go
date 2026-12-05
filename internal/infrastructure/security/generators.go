@@ -10,9 +10,12 @@ import (
 	"github.com/oklog/ulid/v2"
 )
 
-// GenerateULID generates a new ULID string.
+// GenerateULID generates a new ULID string whose random part comes from crypto/rand.
+// Ids are bearer-like (sessions, fingerprints, leads), so they must not be predictable.
+// The reader is not wrapped in ulid.Monotonic: within one millisecond that would make
+// the next id a small step from a known one.
 func GenerateULID() string {
-	return ulid.Make().String()
+	return ulid.MustNew(ulid.Now(), rand.Reader).String()
 }
 
 // GenerateSecureToken generates a cryptographically secure random token suitable for URLs.

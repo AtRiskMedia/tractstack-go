@@ -197,7 +197,6 @@ func registerTenantRoutes(
 	api.POST("/bookings/confirm", requireBookings, bookingHandlers.HandleConfirmBooking)
 	api.DELETE("/bookings/hold/:traceId", requireBookings, bookingHandlers.HandleReleaseHold)
 	api.GET("/google/oauth/callback", googleHandlers.HandleOAuthCallback)
-	api.POST("/auth/verify-lead", authHandlers.HandleVerifyLead)
 	api.POST("/auth/lookup-lead", authHandlers.HandleLookupLead)
 
 	// Protected Booking endpoints (Admin/Editor)

@@ -4,6 +4,7 @@ package services
 import (
 	"crypto/rand"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -48,12 +49,10 @@ type ProfileDecodeResult struct {
 
 // CreateLeadResult holds the result of a lead creation operation
 type CreateLeadResult struct {
-	Success        bool
 	Profile        *user.Profile
 	Token          string
 	EncryptedEmail string
 	EncryptedCode  string
-	Error          string
 }
 
 // DecodeProfileToken validates and decodes a JWT profile token
@@ -82,9 +81,23 @@ func (a *AuthService) AuthenticateAdmin(password string, tenantCtx *tenant.Conte
 	return &AuthResult{Success: false, Error: "Invalid credentials"}
 }
 
-// CreateLead creates a new lead with encrypted credentials
+// ErrLeadExists is returned by CreateLead when a lead with that email already exists.
+var ErrLeadExists = errors.New("lead already exists")
+
+// CreateLead creates a new lead. It sends no email: nothing has proved the address
+// belongs to the visitor. The returned EncryptedEmail and EncryptedCode are the
+// browser's fast-pass copy; the codeword itself is stored only as a bcrypt hash.
 func (a *AuthService) CreateLead(firstName, email, password, contactPersona, shortBio string, tenantCtx *tenant.Context) (*CreateLeadResult, error) {
 	leadRepo := tenantCtx.LeadRepo()
+
+	existing, err := leadRepo.FindByEmail(email)
+	if err != nil {
+		return nil, fmt.Errorf("lead lookup failed")
+	}
+	if existing != nil {
+		return nil, ErrLeadExists
+	}
+
 	encryptedEmail, err := security.Encrypt(email, tenantCtx.Config.AESKey)
 	if err != nil {
 		return nil, fmt.Errorf("email encryption failed")
@@ -107,13 +120,16 @@ func (a *AuthService) CreateLead(firstName, email, password, contactPersona, sho
 		PasswordHash:   string(hashedPassword),
 		ContactPersona: contactPersona,
 		ShortBio:       shortBio,
-		EncryptedCode:  encryptedCode,
 		EncryptedEmail: encryptedEmail,
 		CreatedAt:      time.Now().UTC(),
 		Changed:        time.Now().UTC(),
 	}
 
 	if err := leadRepo.Store(newLead); err != nil {
+		// Two creates for one email at once: the UNIQUE index refuses the second.
+		if strings.Contains(err.Error(), "UNIQUE constraint failed") {
+			return nil, ErrLeadExists
+		}
 		a.logger.Auth().Error("Failed to store new lead", "error", err, "leadId", newLead.ID)
 		return nil, fmt.Errorf("failed to create profile")
 	}
@@ -131,25 +147,7 @@ func (a *AuthService) CreateLead(firstName, email, password, contactPersona, sho
 		return nil, fmt.Errorf("token generation failed")
 	}
 
-	// No link base (no registered host and no SITE_URL): no activation email.
-	if siteBase := TenantSiteBase(tenantCtx); a.emailWorker != nil && siteBase != "" {
-		activationURL := fmt.Sprintf("%s/storykeep/init?token=%s", siteBase, token)
-
-		if err := a.emailWorker.Enqueue(tenantCtx, EmailJob{
-			To:           []string{email},
-			Category:     "system",
-			TemplateName: "lead-activation",
-			Data: map[string]any{
-				"FirstName":     firstName,
-				"ActivationURL": activationURL,
-			},
-		}); err != nil {
-			a.logger.Auth().Error("Failed to queue lead activation email", "tenantId", tenantCtx.TenantID, "error", err)
-		}
-	}
-
 	return &CreateLeadResult{
-		Success:        true,
 		Profile:        profile,
 		Token:          token,
 		EncryptedEmail: encryptedEmail,
@@ -269,24 +267,4 @@ func (a *AuthService) ValidateEncryptedCredentials(encryptedEmail, encryptedCode
 		ContactPersona: lead.ContactPersona,
 		ShortBio:       lead.ShortBio,
 	}
-}
-
-// VerifyLeadIdentity checks an email and codeword combination and returns the LeadID if valid
-func (s *AuthService) VerifyLeadIdentity(tenantCtx *tenant.Context, email string, codeword string) (*string, error) {
-	leadRepo := tenantCtx.LeadRepo()
-
-	lead, err := leadRepo.FindByEmail(email)
-	if err != nil {
-		return nil, fmt.Errorf("database error verifying lead: %w", err)
-	}
-
-	if lead == nil {
-		return nil, fmt.Errorf("lead not found")
-	}
-
-	if lead.EncryptedCode != codeword {
-		return nil, fmt.Errorf("invalid codeword")
-	}
-
-	return &lead.ID, nil
 }
