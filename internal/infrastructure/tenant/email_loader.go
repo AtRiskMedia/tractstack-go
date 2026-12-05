@@ -3,10 +3,14 @@ package tenant
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/utilities"
 	pkgconfig "github.com/AtRiskMedia/tractstack-go/pkg/config"
 )
 
@@ -45,36 +49,71 @@ func NewLocalEmailConfigLoader() *LocalEmailConfigLoader {
 	return &LocalEmailConfigLoader{}
 }
 
+// emailTemplateRelPath is category/filename, refused unless both are single path
+// segments with no separator or dot-dot.
+func emailTemplateRelPath(category, filename string) (string, error) {
+	for _, part := range []string{category, filename} {
+		if part == "" || part == "." || part == ".." || strings.ContainsAny(part, `/\`) || strings.ContainsRune(part, 0) {
+			return "", fmt.Errorf("invalid email template path %q/%q", category, filename)
+		}
+	}
+	return filepath.Join(category, filename), nil
+}
+
 // ReadTemplate fetches the requested template, strictly enforcing the fallback hierarchy.
 // It checks the tenant's specific configuration directory first, then falls back to the system default.
+// Both paths are resolved under their emails directory.
 func (l *LocalEmailConfigLoader) ReadTemplate(tenantID, category, filename string) ([]byte, error) {
-	tenantPath := filepath.Join(pkgconfig.BackendPath, "config", tenantID, "emails", category, filename)
-	fallbackPath := filepath.Join("pkg", "emails", category, filename)
-
-	data, err := os.ReadFile(tenantPath)
+	rel, err := emailTemplateRelPath(category, filename)
 	if err != nil {
-		if os.IsNotExist(err) {
-			// Fallback to system default
-			fallbackData, fallbackErr := os.ReadFile(fallbackPath)
-			if fallbackErr != nil {
-				return nil, fmt.Errorf("template not found in tenant or fallback paths: %w", fallbackErr)
-			}
-			return fallbackData, nil
-		}
-		return nil, fmt.Errorf("failed to read tenant template: %w", err)
+		return nil, err
 	}
 
-	return data, nil
+	tenantRoot := filepath.Join(pkgconfig.BackendPath, "config", tenantID, "emails")
+	tenantPath, err := utilities.ResolveUnderRoot(tenantRoot, rel)
+	if err == nil {
+		data, readErr := os.ReadFile(tenantPath)
+		if readErr == nil {
+			return data, nil
+		}
+		if !os.IsNotExist(readErr) {
+			return nil, fmt.Errorf("failed to read tenant template: %w", readErr)
+		}
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return nil, fmt.Errorf("refused tenant template path: %w", err)
+	}
+
+	// Fallback to system default
+	fallbackPath, err := utilities.ResolveUnderRoot(filepath.Join("pkg", "emails"), rel)
+	if err != nil {
+		return nil, fmt.Errorf("template not found in tenant or fallback paths: %w", err)
+	}
+	fallbackData, fallbackErr := os.ReadFile(fallbackPath)
+	if fallbackErr != nil {
+		return nil, fmt.Errorf("template not found in tenant or fallback paths: %w", fallbackErr)
+	}
+	return fallbackData, nil
 }
 
 // WriteTemplate persists an email template payload to the tenant's specific configuration directory.
 func (l *LocalEmailConfigLoader) WriteTemplate(tenantID, category, filename string, data []byte) error {
-	dirPath := filepath.Join(pkgconfig.BackendPath, "config", tenantID, "emails", category)
-	if err := os.MkdirAll(dirPath, 0o755); err != nil {
+	rel, err := emailTemplateRelPath(category, filename)
+	if err != nil {
+		return err
+	}
+
+	emailsRoot := filepath.Join(pkgconfig.BackendPath, "config", tenantID, "emails")
+	if err := os.MkdirAll(emailsRoot, 0o755); err != nil {
+		return fmt.Errorf("failed to create tenant email directory: %w", err)
+	}
+	filePath, err := utilities.ResolveUnderRoot(emailsRoot, rel)
+	if err != nil {
+		return fmt.Errorf("refused tenant template path: %w", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(filePath), 0o755); err != nil {
 		return fmt.Errorf("failed to create tenant email directory: %w", err)
 	}
 
-	filePath := filepath.Join(dirPath, filename)
 	if err := os.WriteFile(filePath, data, 0o644); err != nil {
 		return fmt.Errorf("failed to write template file: %w", err)
 	}
@@ -169,6 +208,9 @@ func mergeEmailManifests(system, tenant []emailManifestEntry) []emailManifestEnt
 func (l *LocalEmailConfigLoader) filterResolvableTemplates(tenantID string, entries []emailManifestEntry) []emailManifestEntry {
 	var out []emailManifestEntry
 	for _, e := range entries {
+		if !utilities.IsValidPathParam(e.Category) || !utilities.IsValidPathParam(e.Name) {
+			continue
+		}
 		filename := fmt.Sprintf("%s.json", e.Name)
 		if _, err := l.ReadTemplate(tenantID, e.Category, filename); err == nil {
 			out = append(out, e)

@@ -63,12 +63,13 @@ type BrandConfigUpdateRequest struct {
 	GTag     string `json:"GTAG,omitempty"`
 	Socials  string `json:"SOCIALS,omitempty"`
 
-	// Existing Asset URL Fields (when not uploading new)
-	Logo     string `json:"LOGO,omitempty"`
-	Wordmark string `json:"WORDMARK,omitempty"`
-	OG       string `json:"OG,omitempty"`
-	OGLogo   string `json:"OGLOGO,omitempty"`
-	Favicon  string `json:"FAVICON,omitempty"`
+	// Existing Asset URL Fields (when not uploading new). Omitted (nil) keeps the
+	// asset, "" removes it, and any other value must equal the stored one.
+	Logo     *string `json:"LOGO,omitempty"`
+	Wordmark *string `json:"WORDMARK,omitempty"`
+	OG       *string `json:"OG,omitempty"`
+	OGLogo   *string `json:"OGLOGO,omitempty"`
+	Favicon  *string `json:"FAVICON,omitempty"`
 
 	// Base64 Upload Fields (new uploads)
 	LogoBase64     string `json:"LOGO_BASE64,omitempty"`
@@ -137,25 +138,31 @@ func NormalizeBrandSender(request *BrandConfigUpdateRequest) error {
 	return nil
 }
 
-// ProcessBrandConfigUpdate processes brand configuration updates including base64 assets
+// ErrBrandAssetValue marks a brand asset field whose value is neither empty nor the
+// stored one: stored asset paths are only ever the ones the server wrote.
+var ErrBrandAssetValue = errors.New("must be empty or the stored value")
+
+// ProcessBrandConfigUpdate processes brand configuration updates including base64
+// assets. It also returns the media paths of assets the update replaced or removed;
+// the caller removes them with RemoveBrandAssets once the new config is saved.
 func (c *ConfigService) ProcessBrandConfigUpdate(
 	mediaPath string,
 	request *BrandConfigUpdateRequest,
 	currentConfig *types.BrandConfig,
-) (*types.BrandConfig, error) {
+) (*types.BrandConfig, []string, error) {
 	updatedConfig := *currentConfig
 
 	// Process base64 assets
-	processedConfig, err := c.processBase64Assets(mediaPath, request, &updatedConfig)
+	processedConfig, replaced, err := c.processBase64Assets(mediaPath, request, &updatedConfig)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	// Update custom CSS if brand colors changed
 	colorsChanged := request.BrandColours != "" && request.BrandColours != currentConfig.BrandColours
 	if colorsChanged {
 		if err := c.updateBrandColorsInCustomCSS(mediaPath, request.BrandColours); err != nil {
-			return nil, fmt.Errorf("failed to update brand colors in CSS: %w", err)
+			return nil, nil, fmt.Errorf("failed to update brand colors in CSS: %w", err)
 		}
 	}
 
@@ -187,7 +194,7 @@ func (c *ConfigService) ProcessBrandConfigUpdate(
 		finalConfig.SiteInit = true
 	}
 
-	return finalConfig, nil
+	return finalConfig, replaced, nil
 }
 
 // ProcessAdvancedConfigUpdate applies advanced configuration updates to cfg. It is
@@ -441,161 +448,106 @@ func (c *ConfigService) saveAdvancedConfig(cfg *tenant.Config) error {
 
 // Private helper methods
 
-func (c *ConfigService) processBase64Assets(mediaPath string, request *BrandConfigUpdateRequest, currentConfig *types.BrandConfig) (*types.BrandConfig, error) {
+// brandAsset is one of the five brand asset fields of an update.
+type brandAsset struct {
+	key      string  // JSON name, for errors
+	value    *string // the URL field: nil keeps, "" removes, else must equal current
+	upload   string  // the base64 twin
+	current  *string // the field in the config being built
+	filename func(upload string) string
+	svgSplit bool // logo and wordmark: SVG goes through processSVG
+	versions bool // OG and OG logo: a new upload bumps STYLES_VER
+}
+
+// processBase64Assets applies the five asset fields to the config. It writes uploads
+// and returns the media paths of the assets they replaced (unless the same path was
+// written) and of the assets set to "". Nothing is removed here: the caller removes
+// them once the config is saved.
+func (c *ConfigService) processBase64Assets(mediaPath string, request *BrandConfigUpdateRequest, currentConfig *types.BrandConfig) (*types.BrandConfig, []string, error) {
 	config := *currentConfig
 
 	if err := os.MkdirAll(filepath.Join(mediaPath, "images/brand"), 0o755); err != nil {
-		return nil, fmt.Errorf("failed to create media directory: %w", err)
+		return nil, nil, fmt.Errorf("failed to create media directory: %w", err)
+	}
+	targetDir := filepath.Join(mediaPath, "images/brand")
+
+	newVersion := time.Now().Unix()
+	assets := []brandAsset{
+		{key: "LOGO", value: request.Logo, upload: request.LogoBase64, current: &config.Logo, svgSplit: true,
+			filename: func(upload string) string { return "logo" + c.getExtensionFromBase64(upload) }},
+		{key: "WORDMARK", value: request.Wordmark, upload: request.WordmarkBase64, current: &config.Wordmark, svgSplit: true,
+			filename: func(upload string) string { return "wordmark" + c.getExtensionFromBase64(upload) }},
+		{key: "FAVICON", value: request.Favicon, upload: request.FaviconBase64, current: &config.Favicon,
+			filename: func(upload string) string { return "favicon" + c.getExtensionFromBase64(upload) }},
+		{key: "OG", value: request.OG, upload: request.OGBase64, current: &config.OG, versions: true,
+			filename: func(upload string) string {
+				return fmt.Sprintf("og-v%d%s", newVersion, c.getExtensionFromBase64(upload))
+			}},
+		{key: "OGLOGO", value: request.OGLogo, upload: request.OGLogoBase64, current: &config.OGLogo, versions: true,
+			filename: func(upload string) string {
+				return fmt.Sprintf("oglogo-v%d%s", newVersion, c.getExtensionFromBase64(upload))
+			}},
 	}
 
-	// Logo processing
-	if request.LogoBase64 == "" && request.Logo == "" {
-		// Remove file
-		if config.Logo != "" {
-			c.removeBrandAsset(filepath.Join(mediaPath, strings.TrimPrefix(config.Logo, "/media/")), "")
+	// Check every URL field before writing anything.
+	for _, asset := range assets {
+		if asset.upload == "" && asset.value != nil && *asset.value != "" && *asset.value != *asset.current {
+			return nil, nil, fmt.Errorf("%s %w", asset.key, ErrBrandAssetValue)
 		}
-		config.Logo = ""
-	} else if request.LogoBase64 != "" {
-		filename := "logo" + c.getExtensionFromBase64(request.LogoBase64)
-		targetDir := filepath.Join(mediaPath, "images/brand")
-		// Add file: remove the old one first, unless it is the very path about to be
-		// written (same name and extension), which the write replaces.
-		if config.Logo != "" {
-			c.removeBrandAsset(filepath.Join(mediaPath, strings.TrimPrefix(config.Logo, "/media/")), filepath.Join(targetDir, filename))
-		}
+	}
 
-		if strings.Contains(request.LogoBase64, "data:image/svg+xml") {
-			relativePath, err := c.processSVG(request.LogoBase64, filename, targetDir)
-			if err != nil {
-				return nil, fmt.Errorf("failed to process logo SVG: %w", err)
+	var replaced []string
+	for _, asset := range assets {
+		old := *asset.current
+		switch {
+		case asset.upload != "":
+			filename := asset.filename(asset.upload)
+			var relativePath string
+			var err error
+			if asset.svgSplit && strings.Contains(asset.upload, "data:image/svg+xml") {
+				relativePath, err = c.processSVG(asset.upload, filename, targetDir)
+			} else {
+				relativePath, err = c.processBinaryImage(asset.upload, filename, targetDir)
 			}
-			config.Logo = relativePath
-		} else {
-			relativePath, err := c.processBinaryImage(request.LogoBase64, filename, targetDir)
 			if err != nil {
-				return nil, fmt.Errorf("failed to process logo: %w", err)
+				return nil, nil, fmt.Errorf("failed to process %s: %w", asset.key, err)
 			}
-			config.Logo = relativePath
-		}
-	}
-
-	// Wordmark processing
-	if request.WordmarkBase64 == "" && request.Wordmark == "" {
-		// Remove file
-		if config.Wordmark != "" {
-			c.removeBrandAsset(filepath.Join(mediaPath, strings.TrimPrefix(config.Wordmark, "/media/")), "")
-		}
-		config.Wordmark = ""
-	} else if request.WordmarkBase64 != "" {
-		filename := "wordmark" + c.getExtensionFromBase64(request.WordmarkBase64)
-		targetDir := filepath.Join(mediaPath, "images/brand")
-		// Add file: remove the old one first, unless it is the very path about to be
-		// written (same name and extension), which the write replaces.
-		if config.Wordmark != "" {
-			c.removeBrandAsset(filepath.Join(mediaPath, strings.TrimPrefix(config.Wordmark, "/media/")), filepath.Join(targetDir, filename))
-		}
-
-		if strings.Contains(request.WordmarkBase64, "data:image/svg+xml") {
-			relativePath, err := c.processSVG(request.WordmarkBase64, filename, targetDir)
-			if err != nil {
-				return nil, fmt.Errorf("failed to process wordmark SVG: %w", err)
+			*asset.current = relativePath
+			if asset.versions {
+				config.StylesVer = newVersion
 			}
-			config.Wordmark = relativePath
-		} else {
-			relativePath, err := c.processBinaryImage(request.WordmarkBase64, filename, targetDir)
-			if err != nil {
-				return nil, fmt.Errorf("failed to process wordmark: %w", err)
+			// The old file goes unless the upload was written over it (same name and
+			// extension).
+			if old != "" && old != relativePath {
+				replaced = append(replaced, old)
 			}
-			config.Wordmark = relativePath
+		case asset.value != nil && *asset.value == "":
+			*asset.current = ""
+			if old != "" {
+				replaced = append(replaced, old)
+			}
 		}
 	}
 
-	// Favicon processing
-	if request.FaviconBase64 == "" && request.Favicon == "" {
-		// Remove file
-		if config.Favicon != "" {
-			c.removeBrandAsset(filepath.Join(mediaPath, strings.TrimPrefix(config.Favicon, "/media/")), "")
-		}
-		config.Favicon = ""
-	} else if request.FaviconBase64 != "" {
-		filename := "favicon" + c.getExtensionFromBase64(request.FaviconBase64)
-		targetDir := filepath.Join(mediaPath, "images/brand")
-		// Add file: remove the old one first, unless it is the very path about to be
-		// written (same name and extension), which the write replaces.
-		if config.Favicon != "" {
-			c.removeBrandAsset(filepath.Join(mediaPath, strings.TrimPrefix(config.Favicon, "/media/")), filepath.Join(targetDir, filename))
-		}
-
-		relativePath, err := c.processBinaryImage(request.FaviconBase64, filename, targetDir)
-		if err != nil {
-			return nil, fmt.Errorf("failed to process favicon: %w", err)
-		}
-		config.Favicon = relativePath
-	}
-
-	// OG Image processing
-	if request.OGBase64 == "" && request.OG == "" {
-		// Remove file
-		if config.OG != "" {
-			c.removeBrandAsset(filepath.Join(mediaPath, strings.TrimPrefix(config.OG, "/media/")), "")
-		}
-		config.OG = ""
-	} else if request.OGBase64 != "" {
-		newVersion := time.Now().Unix()
-		filename := fmt.Sprintf("og-v%d%s", newVersion, c.getExtensionFromBase64(request.OGBase64))
-		targetDir := filepath.Join(mediaPath, "images/brand")
-		// Add file: remove the old one first, unless it is the very path about to be
-		// written (same name and extension), which the write replaces.
-		if config.OG != "" {
-			c.removeBrandAsset(filepath.Join(mediaPath, strings.TrimPrefix(config.OG, "/media/")), filepath.Join(targetDir, filename))
-		}
-
-		relativePath, err := c.processBinaryImage(request.OGBase64, filename, targetDir)
-		if err != nil {
-			return nil, fmt.Errorf("failed to process OG image: %w", err)
-		}
-		config.OG = relativePath
-		config.StylesVer = newVersion
-	}
-
-	// OG Logo processing
-	if request.OGLogoBase64 == "" && request.OGLogo == "" {
-		// Remove file
-		if config.OGLogo != "" {
-			c.removeBrandAsset(filepath.Join(mediaPath, strings.TrimPrefix(config.OGLogo, "/media/")), "")
-		}
-		config.OGLogo = ""
-	} else if request.OGLogoBase64 != "" {
-		newVersion := time.Now().Unix()
-		filename := fmt.Sprintf("oglogo-v%d%s", newVersion, c.getExtensionFromBase64(request.OGLogoBase64))
-		targetDir := filepath.Join(mediaPath, "images/brand")
-		// Add file: remove the old one first, unless it is the very path about to be
-		// written (same name and extension), which the write replaces.
-		if config.OGLogo != "" {
-			c.removeBrandAsset(filepath.Join(mediaPath, strings.TrimPrefix(config.OGLogo, "/media/")), filepath.Join(targetDir, filename))
-		}
-
-		relativePath, err := c.processBinaryImage(request.OGLogoBase64, filename, targetDir)
-		if err != nil {
-			return nil, fmt.Errorf("failed to process OG logo: %w", err)
-		}
-		config.OGLogo = relativePath
-		config.StylesVer = newVersion
-	}
-
-	return &config, nil
+	return &config, replaced, nil
 }
 
-// removeBrandAsset deletes a replaced or removed brand asset synchronously. It skips the
-// delete when oldPath is the path about to be written (keepPath), so a same-name
-// replace keeps the new file. A file already gone counts as removed; any other failure
-// is logged at Warn.
-func (c *ConfigService) removeBrandAsset(oldPath, keepPath string) {
-	if oldPath == keepPath {
-		return
-	}
-	if err := os.Remove(oldPath); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		c.logger.Content().Warn("Failed to remove old brand asset", "path", oldPath, "error", err)
+// RemoveBrandAssets deletes brand asset files that a saved update replaced or removed.
+// Each media path must lie under images/brand of mediaPath; anything else is left in
+// place and logged. A file already gone counts as removed; any other failure is
+// logged at Warn.
+func (c *ConfigService) RemoveBrandAssets(mediaPath string, mediaURLs []string) {
+	for _, mediaURL := range mediaURLs {
+		path, err := utilities.ResolveMediaURL(mediaPath, mediaURL, "images/brand")
+		if err != nil {
+			if !errors.Is(err, fs.ErrNotExist) {
+				c.logger.Content().Warn("Refused to remove brand asset outside the brand images directory", "path", mediaURL, "error", err)
+			}
+			continue
+		}
+		if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			c.logger.Content().Warn("Failed to remove old brand asset", "path", path, "error", err)
+		}
 	}
 }
 
@@ -712,22 +664,7 @@ func (c *ConfigService) updateBrandConfigFields(config *types.BrandConfig, reque
 		config.Socials = request.Socials
 	}
 
-	// Handle asset URLs only when not uploading new files (strings protected with != "")
-	if request.Logo != "" && request.LogoBase64 == "" {
-		config.Logo = request.Logo
-	}
-	if request.Wordmark != "" && request.WordmarkBase64 == "" {
-		config.Wordmark = request.Wordmark
-	}
-	if request.OG != "" && request.OGBase64 == "" {
-		config.OG = request.OG
-	}
-	if request.OGLogo != "" && request.OGLogoBase64 == "" {
-		config.OGLogo = request.OGLogo
-	}
-	if request.Favicon != "" && request.FaviconBase64 == "" {
-		config.Favicon = request.Favicon
-	}
+	// The five asset fields are applied by processBase64Assets.
 
 	if request.SiteInit != nil {
 		config.SiteInit = *request.SiteInit

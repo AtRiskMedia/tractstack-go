@@ -7,6 +7,8 @@ import (
 	"regexp"
 	"strings"
 	"syscall"
+
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/utilities"
 )
 
 // StateDir is the concierge CSV trigger mailbox (t8k-concierge.sh hardcodes it).
@@ -89,79 +91,10 @@ func isWritableDir(dir string) bool {
 }
 
 // ResolveUnderRoot cleans relPath, rejects absolute paths and "..", EvalSymlinks the
-// root, and requires the result to stay under that root.
+// root, and requires the result to stay under that root. It is
+// utilities.ResolveUnderRoot, kept here for the extend callers.
 func ResolveUnderRoot(root, relPath string) (string, error) {
-	if relPath == "" {
-		return "", fmt.Errorf("path is empty")
-	}
-	if filepath.IsAbs(relPath) {
-		return "", fmt.Errorf("path must be relative")
-	}
-	cleaned := filepath.Clean(relPath)
-	if cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
-		return "", fmt.Errorf("path must not contain ..")
-	}
-	if strings.Contains(relPath, "..") {
-		// Catch .. before Clean collapses (e.g. foo/../bar still has .. in input intent);
-		// after Clean, only paths that still escape are rejected above.
-		parts := strings.Split(filepath.ToSlash(relPath), "/")
-		for _, p := range parts {
-			if p == ".." {
-				return "", fmt.Errorf("path must not contain ..")
-			}
-		}
-	}
-
-	resolvedRoot, err := filepath.EvalSymlinks(root)
-	if err != nil {
-		return "", fmt.Errorf("resolve root: %w", err)
-	}
-	abs := filepath.Join(resolvedRoot, cleaned)
-	// If the target exists, resolve symlinks on the full path; otherwise resolve
-	// existing parents so a symlink escape in an intermediate segment is caught.
-	resolved, err := evalExistingPrefix(abs)
-	if err != nil {
-		return "", err
-	}
-	rel, err := filepath.Rel(resolvedRoot, resolved)
-	if err != nil {
-		return "", fmt.Errorf("path escapes root")
-	}
-	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return "", fmt.Errorf("path escapes root")
-	}
-	return resolved, nil
-}
-
-func evalExistingPrefix(path string) (string, error) {
-	cur := path
-	var missing []string
-	for {
-		resolved, err := filepath.EvalSymlinks(cur)
-		if err == nil {
-			if len(missing) == 0 {
-				return resolved, nil
-			}
-			return filepath.Join(append([]string{resolved}, reverse(missing)...)...), nil
-		}
-		if !os.IsNotExist(err) {
-			return "", err
-		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return "", fmt.Errorf("resolve path: %w", err)
-		}
-		missing = append(missing, filepath.Base(cur))
-		cur = parent
-	}
-}
-
-func reverse(s []string) []string {
-	out := make([]string, len(s))
-	for i := range s {
-		out[i] = s[len(s)-1-i]
-	}
-	return out
+	return utilities.ResolveUnderRoot(root, relPath)
 }
 
 // IsDeniedSourcePath reports whether a cleaned relative source path hits a denied prefix.

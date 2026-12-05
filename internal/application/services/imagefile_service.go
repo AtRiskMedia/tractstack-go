@@ -3,9 +3,10 @@
 package services
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -13,7 +14,7 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/security"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
-	"github.com/AtRiskMedia/tractstack-go/pkg/config"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/utilities"
 )
 
 // ImageFileService orchestrates imagefile operations with cache-first repository pattern
@@ -127,50 +128,6 @@ func (s *ImageFileService) Create(tenantCtx *tenant.Context, imageFile *content.
 	return nil
 }
 
-// Update updates an existing imagefile
-func (s *ImageFileService) Update(tenantCtx *tenant.Context, imageFile *content.ImageFileNode) error {
-	start := time.Now()
-	if imageFile == nil {
-		return fmt.Errorf("imagefile cannot be nil")
-	}
-	if imageFile.ID == "" {
-		return fmt.Errorf("imagefile ID cannot be empty")
-	}
-	if imageFile.Filename == "" {
-		return fmt.Errorf("imagefile filename cannot be empty")
-	}
-	if imageFile.Src == "" {
-		return fmt.Errorf("imagefile Src cannot be empty")
-	}
-
-	imageFileRepo := tenantCtx.ImageFileRepo()
-
-	existing, err := imageFileRepo.FindByID(tenantCtx.TenantID, imageFile.ID)
-	if err != nil {
-		return fmt.Errorf("failed to verify imagefile %s exists: %w", imageFile.ID, err)
-	}
-	if existing == nil {
-		return fmt.Errorf("imagefile %s not found", imageFile.ID)
-	}
-
-	err = imageFileRepo.Update(tenantCtx.TenantID, imageFile)
-	if err != nil {
-		return fmt.Errorf("failed to update imagefile %s: %w", imageFile.ID, err)
-	}
-
-	// Surgically update the item in the item cache. The ID list is not affected.
-	tenantCtx.CacheManager.SetFile(tenantCtx.TenantID, imageFile)
-	if err := s.contentMapService.RefreshContentMap(tenantCtx, tenantCtx.GetCacheManager()); err != nil {
-		s.logger.Content().Error("Failed to refresh content map after imagefile update",
-			"error", err, "imageFileId", imageFile.ID, "tenantId", tenantCtx.TenantID)
-	}
-
-	s.logger.Content().Info("Successfully updated imagefile", "tenantId", tenantCtx.TenantID, "imagefileId", imageFile.ID, "filename", imageFile.Filename, "duration", time.Since(start))
-	s.logger.Perf().Info("Performance for UpdateImageFile", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "imageFileId", imageFile.ID)
-
-	return nil
-}
-
 // Delete deletes an imagefile from the database and removes its associated physical files from disk.
 func (s *ImageFileService) Delete(tenantCtx *tenant.Context, id string) error {
 	start := time.Now()
@@ -191,36 +148,13 @@ func (s *ImageFileService) Delete(tenantCtx *tenant.Context, id string) error {
 		return nil
 	}
 
-	// Step 2: Delete the physical files from disk.
-	mediaPath := filepath.Join(config.BackendPath, "config", tenantCtx.TenantID, "media")
-	var pathsToDelete []string
-
-	// Add the main src file
-	if imageFileToDelete.Src != "" {
-		pathsToDelete = append(pathsToDelete, imageFileToDelete.Src)
+	// Step 2: Delete the physical files from disk. Only paths under the tenant's
+	// media/images directory are removed.
+	diskPaths, refused := imageFileDiskPaths(tenant.MediaPath(tenantCtx.TenantID), imageFileToDelete.Src, imageFileToDelete.SrcSet)
+	for _, refusedPath := range refused {
+		s.logger.Content().Warn("Refused to delete image file outside the media images directory", "path", refusedPath, "imagefileId", id)
 	}
-
-	// Add all files from the srcSet
-	if imageFileToDelete.SrcSet != nil && *imageFileToDelete.SrcSet != "" {
-		// Example srcSet: "/path1 1920w, /path2 1080w"
-		pairs := strings.Split(*imageFileToDelete.SrcSet, ",")
-		for _, pair := range pairs {
-			parts := strings.Fields(strings.TrimSpace(pair))
-			if len(parts) > 0 {
-				pathsToDelete = append(pathsToDelete, parts[0])
-			}
-		}
-	}
-
-	for _, relativePath := range pathsToDelete {
-		// Convert relative URL path to absolute disk path
-		// e.g., /media/images/resources/file.webp -> /server/config/tenant/media/images/resources/file.webp
-		if !strings.HasPrefix(relativePath, "/media/") {
-			s.logger.Content().Warn("Cannot delete file with invalid path prefix", "path", relativePath)
-			continue
-		}
-		absolutePath := filepath.Join(mediaPath, strings.TrimPrefix(relativePath, "/media/"))
-
+	for _, absolutePath := range diskPaths {
 		err := os.Remove(absolutePath)
 		// We log an error but don't fail the whole operation if a file doesn't exist.
 		if err != nil && !os.IsNotExist(err) {
@@ -248,4 +182,35 @@ func (s *ImageFileService) Delete(tenantCtx *tenant.Context, id string) error {
 	s.logger.Perf().Info("Performance for DeleteImageFile", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "imageFileId", id)
 
 	return nil
+}
+
+// imageFileDiskPaths returns the files on disk behind an image file record: its src
+// and every srcSet entry, each resolved under mediaPath's images directory. Stored
+// paths that are not /media/images/... or that leave the media root are returned as
+// refused. A missing media root means there is nothing to delete.
+func imageFileDiskPaths(mediaPath, src string, srcSet *string) (paths, refused []string) {
+	var urlPaths []string
+	if src != "" {
+		urlPaths = append(urlPaths, src)
+	}
+	if srcSet != nil && *srcSet != "" {
+		// Example srcSet: "/path1 1920w, /path2 1080w"
+		for _, pair := range strings.Split(*srcSet, ",") {
+			parts := strings.Fields(strings.TrimSpace(pair))
+			if len(parts) > 0 {
+				urlPaths = append(urlPaths, parts[0])
+			}
+		}
+	}
+	for _, urlPath := range urlPaths {
+		resolved, err := utilities.ResolveMediaURL(mediaPath, urlPath, "images")
+		if err != nil {
+			if !errors.Is(err, fs.ErrNotExist) {
+				refused = append(refused, urlPath)
+			}
+			continue
+		}
+		paths = append(paths, resolved)
+	}
+	return paths, refused
 }

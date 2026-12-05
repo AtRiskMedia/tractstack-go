@@ -16,6 +16,7 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/types"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/utilities"
 )
 
 // PageRecipe is the root schema of a page recipe (v1): everything needed to
@@ -148,12 +149,10 @@ const RecipeDefaultSeekButtonLabel = "Watch this Moment"
 // bunnyCodeHookPrefix starts the copy of a Bunny player code node.
 const bunnyCodeHookPrefix = "bunny("
 
-var recipeNamePattern = regexp.MustCompile(`^[a-z0-9-]+$`)
-
 // IsValidRecipePathParam reports whether a recipe category or name is safe to
-// use as a path element.
+// use as a path element (utilities.IsValidPathParam).
 func IsValidRecipePathParam(value string) bool {
-	return recipeNamePattern.MatchString(value)
+	return utilities.IsValidPathParam(value)
 }
 
 // RecipeValidationItem is one validation finding. Field is the JSON path into

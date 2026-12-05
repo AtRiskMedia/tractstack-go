@@ -16,7 +16,6 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/security"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
-	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 )
 
 // ResourceService orchestrates resource operations with cache-first repository pattern
@@ -506,7 +505,7 @@ func (s *ResourceService) UpsertShopifyResource(tenantCtx *tenant.Context, resou
 	}
 
 	// 6. Image Processing and Change Detection
-	mediaPath := filepath.Join(config.BackendPath, "config", tenantCtx.TenantID, "media")
+	mediaPath := tenant.MediaPath(tenantCtx.TenantID)
 	processor := media.NewImageProcessor(mediaPath)
 
 	// Process Main Image

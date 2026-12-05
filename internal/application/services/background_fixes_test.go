@@ -86,9 +86,9 @@ func TestProcessBase64AssetsReplaceSameNameKeepsFile(t *testing.T) {
 	request := &BrandConfigUpdateRequest{
 		LogoBase64:     newPNG,
 		WordmarkBase64: newSVG,
-		Favicon:        "/media/images/brand/favicon.ico",
-		OG:             "/media/images/brand/og.png",
-		OGLogo:         "/media/images/brand/oglogo.png",
+		Favicon:        strPtr("/media/images/brand/favicon.ico"),
+		OG:             strPtr("/media/images/brand/og.png"),
+		OGLogo:         strPtr("/media/images/brand/oglogo.png"),
 	}
 	current := &types.BrandConfig{
 		Logo:     "/media/images/brand/logo.png",
@@ -102,10 +102,13 @@ func TestProcessBase64AssetsReplaceSameNameKeepsFile(t *testing.T) {
 	// test sleeps, which is the order that used to delete the new file (the old remove ran
 	// in a goroutine, after the write). The synchronous remove has nothing left to run.
 	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
-	got, err := NewConfigService(workerTestLogger(t)).processBase64Assets(media, request, current)
+	service := NewConfigService(workerTestLogger(t))
+	got, replaced, err := service.processBase64Assets(media, request, current)
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The replaced files are removed once the config is saved (plan 12).
+	service.RemoveBrandAssets(media, replaced)
 	time.Sleep(50 * time.Millisecond)
 
 	data, err := os.ReadFile(oldLogo)

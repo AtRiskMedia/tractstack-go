@@ -162,6 +162,9 @@ func (a *AuthService) CreateLead(firstName, email, password, contactPersona, sho
 
 // GenerateJWT creates a JWT token with given claims
 func (a *AuthService) GenerateJWT(claims jwt.MapClaims, jwtSecret string) (string, error) {
+	if jwtSecret == "" {
+		return "", security.ErrEmptyJWTSecret
+	}
 	if _, ok := claims["iat"]; !ok {
 		claims["iat"] = time.Now().UTC().Unix()
 	}

@@ -11,8 +11,8 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/entities/content"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/media"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/AtRiskMedia/tractstack-go/internal/presentation/http/middleware"
-	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 	"github.com/gin-gonic/gin"
 	"github.com/oklog/ulid/v2"
 )
@@ -21,11 +21,6 @@ import (
 type OGImageUploadRequest struct {
 	Data     string `json:"data" binding:"required"`
 	Filename string `json:"filename" binding:"required"`
-}
-
-// OGImageDeleteRequest represents the request body for OG image deletion
-type OGImageDeleteRequest struct {
-	Path string `json:"path" binding:"required"`
 }
 
 // ImageFileIDsRequest represents the request body for bulk imagefile loading
@@ -170,14 +165,14 @@ func (h *ImageFileHandlers) CreateFile(c *gin.Context) {
 	fileID := ulid.Make().String()
 
 	// Get tenant's media path and create ImageProcessor
-	mediaPath := filepath.Join(config.BackendPath, "config", tenantCtx.TenantID, "media")
+	mediaPath := tenant.MediaPath(tenantCtx.TenantID)
 	processor := media.NewImageProcessor(mediaPath)
 
 	// Process the image and generate responsive versions
 	src, srcSet, err := processor.ProcessContentImageWithSizes(requestData.Base64Data, fileID)
 	if err != nil {
 		h.logger.Content().Error("Failed to process content image", "error", err, "fileID", fileID)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to process image", "details": err.Error()})
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to process image"})
 		return
 	}
 
@@ -221,43 +216,6 @@ func (h *ImageFileHandlers) CreateFile(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusCreated, response)
-}
-
-// UpdateFile updates an existing imagefile
-func (h *ImageFileHandlers) UpdateFile(c *gin.Context) {
-	tenantCtx, exists := middleware.GetTenantContext(c)
-	start := time.Now()
-	h.logger.Content().Debug("Received update imagefile request", "method", c.Request.Method, "path", c.Request.URL.Path, "fileId", c.Param("id"))
-	if !exists {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
-		return
-	}
-
-	fileID := c.Param("id")
-	if fileID == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "imagefile ID is required"})
-		return
-	}
-
-	var imageFile content.ImageFileNode
-	if err := c.ShouldBindJSON(&imageFile); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body", "details": err.Error()})
-		return
-	}
-	imageFile.ID = fileID
-
-	if err := h.imageFileService.Update(tenantCtx, &imageFile); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-		return
-	}
-
-	h.logger.Content().Info("Update imagefile request completed", "fileId", imageFile.ID, "filename", imageFile.Filename, "duration", time.Since(start))
-	h.logger.Perf().Info("Performance for UpdateFile request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "fileId", imageFile.ID)
-
-	c.JSON(http.StatusOK, gin.H{
-		"message": "imagefile updated successfully",
-		"fileId":  imageFile.ID,
-	})
 }
 
 // DeleteFile deletes an imagefile
@@ -324,16 +282,20 @@ func (h *ImageFileHandlers) UploadOGImage(c *gin.Context) {
 	if dashIndex := strings.Index(req.Filename, "-"); dashIndex != -1 {
 		nodeID = req.Filename[:dashIndex]
 	}
+	if !media.IsValidOGNodeID(nodeID) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid filename"})
+		return
+	}
 
 	// Get tenant's media path and create ImageProcessor
-	mediaPath := filepath.Join(config.BackendPath, "config", tenantCtx.TenantID, "media")
+	mediaPath := tenant.MediaPath(tenantCtx.TenantID)
 	processor := media.NewImageProcessor(mediaPath)
 
 	// Process the image and generate thumbnails
 	originalPath, thumbnailPaths, err := processor.ProcessOGImageWithThumbnails(req.Data, nodeID)
 	if err != nil {
 		h.logger.Content().Error("Failed to process OG image", "error", err, "nodeID", nodeID)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to process image", "details": err.Error()})
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to process image"})
 		return
 	}
 
@@ -351,62 +313,5 @@ func (h *ImageFileHandlers) UploadOGImage(c *gin.Context) {
 		"path":       originalPath,
 		"thumbnails": thumbnailPaths,
 		"message":    "OG image uploaded successfully",
-	})
-}
-
-// DeleteOGImage handles OG image deletion for StoryFragments
-func (h *ImageFileHandlers) DeleteOGImage(c *gin.Context) {
-	tenantCtx, exists := middleware.GetTenantContext(c)
-	start := time.Now()
-	h.logger.Content().Debug("Received delete OG image request", "method", c.Request.Method, "path", c.Request.URL.Path)
-
-	if !exists {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
-		return
-	}
-
-	var req OGImageDeleteRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body", "details": err.Error()})
-		return
-	}
-
-	// Validate image path
-	if req.Path == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "image path cannot be empty"})
-		return
-	}
-
-	// Extract nodeID from path for cache invalidation
-	filename := filepath.Base(req.Path)
-	nodeID := filename
-	if dashIndex := strings.Index(filename, "-"); dashIndex != -1 {
-		nodeID = filename[:dashIndex]
-	}
-
-	// Get tenant's media path and create ImageProcessor
-	mediaPath := filepath.Join(config.BackendPath, "config", tenantCtx.TenantID, "media")
-	processor := media.NewImageProcessor(mediaPath)
-
-	// Delete the image and its thumbnails
-	err := processor.DeleteOGImageAndThumbnails(req.Path)
-	if err != nil {
-		h.logger.Content().Error("Failed to delete OG image", "error", err, "path", req.Path)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to delete image", "details": err.Error()})
-		return
-	}
-
-	// Invalidate StoryFragment cache
-	if nodeID != "" {
-		tenantCtx.CacheManager.InvalidateStoryFragment(tenantCtx.TenantID, nodeID)
-		tenantCtx.CacheManager.InvalidateFullContentMap(tenantCtx.TenantID)
-	}
-
-	h.logger.Content().Info("Delete OG image request completed", "path", req.Path, "nodeID", nodeID, "duration", time.Since(start))
-	h.logger.Perf().Info("Performance for DeleteOGImage request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "path", req.Path)
-
-	c.JSON(http.StatusOK, gin.H{
-		"success": true,
-		"message": "OG image and thumbnails deleted successfully",
 	})
 }

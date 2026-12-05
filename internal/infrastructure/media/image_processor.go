@@ -3,8 +3,10 @@ package media
 
 import (
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -12,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/utilities"
 	"github.com/chai2010/webp"
 	"github.com/disintegration/imaging"
 )
@@ -26,83 +29,6 @@ func NewImageProcessor(basePath string) *ImageProcessor {
 	return &ImageProcessor{
 		basePath: basePath,
 	}
-}
-
-// ProcessBase64Image handles any base64 image upload with automatic format detection
-// Returns the full file path on disk
-func (p *ImageProcessor) ProcessBase64Image(data, filename, subdir string) (string, error) {
-	if data == "" {
-		return "", fmt.Errorf("empty base64 data")
-	}
-
-	// Extract file extension from MIME type
-	ext := extractExtension(data)
-	if ext == "" {
-		return "", fmt.Errorf("unsupported image format")
-	}
-
-	// Construct filename with extension
-	fullFilename := fmt.Sprintf("%s.%s", filename, ext)
-
-	// Create target directory
-	targetDir := filepath.Join(p.basePath, subdir)
-	if err := os.MkdirAll(targetDir, 0o755); err != nil {
-		return "", fmt.Errorf("failed to create directory: %w", err)
-	}
-
-	// Route to appropriate processor based on format
-	if strings.Contains(data, "image/svg+xml") {
-		return processSVG(data, fullFilename, targetDir)
-	}
-	return processBinaryImage(data, fullFilename, targetDir)
-}
-
-// ProcessVersionedImage handles brand asset uploads with timestamp versioning and cleanup
-// Used for og and oglogo assets only - returns relative URL path and new version timestamp
-func (p *ImageProcessor) ProcessVersionedImage(data, baseFilename, subdir string, currentVersion int64) (string, int64, error) {
-	if data == "" {
-		return "", 0, fmt.Errorf("empty base64 data")
-	}
-
-	// Extract file extension
-	ext := extractExtension(data)
-	if ext == "" {
-		return "", 0, fmt.Errorf("unsupported image format")
-	}
-
-	// Create target directory
-	targetDir := filepath.Join(p.basePath, subdir)
-	if err := os.MkdirAll(targetDir, 0o755); err != nil {
-		return "", 0, fmt.Errorf("failed to create directory: %w", err)
-	}
-
-	// Delete old versioned file if exists
-	if currentVersion > 0 {
-		deleteVersionedFile(baseFilename, currentVersion, targetDir)
-	}
-
-	// Generate new timestamp
-	newVersion := time.Now().Unix()
-	versionedFilename := fmt.Sprintf("%s-%d.%s", baseFilename, newVersion, ext)
-
-	// Process the image
-	var err error
-	if strings.Contains(data, "image/svg+xml") {
-		_, err = processSVG(data, versionedFilename, targetDir)
-	} else {
-		_, err = processBinaryImage(data, versionedFilename, targetDir)
-	}
-
-	if err != nil {
-		return "", 0, err
-	}
-
-	// Return relative URL path for serving by nginx
-	relativePath := filepath.Join("/media", subdir, versionedFilename)
-	// Ensure forward slashes for URLs
-	relativePath = strings.ReplaceAll(relativePath, "\\", "/")
-
-	return relativePath, newVersion, nil
 }
 
 // processSVG handles SVG-specific base64 processing
@@ -148,38 +74,45 @@ func extractExtension(data string) string {
 	}
 }
 
-// deleteVersionedFile cleans up old versioned files before new upload
-func deleteVersionedFile(baseFilename string, version int64, targetDir string) {
-	// Try common extensions
-	extensions := []string{"svg", "png", "jpg", "jpeg", "ico", "webp"}
+// ogNodeIDPattern is what an OG image's node id may look like: node ids are ULIDs, and
+// the id becomes part of a file name under images/og and images/thumbs.
+var ogNodeIDPattern = regexp.MustCompile(`^[A-Za-z0-9_]{1,64}$`)
 
-	for _, ext := range extensions {
-		oldFilename := fmt.Sprintf("%s-%d.%s", baseFilename, version, ext)
-		oldPath := filepath.Join(targetDir, oldFilename)
-
-		defer func() {
-			if err := os.Remove(oldPath); err != nil {
-				fmt.Printf("[ERROR] Failed to remove original file: %v\n", err)
-			}
-		}()
-	}
+// IsValidOGNodeID reports whether nodeID is safe to use in an OG image file name.
+func IsValidOGNodeID(nodeID string) bool {
+	return ogNodeIDPattern.MatchString(nodeID)
 }
 
-// DeleteOGImageAndThumbnails removes OG image and associated thumbnails
+// DeleteOGImageAndThumbnails removes an OG image and its three thumbnails. The image
+// must lie under images/og of this processor's media root; a legacy stored value of
+// /images/og/<name> is read as /media/images/og/<name>. A missing media root means
+// there is nothing to delete.
 func (p *ImageProcessor) DeleteOGImageAndThumbnails(imagePath string) error {
 	if imagePath == "" {
 		return fmt.Errorf("empty image path")
 	}
+	if strings.HasPrefix(imagePath, "/images/og/") {
+		imagePath = "/media" + imagePath
+	}
 
-	// Extract filename and base name
-	filename := filepath.Base(imagePath)
+	originalPath, err := utilities.ResolveMediaURL(p.basePath, imagePath, "images/og")
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("refused OG image path: %w", err)
+	}
+
+	// Thumbnails are named after the original's base name, so they stay in this
+	// media root's thumbs directory.
+	filename := filepath.Base(originalPath)
 	basename := filename
 	if dotIndex := strings.LastIndex(filename, "."); dotIndex != -1 {
 		basename = filename[:dotIndex]
 	}
-
-	// Remove original image
-	originalPath := filepath.Join(p.basePath, strings.TrimPrefix(imagePath, "/media/"))
+	if basename == "" || basename == "." || basename == ".." {
+		return fmt.Errorf("refused OG image path: bad file name")
+	}
 
 	if err := os.Remove(originalPath); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("failed to remove original image: %w", err)
@@ -266,23 +199,35 @@ func (p *ImageProcessor) ProcessOGImageWithThumbnails(data, nodeID string) (stri
 		return "", nil, fmt.Errorf("unsupported image format")
 	}
 
+	if !IsValidOGNodeID(nodeID) {
+		return "", nil, fmt.Errorf("invalid OG image node id")
+	}
+
 	// Generate timestamped filename: {nodeID}-{timestamp}.{ext}
 	timestamp := time.Now().UnixMilli()
 	filename := fmt.Sprintf("%s-%d.%s", nodeID, timestamp, ext)
 
 	// Create directories
-	ogDir := filepath.Join(p.basePath, "images", "og")
-	thumbsDir := filepath.Join(p.basePath, "images", "thumbs")
-
-	if err := os.MkdirAll(ogDir, 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(p.basePath, "images", "og"), 0o755); err != nil {
 		return "", nil, fmt.Errorf("failed to create og directory: %w", err)
 	}
-	if err := os.MkdirAll(thumbsDir, 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(p.basePath, "images", "thumbs"), 0o755); err != nil {
 		return "", nil, fmt.Errorf("failed to create thumbs directory: %w", err)
 	}
 
+	// Resolve the final original path and the thumbnails directory under the media
+	// root before writing anything.
+	ogTarget, err := utilities.ResolveUnderRoot(p.basePath, filepath.Join("images", "og", filename))
+	if err != nil {
+		return "", nil, fmt.Errorf("refused OG image path: %w", err)
+	}
+	thumbsDir, err := utilities.ResolveUnderRoot(p.basePath, filepath.Join("images", "thumbs"))
+	if err != nil {
+		return "", nil, fmt.Errorf("refused OG thumbnails path: %w", err)
+	}
+
 	// Save original image to /images/og/
-	originalPath, err := processBinaryImage(data, filename, ogDir)
+	originalPath, err := processBinaryImage(data, filepath.Base(ogTarget), filepath.Dir(ogTarget))
 	if err != nil {
 		return "", nil, fmt.Errorf("failed to save original image: %w", err)
 	}

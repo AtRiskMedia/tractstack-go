@@ -564,12 +564,10 @@ func registerTenantRoutes(
 
 			// File - Write
 			protectedNodes.POST("/files/create", imageFileHandlers.CreateFile)
-			protectedNodes.PUT("/files/:id", imageFileHandlers.UpdateFile)
 			protectedNodes.DELETE("/files/:id", imageFileHandlers.DeleteFile)
 
 			// OG Images - Write
 			protectedNodes.POST("/images/og", imageFileHandlers.UploadOGImage)
-			protectedNodes.DELETE("/images/og", imageFileHandlers.DeleteOGImage)
 
 			// Epinet - Write
 			protectedNodes.POST("/epinets/create", epinetHandlers.CreateEpinet)

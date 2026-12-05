@@ -4,12 +4,10 @@ package handlers
 import (
 	"fmt"
 	"net/http"
-	"path/filepath"
 	"time"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/application/services"
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/entities/content"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/media"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/AtRiskMedia/tractstack-go/internal/presentation/http/middleware"
@@ -298,6 +296,11 @@ func (h *StoryFragmentHandlers) CreateStoryFragment(c *gin.Context) {
 		"paneIDsCount", len(sf.PaneIDs),
 		"paneIDs", sf.PaneIDs)
 
+	if err := checkSocialImagePath(tenantCtx.TenantID, sf.SocialImagePath, nil); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
 	if err := h.storyFragmentService.Create(tenantCtx, &sf); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
@@ -335,6 +338,23 @@ func (h *StoryFragmentHandlers) UpdateStoryFragment(c *gin.Context) {
 	}
 
 	sf.ID = storyFragmentID
+
+	existingFragment, err := h.storyFragmentService.GetByID(tenantCtx, storyFragmentID)
+	if err != nil {
+		h.logger.Content().Error("Failed to get existing storyfragment", "error", err, "storyFragmentId", storyFragmentID)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to get existing storyfragment"})
+		return
+	}
+	// A copy of the stored value: the fragment may be the cached node.
+	var storedSocialImagePath *string
+	if existingFragment != nil && existingFragment.SocialImagePath != nil {
+		stored := *existingFragment.SocialImagePath
+		storedSocialImagePath = &stored
+	}
+	if err := checkSocialImagePath(tenantCtx.TenantID, sf.SocialImagePath, storedSocialImagePath); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
 
 	if err := h.storyFragmentService.Update(tenantCtx, &sf); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
@@ -515,40 +535,32 @@ func (h *StoryFragmentHandlers) UpdateStoryFragmentComplete(c *gin.Context) {
 		return
 	}
 
-	shouldCleanup := false
-	if existingFragment != nil &&
-		existingFragment.SocialImagePath != nil &&
-		payload.SocialImagePath != nil &&
-		*existingFragment.SocialImagePath != "" {
-
-		oldPath := *existingFragment.SocialImagePath
-		newPath := *payload.SocialImagePath
-
-		// Normalize paths for comparison - extract just the filename part
-		oldFilename := filepath.Base(oldPath)
-		newFilename := filepath.Base(newPath)
-
-		// Only cleanup if the actual filenames are different
-		shouldCleanup = oldFilename != newFilename
+	// A copy of the stored value: the fragment may be the cached node.
+	var storedSocialImagePath *string
+	if existingFragment != nil && existingFragment.SocialImagePath != nil {
+		stored := *existingFragment.SocialImagePath
+		storedSocialImagePath = &stored
 	}
-
-	if shouldCleanup {
-		h.logger.Content().Info("Cleaning up old OG image", "storyFragmentId", storyFragmentID, "oldPath", *existingFragment.SocialImagePath, "newPath", *payload.SocialImagePath)
-
-		// Get tenant's media path and create ImageProcessor
-		mediaPath := filepath.Join("config", tenantCtx.TenantID, "media")
-		processor := media.NewImageProcessor(mediaPath)
-
-		// Delete old image and thumbnails (don't fail save if cleanup fails)
-		if err := processor.DeleteOGImageAndThumbnails(*existingFragment.SocialImagePath); err != nil {
-			h.logger.Content().Warn("Failed to cleanup old OG image", "error", err, "path", *existingFragment.SocialImagePath)
-		}
+	if err := checkSocialImagePath(tenantCtx.TenantID, payload.SocialImagePath, storedSocialImagePath); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
 	}
 
 	// Update the storyfragment
 	if err := h.storyFragmentService.UpdateComplete(tenantCtx, &payload); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
+	}
+
+	// Only once the page no longer points at it: remove the replaced OG image and its
+	// thumbnails (a failed cleanup does not fail the save).
+	cleaned, err := cleanupReplacedSocialImage(tenantCtx.TenantID, storedSocialImagePath, payload.SocialImagePath)
+	if cleaned {
+		if err != nil {
+			h.logger.Content().Warn("Failed to cleanup old OG image", "error", err, "path", *storedSocialImagePath, "storyFragmentId", storyFragmentID)
+		} else {
+			h.logger.Content().Info("Cleaned up old OG image", "storyFragmentId", storyFragmentID, "oldPath", *storedSocialImagePath, "newPath", *payload.SocialImagePath)
+		}
 	}
 
 	h.logger.Content().Info("Update storyfragment complete request completed", "storyFragmentId", payload.ID, "title", payload.Title, "slug", payload.Slug, "duration", time.Since(start))

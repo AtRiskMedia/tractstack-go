@@ -122,29 +122,6 @@ func (r *ImageFileRepository) Store(tenantID string, imageFile *content.ImageFil
 	return nil
 }
 
-// Update modifies an existing image file record in the persistence layer.
-func (r *ImageFileRepository) Update(tenantID string, imageFile *content.ImageFileNode) error {
-	query := `UPDATE files SET filename = ?, alt_description = ?, url = ?, src_set = ? WHERE id = ?`
-
-	start := time.Now()
-	r.logger.Database().Debug("Executing file update", "id", imageFile.ID)
-
-	_, err := r.db.Exec(query, imageFile.Filename, imageFile.AltDescription,
-		imageFile.Src, imageFile.SrcSet, imageFile.ID)
-	if err != nil {
-		r.logger.Database().Error("File update failed", "error", err.Error(), "id", imageFile.ID)
-		return fmt.Errorf("failed to update file: %w", err)
-	}
-
-	r.logger.Database().Info("File update completed", "id", imageFile.ID, "duration", time.Since(start))
-	duration := time.Since(start)
-	if duration > config.SlowQueryThreshold {
-		r.logger.LogSlowQuery(query, duration, tenantID)
-	}
-	r.cache.SetFile(tenantID, imageFile)
-	return nil
-}
-
 // Delete removes an image file record from the persistence layer by ID.
 func (r *ImageFileRepository) Delete(tenantID, id string) error {
 	query := `DELETE FROM files WHERE id = ?`

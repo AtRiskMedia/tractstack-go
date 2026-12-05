@@ -74,8 +74,14 @@ func (s *MultiTenantService) ProvisionTenant(req ProvisionRequest) error {
 		return err
 	}
 
-	jwtSecret, _ := security.GenerateSecureKey(64)
-	aesKey, _ := security.GenerateSecureKey(64)
+	jwtSecret, err := security.GenerateSecureKey(64)
+	if err != nil {
+		return fmt.Errorf("failed to generate JWT secret: %w", err)
+	}
+	aesKey, err := security.GenerateSecureKey(64)
+	if err != nil {
+		return fmt.Errorf("failed to generate AES key: %w", err)
+	}
 
 	var finalPasswordHash string
 	if req.AdminPasswordHash != "" {

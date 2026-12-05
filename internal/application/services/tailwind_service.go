@@ -115,7 +115,7 @@ func (s *TailwindService) UpdateTailwindCSS(tenantCtx *tenant.Context, frontendC
 	start := time.Now()
 
 	// Get media path
-	mediaPath := filepath.Join(config.BackendPath, "config", tenantCtx.TenantID, "media")
+	mediaPath := tenant.MediaPath(tenantCtx.TenantID)
 	stylesDir := filepath.Join(mediaPath, "css")
 
 	// Ensure styles directory exists

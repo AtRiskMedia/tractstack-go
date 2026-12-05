@@ -10,8 +10,15 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 )
 
+// ErrEmptyJWTSecret is returned when a token would be signed or checked with an empty
+// key: HMAC accepts an empty key, so anyone could sign a token that passes.
+var ErrEmptyJWTSecret = errors.New("jwt secret is empty")
+
 // ValidateJWT validates a JWT token and returns the claims
 func ValidateJWT(tokenString, jwtSecret string) (jwt.MapClaims, error) {
+	if jwtSecret == "" {
+		return nil, ErrEmptyJWTSecret
+	}
 	token, err := jwt.Parse(tokenString, func(_ *jwt.Token) (any, error) {
 		return []byte(jwtSecret), nil
 	}, jwt.WithValidMethods([]string{"HS256"}))
@@ -41,6 +48,9 @@ func GetProfileFromClaims(claims jwt.MapClaims) *user.Profile {
 
 // GenerateProfileToken creates a JWT token for a user profile
 func GenerateProfileToken(profile *user.Profile, jwtSecret, aesKey string) (string, error) {
+	if jwtSecret == "" {
+		return "", ErrEmptyJWTSecret
+	}
 	sharedULID := GenerateULID()
 	encryptedULID, err := Encrypt(sharedULID, aesKey)
 	if err != nil {

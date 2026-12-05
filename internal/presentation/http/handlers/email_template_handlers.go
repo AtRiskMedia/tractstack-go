@@ -55,8 +55,10 @@ func (h *EmailTemplateHandlers) HandleGetTemplate(c *gin.Context) {
 		return
 	}
 
-	category := c.Param("category")
-	templateName := c.Param("template")
+	category, templateName, ok := emailTemplatePathParams(c)
+	if !ok {
+		return
+	}
 
 	template, err := h.emailTemplateService.GetTemplate(tenantCtx.TenantID, category, templateName)
 	if err != nil {
@@ -76,8 +78,10 @@ func (h *EmailTemplateHandlers) HandleSaveTemplate(c *gin.Context) {
 		return
 	}
 
-	category := c.Param("category")
-	templateName := c.Param("template")
+	category, templateName, ok := emailTemplatePathParams(c)
+	if !ok {
+		return
+	}
 
 	var templateData services.EmailTemplate // Renamed to templateData to avoid shadowing the "html/template" package
 	if err := c.ShouldBindJSON(&templateData); err != nil {
@@ -141,4 +145,17 @@ func (h *EmailTemplateHandlers) HandlePreviewTemplate(c *gin.Context) {
 			"html":    body,
 		},
 	})
+}
+
+// emailTemplatePathParams reads and validates :category and :template before they
+// reach the file system, as the recipe routes do. It answers 400 and returns false
+// for a value that is not lowercase letters, digits and hyphens.
+func emailTemplatePathParams(c *gin.Context) (string, string, bool) {
+	category := c.Param("category")
+	templateName := c.Param("template")
+	if !services.IsValidRecipePathParam(category) || !services.IsValidRecipePathParam(templateName) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid template category or name"})
+		return "", "", false
+	}
+	return category, templateName, true
 }

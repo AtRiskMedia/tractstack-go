@@ -51,7 +51,6 @@ var bodyCaps = map[string]middleware.BodyCap{
 	"PUT /api/v1/nodes/tractstacks/:id":                 {Max: editorJSONBodyCap, ReadDeadline: raisedBodyReadWindow},
 	"POST /api/v1/nodes/beliefs/create":                 {Max: editorJSONBodyCap, ReadDeadline: raisedBodyReadWindow},
 	"PUT /api/v1/nodes/beliefs/:id":                     {Max: editorJSONBodyCap, ReadDeadline: raisedBodyReadWindow},
-	"PUT /api/v1/nodes/files/:id":                       {Max: editorJSONBodyCap, ReadDeadline: raisedBodyReadWindow},
 	"POST /api/v1/nodes/epinets/create":                 {Max: editorJSONBodyCap, ReadDeadline: raisedBodyReadWindow},
 	"PUT /api/v1/nodes/epinets/:id":                     {Max: editorJSONBodyCap, ReadDeadline: raisedBodyReadWindow},
 	"PUT /api/v1/transcripts/:id/edits":                 {Max: editorJSONBodyCap, ReadDeadline: raisedBodyReadWindow},

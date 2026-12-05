@@ -109,7 +109,6 @@ type ImageFileRepository interface {
 	FindAll(tenantID string) ([]*content.ImageFileNode, error)
 	FindByIDs(tenantID string, ids []string) ([]*content.ImageFileNode, error)
 	Store(tenantID string, imageFile *content.ImageFileNode) error
-	Update(tenantID string, imageFile *content.ImageFileNode) error
 	Delete(tenantID, id string) error
 }
 

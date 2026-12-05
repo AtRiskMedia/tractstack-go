@@ -4,7 +4,6 @@ package handlers
 import (
 	"errors"
 	"net/http"
-	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -13,7 +12,6 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/AtRiskMedia/tractstack-go/internal/presentation/http/middleware"
-	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 	"github.com/gin-gonic/gin"
 )
 
@@ -138,24 +136,33 @@ func (h *ConfigHandlers) UpdateBrandConfig(c *gin.Context) {
 	}
 
 	// Get media path
-	mediaPath := filepath.Join(config.BackendPath, "config", tenantCtx.Config.TenantID, "media")
+	mediaPath := tenant.MediaPath(tenantCtx.Config.TenantID)
 
 	// The update is applied to the published brand config, and the asset and CSS files
-	// are written, inside UpdateBrand, which serialises brand saves.
+	// are written, inside UpdateBrand, which serialises brand saves. Replaced or
+	// removed asset files are deleted only once the new brand.json is saved.
+	var replacedAssets []string
 	if _, err := h.configService.UpdateBrand(tenantCtx, func(cfg *tenant.Config) error {
 		if cfg.BrandConfig == nil {
 			return errors.New("Brand configuration not loaded")
 		}
-		updatedConfig, err := h.configService.ProcessBrandConfigUpdate(mediaPath, &request, cfg.BrandConfig)
+		updatedConfig, replaced, err := h.configService.ProcessBrandConfigUpdate(mediaPath, &request, cfg.BrandConfig)
 		if err != nil {
 			return err
 		}
 		cfg.BrandConfig = updatedConfig
+		replacedAssets = replaced
 		return nil
 	}); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		if errors.Is(err, services.ErrBrandAssetValue) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		h.logger.System().Error("Failed to update brand config", "error", err, "tenantId", tenantCtx.TenantID)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to update brand config"})
 		return
 	}
+	h.configService.RemoveBrandAssets(mediaPath, replacedAssets)
 
 	h.logger.System().Info("Update brand config request completed", "duration", time.Since(start))
 	h.logger.Perf().Info("Performance for UpdateBrandConfig request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)

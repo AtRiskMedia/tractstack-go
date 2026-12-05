@@ -15,7 +15,6 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/utilities"
 	"github.com/AtRiskMedia/tractstack-go/internal/presentation/http/middleware"
-	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 	"github.com/gin-gonic/gin"
 	"github.com/oklog/ulid/v2"
 )
@@ -274,7 +273,7 @@ func (h *ResourceHandlers) CreateResource(c *gin.Context) {
 
 			fileIDs, err := h.processResourceImages(tenantCtx, &resource)
 			if err != nil {
-				c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to process resource images", "details": err.Error()})
+				c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to process resource images"})
 				return
 			}
 
@@ -298,7 +297,7 @@ func (h *ResourceHandlers) CreateResource(c *gin.Context) {
 
 	fileIDs, err := h.processResourceImages(tenantCtx, &resource)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to process resource images", "details": err.Error()})
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to process resource images"})
 		return
 	}
 
@@ -390,7 +389,7 @@ func (h *ResourceHandlers) UpdateResource(c *gin.Context) {
 	// Step 4: Process any new Base64 images in the payload.
 	newFileIDs, err := h.processResourceImages(tenantCtx, &updatedResource)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to process resource images", "details": err.Error()})
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to process resource images"})
 		return
 	}
 
@@ -459,7 +458,7 @@ func (h *ResourceHandlers) processResourceImages(tenantCtx *tenant.Context, reso
 		return createdFileIDs, nil
 	}
 
-	mediaPath := filepath.Join(config.BackendPath, "config", tenantCtx.TenantID, "media")
+	mediaPath := tenant.MediaPath(tenantCtx.TenantID)
 	processor := media.NewImageProcessor(mediaPath)
 
 	for key, value := range resource.OptionsPayload {
