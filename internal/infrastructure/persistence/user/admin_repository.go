@@ -46,11 +46,6 @@ func (r *SQLAdminRepository) FindByEmail(email string) (*user.Admin, error) {
 	return r.scanAdmin(row)
 }
 
-func (r *SQLAdminRepository) FindMain() (*user.Admin, error) {
-	row := r.db.QueryRow(`SELECT ` + adminSelectCols + ` FROM admins WHERE is_main = 1 LIMIT 1`)
-	return r.scanAdmin(row)
-}
-
 func (r *SQLAdminRepository) List() ([]*user.Admin, error) {
 	rows, err := r.db.Query(`SELECT ` + adminSelectCols + ` FROM admins ORDER BY is_main DESC, username ASC`)
 	if err != nil {

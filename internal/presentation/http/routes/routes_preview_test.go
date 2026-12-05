@@ -23,7 +23,7 @@ func (s *routesTestSite) sendPreview(route, cookie, authorization string) *httpt
 	request := httptest.NewRequest(method, path, strings.NewReader("{}"))
 	request.Header.Set("Content-Type", "application/json")
 	if cookie != "" {
-		request.AddCookie(&http.Cookie{Name: "admin_auth", Value: cookie})
+		request.AddCookie(&http.Cookie{Name: loginCookieName("default"), Value: cookie})
 	}
 	if authorization != "" {
 		request.Header.Set("Authorization", authorization)

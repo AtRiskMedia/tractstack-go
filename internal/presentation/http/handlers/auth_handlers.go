@@ -117,7 +117,7 @@ func (h *AuthHandlers) GetAuthStatus(c *gin.Context) {
 	start := time.Now()
 	h.logger.Auth().Debug("Received auth status request", "method", c.Request.Method, "path", c.Request.URL.Path, "tenantId", tenantCtx.TenantID)
 
-	token := extractAuthToken(c)
+	token := extractAuthToken(c, tenantCtx.TenantID)
 	authMethod := ""
 	if c.GetHeader("Authorization") != "" {
 		authMethod = "bearer"
@@ -167,6 +167,9 @@ func (h *AuthHandlers) AuthMiddleware() gin.HandlerFunc {
 			c.Abort()
 			return
 		}
+		if mustChangeBlocked(c, p) {
+			return
+		}
 		setPrincipal(c, p)
 		c.Next()
 	}
@@ -189,6 +192,9 @@ func (h *AuthHandlers) AdminOnlyMiddleware() gin.HandlerFunc {
 			c.Abort()
 			return
 		}
+		if mustChangeBlocked(c, p) {
+			return
+		}
 		setPrincipal(c, p)
 		c.Next()
 	}
@@ -206,15 +212,14 @@ func (h *AuthHandlers) AaiAuthMiddleware() gin.HandlerFunc {
 			return
 		}
 
-		// Path 1: Check for standard admin/editor JWT cookie.
+		// Path 1: the tenant's admin or editor session cookie (cookie only: the
+		// Authorization header carries the sandbox secret, not a JWT).
 		// This authenticates a real user logged into the editor.
-		if adminCookie, err := c.Cookie("admin_auth"); err == nil && adminCookie != "" {
-			if h.authService.ValidateAdminOrEditorToken(adminCookie, tenantCtx) {
-				c.Next()
-				return
-			}
-		} else if editorCookie, err := c.Cookie("editor_auth"); err == nil && editorCookie != "" {
-			if h.authService.ValidateAdminOrEditorToken(editorCookie, tenantCtx) {
+		if token, _ := authCookieToken(c, tenantCtx.TenantID); token != "" {
+			if p, ok := h.authService.ValidateTokenWithRolesPrincipal(token, tenantCtx, []string{"admin", "editor"}); ok {
+				if mustChangeBlocked(c, p) {
+					return
+				}
 				c.Next()
 				return
 			}
@@ -261,36 +266,35 @@ func (h *AuthHandlers) PostLogin(c *gin.Context) {
 		return
 	}
 
-	if !allowAuthAttempt(tenantCtx.TenantID, c.ClientIP(), loginReq.Username) {
-		c.JSON(http.StatusTooManyRequests, gin.H{"error": "Too many attempts"})
+	clientIP := c.ClientIP()
+	identity := normaliseIdentity(loginReq.Username)
+	if ok, retryAfter := authLimiter.Check(tenantCtx.TenantID, clientIP, identity); !ok {
+		tooManyAttempts(c, retryAfter, gin.H{"error": "Too many attempts"})
 		return
 	}
 
 	result := h.authService.AuthenticateAdminUsername(loginReq.Username, loginReq.Password, tenantCtx)
 
 	if !result.Success {
-		h.logger.Auth().Warn("Login attempt failed", "tenantId", tenantCtx.TenantID, "error", result.Error, "duration", time.Since(start))
+		authLimiter.Fail(tenantCtx.TenantID, clientIP, identity)
+		h.logger.Auth().Warn("Login attempt failed", "tenantId", tenantCtx.TenantID, "clientIP", clientIP, "error", result.Error, "duration", time.Since(start))
 		h.logger.Perf().Info("Performance for PostLogin request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", false)
 
 		c.JSON(http.StatusUnauthorized, gin.H{"error": result.Error})
 		return
 	}
 
-	cookieName := "admin_auth"
-	if result.Role == "editor" {
-		cookieName = "editor_auth"
-	}
+	authLimiter.Succeed(tenantCtx.TenantID, clientIP, identity)
+	setAuthCookie(c, tenantCtx, result.Role, result.Token)
 
-	cookieDomain := cookieDomainFor(tenantCtx)
-	c.SetCookie(cookieName, result.Token, 86400, "/", cookieDomain, cookieSecure(c), true)
-
-	h.logger.Auth().Info("Login successful", "tenantId", tenantCtx.TenantID, "role", result.Role, "domain", cookieDomain, "duration", time.Since(start))
+	h.logger.Auth().Info("Login successful", "tenantId", tenantCtx.TenantID, "role", result.Role, "domain", authCookieDomain(tenantCtx), "duration", time.Since(start))
 	h.logger.Perf().Info("Performance for PostLogin request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
 
+	// No token in the body: the browser calls this route directly, and the session
+	// lives only in the HttpOnly cookie.
 	resp := gin.H{
 		"status": "ok",
 		"role":   result.Role,
-		"token":  result.Token,
 	}
 	if result.Principal != nil {
 		resp["mustChangePassword"] = result.Principal.MustChangePassword
@@ -312,12 +316,9 @@ func (h *AuthHandlers) PostLogout(c *gin.Context) {
 	start := time.Now()
 	h.logger.Auth().Debug("Received logout request", "method", c.Request.Method, "path", c.Request.URL.Path, "tenantId", tenantCtx.TenantID)
 
-	cookieDomain := cookieDomainFor(tenantCtx)
-	secure := cookieSecure(c)
-	c.SetCookie("admin_auth", "", -1, "/", cookieDomain, secure, true)
-	c.SetCookie("editor_auth", "", -1, "/", cookieDomain, secure, true)
+	clearAuthCookies(c, tenantCtx)
 
-	h.logger.Auth().Info("Logout completed", "tenantId", tenantCtx.TenantID, "domain", cookieDomain, "duration", time.Since(start))
+	h.logger.Auth().Info("Logout completed", "tenantId", tenantCtx.TenantID, "domain", authCookieDomain(tenantCtx), "duration", time.Since(start))
 	h.logger.Perf().Info("Performance for PostLogout request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
 
 	c.JSON(http.StatusOK, gin.H{
@@ -344,14 +345,9 @@ func (h *AuthHandlers) PostRefreshToken(c *gin.Context) {
 	if authHeader != "" && len(authHeader) > 7 && authHeader[:7] == "Bearer " {
 		currentToken = authHeader[7:]
 		tokenSource = "bearer"
-	} else {
-		if adminCookie, err := c.Cookie("admin_auth"); err == nil && adminCookie != "" {
-			currentToken = adminCookie
-			tokenSource = "admin_cookie"
-		} else if editorCookie, err := c.Cookie("editor_auth"); err == nil && editorCookie != "" {
-			currentToken = editorCookie
-			tokenSource = "editor_cookie"
-		}
+	} else if token, role := authCookieToken(c, tenantCtx.TenantID); token != "" {
+		currentToken = token
+		tokenSource = role + "_cookie"
 	}
 
 	if currentToken == "" {
@@ -375,11 +371,7 @@ func (h *AuthHandlers) PostRefreshToken(c *gin.Context) {
 	}
 
 	if tokenSource == "admin_cookie" || tokenSource == "editor_cookie" {
-		cookieName := "admin_auth"
-		if p.Role == "editor" {
-			cookieName = "editor_auth"
-		}
-		c.SetCookie(cookieName, newToken, 86400, "/", cookieDomainFor(tenantCtx), cookieSecure(c), true)
+		setAuthCookie(c, tenantCtx, p.Role, newToken)
 	}
 
 	h.logger.Auth().Info("Token refresh successful", "tenantId", tenantCtx.TenantID, "role", p.Role, "source", tokenSource, "duration", time.Since(start))

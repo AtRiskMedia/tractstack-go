@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"net/http"
+	"strings"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/application/services"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
@@ -107,11 +108,7 @@ func (h *AuthHandlers) PostChangePassword(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	cookieName := "admin_auth"
-	if p.Role == "editor" {
-		cookieName = "editor_auth"
-	}
-	c.SetCookie(cookieName, token, 86400, "/", cookieDomainFor(tenantCtx), cookieSecure(c), true)
+	setAuthCookie(c, tenantCtx, p.Role, token)
 	c.JSON(http.StatusOK, gin.H{"success": true, "token": token})
 }
 
@@ -128,10 +125,7 @@ func (h *AuthHandlers) DeleteMe(c *gin.Context) {
 		c.JSON(http.StatusForbidden, gin.H{"error": err.Error()})
 		return
 	}
-	domain := cookieDomainFor(tenantCtx)
-	secure := cookieSecure(c)
-	c.SetCookie("admin_auth", "", -1, "/", domain, secure, true)
-	c.SetCookie("editor_auth", "", -1, "/", domain, secure, true)
+	clearAuthCookies(c, tenantCtx)
 	c.JSON(http.StatusOK, gin.H{"success": true})
 }
 
@@ -146,10 +140,14 @@ func (h *AuthHandlers) PostForgotPassword(c *gin.Context) {
 		Email string `json:"email"`
 	}
 	_ = c.ShouldBindJSON(&body)
-	if !allowAuthAttempt(tenantCtx.TenantID, c.ClientIP(), body.Email) {
+	// A reset request has no outcome to judge, so each one counts: this caps the reset
+	// emails one address can ask for. A limited request answers as any other.
+	identity := normaliseIdentity(body.Email)
+	if ok, _ := authLimiter.Check(tenantCtx.TenantID, c.ClientIP(), identity); !ok {
 		c.JSON(http.StatusOK, gin.H{"success": true})
 		return
 	}
+	authLimiter.Fail(tenantCtx.TenantID, c.ClientIP(), identity)
 	h.authService.RequestPasswordReset(body.Email, tenantCtx, tenant.ModuleConnected(tenantCtx.Config, tenant.ModuleResend))
 	c.JSON(http.StatusOK, gin.H{"success": true})
 }
@@ -169,11 +167,13 @@ func (h *AuthHandlers) PostResetPassword(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request"})
 		return
 	}
-	if !allowAuthAttempt(tenantCtx.TenantID, c.ClientIP(), body.Token) {
-		c.JSON(http.StatusTooManyRequests, gin.H{"error": "Too many attempts"})
+	identity := strings.TrimSpace(body.Token)
+	if ok, retryAfter := authLimiter.Check(tenantCtx.TenantID, c.ClientIP(), identity); !ok {
+		tooManyAttempts(c, retryAfter, gin.H{"error": "Too many attempts"})
 		return
 	}
 	if err := h.authService.ConsumePasswordReset(body.Token, body.NewPassword, tenantCtx); err != nil {
+		authLimiter.Fail(tenantCtx.TenantID, c.ClientIP(), identity)
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
@@ -192,10 +192,14 @@ func (h *AuthHandlers) GetPasswordTokenStatus(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"valid": false})
 		return
 	}
-	if !allowAuthAttempt(tenantCtx.TenantID, c.ClientIP(), token) {
-		c.JSON(http.StatusTooManyRequests, gin.H{"valid": false})
+	identity := strings.TrimSpace(token)
+	if ok, retryAfter := authLimiter.Check(tenantCtx.TenantID, c.ClientIP(), identity); !ok {
+		tooManyAttempts(c, retryAfter, gin.H{"valid": false})
 		return
 	}
 	valid, purpose := h.authService.PasswordTokenStatus(token, tenantCtx)
+	if !valid {
+		authLimiter.Fail(tenantCtx.TenantID, c.ClientIP(), identity)
+	}
 	c.JSON(http.StatusOK, gin.H{"valid": valid, "purpose": purpose})
 }

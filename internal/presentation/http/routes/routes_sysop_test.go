@@ -2,7 +2,9 @@ package routes
 
 import (
 	"bufio"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -62,14 +64,22 @@ func insertAdmin(t *testing.T, db *sql.DB, id, role string, isMain bool) {
 	}
 }
 
-// signAdminToken mints a StoryKeep login token for an account.
-func signAdminToken(t *testing.T, secret, tenantID, sub, role string) string {
+// signAdminToken mints a StoryKeep login token for an account added by insertAdmin, with
+// the token version Go expects: token_version 0, or for the main admin the first 16 hex
+// of sha256 of the tenant's admin password hash, which these tests leave empty.
+func signAdminToken(t *testing.T, secret, tenantID, sub, role string, isMain bool) string {
 	t.Helper()
+	tv := "0"
+	if isMain {
+		sum := sha256.Sum256([]byte(""))
+		tv = hex.EncodeToString(sum[:])[:16]
+	}
 	token, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
 		"type":     "admin_auth",
 		"tenantId": tenantID,
 		"role":     role,
 		"sub":      sub,
+		"tv":       tv,
 		"exp":      time.Now().Add(time.Hour).Unix(),
 	}).SignedString([]byte(secret))
 	if err != nil {
@@ -78,9 +88,15 @@ func signAdminToken(t *testing.T, secret, tenantID, sub, role string) string {
 	return token
 }
 
+// loginCookieName is the session cookie StoryKeep holds for a tenant. The tests send
+// every account's token in it; Go judges the role by the token, not the name.
+func loginCookieName(tenantID string) string {
+	return "admin_auth_" + tenantID
+}
+
 // sysopTestSite is the full router with active tenants on disk, each with a SQLite
-// database holding three accounts: "<tenant>-main" (main admin), "<tenant>-admin" and
-// "<tenant>-editor".
+// database holding four accounts: "<tenant>-main" (main admin), "<tenant>-admin",
+// "<tenant>-editor" and "<tenant>-mustchange" (an admin who must change their password).
 type sysopTestSite struct {
 	t      *testing.T
 	router *gin.Engine
@@ -129,6 +145,11 @@ func newSysOpTestSite(t *testing.T, multiTenant bool, tenantIDs ...string) *syso
 			insertAdmin(t, ctx.Database.Conn, id+"-main", "admin", true)
 			insertAdmin(t, ctx.Database.Conn, id+"-admin", "admin", false)
 			insertAdmin(t, ctx.Database.Conn, id+"-editor", "editor", false)
+			// An admin who must change their password at first sign-in.
+			insertAdmin(t, ctx.Database.Conn, id+"-mustchange", "admin", false)
+			if _, err := ctx.Database.Conn.Exec(`UPDATE admins SET must_change_password = 1 WHERE id = ?`, id+"-mustchange"); err != nil {
+				t.Fatal(err)
+			}
 		}
 
 		cm := c.TenantManager.GetCacheManager()
@@ -145,13 +166,14 @@ func newSysOpTestSite(t *testing.T, multiTenant bool, tenantIDs ...string) *syso
 	return site
 }
 
-// token is the login of an account: "main", "admin" or "editor" of a tenant.
+// token is the login of an account: "main", "admin", "editor" or "mustchange" (an
+// admin) of a tenant.
 func (s *sysopTestSite) token(tenantID, account string) string {
 	role := "admin"
 	if account == "editor" {
 		role = "editor"
 	}
-	return signAdminToken(s.t, routesTestJWTSecret, tenantID, tenantID+"-"+account, role)
+	return signAdminToken(s.t, routesTestJWTSecret, tenantID, tenantID+"-"+account, role, account == "main")
 }
 
 // request sends one request with the tenant header and the login cookie
@@ -164,7 +186,7 @@ func (s *sysopTestSite) request(method, path, tenantID, token string) *httptest.
 		req.Header.Set("X-Tenant-ID", tenantID)
 	}
 	if token != "" {
-		req.AddCookie(&http.Cookie{Name: "admin_auth", Value: token})
+		req.AddCookie(&http.Cookie{Name: loginCookieName(tenantID), Value: token})
 	}
 	w := httptest.NewRecorder()
 	s.router.ServeHTTP(w, req)
@@ -180,7 +202,7 @@ func openStream(t *testing.T, srv *httptest.Server, path, token string) *http.Re
 		t.Fatal(err)
 	}
 	if token != "" {
-		req.AddCookie(&http.Cookie{Name: "admin_auth", Value: token})
+		req.AddCookie(&http.Cookie{Name: loginCookieName(req.URL.Query().Get("tenantId")), Value: token})
 	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
@@ -198,7 +220,7 @@ func dialSessionMap(t *testing.T, srv *httptest.Server, token, origin string) (*
 		header.Set("Origin", origin)
 	}
 	if token != "" {
-		header.Set("Cookie", "admin_auth="+token)
+		header.Set("Cookie", loginCookieName("default")+"="+token)
 	}
 	url := "ws" + strings.TrimPrefix(srv.URL, "http") + "/api/v1/sysop/ws/session-map?tenantId=default"
 	return websocket.DefaultDialer.Dial(url, header)

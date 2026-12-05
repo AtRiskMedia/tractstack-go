@@ -161,20 +161,14 @@ func (a *AuthService) ValidateTokenWithRolesPrincipal(tokenString string, tenant
 		return nil, false
 	}
 
+	// Every token this code mints carries exp, sub and tv; the parser checks exp only
+	// when present. These are refused before any account lookup.
+	if _, hasExp := claims["exp"]; !hasExp {
+		return nil, false
+	}
 	sub, _ := claims["sub"].(string)
-
-	// Pre-cutover cookies: no sub
-	if sub == "" {
-		if tokenRole == "editor" {
-			return nil, false
-		}
-		if tokenRole == "admin" {
-			main, err := tenantCtx.AdminRepo().FindMain()
-			if err != nil || main == nil {
-				return &AdminPrincipal{Role: "admin", IsMain: true, Username: "admin"}, true
-			}
-			return principalFromAdmin(main, tenantCtx.Config.AdminPasswordHash), true
-		}
+	claimTV, _ := claims["tv"].(string)
+	if sub == "" || claimTV == "" {
 		return nil, false
 	}
 
@@ -186,8 +180,7 @@ func (a *AuthService) ValidateTokenWithRolesPrincipal(tokenString string, tenant
 		return nil, false
 	}
 	p := principalFromAdmin(admin, tenantCtx.Config.AdminPasswordHash)
-	claimTV, _ := claims["tv"].(string)
-	if claimTV != "" && claimTV != p.TokenVersion {
+	if claimTV != p.TokenVersion {
 		return nil, false
 	}
 	return p, true

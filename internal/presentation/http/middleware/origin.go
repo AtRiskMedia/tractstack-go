@@ -56,12 +56,7 @@ func isLoopback(hostname string) bool {
 // a dot-suffix of another of its domains (the rule ResolveTenantByDomain uses). An entry
 // may carry a scheme and port ("http://localhost:4321").
 func ownDomains(domains []string) []string {
-	var hosts []string
-	for _, d := range domains {
-		if host := domainHost(d); host != "" {
-			hosts = append(hosts, host)
-		}
-	}
+	hosts := RegisteredHosts(domains)
 	var own []string
 	for _, h := range hosts {
 		parent := false
@@ -76,6 +71,18 @@ func ownDomains(domains []string) []string {
 		}
 	}
 	return own
+}
+
+// RegisteredHosts returns the lower-case host of each registered domain entry, skipping
+// "*" and entries without a host. An entry may carry a scheme and port.
+func RegisteredHosts(domains []string) []string {
+	var hosts []string
+	for _, d := range domains {
+		if host := domainHost(d); host != "" {
+			hosts = append(hosts, host)
+		}
+	}
+	return hosts
 }
 
 // domainHost is the lower-case host of a registered domain entry, or "" for "*" and

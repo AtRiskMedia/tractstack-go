@@ -215,7 +215,7 @@ func newRoutesTestSiteWith(t *testing.T, env map[string]any, extend func(*contai
 	t.Cleanup(func() { _ = admins.Close() })
 	createAdminsTable(t, admins)
 	insertAdmin(t, admins, "main-admin", "admin", true)
-	site.token = signAdminToken(t, routesTestJWTSecret, "default", "main-admin", "admin")
+	site.token = signAdminToken(t, routesTestJWTSecret, "default", "main-admin", "admin", true)
 
 	site.router = gin.New()
 	site.router.Use(func(c *gin.Context) {

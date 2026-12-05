@@ -11,6 +11,7 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/application/container"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
+	"github.com/AtRiskMedia/tractstack-go/internal/presentation/http/handlers"
 	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 	"github.com/gin-gonic/gin"
 )
@@ -117,6 +118,20 @@ func TestClientIPIgnoresForwardedFor(t *testing.T) {
 		}
 		if string(body) != "127.0.0.1" {
 			t.Fatalf("with %s: ClientIP %q; want the TCP peer 127.0.0.1", header, body)
+		}
+	}
+}
+
+// Every route the must-change-password gate lets through is a registered route, so a
+// renamed route cannot silently fall off the allow-list.
+func TestMustChangeAllowListMatchesRoutes(t *testing.T) {
+	registered := map[string]bool{}
+	for _, route := range newFullRouter(t).Routes() {
+		registered[route.Method+" "+route.Path] = true
+	}
+	for _, key := range handlers.MustChangeAllowedRoutes() {
+		if !registered[key] {
+			t.Errorf("must-change allow-list names %q, which is not a registered route", key)
 		}
 	}
 }
