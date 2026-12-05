@@ -225,7 +225,6 @@ type BrandConfig struct {
 	FeatureVideo        bool                  `json:"FEATURE_VIDEO"`
 	FeatureYouTube      bool                  `json:"FEATURE_YOUTUBE"`
 	FeatureYouTubeViews bool                  `json:"FEATURE_YOUTUBE_VIEWS"`
-	HasHydrationToken   bool                  `json:"HAS_HYDRATION_TOKEN"`
 	DesignLibrary       *DesignLibraryConfig  `json:"DESIGN_LIBRARY,omitempty"`
 	Scheduling          Scheduling            `json:"SCHEDULING"`
 	AdminEmail          string                `json:"ADMIN_EMAIL"`

@@ -72,6 +72,7 @@ func newFeaturesTestSite(t *testing.T, env map[string]any, brand map[string]any)
 	site.router.GET("/config/features", configHandlers.GetFeatures)
 	site.router.PUT("/config/features", configHandlers.UpdateFeature)
 	site.router.GET("/config/brand", configHandlers.GetBrandConfig)
+	site.router.GET("/config/brand/full", configHandlers.GetFullBrandConfig)
 	site.router.PUT("/config/brand", configHandlers.UpdateBrandConfig)
 	site.router.GET("/config/advanced", configHandlers.GetAdvancedConfig)
 	site.router.PUT("/config/advanced", configHandlers.UpdateAdvancedConfig)
@@ -340,16 +341,29 @@ func TestBrandFlags(t *testing.T) {
 	env["ENABLE_BOOKINGS"] = true // stored on, but Calendar is not connected
 	site := newFeaturesTestSite(t, env, devLikeBrand())
 
-	flags := func() map[string]any {
-		recorder := site.do(http.MethodGet, "/config/brand", "")
+	// The flags as StoryKeep reads them (/config/brand/full); every flag the public
+	// response also carries must give the same answer there.
+	read := func(path string) map[string]any {
+		recorder := site.do(http.MethodGet, path, "")
 		if recorder.Code != http.StatusOK {
-			t.Fatalf("GET /config/brand = %d", recorder.Code)
+			t.Fatalf("GET %s = %d", path, recorder.Code)
 		}
 		var brand map[string]any
 		if err := json.Unmarshal(recorder.Body.Bytes(), &brand); err != nil {
 			t.Fatal(err)
 		}
 		return brand
+	}
+	flags := func() map[string]any {
+		full, public := read("/config/brand/full"), read("/config/brand")
+		for key, value := range public {
+			if strings.HasPrefix(key, "HAS_") || strings.HasPrefix(key, "FEATURE_") {
+				if full[key] != value {
+					t.Errorf("public %s = %v, full = %v", key, value, full[key])
+				}
+			}
+		}
+		return full
 	}
 	check := func(brand map[string]any, want map[string]bool) {
 		t.Helper()

@@ -142,3 +142,57 @@ func TestUpdateBrandConfig_EditorForbidden_NothingWritten(t *testing.T) {
 		t.Error("a refused update rewrote custom.css")
 	}
 }
+
+// GET /config/brand carries only what public pages, blades and /sandbox read; the
+// full config, with every flag, is on /config/brand/full.
+func TestGetBrandConfig_PublicSubsetOnly(t *testing.T) {
+	brand := devLikeBrand()
+	brand["KNOWN_RESOURCES"] = map[string]any{"people": map[string]any{}}
+	brand["SHOW_SHOPIFY_HELPER"] = true
+	brand["SCHEDULING"] = map[string]any{"timezone": "America/Toronto", "bufferGapsMinutes": 15, "maxLengthMinutes": 60,
+		"allowRemote": true, "remoteOnly": false, "businessHours": map[string]any{"mon": map[string]any{"start": "09:00", "end": "17:00"}}}
+	brand["DESIGN_LIBRARY"] = []any{map[string]any{"category": "c", "title": "t"}}
+	site := newFeaturesTestSite(t, devLikeEnv(), brand)
+	site.writeJSON("env.json", func() map[string]any { e := devLikeEnv(); e["HYDRATION_TOKEN"] = "hydrate-me"; return e }())
+
+	recorder := site.do(http.MethodGet, "/config/brand", "")
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("GET /config/brand = %d", recorder.Code)
+	}
+	var public map[string]any
+	if err := json.Unmarshal(recorder.Body.Bytes(), &public); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"ADMIN_EMAIL", "ADMIN_EMAIL_NAME", "KNOWN_RESOURCES", "HAS_HYDRATION_TOKEN", "SHOW_SHOPIFY_HELPER",
+		"TRACTSTACK_HOME_SLUG", "HAS_SHOPIFY", "HAS_YOUTUBE", "HAS_CALENDAR", "FEATURE_VIDEO"} {
+		if _, ok := public[key]; ok {
+			t.Errorf("public response carries %s", key)
+		}
+	}
+	for _, key := range []string{"SITE_INIT", "HOME_SLUG", "SITE_URL", "STYLES_VER", "FAVICON", "OG", "OGLOGO", "OGTITLE",
+		"OGAUTHOR", "OGDESC", "GTAG", "LOGO", "WORDMARK", "WORDMARK_MODE", "FOOTER", "SOCIALS", "SLOGAN", "THEME", "OPEN_DEMO",
+		"BRAND_COLOURS", "DESIGN_LIBRARY", "HAS_AAI", "HAS_BUNNY", "HAS_RESEND", "HAS_YOUTUBE_CHANNEL", "HAS_YOUTUBE_LIVE",
+		"FEATURE_STORE", "FEATURE_BOOKINGS", "FEATURE_YOUTUBE", "FEATURE_YOUTUBE_VIEWS", "SCHEDULING"} {
+		if _, ok := public[key]; !ok {
+			t.Errorf("public response lacks %s", key)
+		}
+	}
+	scheduling, _ := public["SCHEDULING"].(map[string]any)
+	if len(scheduling) != 3 || scheduling["maxLengthMinutes"] != float64(60) || scheduling["allowRemote"] != true {
+		t.Errorf("public SCHEDULING = %v, want maxLengthMinutes, allowRemote, remoteOnly only", scheduling)
+	}
+
+	var full map[string]any
+	if err := json.Unmarshal(site.do(http.MethodGet, "/config/brand/full", "").Body.Bytes(), &full); err != nil {
+		t.Fatal(err)
+	}
+	if full["ADMIN_EMAIL"] != "a@example.com" || full["KNOWN_RESOURCES"] == nil || full["SHOW_SHOPIFY_HELPER"] != true {
+		t.Errorf("full response lacks the editor fields: %v", full)
+	}
+	if fullScheduling, _ := full["SCHEDULING"].(map[string]any); fullScheduling["timezone"] != "America/Toronto" {
+		t.Errorf("full SCHEDULING = %v", full["SCHEDULING"])
+	}
+	if _, ok := full["HAS_HYDRATION_TOKEN"]; ok {
+		t.Error("full response carries HAS_HYDRATION_TOKEN")
+	}
+}

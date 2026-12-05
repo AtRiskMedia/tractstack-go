@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/application/services"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/types"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/media"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
@@ -81,21 +82,53 @@ func NewConfigHandlers(
 	}
 }
 
-// GetBrandConfig handles GET /api/v1/config/brand
-func (h *ConfigHandlers) GetBrandConfig(c *gin.Context) {
-	tenantCtx, exists := middleware.GetTenantContext(c)
-	if !exists {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
-		return
-	}
+// PublicSchedulingConfig is the part of the booking schedule public pages read: the
+// header's cart and checkout, and the cart page.
+type PublicSchedulingConfig struct {
+	MaxLengthMinutes int  `json:"maxLengthMinutes"`
+	AllowRemote      bool `json:"allowRemote"`
+	RemoteOnly       bool `json:"remoteOnly"`
+}
 
-	start := time.Now()
-	h.logger.System().Debug("Received get brand config request", "method", c.Request.Method, "path", c.Request.URL.Path)
+// PublicBrandConfig is GET /api/v1/config/brand: only the fields public pages, blades
+// and the no-login /sandbox editor read. StoryKeep reads the whole brand config from
+// GET /api/v1/config/brand/full.
+type PublicBrandConfig struct {
+	SiteInit            bool                       `json:"SITE_INIT"`
+	HomeSlug            string                     `json:"HOME_SLUG"`
+	SiteURL             string                     `json:"SITE_URL"`
+	StylesVer           int64                      `json:"STYLES_VER"`
+	Favicon             string                     `json:"FAVICON"`
+	OG                  string                     `json:"OG"`
+	OGLogo              string                     `json:"OGLOGO"`
+	OGTitle             string                     `json:"OGTITLE"`
+	OGAuthor            string                     `json:"OGAUTHOR"`
+	OGDesc              string                     `json:"OGDESC"`
+	Gtag                string                     `json:"GTAG"`
+	Logo                string                     `json:"LOGO"`
+	Wordmark            string                     `json:"WORDMARK"`
+	WordmarkMode        string                     `json:"WORDMARK_MODE"`
+	Footer              string                     `json:"FOOTER"`
+	Socials             string                     `json:"SOCIALS"`
+	Slogan              string                     `json:"SLOGAN"`
+	Theme               string                     `json:"THEME"`
+	OpenDemo            bool                       `json:"OPEN_DEMO"`
+	BrandColours        string                     `json:"BRAND_COLOURS"`
+	DesignLibrary       *types.DesignLibraryConfig `json:"DESIGN_LIBRARY,omitempty"`
+	Scheduling          PublicSchedulingConfig     `json:"SCHEDULING"`
+	HasAAI              bool                       `json:"HAS_AAI"`
+	HasBunny            bool                       `json:"HAS_BUNNY"`
+	HasResend           bool                       `json:"HAS_RESEND"`
+	HasYouTubeChannel   bool                       `json:"HAS_YOUTUBE_CHANNEL"`
+	HasYouTubeLive      bool                       `json:"HAS_YOUTUBE_LIVE"`
+	FeatureStore        bool                       `json:"FEATURE_STORE"`
+	FeatureBookings     bool                       `json:"FEATURE_BOOKINGS"`
+	FeatureYouTube      bool                       `json:"FEATURE_YOUTUBE"`
+	FeatureYouTubeViews bool                       `json:"FEATURE_YOUTUBE_VIEWS"`
+}
 
-	// Return current brand configuration
-	h.logger.Perf().Info("Performance for GetBrandConfig request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
-	h.logger.System().Info("Get brand config request completed", "duration", time.Since(start))
-
+// fullBrandConfig is the stored brand config with the computed module and feature flags.
+func fullBrandConfig(tenantCtx *tenant.Context) types.BrandConfig {
 	brandConfig := *tenantCtx.Config.BrandConfig
 	brandConfig.HasAAI = tenant.ModuleConnected(tenantCtx.Config, tenant.ModuleAAI)
 	brandConfig.HasShopify = tenant.ModuleConnected(tenantCtx.Config, tenant.ModuleShopify)
@@ -110,8 +143,80 @@ func (h *ConfigHandlers) GetBrandConfig(c *gin.Context) {
 	brandConfig.FeatureVideo = tenant.FeatureEnabled(tenantCtx.Config, tenant.FeatureVideo)
 	brandConfig.FeatureYouTube = tenant.FeatureEnabled(tenantCtx.Config, tenant.FeatureYouTube)
 	brandConfig.FeatureYouTubeViews = computeFeatureYouTubeViews(tenantCtx.Config)
-	brandConfig.HasHydrationToken = tenantCtx.Config.HydrationToken != ""
-	c.JSON(http.StatusOK, brandConfig)
+	return brandConfig
+}
+
+func publicBrandConfig(full types.BrandConfig) PublicBrandConfig {
+	return PublicBrandConfig{
+		SiteInit:      full.SiteInit,
+		HomeSlug:      full.HomeSlug,
+		SiteURL:       full.SiteURL,
+		StylesVer:     full.StylesVer,
+		Favicon:       full.Favicon,
+		OG:            full.OG,
+		OGLogo:        full.OGLogo,
+		OGTitle:       full.OGTitle,
+		OGAuthor:      full.OGAuthor,
+		OGDesc:        full.OGDesc,
+		Gtag:          full.Gtag,
+		Logo:          full.Logo,
+		Wordmark:      full.Wordmark,
+		WordmarkMode:  full.WordmarkMode,
+		Footer:        full.Footer,
+		Socials:       full.Socials,
+		Slogan:        full.Slogan,
+		Theme:         full.Theme,
+		OpenDemo:      full.OpenDemo,
+		BrandColours:  full.BrandColours,
+		DesignLibrary: full.DesignLibrary,
+		Scheduling: PublicSchedulingConfig{
+			MaxLengthMinutes: full.Scheduling.MaxLengthMinutes,
+			AllowRemote:      full.Scheduling.AllowRemote,
+			RemoteOnly:       full.Scheduling.RemoteOnly,
+		},
+		HasAAI:              full.HasAAI,
+		HasBunny:            full.HasBunny,
+		HasResend:           full.HasResend,
+		HasYouTubeChannel:   full.HasYouTubeChannel,
+		HasYouTubeLive:      full.HasYouTubeLive,
+		FeatureStore:        full.FeatureStore,
+		FeatureBookings:     full.FeatureBookings,
+		FeatureYouTube:      full.FeatureYouTube,
+		FeatureYouTubeViews: full.FeatureYouTubeViews,
+	}
+}
+
+// GetBrandConfig handles GET /api/v1/config/brand: the public subset.
+func (h *ConfigHandlers) GetBrandConfig(c *gin.Context) {
+	tenantCtx, exists := middleware.GetTenantContext(c)
+	if !exists {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
+		return
+	}
+
+	start := time.Now()
+	h.logger.System().Debug("Received get brand config request", "method", c.Request.Method, "path", c.Request.URL.Path)
+	response := publicBrandConfig(fullBrandConfig(tenantCtx))
+	h.logger.Perf().Info("Performance for GetBrandConfig request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
+	h.logger.System().Info("Get brand config request completed", "duration", time.Since(start))
+	c.JSON(http.StatusOK, response)
+}
+
+// GetFullBrandConfig handles GET /api/v1/config/brand/full (signed in): the whole brand
+// config with the module and feature flags, for StoryKeep and the editor.
+func (h *ConfigHandlers) GetFullBrandConfig(c *gin.Context) {
+	tenantCtx, exists := middleware.GetTenantContext(c)
+	if !exists {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
+		return
+	}
+
+	start := time.Now()
+	h.logger.System().Debug("Received get full brand config request", "method", c.Request.Method, "path", c.Request.URL.Path)
+	response := fullBrandConfig(tenantCtx)
+	h.logger.Perf().Info("Performance for GetFullBrandConfig request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
+	h.logger.System().Info("Get full brand config request completed", "duration", time.Since(start))
+	c.JSON(http.StatusOK, response)
 }
 
 // UpdateBrandConfig handles PUT /api/v1/config/brand

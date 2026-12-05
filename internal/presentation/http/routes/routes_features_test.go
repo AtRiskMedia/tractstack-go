@@ -104,6 +104,7 @@ var openRoutes = []string{
 	"POST /api/v1/google/oauth/disconnect",
 	"GET /api/v1/config/brand",
 	"PUT /api/v1/config/brand",
+	"GET /api/v1/config/brand/full",
 	"GET /api/v1/config/advanced",
 	"PUT /api/v1/config/advanced",
 	"GET /api/v1/config/features",

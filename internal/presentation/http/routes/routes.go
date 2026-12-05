@@ -276,6 +276,7 @@ func registerTenantRoutes(
 		// Protected config endpoints
 		configGroup.Use(authHandlers.AuthMiddleware())
 		configGroup.PUT("/brand", configHandlers.UpdateBrandConfig)
+		configGroup.GET("/brand/full", configHandlers.GetFullBrandConfig)
 		configGroup.GET("/advanced", configHandlers.GetAdvancedConfig)
 		configGroup.PUT("/advanced", authHandlers.AdminOnlyMiddleware(), configHandlers.UpdateAdvancedConfig)
 		configGroup.GET("/features", configHandlers.GetFeatures)

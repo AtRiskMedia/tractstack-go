@@ -291,7 +291,7 @@ func TestSocialImagePathRule(t *testing.T) {
 	}
 }
 
-// The branding page's save: it sends back what GET /config/brand returned (all five
+// The branding page's save: it sends back what GET /config/brand/full returned (all five
 // asset paths, empty upload fields) with one field changed. The save succeeds, the
 // asset paths stay, and every asset file stays.
 func TestBrandSaveEchoKeepsAssets(t *testing.T) {
@@ -318,7 +318,7 @@ func TestBrandSaveEchoKeepsAssets(t *testing.T) {
 		}
 	}
 
-	recorder := site.do(http.MethodGet, "/config/brand", "")
+	recorder := site.do(http.MethodGet, "/config/brand/full", "")
 	var payload map[string]any
 	if err := json.Unmarshal(recorder.Body.Bytes(), &payload); err != nil {
 		t.Fatal(err)
