@@ -167,6 +167,12 @@ func (ctx *Context) AdminTokenRepo() domainUser.AdminTokenRepository {
 	return persistenceUser.NewSQLAdminTokenRepository(db, ctx.Logger)
 }
 
+// LeadTokenRepo returns a lead codeword-reset token repository instance.
+func (ctx *Context) LeadTokenRepo() domainUser.LeadTokenRepository {
+	db := &database.DB{DB: ctx.Database.Conn}
+	return persistenceUser.NewSQLLeadTokenRepository(db, ctx.Logger)
+}
+
 // FingerprintRepo returns a fingerprint repository instance.
 // It returns the interface type from the domain layer.
 func (ctx *Context) FingerprintRepo() domainUser.FingerprintRepository {

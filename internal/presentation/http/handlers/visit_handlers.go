@@ -3,6 +3,7 @@ package handlers
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -72,11 +73,6 @@ func NewVisitHandlers(sessionService *services.SessionService, authService *serv
 		logger:         logger,
 	}
 }
-
-var (
-	activeSSEConnections int64
-	maxSSEConnections    = int64(1000)
-)
 
 type safeSSEConnection struct {
 	ch     chan string
@@ -190,26 +186,32 @@ func (h *VisitHandlers) GetSSE(c *gin.Context) {
 		return
 	}
 
-	currentConnections := atomic.LoadInt64(&activeSSEConnections)
-	if currentConnections >= maxSSEConnections {
+	// Only a session this tenant knows gets a stream.
+	if _, known := tenantCtx.CacheManager.GetSession(tenantCtx.TenantID, sessionID); !known {
+		c.JSON(http.StatusNotFound, gin.H{"error": "unknown session"})
+		return
+	}
+
+	release, ok := sseStreams.Acquire(tenantCtx.TenantID)
+	if !ok {
 		h.logger.SSE().Debug("SSE connection limit reached",
 			"tenantId", tenantCtx.TenantID,
 			"sessionId", sessionID,
-			"currentConnections", currentConnections,
-			"maxConnections", maxSSEConnections)
-		c.JSON(http.StatusServiceUnavailable, gin.H{
+			"maxConnections", config.MaxSessionsPerTenant)
+		c.JSON(http.StatusTooManyRequests, gin.H{
 			"error": "SSE connection limit reached. Please try again later.",
 		})
 		return
 	}
 
+	// CORS headers come from the CORS middleware, for allowed origins only.
 	c.Header("Content-Type", "text/event-stream")
 	c.Header("Cache-Control", "no-cache")
 	c.Header("Connection", "keep-alive")
-	c.Header("Access-Control-Allow-Origin", "*")
 
-	atomic.AddInt64(&activeSSEConnections, 1)
 	connectionStart := time.Now()
+	sessionJSON, _ := json.Marshal(sessionID)
+	tenantJSON, _ := json.Marshal(tenantCtx.TenantID)
 
 	connection := &safeSSEConnection{
 		ch: h.broadcaster.AddClientWithSession(tenantCtx.TenantID, sessionID),
@@ -220,13 +222,13 @@ func (h *VisitHandlers) GetSSE(c *gin.Context) {
 		// the remove takes, so once it returns no broadcast can reach the closed channel.
 		h.broadcaster.RemoveClientWithSession(connection.ch, tenantCtx.TenantID, sessionID)
 		connection.SafeClose()
-		atomic.AddInt64(&activeSSEConnections, -1)
+		release()
 
 		h.logger.SSE().Info("SSE connection cleanup completed",
 			"tenantId", tenantCtx.TenantID,
 			"sessionId", sessionID,
 			"connectionDuration", time.Since(connectionStart),
-			"remainingConnections", atomic.LoadInt64(&activeSSEConnections))
+			"remainingConnections", sseStreams.Count(tenantCtx.TenantID))
 		h.logger.Perf().Info("Performance for GetSSE request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
 	}()
 
@@ -234,10 +236,10 @@ func (h *VisitHandlers) GetSSE(c *gin.Context) {
 		"tenantId", tenantCtx.TenantID,
 		"sessionId", sessionID,
 		"storyfragmentId", storyfragmentID,
-		"totalConnections", atomic.LoadInt64(&activeSSEConnections))
+		"totalConnections", sseStreams.Count(tenantCtx.TenantID))
 
-	initialMessage := fmt.Sprintf("event: connected\ndata: {\"status\":\"ready\",\"sessionId\":\"%s\",\"tenantId\":\"%s\",\"connectionCount\":%d}\n\n",
-		sessionID, tenantCtx.TenantID, h.broadcaster.GetSessionConnectionCount(tenantCtx.TenantID, sessionID))
+	initialMessage := fmt.Sprintf("event: connected\ndata: {\"status\":\"ready\",\"sessionId\":%s,\"tenantId\":%s,\"connectionCount\":%d}\n\n",
+		sessionJSON, tenantJSON, h.broadcaster.GetSessionConnectionCount(tenantCtx.TenantID, sessionID))
 	if _, err := c.Writer.WriteString(initialMessage); err != nil {
 		h.logger.SSE().Error("SSE initial message failed",
 			"tenantId", tenantCtx.TenantID,
@@ -280,7 +282,7 @@ func (h *VisitHandlers) GetSSE(c *gin.Context) {
 			c.Writer.Flush()
 
 		case <-ticker.C:
-			heartbeat := fmt.Sprintf("event: heartbeat\ndata: {\"timestamp\":%d,\"sessionId\":\"%s\",\"tenantId\":\"%s\"}\n\n", time.Now().UTC().Unix(), sessionID, tenantCtx.TenantID)
+			heartbeat := fmt.Sprintf("event: heartbeat\ndata: {\"timestamp\":%d,\"sessionId\":%s,\"tenantId\":%s}\n\n", time.Now().UTC().Unix(), sessionJSON, tenantJSON)
 			if _, err := c.Writer.WriteString(heartbeat); err != nil {
 				h.logger.SSE().Error("SSE heartbeat failed",
 					"tenantId", tenantCtx.TenantID,
@@ -316,12 +318,12 @@ func (h *VisitHandlers) PostProfile(c *gin.Context) {
 	}
 
 	if req.EncryptedEmail != nil && req.EncryptedCode != nil {
-		result := h.handleProfileValidation(&req, tenantCtx)
-		if !result.Success {
-			c.JSON(http.StatusUnauthorized, result)
-		} else {
-			c.JSON(http.StatusOK, result)
+		result, status := h.handleProfileValidation(&req, tenantCtx)
+		if status == http.StatusTooManyRequests {
+			tooManyAttempts(c, time.Second, gin.H{"success": false, "error": "Too many attempts"})
+			return
 		}
+		c.JSON(status, result)
 		return
 	}
 
@@ -331,12 +333,32 @@ func (h *VisitHandlers) PostProfile(c *gin.Context) {
 	}
 
 	if req.IsUpdate {
-		result := h.handleProfileUpdate(&req, tenantCtx)
+		// A codeword sign-in: counted per tenant, address and email; only failures count.
+		identity := normaliseIdentity(req.Email)
+		if ok, retryAfter := leadLimiter.Check(tenantCtx.TenantID, c.ClientIP(), identity); !ok {
+			tooManyAttempts(c, retryAfter, gin.H{"success": false, "error": "Too many attempts"})
+			return
+		}
+		lead, err := h.sessionService.ValidateLeadCredentials(req.Email, req.Codeword, tenantCtx)
+		switch {
+		case errors.Is(err, services.ErrLeadBusy):
+			tooManyAttempts(c, time.Second, gin.H{"success": false, "error": "Too many attempts"})
+			return
+		case errors.Is(err, services.ErrInvalidLeadCredentials):
+			leadLimiter.Fail(tenantCtx.TenantID, c.ClientIP(), identity)
+			c.JSON(http.StatusUnauthorized, ProfileResponse{Success: false, Error: "Invalid credentials"})
+			return
+		case err != nil:
+			c.JSON(http.StatusUnauthorized, ProfileResponse{Success: false, Error: "Invalid credentials"})
+			return
+		}
+		leadLimiter.Succeed(tenantCtx.TenantID, c.ClientIP(), identity)
+		result := h.leadSignIn(tenantCtx, lead, req.Codeword, *req.SessionID)
 		if !result.Success {
 			c.JSON(http.StatusUnauthorized, result)
-		} else {
-			c.JSON(http.StatusOK, result)
+			return
 		}
+		c.JSON(http.StatusOK, result)
 	} else {
 		if req.FirstName == "" || req.ContactPersona == "" {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "FirstName and ContactPersona required for profile creation"})
@@ -375,17 +397,18 @@ func (h *VisitHandlers) PostProfile(c *gin.Context) {
 	}
 }
 
-func (h *VisitHandlers) validateEncryptedCredentials(encryptedEmail, encryptedCode string, tenantCtx *tenant.Context) *user.Profile {
-	return h.authService.ValidateEncryptedCredentials(encryptedEmail, encryptedCode, tenantCtx)
-}
-
-func (h *VisitHandlers) handleProfileValidation(req *ProfileRequest, tenantCtx *tenant.Context) *ProfileResponse {
-	profile := h.validateEncryptedCredentials(*req.EncryptedEmail, *req.EncryptedCode, tenantCtx)
+// handleProfileValidation is the fast pass: the browser's encrypted copy of the
+// credentials. It returns the answer and its status.
+func (h *VisitHandlers) handleProfileValidation(req *ProfileRequest, tenantCtx *tenant.Context) (*ProfileResponse, int) {
+	profile, err := h.authService.ValidateEncryptedCredentials(*req.EncryptedEmail, *req.EncryptedCode, tenantCtx)
+	if errors.Is(err, services.ErrLeadBusy) {
+		return nil, http.StatusTooManyRequests
+	}
 	if profile == nil {
 		return &ProfileResponse{
 			Success: false,
 			Error:   "Invalid credentials",
-		}
+		}, http.StatusUnauthorized
 	}
 
 	sessionResponse, err := h.sessionService.HandleProfileSession(tenantCtx, profile, *req.SessionID)
@@ -393,7 +416,7 @@ func (h *VisitHandlers) handleProfileValidation(req *ProfileRequest, tenantCtx *
 		return &ProfileResponse{
 			Success: false,
 			Error:   fmt.Sprintf("Session handling failed: %v", err),
-		}
+		}, http.StatusUnauthorized
 	}
 
 	token, err := h.authService.GenerateJWT(map[string]any{
@@ -410,7 +433,7 @@ func (h *VisitHandlers) handleProfileValidation(req *ProfileRequest, tenantCtx *
 		return &ProfileResponse{
 			Success: false,
 			Error:   "Token generation failed",
-		}
+		}, http.StatusUnauthorized
 	}
 
 	return &ProfileResponse{
@@ -423,18 +446,13 @@ func (h *VisitHandlers) handleProfileValidation(req *ProfileRequest, tenantCtx *
 		VisitID:        sessionResponse.VisitID,
 		HasProfile:     true,
 		Consent:        "1",
-	}
+	}, http.StatusOK
 }
 
-func (h *VisitHandlers) handleProfileUpdate(req *ProfileRequest, tenantCtx *tenant.Context) *ProfileResponse {
-	lead, err := h.sessionService.ValidateLeadCredentials(req.Email, req.Codeword, tenantCtx)
-	if err != nil {
-		return &ProfileResponse{
-			Success: false,
-			Error:   "Invalid credentials",
-		}
-	}
-
+// leadSignIn binds the session to a lead whose codeword was just checked and builds the
+// sign-in answer: the profile, a profile token, and the browser's fast-pass copy (made
+// from the codeword itself; the server keeps none). The codeword reset answers the same.
+func (h *VisitHandlers) leadSignIn(tenantCtx *tenant.Context, lead *user.Lead, codeword, sessionID string) *ProfileResponse {
 	profile := &user.Profile{
 		LeadID:         lead.ID,
 		Firstname:      lead.FirstName,
@@ -445,7 +463,7 @@ func (h *VisitHandlers) handleProfileUpdate(req *ProfileRequest, tenantCtx *tena
 
 	// The browser's fast-pass copy is made from the codeword just checked; the server
 	// keeps no reversible copy of it.
-	encryptedCode, err := security.Encrypt(req.Codeword, tenantCtx.Config.AESKey)
+	encryptedCode, err := security.Encrypt(codeword, tenantCtx.Config.AESKey)
 	if err != nil {
 		return &ProfileResponse{
 			Success: false,
@@ -453,7 +471,7 @@ func (h *VisitHandlers) handleProfileUpdate(req *ProfileRequest, tenantCtx *tena
 		}
 	}
 
-	sessionResponse, err := h.sessionService.HandleProfileSession(tenantCtx, profile, *req.SessionID)
+	sessionResponse, err := h.sessionService.HandleProfileSession(tenantCtx, profile, sessionID)
 	if err != nil {
 		return &ProfileResponse{
 			Success: false,

@@ -49,3 +49,83 @@ func TestGenerateProfileTokenRejectsEmptySecret(t *testing.T) {
 		t.Errorf("real secret: token %q, err %v", token, err)
 	}
 }
+
+func signTestClaims(t *testing.T, claims jwt.MapClaims, secret string) string {
+	t.Helper()
+	token, err := jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString([]byte(secret))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return token
+}
+
+// Both profile-token shapes prove their lead: GenerateProfileToken's (no type) and the
+// codeword sign-in's (type "profile").
+func TestLeadIDFromProfileTokenBothShapes(t *testing.T) {
+	const secret = "lead-proof-secret"
+	aesKey, err := GenerateSecureKey(64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mapShape, err := GenerateProfileToken(&user.Profile{LeadID: "lead-map", Firstname: "A", Email: "a@example.com"}, secret, aesKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	flatShape := signTestClaims(t, jwt.MapClaims{"leadId": "lead-flat", "email": "a@example.com", "type": "profile", "exp": time.Now().Add(time.Hour).Unix()}, secret)
+
+	for token, want := range map[string]string{mapShape: "lead-map", flatShape: "lead-flat"} {
+		if got, err := LeadIDFromProfileToken(token, secret); err != nil || got != want {
+			t.Errorf("LeadIDFromProfileToken = %q, %v; want %q", got, err, want)
+		}
+		if _, err := LeadIDFromProfileToken(token, "other-secret"); err == nil {
+			t.Error("token accepted with another secret")
+		}
+	}
+}
+
+// Admin tokens, other types, a missing or non-string leadId and an expired token prove
+// no lead.
+func TestLeadIDFromProfileTokenRejectsAdminToken(t *testing.T) {
+	const secret = "lead-proof-secret"
+	exp := time.Now().Add(time.Hour).Unix()
+	cases := map[string]jwt.MapClaims{
+		"admin token":       {"type": "admin_auth", "role": "admin", "sub": "a1", "leadId": "lead-1", "exp": exp},
+		"other type":        {"type": "refresh", "leadId": "lead-1", "exp": exp},
+		"non-string type":   {"type": 7, "leadId": "lead-1", "exp": exp},
+		"no leadId":         {"type": "profile", "exp": exp},
+		"empty leadId":      {"type": "profile", "leadId": "", "exp": exp},
+		"non-string leadId": {"type": "profile", "leadId": 42, "exp": exp},
+		"expired":           {"type": "profile", "leadId": "lead-1", "exp": time.Now().Add(-time.Hour).Unix()},
+	}
+	for name, claims := range cases {
+		if got, err := LeadIDFromProfileToken(signTestClaims(t, claims, secret), secret); err == nil {
+			t.Errorf("%s: accepted, lead %q", name, got)
+		}
+	}
+}
+
+// A validly signed token with a profile map but a missing or non-string field gives nil,
+// not a panic.
+func TestGetProfileFromClaimsMissingFieldsNoPanic(t *testing.T) {
+	full := func() jwt.MapClaims {
+		return jwt.MapClaims{
+			"fingerprint": "fp", "leadId": "lead-1",
+			"profile": map[string]any{"firstname": "A", "email": "a@example.com", "contactPersona": "major", "shortBio": ""},
+		}
+	}
+	if p := GetProfileFromClaims(full()); p == nil || p.LeadID != "lead-1" {
+		t.Fatalf("full claims: %+v", p)
+	}
+	for _, mutate := range []func(jwt.MapClaims){
+		func(c jwt.MapClaims) { delete(c, "fingerprint") },
+		func(c jwt.MapClaims) { c["leadId"] = 5 },
+		func(c jwt.MapClaims) { delete(c["profile"].(map[string]any), "email") },
+		func(c jwt.MapClaims) { c["profile"].(map[string]any)["shortBio"] = nil },
+	} {
+		claims := full()
+		mutate(claims)
+		if p := GetProfileFromClaims(claims); p != nil {
+			t.Errorf("incomplete claims gave a profile: %+v", p)
+		}
+	}
+}

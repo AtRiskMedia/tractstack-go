@@ -56,3 +56,37 @@ func TestCreateLeadStoresNoEncryptedCode(t *testing.T) {
 		t.Fatalf("FindByEmail = %+v, %v", lead, err)
 	}
 }
+
+// CreateSchema makes lead_tokens with its columns and both indexes, so existing
+// databases get it at the next start.
+func TestLeadTokensTableCreated(t *testing.T) {
+	site := newOutboxTestSite(t)
+	conn := site.tenantCtx.Database.Conn
+	rows, err := conn.Query(`SELECT name FROM pragma_table_info('lead_tokens')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]bool{}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			t.Fatal(err)
+		}
+		got[name] = true
+	}
+	_ = rows.Close()
+	for _, column := range []string{"id", "lead_id", "purpose", "token_hash", "expires_at", "used_at", "created_at"} {
+		if !got[column] {
+			t.Errorf("lead_tokens lacks %s (has %v)", column, got)
+		}
+	}
+	for _, index := range []string{"idx_lead_tokens_lead", "idx_lead_tokens_expires"} {
+		var n int
+		if err := conn.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?`, index).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		if n != 1 {
+			t.Errorf("index %s missing", index)
+		}
+	}
+}

@@ -266,3 +266,19 @@ func TestEnvExampleMatchesCode(t *testing.T) {
 		t.Errorf("the code reads %s, which env.example does not list", key)
 	}
 }
+
+// MAX_SESSIONS_PER_TENANT, the per-tenant SSE cap: 1000 when unset, the .env value
+// when set.
+func TestMaxSessionsPerTenantDefault(t *testing.T) {
+	reloadAfter(t)
+	t.Setenv("MAX_SESSIONS_PER_TENANT", "")
+	load()
+	if MaxSessionsPerTenant != 1000 {
+		t.Errorf("unset: %d, want 1000", MaxSessionsPerTenant)
+	}
+	t.Setenv("MAX_SESSIONS_PER_TENANT", "7")
+	load()
+	if MaxSessionsPerTenant != 7 {
+		t.Errorf("MAX_SESSIONS_PER_TENANT=7: %d", MaxSessionsPerTenant)
+	}
+}

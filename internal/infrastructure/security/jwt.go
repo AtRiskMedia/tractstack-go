@@ -31,19 +31,55 @@ func ValidateJWT(tokenString, jwtSecret string) (jwt.MapClaims, error) {
 	return nil, errors.New("invalid token")
 }
 
-// GetProfileFromClaims extracts a profile from JWT claims
+// GetProfileFromClaims extracts a profile from JWT claims. It returns nil when the
+// claims have no profile map or any field is missing or not a string.
 func GetProfileFromClaims(claims jwt.MapClaims) *user.Profile {
-	if profileData, ok := claims["profile"].(map[string]any); ok {
-		return &user.Profile{
-			Fingerprint:    claims["fingerprint"].(string),
-			LeadID:         claims["leadId"].(string),
-			Firstname:      profileData["firstname"].(string),
-			Email:          profileData["email"].(string),
-			ContactPersona: profileData["contactPersona"].(string),
-			ShortBio:       profileData["shortBio"].(string),
+	profileData, ok := claims["profile"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	fingerprint, ok1 := claims["fingerprint"].(string)
+	leadID, ok2 := claims["leadId"].(string)
+	firstname, ok3 := profileData["firstname"].(string)
+	email, ok4 := profileData["email"].(string)
+	contactPersona, ok5 := profileData["contactPersona"].(string)
+	shortBio, ok6 := profileData["shortBio"].(string)
+	if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 {
+		return nil
+	}
+	return &user.Profile{
+		Fingerprint:    fingerprint,
+		LeadID:         leadID,
+		Firstname:      firstname,
+		Email:          email,
+		ContactPersona: contactPersona,
+		ShortBio:       shortBio,
+	}
+}
+
+// ErrNotProfileToken is returned by LeadIDFromProfileToken for a valid token that is
+// not a lead's profile token.
+var ErrNotProfileToken = errors.New("not a profile token")
+
+// LeadIDFromProfileToken returns the lead id a profile token proves. Both shapes are
+// accepted: GenerateProfileToken's (no type) and the codeword sign-in's (type
+// "profile"). Admin tokens (type "admin_auth") and any other type are refused, as is a
+// token without a non-empty string leadId.
+func LeadIDFromProfileToken(token, secret string) (string, error) {
+	claims, err := ValidateJWT(token, secret)
+	if err != nil {
+		return "", err
+	}
+	if tokenType, present := claims["type"]; present {
+		if s, ok := tokenType.(string); !ok || s != "profile" {
+			return "", ErrNotProfileToken
 		}
 	}
-	return nil
+	leadID, ok := claims["leadId"].(string)
+	if !ok || leadID == "" {
+		return "", ErrNotProfileToken
+	}
+	return leadID, nil
 }
 
 // GenerateProfileToken creates a JWT token for a user profile

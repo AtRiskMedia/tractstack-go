@@ -236,28 +236,34 @@ func (a *AuthService) GetTokenInfo(tokenString string, tenantCtx *tenant.Context
 	return info
 }
 
-// ValidateEncryptedCredentials validates profile credentials using encrypted data
-func (a *AuthService) ValidateEncryptedCredentials(encryptedEmail, encryptedCode string, tenantCtx *tenant.Context) *user.Profile {
+// ValidateEncryptedCredentials validates the browser's fast-pass copy of the
+// credentials. It returns nil and no error for credentials that do not match, and
+// ErrLeadBusy when the bcrypt gate was full.
+func (a *AuthService) ValidateEncryptedCredentials(encryptedEmail, encryptedCode string, tenantCtx *tenant.Context) (*user.Profile, error) {
 	leadRepo := tenantCtx.LeadRepo()
 	decryptedEmail, err := security.Decrypt(encryptedEmail, tenantCtx.Config.AESKey)
 	if err != nil {
 		a.logger.Auth().Warn("Failed to decrypt email for credential validation", "tenantId", tenantCtx.TenantID)
-		return nil
+		return nil, nil
 	}
 
 	decryptedCode, err := security.Decrypt(encryptedCode, tenantCtx.Config.AESKey)
 	if err != nil {
 		a.logger.Auth().Warn("Failed to decrypt code for credential validation", "tenantId", tenantCtx.TenantID)
-		return nil
+		return nil, nil
 	}
 
 	lead, err := leadRepo.FindByEmail(decryptedEmail)
 	if err != nil || lead == nil {
-		return nil
+		return nil, nil
 	}
 
-	if err := bcrypt.CompareHashAndPassword([]byte(lead.PasswordHash), []byte(decryptedCode)); err != nil {
-		return nil
+	ok, err := leadBcrypt.matches(lead.PasswordHash, decryptedCode)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, nil
 	}
 
 	return &user.Profile{
@@ -266,5 +272,5 @@ func (a *AuthService) ValidateEncryptedCredentials(encryptedEmail, encryptedCode
 		Email:          lead.Email,
 		ContactPersona: lead.ContactPersona,
 		ShortBio:       lead.ShortBio,
-	}
+	}, nil
 }

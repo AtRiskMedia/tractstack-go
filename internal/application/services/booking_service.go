@@ -88,7 +88,7 @@ func (s *BookingService) sendRemoteBookingConfirmationOnce(tenantCtx *tenant.Con
 	data := s.buildBookingEmailData(tenantCtx, b, lead.FirstName, b.ShopifyOrderID, nil)
 	if err := s.emailWorker.Enqueue(tenantCtx, EmailJob{
 		To:           []string{lead.Email},
-		Category:     "shopify",
+		Category:     "bookings",
 		TemplateName: "booking-remote-confirmed",
 		Data:         data,
 	}); err != nil {
@@ -183,8 +183,10 @@ func (s *BookingService) HoldSlot(ctx context.Context, tenantCtx *tenant.Context
 	interval := 15.0
 	snappedMinutes := math.Ceil(rawMinutes/interval) * interval
 
+	// Max Duration 0 (or unset) means no limit.
 	maxLength := float64(tenantCtx.Config.BrandConfig.Scheduling.MaxLengthMinutes)
-	if snappedMinutes > maxLength {
+	limited := maxLength > 0
+	if limited && snappedMinutes > maxLength {
 		snappedMinutes = maxLength
 	}
 
@@ -197,7 +199,7 @@ func (s *BookingService) HoldSlot(ctx context.Context, tenantCtx *tenant.Context
 	secureEnd := start.Add(time.Duration(snappedMinutes) * time.Minute)
 
 	// Final sanity check against global max length limit
-	if secureEnd.Sub(start).Minutes() > maxLength {
+	if limited && secureEnd.Sub(start).Minutes() > maxLength {
 		return fmt.Errorf("requested duration exceeds maximum allowed length")
 	}
 	// -----------------------------------------------
@@ -411,7 +413,7 @@ func (s *BookingService) ConfirmBooking(tenantCtx *tenant.Context, traceID strin
 			data := s.buildBookingEmailData(tenantCtx, b, lead.FirstName, shopifyOrderID, validatedResources)
 			if err := s.emailWorker.Enqueue(tenantCtx, EmailJob{
 				To:           []string{lead.Email},
-				Category:     "shopify",
+				Category:     "bookings",
 				TemplateName: "booking-confirmed",
 				Data:         data,
 			}); err != nil {
@@ -486,7 +488,7 @@ func (s *BookingService) CancelBooking(tenantCtx *tenant.Context, traceID string
 			orderID := traceID
 			if err := s.emailWorker.Enqueue(tenantCtx, EmailJob{
 				To:           []string{lead.Email},
-				Category:     "shopify",
+				Category:     "bookings",
 				TemplateName: "booking-cancelled",
 				Data: map[string]any{
 					"LeadName":       lead.FirstName,
@@ -705,10 +707,6 @@ func formatBookingServicesList(b *booking.Booking, resources []*content.Resource
 	return sb.String()
 }
 
-func formatBookingServicesHTML(b *booking.Booking, resources []*content.ResourceNode) string {
-	return formatBookingServicesList(b, resources, "<br>")
-}
-
 func formatServiceResourcesList(services []*content.ResourceNode, lineSep string) string {
 	if len(services) == 0 {
 		return ""
@@ -729,11 +727,14 @@ func formatServiceResourcesList(services []*content.ResourceNode, lineSep string
 	return sb.String()
 }
 
-func formatServiceResourcesHTML(services []*content.ResourceNode) string {
-	return formatServiceResourcesList(services, "<br>")
+// formatServiceResourcesText is the email's service list: plain text, one line each;
+// the email renderer escapes it and turns each line break into <br>.
+func formatServiceResourcesText(services []*content.ResourceNode) string {
+	return formatServiceResourcesList(services, "\n")
 }
 
-func formatPickupProductsHTML(lines []saleEntity.SaleProductLine) string {
+// formatPickupProductsText is the email's pickup list: plain text, one line each.
+func formatPickupProductsText(lines []saleEntity.SaleProductLine) string {
 	if len(lines) == 0 {
 		return ""
 	}
@@ -744,7 +745,7 @@ func formatPickupProductsHTML(lines []saleEntity.SaleProductLine) string {
 		if title == "" {
 			title = line.ResourceID
 		}
-		sb.WriteString("<br>")
+		sb.WriteString("\n")
 		sb.WriteString("- ")
 		sb.WriteString(title)
 		if line.Quantity > 1 {
@@ -784,7 +785,7 @@ func (s *BookingService) buildBookingEmailData(
 		return data
 	}
 
-	if display := formatServiceResourcesHTML(serviceResources); display != "" {
+	if display := formatServiceResourcesText(serviceResources); display != "" {
 		data["ServicesDisplay"] = display
 	}
 
@@ -801,7 +802,7 @@ func (s *BookingService) buildBookingEmailData(
 				pickupLines = append(pickupLines, line)
 			}
 		}
-		if display := formatPickupProductsHTML(pickupLines); display != "" {
+		if display := formatPickupProductsText(pickupLines); display != "" {
 			data["PickupProductsDisplay"] = display
 		}
 	}

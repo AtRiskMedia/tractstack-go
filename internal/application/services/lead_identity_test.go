@@ -21,11 +21,12 @@ import (
 const leadTestTenant = "lead-test"
 
 // leadTestDDL is the visitor part of table_creator.go's schema (leads, fingerprints,
-// visits), plus the outbox, for tests that build their schema by hand.
+// visits, lead_tokens), plus the outbox, for tests that build their schema by hand.
 var leadTestDDL = []string{
 	`CREATE TABLE IF NOT EXISTS leads (id TEXT PRIMARY KEY, first_name TEXT NOT NULL, email TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL, contact_persona TEXT NOT NULL, short_bio TEXT, encrypted_email TEXT, created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, changed TIMESTAMP)`,
 	`CREATE TABLE IF NOT EXISTS fingerprints (id TEXT PRIMARY KEY, lead_id TEXT REFERENCES leads(id), created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP)`,
 	`CREATE TABLE IF NOT EXISTS visits (id TEXT PRIMARY KEY, fingerprint_id TEXT NOT NULL REFERENCES fingerprints(id), campaign_id TEXT, created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP)`,
+	`CREATE TABLE IF NOT EXISTS lead_tokens (id TEXT PRIMARY KEY, lead_id TEXT NOT NULL REFERENCES leads(id), purpose TEXT NOT NULL CHECK (purpose IN ('reset')), token_hash TEXT NOT NULL UNIQUE, expires_at TIMESTAMP NOT NULL, used_at TIMESTAMP, created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP)`,
 	testEmailOutboxDDL,
 }
 
@@ -234,5 +235,41 @@ func TestParseEmailBlocksEscapesDataValues(t *testing.T) {
 	}
 	if !strings.Contains(html, "&lt;a href=") {
 		t.Errorf("the name is not shown as text:\n%s", html)
+	}
+}
+
+// Booking emails send their service and pickup lists as plain text, one line each: the
+// renderer escapes every value and turns each line break into <br>, so a list shows one
+// item per line and a title with & or < shows as written.
+func TestParseEmailBlocksDataLineBreaks(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join(recipeTestRepoRoot, "pkg", "emails", "bookings", "booking-confirmed.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tmpl EmailTemplate
+	if err := json.Unmarshal(raw, &tmpl); err != nil {
+		t.Fatal(err)
+	}
+	data := map[string]any{
+		"LeadName":                "Ada",
+		"BookingForDisplayString": "Jan 2, 2027 3:04 PM",
+		"ShopifyOrderID":          "1001",
+		"ServicesDisplay":         "Services:\n- Consult & Co\n- <b>Follow-up</b>",
+		"PickupProductsDisplay":   "Local pickup:\r\n- Book & Mug",
+	}
+	_, html, err := NewEmailTemplateService(nil, nil).Compile(&tmpl, data, nil, "https://example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"Services:<br>- Consult &amp; Co<br>- &lt;b&gt;Follow-up&lt;/b&gt;",
+		"Local pickup:<br>- Book &amp; Mug",
+	} {
+		if !strings.Contains(html, want) {
+			t.Errorf("email lacks %q:\n%s", want, html)
+		}
+	}
+	if strings.Contains(html, "&lt;br&gt;") || strings.Contains(html, "&amp;amp;") {
+		t.Errorf("a line break or ampersand was escaped twice:\n%s", html)
 	}
 }

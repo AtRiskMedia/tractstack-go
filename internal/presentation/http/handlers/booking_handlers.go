@@ -5,10 +5,12 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/application/services"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/security"
 	"github.com/AtRiskMedia/tractstack-go/internal/presentation/http/middleware"
 	"github.com/gin-gonic/gin"
 )
@@ -95,13 +97,30 @@ func (h *BookingHandlers) HandleHoldSlot(c *gin.Context) {
 		return
 	}
 
+	// A hold is made for a lead only by that lead: the profile token must prove the
+	// body's leadId.
+	bearer := strings.TrimSpace(c.GetHeader("Authorization"))
+	if !strings.HasPrefix(bearer, "Bearer ") {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "profile token required"})
+		return
+	}
+	tokenLeadID, err := security.LeadIDFromProfileToken(strings.TrimSpace(strings.TrimPrefix(bearer, "Bearer ")), tenantCtx.Config.JWTSecret)
+	if err != nil {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "profile token required"})
+		return
+	}
+
 	var req HoldSlotRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("invalid request body: %v", err)})
 		return
 	}
+	if req.LeadID != tokenLeadID {
+		c.JSON(http.StatusForbidden, gin.H{"error": "profile token does not match the lead"})
+		return
+	}
 
-	err := h.bookingService.HoldSlot(
+	err = h.bookingService.HoldSlot(
 		c.Request.Context(),
 		tenantCtx,
 		req.TraceID,

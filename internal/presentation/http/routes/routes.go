@@ -197,7 +197,6 @@ func registerTenantRoutes(
 	api.POST("/bookings/confirm", requireBookings, bookingHandlers.HandleConfirmBooking)
 	api.DELETE("/bookings/hold/:traceId", requireBookings, bookingHandlers.HandleReleaseHold)
 	api.GET("/google/oauth/callback", googleHandlers.HandleOAuthCallback)
-	api.POST("/auth/lookup-lead", authHandlers.HandleLookupLead)
 
 	// Protected Booking endpoints (Admin/Editor)
 	protectedBookings := api.Group("/bookings")
@@ -389,6 +388,9 @@ func registerTenantRoutes(
 		auth.POST("/password/forgot", authHandlers.PostForgotPassword)
 		auth.POST("/password/reset", authHandlers.PostResetPassword)
 		auth.GET("/password/token", authHandlers.GetPasswordTokenStatus)
+		auth.POST("/codeword/forgot", visitHandlers.PostCodewordForgot)
+		auth.GET("/codeword/token", visitHandlers.GetCodewordTokenStatus)
+		auth.POST("/codeword/reset", visitHandlers.PostCodewordReset)
 		auth.GET("/me", authHandlers.AuthMiddleware(), authHandlers.GetMe)
 		auth.PUT("/me", authHandlers.AuthMiddleware(), authHandlers.PutMe)
 		auth.DELETE("/me", authHandlers.AuthMiddleware(), authHandlers.DeleteMe)

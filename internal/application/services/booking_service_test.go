@@ -1,6 +1,7 @@
 package services
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -391,5 +392,37 @@ func TestCancelBookingDeletesTheCalendarEvent(t *testing.T) {
 	}
 	if jobs := queuedMail(t, mail, 1); len(jobs) != 1 || jobs[0].TemplateName != "booking-cancelled" {
 		t.Errorf("mail = %+v", jobs)
+	}
+}
+
+// Max Duration 0 means no limit: a 90-minute hold is stored at its full length. A set
+// maximum still caps it, and a hold that would need more is refused.
+func TestHoldMaxLengthZeroIsUnlimited(t *testing.T) {
+	service, tenantCtx, _, _ := setupBookingServiceTest(t)
+	insertBunnyTestResource(t, tenantCtx, "service-long", "service-long", "service", map[string]any{"gid": "", "bookingLengthMinutes": 90})
+	start := bookingTestSlot()
+
+	if err := service.HoldSlot(context.Background(), tenantCtx, "hold-unlimited", []string{"service-long"}, bookingTestLead, start, start, "IN_PERSON"); err != nil {
+		t.Fatalf("max 0: hold refused: %v", err)
+	}
+	held, err := tenantCtx.BookingRepo().FindByID(tenantCtx.TenantID, "hold-unlimited")
+	if err != nil || held == nil {
+		t.Fatalf("hold not stored: %v", err)
+	}
+	if got := held.EndTime.Sub(held.StartTime); got != 90*time.Minute {
+		t.Errorf("max 0: hold length %v, want 90m", got)
+	}
+
+	tenantCtx.Config.BrandConfig.Scheduling.MaxLengthMinutes = 60
+	later := start.Add(3 * time.Hour)
+	if err := service.HoldSlot(context.Background(), tenantCtx, "hold-capped", []string{"service-long"}, bookingTestLead, later, later, "IN_PERSON"); err != nil {
+		t.Fatalf("max 60: hold refused: %v", err)
+	}
+	capped, err := tenantCtx.BookingRepo().FindByID(tenantCtx.TenantID, "hold-capped")
+	if err != nil || capped == nil {
+		t.Fatalf("capped hold not stored: %v", err)
+	}
+	if got := capped.EndTime.Sub(capped.StartTime); got != 60*time.Minute {
+		t.Errorf("max 60: hold length %v, want 60m", got)
 	}
 }

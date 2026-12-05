@@ -201,7 +201,7 @@ func SourcePathFlag(relPath string) string {
 		return "protected"
 	}
 	if p == "src/pages/codehooks/shopify-product-grid.astro" ||
-		p == "src/pages/codehooks/shopify-service-list.astro" ||
+		p == "src/pages/codehooks/service-list.astro" ||
 		p == "src/custom/shopify" ||
 		strings.HasPrefix(p, "src/custom/shopify/") {
 		return "platform"

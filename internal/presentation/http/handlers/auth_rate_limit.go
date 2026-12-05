@@ -44,6 +44,11 @@ func newAttemptLimiter(limit int, window time.Duration, maxKeys int) *attemptLim
 // 15 minutes per tenant, address and identity.
 var authLimiter = newAttemptLimiter(10, 15*time.Minute, 10000)
 
+// leadLimiter guards the lead routes (codeword sign-in, codeword forgot, reset-token
+// check, codeword reset) with the same numbers, apart from authLimiter so an admin who
+// is also a lead never shares one bucket.
+var leadLimiter = newAttemptLimiter(10, 15*time.Minute, 10000)
+
 func attemptKey(tenantID, ip, identity string) string {
 	return tenantID + "|" + ip + "|" + identity
 }

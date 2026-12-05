@@ -410,16 +410,17 @@ func testEmailData() map[string]map[string]any {
 		"BookingForDisplayString": "Jan 2, 2027 3:04 PM to Jan 2, 2027 3:34 PM (America/Toronto)",
 		"ShopifyOrderID":          "1001",
 		"GoogleMeetURL":           "https://meet.google.com/abc-defg-hij",
-		"ServicesDisplay":         "Consult<br>Follow-up",
-		"PickupProductsDisplay":   "Book &amp; Mug",
+		"ServicesDisplay":         "Services:\n- Consult\n- Follow-up",
+		"PickupProductsDisplay":   "Local pickup:\n- Book & Mug",
 	}
 	return map[string]map[string]any{
-		"system/admin-password-reset":      {"DisplayName": "Ada", "ResetURL": "https://example.com/storykeep/reset?token=abc", "ExpiresMinutes": 60},
-		"system/lead-activation":           {"FirstName": "Ada", "ActivationURL": "https://example.com/storykeep/init?token=abc"},
-		"shopify/booking-confirmed":        booking,
-		"shopify/booking-remote-confirmed": booking,
-		"shopify/booking-cancelled":        {"LeadName": "Ada", "ShopifyOrderID": "01JTRACE"},
-		"shopify/orphaned-payment":         {"TraceID": "01JTRACE", "ShopifyOrderID": "1001"},
+		"system/admin-password-reset":       {"DisplayName": "Ada", "ResetURL": "https://example.com/storykeep/reset?token=abc", "ExpiresMinutes": 60},
+		"system/lead-activation":            {"FirstName": "Ada", "ActivationURL": "https://example.com/storykeep/init?token=abc"},
+		"system/lead-codeword-reset":        {"FirstName": "Ada", "ResetURL": "https://example.com/storykeep/profile?reset=abc", "ExpiresMinutes": 60},
+		"bookings/booking-confirmed":        booking,
+		"bookings/booking-remote-confirmed": booking,
+		"bookings/booking-cancelled":        {"LeadName": "Ada", "ShopifyOrderID": "01JTRACE"},
+		"shopify/orphaned-payment":          {"TraceID": "01JTRACE", "ShopifyOrderID": "1001"},
 	}
 }
 

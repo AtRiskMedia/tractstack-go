@@ -1,17 +1,17 @@
 {
   "templates": [
     {
-      "category": "shopify",
+      "category": "bookings",
       "name": "booking-cancelled",
       "adminTitle": "Booking Cancelled"
     },
     {
-      "category": "shopify",
+      "category": "bookings",
       "name": "booking-confirmed",
       "adminTitle": "Booking Confirmed"
     },
     {
-      "category": "shopify",
+      "category": "bookings",
       "name": "booking-remote-confirmed",
       "adminTitle": "Booking Remote Confirmed"
     },
@@ -24,6 +24,11 @@
       "category": "system",
       "name": "admin-password-reset",
       "adminTitle": "Admin Password Reset"
+    },
+    {
+      "category": "system",
+      "name": "lead-codeword-reset",
+      "adminTitle": "Lead Codeword Reset"
     }
   ]
 }

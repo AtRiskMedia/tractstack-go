@@ -14,7 +14,6 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/security"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
-	"golang.org/x/crypto/bcrypt"
 )
 
 // SessionService manages user sessions, fingerprints, and visits.
@@ -334,21 +333,34 @@ func (s *SessionService) GetLeadByID(leadID string, tenantCtx *tenant.Context) (
 	return &lead, nil
 }
 
-// ValidateLeadCredentials checks if the provided credentials match a valid lead.
+// ValidateLeadCredentials checks an email and codeword. A wrong codeword and an unknown
+// email both run one bcrypt (a fixed dummy hash for the unknown email) and both return
+// ErrInvalidLeadCredentials; ErrLeadBusy means the bcrypt gate was full.
 func (s *SessionService) ValidateLeadCredentials(email, password string, tenantCtx *tenant.Context) (*user.Lead, error) {
 	s.logger.Auth().Info("Validating lead credentials")
 
 	lead, err := s.GetLeadByEmail(email, tenantCtx)
-	if err != nil || lead == nil {
+	if err != nil {
 		s.logger.Auth().Error("Lead lookup failed", "error", err)
-		return nil, fmt.Errorf("lead not found")
+		return nil, err
 	}
 
-	s.logger.Auth().Info("Lead found, checking password", "leadId", lead.ID)
-
-	if err := bcrypt.CompareHashAndPassword([]byte(lead.PasswordHash), []byte(password)); err != nil {
-		s.logger.Auth().Error("Password validation failed", "leadId", lead.ID, "error", err)
-		return nil, fmt.Errorf("invalid password")
+	hash := leadDummyHash()
+	if lead != nil {
+		hash = lead.PasswordHash
+	}
+	ok, err := leadBcrypt.matches(hash, password)
+	if err != nil {
+		s.logger.Auth().Warn("Lead codeword check refused: bcrypt slots busy")
+		return nil, err
+	}
+	if lead == nil {
+		s.logger.Auth().Error("Lead lookup failed", "error", "lead not found")
+		return nil, ErrInvalidLeadCredentials
+	}
+	if !ok {
+		s.logger.Auth().Error("Password validation failed", "leadId", lead.ID)
+		return nil, ErrInvalidLeadCredentials
 	}
 
 	s.logger.Auth().Info("Lead credentials validated successfully", "leadId", lead.ID)

@@ -141,6 +141,15 @@ var tables = []string{
 		used_at TIMESTAMP,
 		created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
 	)`,
+	`CREATE TABLE IF NOT EXISTS lead_tokens (
+		id TEXT PRIMARY KEY,
+		lead_id TEXT NOT NULL REFERENCES leads(id),
+		purpose TEXT NOT NULL CHECK (purpose IN ('reset')),
+		token_hash TEXT NOT NULL UNIQUE,
+		expires_at TIMESTAMP NOT NULL,
+		used_at TIMESTAMP,
+		created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+	)`,
 	`CREATE TABLE IF NOT EXISTS video_pipeline_jobs (
 		id TEXT PRIMARY KEY,
 		resource_id TEXT NOT NULL UNIQUE,
@@ -265,6 +274,8 @@ var indexes = []string{
 	`CREATE UNIQUE INDEX IF NOT EXISTS idx_admins_one_main ON admins(is_main) WHERE is_main = 1`,
 	`CREATE INDEX IF NOT EXISTS idx_admin_tokens_admin ON admin_tokens(admin_id)`,
 	`CREATE INDEX IF NOT EXISTS idx_admin_tokens_expires ON admin_tokens(expires_at)`,
+	`CREATE INDEX IF NOT EXISTS idx_lead_tokens_lead ON lead_tokens(lead_id)`,
+	`CREATE INDEX IF NOT EXISTS idx_lead_tokens_expires ON lead_tokens(expires_at)`,
 	`CREATE INDEX IF NOT EXISTS idx_vpj_due ON video_pipeline_jobs(stage, next_run_at)`,
 	`CREATE INDEX IF NOT EXISTS idx_vpj_aai ON video_pipeline_jobs(aai_transcript_id)`,
 	`CREATE INDEX IF NOT EXISTS idx_email_outbox_due ON email_outbox(status, next_run_at)`,

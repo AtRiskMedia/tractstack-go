@@ -55,6 +55,29 @@ type LeadRepository interface {
 	ValidateCredentials(email string) (*Lead, error)
 }
 
+// LeadToken is a one-time codeword-reset token for a lead; only its SHA-256 is stored.
+type LeadToken struct {
+	ID        string     `json:"id"`
+	LeadID    string     `json:"leadId"`
+	Purpose   string     `json:"purpose"` // reset
+	TokenHash string     `json:"-"`
+	ExpiresAt time.Time  `json:"expiresAt"`
+	UsedAt    *time.Time `json:"usedAt,omitempty"`
+	CreatedAt time.Time  `json:"createdAt"`
+}
+
+// LeadTokenRepository persists lead codeword-reset tokens.
+type LeadTokenRepository interface {
+	Store(token *LeadToken) error
+	// FindValidByHash returns the unused, unexpired token with this hash, or nil.
+	FindValidByHash(tokenHash string) (*LeadToken, error)
+	// MarkUsed marks the token used only if it is still unused, and reports whether
+	// this call did it, so a token is consumed at most once.
+	MarkUsed(id string) (bool, error)
+	InvalidateFor(leadID, purpose string) error
+	PruneExpired() error
+}
+
 // FingerprintRepository defines the operations for persisting Fingerprint entities.
 type FingerprintRepository interface {
 	FindByID(id string) (*Fingerprint, error)

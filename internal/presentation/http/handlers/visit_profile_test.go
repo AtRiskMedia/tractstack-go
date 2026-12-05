@@ -43,6 +43,7 @@ func newVisitTestSite(t *testing.T) *visitTestSite {
 		`CREATE TABLE leads (id TEXT PRIMARY KEY, first_name TEXT NOT NULL, email TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL, contact_persona TEXT NOT NULL, short_bio TEXT, encrypted_email TEXT, created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, changed TIMESTAMP)`,
 		`CREATE TABLE fingerprints (id TEXT PRIMARY KEY, lead_id TEXT REFERENCES leads(id), created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP)`,
 		`CREATE TABLE visits (id TEXT PRIMARY KEY, fingerprint_id TEXT NOT NULL REFERENCES fingerprints(id), campaign_id TEXT, created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP)`,
+		`CREATE TABLE lead_tokens (id TEXT PRIMARY KEY, lead_id TEXT NOT NULL REFERENCES leads(id), purpose TEXT NOT NULL CHECK (purpose IN ('reset')), token_hash TEXT NOT NULL UNIQUE, expires_at TIMESTAMP NOT NULL, used_at TIMESTAMP, created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP)`,
 	} {
 		if _, err := db.Exec(ddl); err != nil {
 			t.Fatal(err)
@@ -83,6 +84,11 @@ func newVisitTestSite(t *testing.T) *visitTestSite {
 	router.Use(func(c *gin.Context) { c.Set("tenant", tenantCtx); c.Next() })
 	router.POST("/api/v1/auth/profile", h.PostProfile)
 	router.POST("/api/v1/auth/visit", h.PostVisit)
+	router.GET("/api/v1/auth/sse", h.GetSSE)
+	router.POST("/api/v1/auth/codeword/forgot", h.PostCodewordForgot)
+	router.GET("/api/v1/auth/codeword/token", h.GetCodewordTokenStatus)
+	router.POST("/api/v1/auth/codeword/reset", h.PostCodewordReset)
+	useFreshLeadLimiter(t)
 	return &visitTestSite{tenantCtx: tenantCtx, router: router}
 }
 
@@ -167,4 +173,12 @@ func TestPostVisitRejectsMalformedSessionID(t *testing.T) {
 	if w, reply := site.post(t, "/api/v1/auth/visit", map[string]any{}); w.Code != http.StatusOK || reply["fingerprintToken"] == "" {
 		t.Errorf("new visit = %d %v", w.Code, reply)
 	}
+}
+
+// useFreshLeadLimiter gives the test its own lead limiter.
+func useFreshLeadLimiter(t *testing.T) {
+	t.Helper()
+	previous := leadLimiter
+	leadLimiter = newAttemptLimiter(10, 15*time.Minute, 10000)
+	t.Cleanup(func() { leadLimiter = previous })
 }

@@ -285,8 +285,8 @@ var (
 
 	// MaxTenants sets the maximum number of tenants allowed in memory.
 	MaxTenants int
-	// MaxSessionsPerTenant is the limit on open SSE streams for a single tenant. Not
-	// enforced yet: it is kept, unused, for the per-tenant SSE cap.
+	// MaxSessionsPerTenant is the maximum open SSE streams per tenant; a stream over it
+	// is refused with 429.
 	MaxSessionsPerTenant int
 
 	// DBMaxOpenConns sets the maximum number of open connections to the database.
@@ -443,7 +443,7 @@ func load() {
 
 	// Memory Management
 	MaxTenants = getEnvInt("MAX_TENANTS", 0)
-	MaxSessionsPerTenant = getEnvInt("MAX_SESSIONS_PER_TENANT", 5000)
+	MaxSessionsPerTenant = getEnvInt("MAX_SESSIONS_PER_TENANT", 1000)
 
 	// Database Pool
 	DBMaxOpenConns = getEnvInt("DB_MAX_OPEN_CONNS", 0)
