@@ -14,6 +14,7 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/types"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/utilities"
 )
 
 // OrphanAnalysisService orchestrates orphan detection with cache-first repository pattern
@@ -101,7 +102,8 @@ func (s *OrphanAnalysisService) GetOrphanAnalysis(
 		Status:         "loading",
 	}
 
-	go func() {
+	// The lock release is fn's first defer, so it runs even when a panic is recovered.
+	utilities.Go("orphan analysis "+tenantCtx.TenantID, s.logger.Content(), func() {
 		defer warmingLock.Unlock(lockKey)
 		s.logger.Content().Debug(
 			"Starting parallel orphan analysis computation",
@@ -112,7 +114,7 @@ func (s *OrphanAnalysisService) GetOrphanAnalysis(
 			"Completed parallel orphan analysis computation",
 			"tenantId", tenantCtx.TenantID,
 		)
-	}()
+	})
 
 	etag := s.payloadETag(tenantCtx.TenantID, loadingPayload)
 	s.logger.Content().Debug(
@@ -147,6 +149,9 @@ func (s *OrphanAnalysisService) computeOrphanAnalysisParallel(tenantCtx *tenant.
 
 	go func() {
 		defer wg.Done()
+		defer utilities.Recover("orphan scan storyfragments", s.logger.Content(), func(v any) {
+			results <- scanResult{"storyfragments", nil, fmt.Errorf("panic in orphan scan storyfragments: %v", v)}
+		})
 		s.logger.Content().Debug("Starting story fragment dependency scan", "tenantId", tenantCtx.TenantID)
 		data, err := bulkRepo.ScanStoryFragmentDependencies(tenantCtx.TenantID)
 		s.logger.Content().Debug("Story fragment dependency scan completed", "tenantId", tenantCtx.TenantID, "count", len(data), "hasError", err != nil)
@@ -155,6 +160,9 @@ func (s *OrphanAnalysisService) computeOrphanAnalysisParallel(tenantCtx *tenant.
 
 	go func() {
 		defer wg.Done()
+		defer utilities.Recover("orphan scan panes", s.logger.Content(), func(v any) {
+			results <- scanResult{"panes", nil, fmt.Errorf("panic in orphan scan panes: %v", v)}
+		})
 		s.logger.Content().Debug("Starting pane dependency scan", "tenantId", tenantCtx.TenantID)
 		data, err := bulkRepo.ScanPaneDependencies(tenantCtx.TenantID)
 		s.logger.Content().Debug("Pane dependency scan completed", "tenantId", tenantCtx.TenantID, "count", len(data), "hasError", err != nil)
@@ -163,6 +171,9 @@ func (s *OrphanAnalysisService) computeOrphanAnalysisParallel(tenantCtx *tenant.
 
 	go func() {
 		defer wg.Done()
+		defer utilities.Recover("orphan scan menus", s.logger.Content(), func(v any) {
+			results <- scanResult{"menus", nil, fmt.Errorf("panic in orphan scan menus: %v", v)}
+		})
 		s.logger.Content().Debug("Starting menu dependency scan", "tenantId", tenantCtx.TenantID)
 		data, err := bulkRepo.ScanMenuDependencies(tenantCtx.TenantID)
 		s.logger.Content().Debug("Menu dependency scan completed", "tenantId", tenantCtx.TenantID, "count", len(data), "hasError", err != nil)
@@ -171,6 +182,9 @@ func (s *OrphanAnalysisService) computeOrphanAnalysisParallel(tenantCtx *tenant.
 
 	go func() {
 		defer wg.Done()
+		defer utilities.Recover("orphan scan files", s.logger.Content(), func(v any) {
+			results <- scanResult{"files", nil, fmt.Errorf("panic in orphan scan files: %v", v)}
+		})
 		s.logger.Content().Debug("Starting file dependency scan", "tenantId", tenantCtx.TenantID)
 		data, err := s.scanFileDependenciesOptimized(tenantCtx)
 		s.logger.Content().Debug("File dependency scan completed", "tenantId", tenantCtx.TenantID, "count", len(data), "hasError", err != nil)
@@ -179,13 +193,18 @@ func (s *OrphanAnalysisService) computeOrphanAnalysisParallel(tenantCtx *tenant.
 
 	go func() {
 		defer wg.Done()
+		defer utilities.Recover("orphan scan beliefs", s.logger.Content(), func(v any) {
+			results <- scanResult{"beliefs", nil, fmt.Errorf("panic in orphan scan beliefs: %v", v)}
+		})
 		s.logger.Content().Debug("Starting belief dependency scan", "tenantId", tenantCtx.TenantID)
 		data, err := s.scanBeliefDependenciesFromCache(tenantCtx, cacheManager)
 		s.logger.Content().Debug("Belief dependency scan completed", "tenantId", tenantCtx.TenantID, "count", len(data), "hasError", err != nil)
 		results <- scanResult{"beliefs", data, err}
 	}()
 
-	// Close results channel when all goroutines complete
+	// Close results channel when all goroutines complete. No recover here (plan 10
+	// decision 12): it runs only runtime primitives, and every scan defers wg.Done
+	// first, so Wait returns even when a scan panics.
 	go func() {
 		wg.Wait()
 		close(results)

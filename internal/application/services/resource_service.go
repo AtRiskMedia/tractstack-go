@@ -3,6 +3,7 @@
 package services
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"path/filepath"
@@ -431,6 +432,23 @@ func (s *ResourceService) ExistsByShopifyGID(tenantCtx *tenant.Context, gid stri
 	return exists, nil
 }
 
+// optionValuesEqual compares two optionsPayload values. Comparing two any values with ==
+// panics when both hold the same uncomparable type (a slice or a map), which a stored
+// payload can, so values that are not both strings are compared as JSON.
+func optionValuesEqual(a, b any) bool {
+	as, aIsString := a.(string)
+	bs, bIsString := b.(string)
+	if aIsString && bIsString {
+		return as == bs
+	}
+	aJSON, aErr := json.Marshal(a)
+	bJSON, bErr := json.Marshal(b)
+	if aErr != nil || bErr != nil {
+		return false
+	}
+	return bytes.Equal(aJSON, bJSON)
+}
+
 // UpsertShopifyResource handles single-item synchronization from a Shopify webhook or reconciliation scan.
 // It merges fresh Shopify data with existing local metadata to preserve tracking keys like 'group' or 'serviceBound'.
 func (s *ResourceService) UpsertShopifyResource(tenantCtx *tenant.Context, resource *content.ResourceNode) (string, error) {
@@ -606,7 +624,7 @@ func (s *ResourceService) UpsertShopifyResource(tenantCtx *tenant.Context, resou
 			resource.Title != existing.Title ||
 			resource.OneLiner != existing.OneLiner ||
 			incomingData != existingData ||
-			resource.OptionsPayload["image"] != existing.OptionsPayload["image"]
+			!optionValuesEqual(resource.OptionsPayload["image"], existing.OptionsPayload["image"])
 
 		if hasChanged {
 			resource.ID = existing.ID

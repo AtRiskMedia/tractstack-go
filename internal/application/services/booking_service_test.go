@@ -81,15 +81,16 @@ func (g *bookingTestGoogle) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 // setupBookingServiceTest returns a booking service whose Calendar calls go to a
-// stand-in for Google, a tenant with Calendar connected, and the mail queue. Nothing
-// reads the queue, so every confirmation that is sent stays in it.
-func setupBookingServiceTest(t *testing.T) (*BookingService, *tenant.Context, *bookingTestGoogle, *EmailWorker) {
+// stand-in for Google, a tenant with Calendar connected, and its email outbox. The
+// worker never runs, so every queued confirmation stays in the outbox.
+func setupBookingServiceTest(t *testing.T) (*BookingService, *tenant.Context, *bookingTestGoogle, *testOutbox) {
 	t.Helper()
 
 	resourceService, tenantCtx := setupBunnyResourceTest(t)
 	for _, ddl := range []string{
 		`CREATE TABLE IF NOT EXISTS leads (id TEXT PRIMARY KEY, first_name TEXT NOT NULL, email TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL, contact_persona TEXT NOT NULL, short_bio TEXT, encrypted_code TEXT, encrypted_email TEXT, created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, changed TIMESTAMP)`,
 		`CREATE TABLE IF NOT EXISTS bookings (id TEXT PRIMARY KEY, resource_ids TEXT NOT NULL, lead_id TEXT REFERENCES leads(id), start_time TIMESTAMP NOT NULL, end_time TIMESTAMP NOT NULL, status TEXT NOT NULL, shopify_order_id TEXT, appointment_mode TEXT NOT NULL DEFAULT 'IN_PERSON', google_event_id TEXT, google_meet_url TEXT, google_sync_status TEXT NOT NULL DEFAULT 'NOT_SYNCED', google_last_error TEXT, confirmation_email_sent INTEGER NOT NULL DEFAULT 0, link_added_email_sent INTEGER NOT NULL DEFAULT 0, created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP)`,
+		testEmailOutboxDDL,
 		// A stored lead always has its changed time set.
 		`INSERT INTO leads (id, first_name, email, password_hash, contact_persona, changed) VALUES ('` + bookingTestLead + `', 'Ada', 'ada@example.com', 'x', 'major', CURRENT_TIMESTAMP)`,
 	} {
@@ -115,9 +116,9 @@ func setupBookingServiceTest(t *testing.T) (*BookingService, *tenant.Context, *b
 		server.Close()
 	})
 
-	emailWorker := &EmailWorker{jobQueue: make(chan EmailJob, 10), logger: tenantCtx.Logger}
+	emailWorker := NewEmailWorker(nil, nil, nil, tenantCtx.Logger)
 	calendarService := NewGoogleCalendarService(tenantCtx.Logger, nil, nil)
-	return NewBookingService(tenantCtx.Logger, resourceService, emailWorker, calendarService), tenantCtx, google, emailWorker
+	return NewBookingService(tenantCtx.Logger, resourceService, emailWorker, calendarService), tenantCtx, google, &testOutbox{tenantCtx: tenantCtx, seen: map[string]bool{}}
 }
 
 func storeTestBooking(t *testing.T, tenantCtx *tenant.Context, id string, status booking.BookingStatus, mode booking.AppointmentMode, start time.Time) {
@@ -160,27 +161,24 @@ func waitForGoogleSync(t *testing.T, tenantCtx *tenant.Context, id string, want 
 	}
 }
 
-// queuedMail returns the mail jobs sent so far, waiting until there are at least want.
-func queuedMail(t *testing.T, worker *EmailWorker, want int) []EmailJob {
+// queuedMail returns the outbox rows queued since the last call, waiting until there
+// are at least want. Anything beyond what was expected is returned too, so the caller
+// sees it.
+func queuedMail(t *testing.T, outbox *testOutbox, want int) []queuedEmail {
 	t.Helper()
-	jobs := make([]EmailJob, 0)
-	deadline := time.After(5 * time.Second)
-	for len(jobs) < want {
-		select {
-		case job := <-worker.jobQueue:
-			jobs = append(jobs, job)
-		case <-deadline:
-			t.Fatalf("%d mail jobs queued, want %d", len(jobs), want)
-		}
-	}
-	// Anything beyond what was expected is returned too, so the caller sees it.
+	deadline := time.Now().Add(5 * time.Second)
 	for {
-		select {
-		case job := <-worker.jobQueue:
-			jobs = append(jobs, job)
-		default:
-			return jobs
+		emails := outbox.unseen(t)
+		if len(emails) >= want {
+			for _, e := range emails {
+				outbox.seen[e.ID] = true
+			}
+			return emails
 		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d emails queued, want %d", len(emails), want)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 

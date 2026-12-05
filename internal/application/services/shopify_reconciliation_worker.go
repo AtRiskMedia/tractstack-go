@@ -8,6 +8,7 @@ import (
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/utilities"
 	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 )
 
@@ -84,7 +85,11 @@ func (w *ShopifyReconciliationWorker) runPass(ctx context.Context) {
 			return
 		default:
 			if w.isDue(tenantID) {
-				w.performReconciliation(tenantID)
+				// One tenant's panic is logged and the pass goes on to the next.
+				func() {
+					defer utilities.Recover("shopify reconciliation "+tenantID, w.logger.System(), nil)
+					w.performReconciliation(tenantID)
+				}()
 			}
 		}
 	}

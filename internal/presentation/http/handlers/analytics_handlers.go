@@ -15,6 +15,7 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/types"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/utilities"
 	"github.com/AtRiskMedia/tractstack-go/internal/presentation/http/middleware"
 	"github.com/gin-gonic/gin"
 )
@@ -160,7 +161,7 @@ func (h *AnalyticsHandlers) triggerBackgroundWarming(tenantCtx *tenant.Context, 
 
 	if locker.TryLock(lockKey) {
 		log.Printf("Lock acquired for '%s'. Starting background analytics warming.", lockKey)
-		go func() {
+		utilities.Go("analytics warming "+tenantCtx.TenantID, h.logger.Analytics(), func() {
 			defer locker.Unlock(lockKey)
 			bgCtx, err := h.tenantManager.NewContextFromID(tenantCtx.TenantID)
 			if err != nil {
@@ -183,7 +184,7 @@ func (h *AnalyticsHandlers) triggerBackgroundWarming(tenantCtx *tenant.Context, 
 					log.Printf("ERROR: Full warming for key '%s' failed: %v", lockKey, err)
 				}
 			}
-		}()
+		})
 	} else {
 		log.Printf("Cache warming already in progress for key '%s'. Skipping new task.", lockKey)
 	}
@@ -349,6 +350,9 @@ func (h *AnalyticsHandlers) HandleAllAnalytics(c *gin.Context) {
 
 	go func() {
 		defer wg.Done()
+		defer utilities.Recover("analytics dashboard", h.logger.Analytics(), func(v any) {
+			errChan <- fmt.Errorf("panic in analytics dashboard: %v", v)
+		})
 		var err error
 		dashboard, err = h.dashboardAnalyticsService.ComputeDashboard(tenantCtx, startHour, endHour)
 		if err != nil {
@@ -358,6 +362,9 @@ func (h *AnalyticsHandlers) HandleAllAnalytics(c *gin.Context) {
 
 	go func() {
 		defer wg.Done()
+		defer utilities.Recover("analytics lead metrics", h.logger.Analytics(), func(v any) {
+			errChan <- fmt.Errorf("panic in analytics lead metrics: %v", v)
+		})
 		var err error
 		leadMetrics, err = h.leadAnalyticsService.ComputeLeadMetrics(tenantCtx, startHour, endHour)
 		if err != nil {
@@ -367,6 +374,9 @@ func (h *AnalyticsHandlers) HandleAllAnalytics(c *gin.Context) {
 
 	go func() {
 		defer wg.Done()
+		defer utilities.Recover("analytics epinet sankey", h.logger.Analytics(), func(v any) {
+			errChan <- fmt.Errorf("panic in analytics epinet sankey: %v", v)
+		})
 		var err error
 		visitorType := c.DefaultQuery("visitorType", "all")
 		selectedUserID := c.Query("userId")
@@ -392,6 +402,9 @@ func (h *AnalyticsHandlers) HandleAllAnalytics(c *gin.Context) {
 
 	go func() {
 		defer wg.Done()
+		defer utilities.Recover("analytics user counts", h.logger.Analytics(), func(v any) {
+			errChan <- fmt.Errorf("panic in analytics user counts: %v", v)
+		})
 		var err error
 		visitorType := c.DefaultQuery("visitorType", "all")
 		userCounts, err = h.analyticsService.GetFilteredVisitorCounts(tenantCtx, epinetID, visitorType, &startHour, &endHour)
@@ -402,6 +415,9 @@ func (h *AnalyticsHandlers) HandleAllAnalytics(c *gin.Context) {
 
 	go func() {
 		defer wg.Done()
+		defer utilities.Recover("analytics hourly activity", h.logger.Analytics(), func(v any) {
+			errChan <- fmt.Errorf("panic in analytics hourly activity: %v", v)
+		})
 		var err error
 		hourlyNodeActivity, err = h.contentAnalyticsService.GetHourlyNodeActivity(tenantCtx, epinetID, &startHour, &endHour)
 		if err != nil {

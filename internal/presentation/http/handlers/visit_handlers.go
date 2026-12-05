@@ -240,9 +240,11 @@ func (h *VisitHandlers) GetSSE(c *gin.Context) {
 	}
 
 	defer func() {
+		// Remove before close: every send happens under the broadcaster's lock, which
+		// the remove takes, so once it returns no broadcast can reach the closed channel.
+		h.broadcaster.RemoveClientWithSession(connection.ch, tenantCtx.TenantID, sessionID)
 		connection.SafeClose()
 		atomic.AddInt64(&activeSSEConnections, -1)
-		h.broadcaster.RemoveClientWithSession(connection.ch, tenantCtx.TenantID, sessionID)
 
 		h.logger.SSE().Info("SSE connection cleanup completed",
 			"tenantId", tenantCtx.TenantID,

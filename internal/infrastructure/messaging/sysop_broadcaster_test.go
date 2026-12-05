@@ -33,7 +33,7 @@ func seedSessions(cm *manager.Manager, n int) {
 func TestSessionSnapshotDuringInvalidateCompletes(t *testing.T) {
 	cm := manager.NewManager(nil)
 	cm.InitializeTenant(broadcasterTestTenant)
-	b := NewSysOpBroadcaster(cm)
+	b := NewSysOpBroadcaster(cm, nil)
 
 	done := make(chan struct{})
 	go func() {

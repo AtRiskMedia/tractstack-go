@@ -7,6 +7,7 @@ import (
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/utilities"
 	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 )
 
@@ -80,7 +81,11 @@ func (w *VideoPipelineWorker) runPass(ctx context.Context, afterStart bool) {
 		case <-ctx.Done():
 			return
 		default:
-			w.processTenant(tenantID, afterStart)
+			// One tenant's panic is logged and the pass goes on to the next.
+			func() {
+				defer utilities.Recover("video pipeline "+tenantID, w.logger.System(), nil)
+				w.processTenant(tenantID, afterStart)
+			}()
 		}
 	}
 }

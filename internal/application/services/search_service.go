@@ -3,12 +3,15 @@
 package services
 
 import (
+	"fmt"
 	"sort"
 	"strings"
 	"sync"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/repositories"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/utilities"
 	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 )
 
@@ -27,6 +30,7 @@ type CategorizedResults struct {
 
 // SearchService orchestrates search operations across multiple content types.
 type SearchService struct {
+	logger               *logging.ChanneledLogger
 	paneService          *PaneService
 	storyFragmentService *StoryFragmentService
 	resourceService      *ResourceService
@@ -34,8 +38,9 @@ type SearchService struct {
 }
 
 // NewSearchService creates a new search service.
-func NewSearchService(ps *PaneService, sfs *StoryFragmentService, rs *ResourceService, cms *ContentMapService) *SearchService {
+func NewSearchService(logger *logging.ChanneledLogger, ps *PaneService, sfs *StoryFragmentService, rs *ResourceService, cms *ContentMapService) *SearchService {
 	return &SearchService{
+		logger:               logger,
 		paneService:          ps,
 		storyFragmentService: sfs,
 		resourceService:      rs,
@@ -83,9 +88,16 @@ func (s *SearchService) GetDiscoverSuggestions(tenantCtx *tenant.Context, query 
 		}
 	}
 
+	// recoverInto turns a panic in one search goroutine into the request's error. It is
+	// deferred after wg.Done, so it runs first and the error is recorded before Wait returns.
+	recoverInto := func(name string) func(any) {
+		return func(v any) { setError(fmt.Errorf("panic in %s: %v", name, v)) }
+	}
+
 	// Wrapper for FTS searches
-	runFTSSearch := func(searcher func(*tenant.Context, string) ([]repositories.FTSResult, error)) {
+	runFTSSearch := func(name string, searcher func(*tenant.Context, string) ([]repositories.FTSResult, error)) {
 		defer wg.Done()
+		defer utilities.Recover(name, s.logger.Content(), recoverInto(name))
 		results, err := searcher(tenantCtx, query)
 		if err != nil {
 			setError(err)
@@ -98,14 +110,15 @@ func (s *SearchService) GetDiscoverSuggestions(tenantCtx *tenant.Context, query 
 
 	// Goroutine 1, 2, 3: FTS Searches
 	wg.Add(3)
-	go runFTSSearch(s.paneService.SearchContent)
-	go runFTSSearch(s.storyFragmentService.SearchMetadata)
-	go runFTSSearch(s.resourceService.SearchBodies)
+	go runFTSSearch("search suggestions panes", s.paneService.SearchContent)
+	go runFTSSearch("search suggestions storyfragments", s.storyFragmentService.SearchMetadata)
+	go runFTSSearch("search suggestions resources", s.resourceService.SearchBodies)
 
 	// Goroutine 4: Topic Search using ContentMap
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		defer utilities.Recover("search suggestions topics", s.logger.Content(), recoverInto("search suggestions topics"))
 
 		// Get cached content map
 		cachedItems, err := s.contentMapService.GetCachedContentMap(tenantCtx)
@@ -136,6 +149,7 @@ func (s *SearchService) GetDiscoverSuggestions(tenantCtx *tenant.Context, query 
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		defer utilities.Recover("search suggestions collections", s.logger.Content(), recoverInto("search suggestions collections"))
 		// Only search collection resources if COLLECTION_ROUTES is configured
 		if len(config.CollectionRoutes) == 0 {
 			return
@@ -258,38 +272,55 @@ func (s *SearchService) RetrieveFullResults(tenantCtx *tenant.Context, term stri
 		}
 	}
 
+	// withLock runs fn holding mutex and releases it with a defer, so a panic inside fn
+	// cannot leave mutex held (the recover's setError takes it).
+	withLock := func(fn func()) {
+		mutex.Lock()
+		defer mutex.Unlock()
+		fn()
+	}
+
+	// recoverInto turns a panic in one search goroutine into the request's error. It is
+	// deferred after wg.Done, so it runs first and the error is recorded before Wait returns.
+	recoverInto := func(name string) func(any) {
+		return func(v any) { setError(fmt.Errorf("panic in %s: %v", name, v)) }
+	}
+
 	// 1. Search StoryFragment metadata (FTS)
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		defer utilities.Recover("search storyfragments", s.logger.Content(), recoverInto("search storyfragments"))
 		sfResults, err := s.storyFragmentService.SearchMetadata(tenantCtx, term)
 		if err != nil {
 			setError(err)
 			return
 		}
-		mutex.Lock()
-		results.StoryFragmentResults = append(results.StoryFragmentResults, sfResults...)
-		mutex.Unlock()
+		withLock(func() {
+			results.StoryFragmentResults = append(results.StoryFragmentResults, sfResults...)
+		})
 	}()
 
 	// 2. Search Resource bodies (FTS)
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		defer utilities.Recover("search resources", s.logger.Content(), recoverInto("search resources"))
 		resourceResults, err := s.resourceService.SearchBodies(tenantCtx, term)
 		if err != nil {
 			setError(err)
 			return
 		}
-		mutex.Lock()
-		results.ResourceResults = append(results.ResourceResults, resourceResults...)
-		mutex.Unlock()
+		withLock(func() {
+			results.ResourceResults = append(results.ResourceResults, resourceResults...)
+		})
 	}()
 
 	// 3. Search Pane content (FTS) and then resolve parents using the Content Map
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		defer utilities.Recover("search panes", s.logger.Content(), recoverInto("search panes"))
 		// Hit the FTS table to get matching pane IDs
 		paneFTSResults, err := s.paneService.SearchContent(tenantCtx, term)
 		if err != nil {
@@ -310,38 +341,38 @@ func (s *SearchService) RetrieveFullResults(tenantCtx *tenant.Context, term stri
 		// This avoids any further database hits.
 		parentStoryFragmentIDs := make(map[string]bool)
 
-		mutex.Lock()
-		for _, item := range cachedItems {
-			// Case A: The map item is a Pane that matched our FTS search
-			if item.Type == "Pane" {
-				if _, ok := ftsResultMap[item.ID]; ok {
-					// Check if it's a context pane
-					if item.IsContext != nil && *item.IsContext {
-						results.ContextPaneResults = append(results.ContextPaneResults, ftsResultMap[item.ID])
+		withLock(func() {
+			for _, item := range cachedItems {
+				// Case A: The map item is a Pane that matched our FTS search
+				if item.Type == "Pane" {
+					if _, ok := ftsResultMap[item.ID]; ok {
+						// Check if it's a context pane
+						if item.IsContext != nil && *item.IsContext {
+							results.ContextPaneResults = append(results.ContextPaneResults, ftsResultMap[item.ID])
+						}
+					}
+				}
+
+				// Case B: The map item is a StoryFragment. Check if it contains a pane that matched our FTS search.
+				if item.Type == "StoryFragment" && item.Panes != nil {
+					for _, paneIDInSF := range item.Panes {
+						if _, ok := ftsResultMap[paneIDInSF]; ok {
+							parentStoryFragmentIDs[item.ID] = true // Found a parent
+							break                                  // Move to the next story fragment
+						}
 					}
 				}
 			}
 
-			// Case B: The map item is a StoryFragment. Check if it contains a pane that matched our FTS search.
-			if item.Type == "StoryFragment" && item.Panes != nil {
-				for _, paneIDInSF := range item.Panes {
-					if _, ok := ftsResultMap[paneIDInSF]; ok {
-						parentStoryFragmentIDs[item.ID] = true // Found a parent
-						break                                  // Move to the next story fragment
-					}
-				}
+			// Add the discovered parent StoryFragments to the results
+			for sfID := range parentStoryFragmentIDs {
+				results.StoryFragmentResults = append(results.StoryFragmentResults, repositories.FTSResult{
+					ID:        sfID,
+					Relevance: 0.5, // Indicate that this was a match via pane content
+					Term:      term,
+				})
 			}
-		}
-
-		// Add the discovered parent StoryFragments to the results
-		for sfID := range parentStoryFragmentIDs {
-			results.StoryFragmentResults = append(results.StoryFragmentResults, repositories.FTSResult{
-				ID:        sfID,
-				Relevance: 0.5, // Indicate that this was a match via pane content
-				Term:      term,
-			})
-		}
-		mutex.Unlock()
+		})
 	}()
 
 	wg.Wait()

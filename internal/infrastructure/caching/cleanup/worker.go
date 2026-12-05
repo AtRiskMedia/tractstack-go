@@ -51,9 +51,15 @@ func (w *Worker) Start(ctx context.Context) {
 			w.logger.Cache().Info("Cache cleanup worker stopping...")
 			return
 		case <-ticker.C:
-			w.performCleanup(ctx)
+			w.runCleanupPass(ctx)
 		}
 	}
+}
+
+// runCleanupPass runs one cleanup pass; a panic in it is logged and the loop goes on.
+func (w *Worker) runCleanupPass(ctx context.Context) {
+	defer utilities.Recover("cache cleanup pass", w.logger.Cache(), nil)
+	w.performCleanup(ctx)
 }
 
 // performCleanup executes cleanup for all active tenants

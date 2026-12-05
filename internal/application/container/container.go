@@ -135,7 +135,7 @@ func NewContainer(tenantManager *tenant.Manager, cacheManager *manager.Manager) 
 		}
 		return tenantCtx.Config, nil
 	})
-	logger.Startup().Info("Email worker started; tenant email readiness checked at send time")
+	logger.Startup().Info("Email service ready; tenant email readiness checked at send time")
 
 	aaiService := services.NewAAIService(logger)
 	ftsService := fts.NewService(logger)
@@ -215,10 +215,10 @@ func NewContainer(tenantManager *tenant.Manager, cacheManager *manager.Manager) 
 	menuService := services.NewMenuService(logger, contentMapService)
 	beliefService := services.NewBeliefService(logger, contentMapService)
 	epinetService := services.NewEpinetService(logger, contentMapService)
-	searchService := services.NewSearchService(paneService, storyFragmentService, resourceService, contentMapService)
+	searchService := services.NewSearchService(logger, paneService, storyFragmentService, resourceService, contentMapService)
 	bookingService := services.NewBookingService(logger, resourceService, emailWorker, googleCalendarService)
 	saleService := services.NewSaleService(resourceService, bookingService, emailWorker, logger)
-	bookingReconciliationWorker := services.NewBookingReconciliationWorker(tenantManager, logger)
+	bookingReconciliationWorker := services.NewBookingReconciliationWorker(tenantManager, bookingService, logger)
 
 	// Create WarmingService, now injecting all its required content service dependencies.
 	warmingService := services.NewWarmingService(
@@ -247,7 +247,7 @@ func NewContainer(tenantManager *tenant.Manager, cacheManager *manager.Manager) 
 		contentMapService,
 		logger,
 	)
-	sysOpBroadcaster := messaging.NewSysOpBroadcaster(cacheManager)
+	sysOpBroadcaster := messaging.NewSysOpBroadcaster(cacheManager, logger)
 	go sysOpBroadcaster.Run()
 
 	extendAssetService := services.NewExtendAssetService(logger)

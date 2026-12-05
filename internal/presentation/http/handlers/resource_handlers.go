@@ -13,6 +13,7 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/media"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/utilities"
 	"github.com/AtRiskMedia/tractstack-go/internal/presentation/http/middleware"
 	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 	"github.com/gin-gonic/gin"
@@ -402,7 +403,7 @@ func (h *ResourceHandlers) UpdateResource(c *gin.Context) {
 
 	// Step 6: On successful update, clean up the orphaned files in the background.
 	if len(orphanedFileIDs) > 0 {
-		go func() {
+		utilities.Go("resource file cleanup "+tenantCtx.TenantID, h.logger.Content(), func() {
 			h.logger.Content().Info("Starting background cleanup of orphaned resource files", "count", len(orphanedFileIDs))
 			for _, orphanID := range orphanedFileIDs {
 				if err := h.imageFileService.Delete(tenantCtx, orphanID); err != nil {
@@ -410,7 +411,7 @@ func (h *ResourceHandlers) UpdateResource(c *gin.Context) {
 				}
 			}
 			h.logger.Content().Info("Background cleanup of orphaned resource files completed.")
-		}()
+		})
 	}
 
 	h.logger.Perf().Info("Performance for UpdateResource request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "resourceId", updatedResource.ID)

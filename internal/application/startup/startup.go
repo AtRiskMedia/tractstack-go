@@ -8,12 +8,14 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/application/container"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/cleanup"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/utilities"
 	"github.com/AtRiskMedia/tractstack-go/internal/presentation/http/server"
 	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 	"github.com/gin-gonic/gin"
@@ -140,18 +142,24 @@ func Initialize() error {
 	stepStart = time.Now()
 	cleanupConfig := cleanup.NewConfig()
 	cleanupWorker := cleanup.NewWorker(cacheManager, tenantManager.GetDetector(), cleanupConfig, logger)
-	go cleanupWorker.Start(ctx)
+	// Every worker returns when ctx is cancelled; the shutdown waits for them (bounded)
+	// before the database pools are closed.
+	var workers sync.WaitGroup
+	workers.Go(func() { cleanupWorker.Start(ctx) })
 	if appContainer.ShopifyReconciliationWorker != nil {
-		go appContainer.ShopifyReconciliationWorker.Start(ctx)
+		workers.Go(func() { appContainer.ShopifyReconciliationWorker.Start(ctx) })
 	}
 	if appContainer.BookingReconciliationWorker != nil {
-		go appContainer.BookingReconciliationWorker.Start(ctx)
+		workers.Go(func() { appContainer.BookingReconciliationWorker.Start(ctx) })
 	}
 	if appContainer.VideoPipelineWorker != nil {
-		go appContainer.VideoPipelineWorker.Start(ctx)
+		workers.Go(func() { appContainer.VideoPipelineWorker.Start(ctx) })
 	}
 	if appContainer.YouTubeWorker != nil {
-		go appContainer.YouTubeWorker.Start(ctx)
+		workers.Go(func() { appContainer.YouTubeWorker.Start(ctx) })
+	}
+	if appContainer.EmailWorker != nil {
+		workers.Go(func() { appContainer.EmailWorker.Start(ctx) })
 	}
 	log.Printf("%s✓ Background Services Up   %s(%s)%s", cyan, darkGrey, time.Since(stepStart), reset)
 
@@ -160,6 +168,11 @@ func Initialize() error {
 	httpServer := server.New(listener, appContainer)
 	serveErr := make(chan error, 1)
 	go func() {
+		// A panic in the accept loop takes the serve-error path: graceful shutdown and a
+		// non-zero exit, never a process that is up but no longer serving.
+		defer utilities.Recover("http serve", logger.System(), func(v any) {
+			serveErr <- fmt.Errorf("panic in http serve: %v", v)
+		})
 		serveErr <- httpServer.Serve()
 	}()
 	log.Printf("%s✓ HTTP Server Listening    %s(port: %s, started in %s)%s", cyan, darkGrey, config.Port, time.Since(stepStart), reset)
@@ -198,6 +211,15 @@ func Initialize() error {
 		log.Printf("%s[Shutdown]%s HTTP server stopped.", yellow, reset)
 	}
 
+	// A Shopify pass or a Resend send does not take the context, so the wait is bounded;
+	// 30 s for the server plus 10 s here stays inside systemd's 90 s stop timeout.
+	if waitTimeout(&workers, workerShutdownWait) {
+		log.Printf("%s[Shutdown]%s Background workers stopped.", yellow, reset)
+	} else {
+		log.Printf("%s[Shutdown]%s Background workers still running after %s; exiting.", yellow, reset, workerShutdownWait)
+		logger.Shutdown().Warn("Background workers still running at shutdown", "waited", workerShutdownWait.String())
+	}
+
 	if err := tenantManager.Close(); err != nil {
 		logger.Shutdown().Error("Error closing tenant manager", "error", err.Error())
 	} else {
@@ -208,6 +230,26 @@ func Initialize() error {
 		time.Since(totalStart).Round(time.Second), time.Since(shutdownStart))
 
 	return serveFailure
+}
+
+// workerShutdownWait bounds how long the shutdown waits for the background workers.
+const workerShutdownWait = 10 * time.Second
+
+// waitTimeout waits for wg for at most d and reports whether it finished.
+func waitTimeout(wg *sync.WaitGroup, d time.Duration) bool {
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		return false
+	}
 }
 
 // setupLogging configures application logging

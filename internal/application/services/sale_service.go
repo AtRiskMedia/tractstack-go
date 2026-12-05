@@ -275,8 +275,7 @@ func (s *SaleService) enqueueOrphanedPaymentEmail(tenantCtx *tenant.Context, tra
 	if s.emailWorker == nil || tenantCtx.Config.BrandConfig == nil || tenantCtx.Config.BrandConfig.AdminEmail == "" {
 		return
 	}
-	_ = s.emailWorker.Enqueue(EmailJob{
-		TenantID:     tenantCtx.TenantID,
+	if err := s.emailWorker.Enqueue(tenantCtx, EmailJob{
 		To:           []string{tenantCtx.Config.BrandConfig.AdminEmail},
 		Category:     "shopify",
 		TemplateName: "orphaned-payment",
@@ -284,5 +283,7 @@ func (s *SaleService) enqueueOrphanedPaymentEmail(tenantCtx *tenant.Context, tra
 			"TraceID":        traceID,
 			"ShopifyOrderID": orderID,
 		},
-	})
+	}); err != nil {
+		s.logger.System().Error("Failed to queue orphaned payment email", "tenantId", tenantCtx.TenantID, "traceId", traceID, "error", err)
+	}
 }

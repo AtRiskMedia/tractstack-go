@@ -8,6 +8,7 @@ import (
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/utilities"
 	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 )
 
@@ -44,9 +45,14 @@ func NewYouTubeWorker(
 }
 
 // Start begins the background loops: broadcast tracking at once, reconciliation after a
-// startup delay.
+// startup delay. It returns only after both loops have returned, so a caller that
+// awaits Start awaits the broadcast loop too.
 func (w *YouTubeWorker) Start(ctx context.Context) {
-	go w.runBroadcastLoop(ctx)
+	var loops sync.WaitGroup
+	defer loops.Wait()
+	// No recover around the whole loop: it would end the loop. Each tenant's pass
+	// recovers its own panic (runBroadcastPass).
+	loops.Go(func() { w.runBroadcastLoop(ctx) })
 
 	startupDelay := config.YouTubeReconcileStartupDelay
 	w.logger.System().Info("YouTube worker scheduled", "delayMinutes", startupDelay.Minutes())
@@ -88,7 +94,11 @@ func (w *YouTubeWorker) runPass(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		default:
-			w.processTenant(ctx, tenantID)
+			// One tenant's panic is logged and the pass goes on to the next.
+			func() {
+				defer utilities.Recover("youtube reconciliation "+tenantID, w.logger.System(), nil)
+				w.processTenant(ctx, tenantID)
+			}()
 		}
 	}
 }
@@ -207,7 +217,11 @@ func (w *YouTubeWorker) runBroadcastPass(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		default:
-			w.trackTenantBroadcasts(ctx, tenantID)
+			// One tenant's panic is logged and the pass goes on to the next.
+			func() {
+				defer utilities.Recover("youtube broadcast tracking "+tenantID, w.logger.System(), nil)
+				w.trackTenantBroadcasts(ctx, tenantID)
+			}()
 		}
 	}
 }

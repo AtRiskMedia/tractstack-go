@@ -344,6 +344,46 @@ func (r *SQLBookingRepository) MarkLinkAddedEmailSent(tenantID, id string) error
 }
 
 // DeleteExpiredPending frees up abandoned slots by deleting PENDING rows older than the provided expiration boundary.
+func (r *SQLBookingRepository) FindUnsentRemoteConfirmations(tenantID string, now, syncLostBefore time.Time) ([]string, error) {
+	// NOT_SYNCED is the state from the hold until the sync goroutine marks PENDING, so
+	// both mean a sync may still be about to store the Meet link.
+	query := `
+		SELECT id FROM bookings
+		WHERE status = ? AND appointment_mode = ? AND confirmation_email_sent = 0 AND start_time > ?
+		  AND (google_sync_status NOT IN (?, ?) OR created_at < ?)
+		ORDER BY start_time ASC`
+
+	rows, err := r.db.Query(query,
+		string(booking.StatusConfirmed),
+		string(booking.AppointmentModeRemote),
+		now.UTC(),
+		string(booking.GoogleSyncPending),
+		string(booking.GoogleSyncNotSynced),
+		syncLostBefore.UTC(),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("failed to query unsent remote confirmations: %w", err)
+	}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil {
+			r.logger.System().Warn("Failed to close rows", "error", closeErr)
+		}
+	}()
+
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("failed to scan unsent remote confirmation: %w", err)
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("row iteration error in unsent remote confirmations: %w", err)
+	}
+	return ids, nil
+}
+
 func (r *SQLBookingRepository) DeleteExpiredPending(tenantID string, expirationTime time.Time) (int, error) {
 	tx, err := r.db.Begin()
 	if err != nil {

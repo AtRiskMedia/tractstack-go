@@ -23,5 +23,10 @@ type BookingRepository interface {
 	MarkConfirmationEmailSent(tenantID, id string) error
 	MarkLinkAddedEmailSent(tenantID, id string) error
 	DeleteExpiredPending(tenantID string, expirationTime time.Time) (int, error)
+	// FindUnsentRemoteConfirmations returns the trace ids of confirmed remote bookings
+	// that start after now and whose confirmation was never queued, once no Google sync
+	// can still be running for them: the sync has finished (or failed), or the booking
+	// was created before syncLostBefore.
+	FindUnsentRemoteConfirmations(tenantID string, now, syncLostBefore time.Time) ([]string, error)
 	DeletePendingByTraceID(tenantID string, traceID string) error
 }

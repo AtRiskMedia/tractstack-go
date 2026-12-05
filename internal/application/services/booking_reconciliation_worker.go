@@ -7,24 +7,29 @@ import (
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/utilities"
 	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 )
 
 // BookingReconciliationWorker handles periodic background cleanup of expired
-// pending bookings for all active tenants.
+// pending bookings for all active tenants, and sends remote confirmations whose
+// deferred send was lost.
 type BookingReconciliationWorker struct {
-	tenantManager *tenant.Manager
-	logger        *logging.ChanneledLogger
+	tenantManager  *tenant.Manager
+	bookingService *BookingService
+	logger         *logging.ChanneledLogger
 }
 
 // NewBookingReconciliationWorker creates a new background worker instance.
 func NewBookingReconciliationWorker(
 	tenantManager *tenant.Manager,
+	bookingService *BookingService,
 	logger *logging.ChanneledLogger,
 ) *BookingReconciliationWorker {
 	return &BookingReconciliationWorker{
-		tenantManager: tenantManager,
-		logger:        logger,
+		tenantManager:  tenantManager,
+		bookingService: bookingService,
+		logger:         logger,
 	}
 }
 
@@ -74,13 +79,18 @@ func (w *BookingReconciliationWorker) runPass(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		default:
-			w.performCleanup(tenantID)
+			// One tenant's panic is logged and the pass goes on to the next.
+			func() {
+				defer utilities.Recover("booking reconciliation "+tenantID, w.logger.System(), nil)
+				w.performCleanup(tenantID)
+			}()
 		}
 	}
 }
 
-// performCleanup executes the actual deletion of expired pending bookings. A tenant
-// without Bookings is skipped before any database query.
+// performCleanup deletes a tenant's expired pending bookings and sends its lost remote
+// confirmations. A tenant without Bookings is skipped before any database query. The
+// two steps recover their own panics, and a failed delete does not skip the sweep.
 func (w *BookingReconciliationWorker) performCleanup(tenantID string) {
 	if !tenantFeatureEnabled(w.tenantManager, tenantID, tenant.FeatureBookings, w.logger) {
 		return
@@ -91,6 +101,15 @@ func (w *BookingReconciliationWorker) performCleanup(tenantID string) {
 		w.logger.System().Error("Failed to get tenant context for booking cleanup", "tenantId", tenantID, "error", err)
 		return
 	}
+
+	w.deleteExpiredHolds(tenantCtx)
+	w.sendLostRemoteConfirmations(tenantCtx)
+}
+
+// deleteExpiredHolds deletes pending bookings older than the hold timeout.
+func (w *BookingReconciliationWorker) deleteExpiredHolds(tenantCtx *tenant.Context) {
+	defer utilities.Recover("booking hold cleanup "+tenantCtx.TenantID, w.logger.System(), nil)
+	tenantID := tenantCtx.TenantID
 
 	// Calculate the expiration boundary based on the configured system-wide timeout
 	expirationTime := time.Now().UTC().Add(-config.BookingHoldTimeout)
@@ -107,6 +126,20 @@ func (w *BookingReconciliationWorker) performCleanup(tenantID string) {
 			"tenantId", tenantID,
 			"deletedCount", deleted,
 			"expirationBoundary", expirationTime)
+	}
+}
+
+// sendLostRemoteConfirmations queues the remote confirmations a restart or a lost
+// Google sync left unsent.
+func (w *BookingReconciliationWorker) sendLostRemoteConfirmations(tenantCtx *tenant.Context) {
+	defer utilities.Recover("remote confirmation sweep "+tenantCtx.TenantID, w.logger.System(), nil)
+	found, err := w.bookingService.SendUnsentRemoteConfirmations(tenantCtx, time.Now().UTC())
+	if err != nil {
+		w.logger.System().Error("Remote confirmation sweep failed", "tenantId", tenantCtx.TenantID, "error", err)
+		return
+	}
+	if found > 0 {
+		w.logger.System().Info("Remote confirmation sweep found unsent confirmations", "tenantId", tenantCtx.TenantID, "count", found)
 	}
 }
 

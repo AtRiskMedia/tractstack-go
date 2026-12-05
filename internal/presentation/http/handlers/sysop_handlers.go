@@ -12,6 +12,7 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/application/container"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/messaging"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/utilities"
 	"github.com/AtRiskMedia/tractstack-go/internal/presentation/http/middleware"
 	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 	"github.com/gin-gonic/gin"
@@ -215,8 +216,10 @@ func (h *SysOpHandlers) HandleSessionMapStream(c *gin.Context) {
 
 	h.container.SysOpBroadcaster.Register(client)
 
-	go h.clientWritePump(client)
-	go h.clientReadPump(client)
+	// A hijacked connection is outside net/http's per-connection recover, so each pump
+	// recovers its own panic; their defers unregister and close the connection.
+	utilities.Go("sysop websocket write pump", h.container.Logger.System(), func() { h.clientWritePump(client) })
+	utilities.Go("sysop websocket read pump", h.container.Logger.System(), func() { h.clientReadPump(client) })
 }
 
 // clientReadPump handles incoming messages from the client (primarily for disconnection detection).

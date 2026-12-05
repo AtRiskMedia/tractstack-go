@@ -17,6 +17,8 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/user"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/utilities"
+	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 )
 
 // ErrBookingNotFound used for error return value
@@ -84,16 +86,32 @@ func (s *BookingService) sendRemoteBookingConfirmationOnce(tenantCtx *tenant.Con
 	}
 
 	data := s.buildBookingEmailData(tenantCtx, b, lead.FirstName, b.ShopifyOrderID, nil)
-	enqueued := s.emailWorker.Enqueue(EmailJob{
-		TenantID:     tenantCtx.TenantID,
+	if err := s.emailWorker.Enqueue(tenantCtx, EmailJob{
 		To:           []string{lead.Email},
 		Category:     "shopify",
 		TemplateName: "booking-remote-confirmed",
 		Data:         data,
-	})
-	if enqueued {
-		_ = repo.MarkConfirmationEmailSent(tenantCtx.TenantID, traceID)
+	}); err != nil {
+		s.logger.System().Error("Failed to queue remote booking confirmation", "tenantId", tenantCtx.TenantID, "traceId", traceID, "error", err)
+		return
 	}
+	// The flag means durably queued: the outbox sends it, across restarts.
+	_ = repo.MarkConfirmationEmailSent(tenantCtx.TenantID, traceID)
+}
+
+// SendUnsentRemoteConfirmations sends the remote confirmations whose deferred send was
+// lost (a restart during the wait, or a Google sync that never finished). It is run by
+// BookingReconciliationWorker; each booking is re-checked under the tenant lock.
+func (s *BookingService) SendUnsentRemoteConfirmations(tenantCtx *tenant.Context, now time.Time) (int, error) {
+	syncLostBefore := now.Add(-(config.BookingHoldTimeout + 2*remoteConfirmationEmailMaxWait))
+	traceIDs, err := tenantCtx.BookingRepo().FindUnsentRemoteConfirmations(tenantCtx.TenantID, now, syncLostBefore)
+	if err != nil {
+		return 0, fmt.Errorf("failed to find unsent remote confirmations: %w", err)
+	}
+	for _, traceID := range traceIDs {
+		s.sendRemoteBookingConfirmationOnce(tenantCtx, traceID)
+	}
+	return len(traceIDs), nil
 }
 
 // GetAvailability returns overlapping bookings for a given time window to support availability math,
@@ -376,25 +394,30 @@ func (s *BookingService) ConfirmBooking(tenantCtx *tenant.Context, traceID strin
 
 	lead, _ := tenantCtx.LeadRepo().FindByID(b.LeadID)
 
-	go s.syncConfirmedBookingToGoogle(tenantCtx, traceID)
+	utilities.Go("google calendar create "+traceID, s.logger.System(), func() {
+		s.syncConfirmedBookingToGoogle(tenantCtx, traceID)
+	})
 
 	if s.emailWorker != nil && lead != nil && lead.Email != "" {
 		if b.AppointmentMode == booking.AppointmentModeRemote {
 			// A remote confirmation carries the Meet link, so it is sent by the Google
-			// sync once the event exists, or here once the wait is over.
+			// sync once the event exists, or here once the wait is over. If a restart
+			// loses both, BookingReconciliationWorker's sweep sends it.
 			time.AfterFunc(remoteConfirmationEmailMaxWait, func() {
+				defer utilities.Recover("remote booking confirmation "+traceID, s.logger.System(), nil)
 				s.sendRemoteBookingConfirmationOnce(tenantCtx, traceID)
 			})
 		} else if !b.ConfirmationEmailSent {
 			data := s.buildBookingEmailData(tenantCtx, b, lead.FirstName, shopifyOrderID, validatedResources)
-			enqueued := s.emailWorker.Enqueue(EmailJob{
-				TenantID:     tenantCtx.TenantID,
+			if err := s.emailWorker.Enqueue(tenantCtx, EmailJob{
 				To:           []string{lead.Email},
 				Category:     "shopify",
 				TemplateName: "booking-confirmed",
 				Data:         data,
-			})
-			if enqueued {
+			}); err != nil {
+				s.logger.System().Error("Failed to queue booking confirmation", "tenantId", tenantCtx.TenantID, "traceId", traceID, "error", err)
+			} else {
+				// The flag means durably queued: the outbox sends it, across restarts.
 				_ = repo.MarkConfirmationEmailSent(tenantCtx.TenantID, traceID)
 			}
 		}
@@ -461,8 +484,7 @@ func (s *BookingService) CancelBooking(tenantCtx *tenant.Context, traceID string
 		lead, _ := tenantCtx.LeadRepo().FindByID(b.LeadID)
 		if lead != nil {
 			orderID := traceID
-			_ = s.emailWorker.Enqueue(EmailJob{
-				TenantID:     tenantCtx.TenantID,
+			if err := s.emailWorker.Enqueue(tenantCtx, EmailJob{
 				To:           []string{lead.Email},
 				Category:     "shopify",
 				TemplateName: "booking-cancelled",
@@ -470,11 +492,15 @@ func (s *BookingService) CancelBooking(tenantCtx *tenant.Context, traceID string
 					"LeadName":       lead.FirstName,
 					"ShopifyOrderID": orderID,
 				},
-			})
+			}); err != nil {
+				s.logger.System().Error("Failed to queue booking cancellation email", "tenantId", tenantCtx.TenantID, "traceId", traceID, "error", err)
+			}
 		}
 	}
 
-	go s.syncCancelledBookingToGoogle(tenantCtx, traceID)
+	utilities.Go("google calendar delete "+traceID, s.logger.System(), func() {
+		s.syncCancelledBookingToGoogle(tenantCtx, traceID)
+	})
 
 	return nil
 }

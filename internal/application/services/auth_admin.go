@@ -314,8 +314,7 @@ func (a *AuthService) RequestPasswordReset(email string, tenantCtx *tenant.Conte
 		return
 	}
 	resetURL := fmt.Sprintf("%s/storykeep/reset?token=%s", strings.TrimRight(base, "/"), raw)
-	_ = a.emailWorker.Enqueue(EmailJob{
-		TenantID:     tenantCtx.TenantID,
+	if err := a.emailWorker.Enqueue(tenantCtx, EmailJob{
 		To:           []string{admin.Email},
 		Category:     "system",
 		TemplateName: "admin-password-reset",
@@ -324,7 +323,9 @@ func (a *AuthService) RequestPasswordReset(email string, tenantCtx *tenant.Conte
 			"ResetURL":       resetURL,
 			"ExpiresMinutes": int(passwordResetTTL.Minutes()),
 		},
-	})
+	}); err != nil {
+		a.logger.Auth().Error("Failed to queue password reset email", "tenantId", tenantCtx.TenantID, "error", err)
+	}
 }
 
 func resetLinkBase(tenantCtx *tenant.Context) string {

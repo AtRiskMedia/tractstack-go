@@ -2,131 +2,292 @@
 package services
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"time"
 
+	"github.com/AtRiskMedia/tractstack-go/internal/domain/entities/emailoutbox"
+	"github.com/AtRiskMedia/tractstack-go/internal/domain/repositories"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/email"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/security"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/utilities"
 )
 
 // EmailJob defines the payload required to securely dispatch a templated email.
 // The Data map should be populated with the exact variables needed for the template.
+// Data is stored as JSON in the outbox, so it must hold JSON values: numbers come back
+// as float64.
 type EmailJob struct {
-	TenantID     string
 	To           []string
 	Category     string
 	TemplateName string
 	Data         map[string]any
 }
 
-// EmailWorker is a durable background processor that resolves email templates,
-// executes context-aware variable substitution, and dispatches them via the email client.
+const (
+	// emailOutboxSweepInterval is how often every active tenant's outbox is checked, for
+	// retries and for rows left by a restart. New rows are sent at once through the wake.
+	emailOutboxSweepInterval = 60 * time.Second
+	// emailOutboxBatch is the most rows one tenant sends per pass, so one tenant cannot
+	// starve the others.
+	emailOutboxBatch       = 10
+	emailOutboxMaxAttempts = 5
+	// emailOutboxStaleSending is how long a row may stay in sending before it is taken
+	// as interrupted (a crash mid-send) and retried; the idempotency key covers a send
+	// that did go out.
+	emailOutboxStaleSending = 10 * time.Minute
+	// emailOutboxRetention is how long sent and failed rows are kept.
+	emailOutboxRetention = 14 * 24 * time.Hour
+	// emailWakeBuffer bounds the pending wakes; when it is full the sweep sends the row.
+	emailWakeBuffer = 256
+)
+
+// emailOutboxBackoff is the wait before attempts 2 to 5.
+var emailOutboxBackoff = []time.Duration{time.Minute, 5 * time.Minute, 30 * time.Minute, 2 * time.Hour}
+
+// permanentEmailErrors are failures a retry cannot change (strings.Contains match).
+var permanentEmailErrors = []string{
+	"template not found",
+	"failed to parse",
+	"failed to compile",
+	"resend is not connected for tenant",
+}
+
+// EmailWorker sends the email outbox: every tenant's email_outbox table, which Enqueue
+// fills. Rows survive a restart, failures are retried with backoff, and each row is
+// claimed by one worker before it is sent.
 type EmailWorker struct {
-	jobQueue             chan EmailJob
 	emailService         email.Service
 	emailTemplateService *EmailTemplateService
 	tenantManager        *tenant.Manager
 	logger               *logging.ChanneledLogger
+	wake                 chan string
+	now                  func() time.Time
+	lastPurgeDay         string
 }
 
-// NewEmailWorker initializes and starts the background email processing pipeline.
+// NewEmailWorker builds the outbox worker; Start runs it.
 func NewEmailWorker(
 	emailService email.Service,
 	emailTemplateService *EmailTemplateService,
 	tenantManager *tenant.Manager,
 	logger *logging.ChanneledLogger,
 ) *EmailWorker {
-	worker := &EmailWorker{
-		jobQueue:             make(chan EmailJob, 100), // Buffered to handle traffic bursts without blocking checkout
+	return &EmailWorker{
 		emailService:         emailService,
 		emailTemplateService: emailTemplateService,
 		tenantManager:        tenantManager,
 		logger:               logger,
+		wake:                 make(chan string, emailWakeBuffer),
+		now:                  func() time.Time { return time.Now().UTC() },
 	}
-
-	go worker.run()
-	return worker
 }
 
-// Enqueue drops a non-blocking email dispatch request into the background pipeline.
-func (w *EmailWorker) Enqueue(job EmailJob) bool {
+// Enqueue stores the email in the tenant's outbox and wakes the worker for that tenant.
+// A nil error means the email is durably queued.
+func (w *EmailWorker) Enqueue(tenantCtx *tenant.Context, job EmailJob) error {
+	now := w.now()
+	message := &emailoutbox.Message{
+		ID:           security.GenerateULID(),
+		Category:     job.Category,
+		TemplateName: job.TemplateName,
+		Recipients:   job.To,
+		Data:         job.Data,
+		Status:       emailoutbox.StatusPending,
+		NextRunAt:    now,
+		CreatedAt:    now,
+		UpdatedAt:    now,
+	}
+	if err := tenantCtx.EmailOutboxRepo().Create(tenantCtx.TenantID, message); err != nil {
+		return fmt.Errorf("failed to queue %s email: %w", job.TemplateName, err)
+	}
+	w.logger.System().Debug("Email queued", "tenantId", tenantCtx.TenantID, "template", job.TemplateName, "emailId", message.ID)
+
 	select {
-	case w.jobQueue <- job:
-		w.logger.System().Debug("Email job enqueued", "tenantId", job.TenantID, "template", job.TemplateName)
-		return true
+	case w.wake <- tenantCtx.TenantID:
 	default:
-		w.logger.System().Error("Email worker queue is full; dropping email job", "tenantId", job.TenantID, "template", job.TemplateName)
-		return false
+		// Wakes are pending already; the sweep sends this row.
 	}
+	return nil
 }
 
-func (w *EmailWorker) run() {
-	for job := range w.jobQueue {
-		w.processJobWithRetries(job)
-	}
-}
+// Start sends due rows until ctx is done: every active tenant at once and then every
+// emailOutboxSweepInterval, and a woken tenant as soon as it has a new row.
+func (w *EmailWorker) Start(ctx context.Context) {
+	ticker := time.NewTicker(emailOutboxSweepInterval)
+	defer ticker.Stop()
 
-// processJobWithRetries attempts to process and dispatch the email, backing off on failure.
-// Deterministic errors (like missing or malformed templates) are dropped immediately.
-func (w *EmailWorker) processJobWithRetries(job EmailJob) {
-	maxRetries := 3
-	for attempt := 1; attempt <= maxRetries; attempt++ {
-		err := w.processJob(job)
-		if err == nil {
+	w.logger.System().Info("Email worker active", "sweepSeconds", emailOutboxSweepInterval.Seconds())
+
+	w.runPass(ctx)
+
+	for {
+		select {
+		case <-ctx.Done():
+			w.logger.System().Info("Email worker stopping...")
 			return
-		}
-
-		// Inspect error for fatal, non-retriable conditions
-		errMsg := err.Error()
-		if strings.Contains(errMsg, "template not found") ||
-			strings.Contains(errMsg, "failed to parse") ||
-			strings.Contains(errMsg, "failed to compile") ||
-			strings.Contains(errMsg, "resend API key not configured for tenant") ||
-			strings.Contains(errMsg, "admin email not configured for tenant") ||
-			strings.Contains(errMsg, "admin email name not configured for tenant") {
-			w.logger.System().Error("Email processing aborted due to deterministic error", "error", err, "tenantId", job.TenantID, "template", job.TemplateName)
-			return
-		}
-
-		w.logger.System().Warn("Email processing failed", "attempt", attempt, "error", err, "tenantId", job.TenantID)
-
-		if attempt < maxRetries {
-			time.Sleep(time.Duration(attempt*2) * time.Second)
-		} else {
-			w.logger.System().Error("Email processing permanently abandoned after max retries", "tenantId", job.TenantID, "template", job.TemplateName)
+		case <-ticker.C:
+			w.runPass(ctx)
+		case tenantID := <-w.wake:
+			w.processTenant(ctx, tenantID, false)
 		}
 	}
 }
 
-func (w *EmailWorker) processJob(job EmailJob) error {
-	ctx, err := w.tenantManager.NewContextFromID(job.TenantID)
+// runPass sends the due rows of every active tenant. The first pass of each day also
+// purges old rows.
+func (w *EmailWorker) runPass(ctx context.Context) {
+	activeTenants, err := w.getActiveTenantIDs()
 	if err != nil {
-		return fmt.Errorf("failed to acquire tenant context for email worker: %w", err)
+		w.logger.System().Error("Email worker failed to get active tenants", "error", err)
+		return
 	}
-	defer func() {
-		if closeErr := ctx.Close(); closeErr != nil {
-			w.logger.System().Warn("Failed to close tenant context in email worker", "error", closeErr)
-		}
-	}()
 
-	// Resolve Template Configuration
-	templateConfig, err := w.emailTemplateService.GetTemplate(job.TenantID, job.Category, job.TemplateName)
+	day := w.now().Format(time.DateOnly)
+	purge := day != w.lastPurgeDay
+	w.lastPurgeDay = day
+
+	for _, tenantID := range activeTenants {
+		select {
+		case <-ctx.Done():
+			return
+		default:
+			w.processTenant(ctx, tenantID, purge)
+		}
+	}
+}
+
+// processTenant sends one tenant's due rows. A tenant whose context cannot be had is
+// skipped for this pass.
+func (w *EmailWorker) processTenant(ctx context.Context, tenantID string, purge bool) {
+	defer utilities.Recover("email outbox "+tenantID, w.logger.System(), nil)
+
+	tenantCtx, err := w.tenantManager.NewContextFromID(tenantID)
+	if err != nil {
+		w.logger.System().Warn("Email worker skipped a tenant: no context", "tenantId", tenantID, "error", err)
+		return
+	}
+	repo := tenantCtx.EmailOutboxRepo()
+	now := w.now()
+
+	if reset, err := repo.ResetStaleSending(tenantID, now.Add(-emailOutboxStaleSending), emailOutboxMaxAttempts, now); err != nil {
+		w.logger.System().Error("Failed to reset interrupted emails", "tenantId", tenantID, "error", err)
+	} else if reset > 0 {
+		w.logger.System().Warn("Interrupted emails returned to the outbox", "tenantId", tenantID, "count", reset)
+	}
+
+	if purge {
+		if purged, err := repo.PurgeBefore(tenantID, now.Add(-emailOutboxRetention)); err != nil {
+			w.logger.System().Error("Failed to purge old outbox emails", "tenantId", tenantID, "error", err)
+		} else if purged > 0 {
+			w.logger.System().Info("Purged old outbox emails", "tenantId", tenantID, "count", purged)
+		}
+	}
+
+	due, err := repo.FindDue(tenantID, now, emailOutboxBatch)
+	if err != nil {
+		w.logger.System().Error("Failed to read due outbox emails", "tenantId", tenantID, "error", err)
+		return
+	}
+	for _, message := range due {
+		select {
+		case <-ctx.Done():
+			return
+		default:
+			w.sendMessage(tenantCtx, repo, message)
+		}
+	}
+}
+
+// sendMessage claims, compiles and sends one row. A panic counts as a failed attempt,
+// and the next row is still sent.
+func (w *EmailWorker) sendMessage(tenantCtx *tenant.Context, repo repositories.EmailOutboxRepository, message *emailoutbox.Message) {
+	tenantID := tenantCtx.TenantID
+	claimed, err := repo.Claim(tenantID, message.ID, w.now())
+	if err != nil {
+		w.logger.System().Error("Failed to claim outbox email", "tenantId", tenantID, "emailId", message.ID, "error", err)
+		return
+	}
+	if !claimed {
+		return // another worker has it
+	}
+	attempt := message.Attempts + 1
+
+	defer utilities.Recover("email send "+tenantID, w.logger.System(), func(v any) {
+		w.recordFailure(repo, tenantID, message, attempt, fmt.Errorf("panic while sending: %v", v))
+	})
+
+	if err := w.send(tenantCtx, message); err != nil {
+		w.recordFailure(repo, tenantID, message, attempt, err)
+		return
+	}
+	if err := repo.MarkSent(tenantID, message.ID, w.now()); err != nil {
+		w.logger.System().Error("Failed to mark outbox email sent", "tenantId", tenantID, "emailId", message.ID, "error", err)
+	}
+	w.logger.System().Info("Email successfully dispatched", "tenantId", tenantID, "template", message.TemplateName, "emailId", message.ID, "attempt", attempt)
+}
+
+func (w *EmailWorker) send(tenantCtx *tenant.Context, message *emailoutbox.Message) error {
+	templateConfig, err := w.emailTemplateService.GetTemplate(tenantCtx.TenantID, message.Category, message.TemplateName)
 	if err != nil {
 		return fmt.Errorf("failed to retrieve template schema: %w", err)
 	}
 
-	// Compile high-fidelity subject and body using unified service logic
-	compiledSubject, finalHTML, err := w.emailTemplateService.Compile(templateConfig, job.Data, ctx.Config.BrandConfig)
+	compiledSubject, finalHTML, err := w.emailTemplateService.Compile(templateConfig, message.Data, tenantCtx.Config.BrandConfig)
 	if err != nil {
 		return fmt.Errorf("failed to compile email: %w", err)
 	}
 
-	if err := w.emailService.SendDynamicHTML(job.TenantID, job.To, compiledSubject, finalHTML); err != nil {
+	if err := w.emailService.SendDynamicHTML(tenantCtx.TenantID, message.Recipients, compiledSubject, finalHTML, message.ID); err != nil {
 		return fmt.Errorf("dispatch failed: %w", err)
 	}
-
-	w.logger.System().Info("Email successfully dispatched", "tenantId", job.TenantID, "template", job.TemplateName)
 	return nil
+}
+
+// recordFailure fails the row when the error is permanent or the attempts are used up,
+// and otherwise schedules the next attempt.
+func (w *EmailWorker) recordFailure(repo repositories.EmailOutboxRepository, tenantID string, message *emailoutbox.Message, attempt int, sendErr error) {
+	now := w.now()
+	if isPermanentEmailError(sendErr) || attempt >= emailOutboxMaxAttempts {
+		if err := repo.MarkFailed(tenantID, message.ID, sendErr.Error(), now); err != nil {
+			w.logger.System().Error("Failed to mark outbox email failed", "tenantId", tenantID, "emailId", message.ID, "error", err)
+		}
+		w.logger.System().Error("Email permanently failed", "tenantId", tenantID, "template", message.TemplateName, "emailId", message.ID, "attempt", attempt, "error", sendErr)
+		return
+	}
+
+	next := now.Add(emailOutboxBackoff[attempt-1])
+	if err := repo.MarkRetry(tenantID, message.ID, next, sendErr.Error(), now); err != nil {
+		w.logger.System().Error("Failed to schedule outbox email retry", "tenantId", tenantID, "emailId", message.ID, "error", err)
+	}
+	w.logger.System().Warn("Email send failed; will retry", "tenantId", tenantID, "template", message.TemplateName, "emailId", message.ID, "attempt", attempt, "nextAttempt", next, "error", sendErr)
+}
+
+func isPermanentEmailError(err error) bool {
+	msg := err.Error()
+	for _, permanent := range permanentEmailErrors {
+		if strings.Contains(msg, permanent) {
+			return true
+		}
+	}
+	return false
+}
+
+// getActiveTenantIDs retrieves the list of tenants with 'active' status.
+func (w *EmailWorker) getActiveTenantIDs() ([]string, error) {
+	registry, err := tenant.LoadTenantRegistry()
+	if err != nil {
+		return nil, err
+	}
+
+	active := make([]string, 0)
+	for id, info := range registry.Tenants {
+		if info.Status == "active" {
+			active = append(active, id)
+		}
+	}
+	return active, nil
 }

@@ -13,6 +13,7 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/bulk"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/content"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/database"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/emailoutbox"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/sale"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/transcript"
 	persistenceUser "github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/user"
@@ -193,6 +194,11 @@ func (ctx *Context) SaleRepo() repositories.SaleRepository {
 // VideoPipelineRepo returns the repository for video pipeline jobs and Bunny webhook events.
 func (ctx *Context) VideoPipelineRepo() repositories.VideoPipelineRepository {
 	return videopipeline.NewVideoPipelineRepository(ctx.Database.Conn, ctx.Logger)
+}
+
+// EmailOutboxRepo returns the repository for the durable email outbox.
+func (ctx *Context) EmailOutboxRepo() repositories.EmailOutboxRepository {
+	return emailoutbox.NewEmailOutboxRepository(ctx.Database.Conn, ctx.Logger)
 }
 
 // TranscriptRepo returns the repository for stored video transcripts.

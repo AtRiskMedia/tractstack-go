@@ -5,7 +5,9 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"net/mail"
 	"os"
 	"path/filepath"
@@ -450,18 +452,17 @@ func (c *ConfigService) processBase64Assets(mediaPath string, request *BrandConf
 	if request.LogoBase64 == "" && request.Logo == "" {
 		// Remove file
 		if config.Logo != "" {
-			oldPath := filepath.Join(mediaPath, strings.TrimPrefix(config.Logo, "/media/"))
-			go func() { _ = os.Remove(oldPath) }()
+			c.removeBrandAsset(filepath.Join(mediaPath, strings.TrimPrefix(config.Logo, "/media/")), "")
 		}
 		config.Logo = ""
 	} else if request.LogoBase64 != "" {
-		// Add file (remove old if exists)
-		if config.Logo != "" {
-			oldPath := filepath.Join(mediaPath, strings.TrimPrefix(config.Logo, "/media/"))
-			go func() { _ = os.Remove(oldPath) }()
-		}
 		filename := "logo" + c.getExtensionFromBase64(request.LogoBase64)
 		targetDir := filepath.Join(mediaPath, "images/brand")
+		// Add file: remove the old one first, unless it is the very path about to be
+		// written (same name and extension), which the write replaces.
+		if config.Logo != "" {
+			c.removeBrandAsset(filepath.Join(mediaPath, strings.TrimPrefix(config.Logo, "/media/")), filepath.Join(targetDir, filename))
+		}
 
 		if strings.Contains(request.LogoBase64, "data:image/svg+xml") {
 			relativePath, err := c.processSVG(request.LogoBase64, filename, targetDir)
@@ -482,18 +483,17 @@ func (c *ConfigService) processBase64Assets(mediaPath string, request *BrandConf
 	if request.WordmarkBase64 == "" && request.Wordmark == "" {
 		// Remove file
 		if config.Wordmark != "" {
-			oldPath := filepath.Join(mediaPath, strings.TrimPrefix(config.Wordmark, "/media/"))
-			go func() { _ = os.Remove(oldPath) }()
+			c.removeBrandAsset(filepath.Join(mediaPath, strings.TrimPrefix(config.Wordmark, "/media/")), "")
 		}
 		config.Wordmark = ""
 	} else if request.WordmarkBase64 != "" {
-		// Add file (remove old if exists)
-		if config.Wordmark != "" {
-			oldPath := filepath.Join(mediaPath, strings.TrimPrefix(config.Wordmark, "/media/"))
-			go func() { _ = os.Remove(oldPath) }()
-		}
 		filename := "wordmark" + c.getExtensionFromBase64(request.WordmarkBase64)
 		targetDir := filepath.Join(mediaPath, "images/brand")
+		// Add file: remove the old one first, unless it is the very path about to be
+		// written (same name and extension), which the write replaces.
+		if config.Wordmark != "" {
+			c.removeBrandAsset(filepath.Join(mediaPath, strings.TrimPrefix(config.Wordmark, "/media/")), filepath.Join(targetDir, filename))
+		}
 
 		if strings.Contains(request.WordmarkBase64, "data:image/svg+xml") {
 			relativePath, err := c.processSVG(request.WordmarkBase64, filename, targetDir)
@@ -514,18 +514,17 @@ func (c *ConfigService) processBase64Assets(mediaPath string, request *BrandConf
 	if request.FaviconBase64 == "" && request.Favicon == "" {
 		// Remove file
 		if config.Favicon != "" {
-			oldPath := filepath.Join(mediaPath, strings.TrimPrefix(config.Favicon, "/media/"))
-			go func() { _ = os.Remove(oldPath) }()
+			c.removeBrandAsset(filepath.Join(mediaPath, strings.TrimPrefix(config.Favicon, "/media/")), "")
 		}
 		config.Favicon = ""
 	} else if request.FaviconBase64 != "" {
-		// Add file (remove old if exists)
-		if config.Favicon != "" {
-			oldPath := filepath.Join(mediaPath, strings.TrimPrefix(config.Favicon, "/media/"))
-			go func() { _ = os.Remove(oldPath) }()
-		}
 		filename := "favicon" + c.getExtensionFromBase64(request.FaviconBase64)
 		targetDir := filepath.Join(mediaPath, "images/brand")
+		// Add file: remove the old one first, unless it is the very path about to be
+		// written (same name and extension), which the write replaces.
+		if config.Favicon != "" {
+			c.removeBrandAsset(filepath.Join(mediaPath, strings.TrimPrefix(config.Favicon, "/media/")), filepath.Join(targetDir, filename))
+		}
 
 		relativePath, err := c.processBinaryImage(request.FaviconBase64, filename, targetDir)
 		if err != nil {
@@ -538,19 +537,18 @@ func (c *ConfigService) processBase64Assets(mediaPath string, request *BrandConf
 	if request.OGBase64 == "" && request.OG == "" {
 		// Remove file
 		if config.OG != "" {
-			oldPath := filepath.Join(mediaPath, strings.TrimPrefix(config.OG, "/media/"))
-			go func() { _ = os.Remove(oldPath) }()
+			c.removeBrandAsset(filepath.Join(mediaPath, strings.TrimPrefix(config.OG, "/media/")), "")
 		}
 		config.OG = ""
 	} else if request.OGBase64 != "" {
-		// Add file (remove old if exists)
-		if config.OG != "" {
-			oldPath := filepath.Join(mediaPath, strings.TrimPrefix(config.OG, "/media/"))
-			go func() { _ = os.Remove(oldPath) }()
-		}
 		newVersion := time.Now().Unix()
 		filename := fmt.Sprintf("og-v%d%s", newVersion, c.getExtensionFromBase64(request.OGBase64))
 		targetDir := filepath.Join(mediaPath, "images/brand")
+		// Add file: remove the old one first, unless it is the very path about to be
+		// written (same name and extension), which the write replaces.
+		if config.OG != "" {
+			c.removeBrandAsset(filepath.Join(mediaPath, strings.TrimPrefix(config.OG, "/media/")), filepath.Join(targetDir, filename))
+		}
 
 		relativePath, err := c.processBinaryImage(request.OGBase64, filename, targetDir)
 		if err != nil {
@@ -564,19 +562,18 @@ func (c *ConfigService) processBase64Assets(mediaPath string, request *BrandConf
 	if request.OGLogoBase64 == "" && request.OGLogo == "" {
 		// Remove file
 		if config.OGLogo != "" {
-			oldPath := filepath.Join(mediaPath, strings.TrimPrefix(config.OGLogo, "/media/"))
-			go func() { _ = os.Remove(oldPath) }()
+			c.removeBrandAsset(filepath.Join(mediaPath, strings.TrimPrefix(config.OGLogo, "/media/")), "")
 		}
 		config.OGLogo = ""
 	} else if request.OGLogoBase64 != "" {
-		// Add file (remove old if exists)
-		if config.OGLogo != "" {
-			oldPath := filepath.Join(mediaPath, strings.TrimPrefix(config.OGLogo, "/media/"))
-			go func() { _ = os.Remove(oldPath) }()
-		}
 		newVersion := time.Now().Unix()
 		filename := fmt.Sprintf("oglogo-v%d%s", newVersion, c.getExtensionFromBase64(request.OGLogoBase64))
 		targetDir := filepath.Join(mediaPath, "images/brand")
+		// Add file: remove the old one first, unless it is the very path about to be
+		// written (same name and extension), which the write replaces.
+		if config.OGLogo != "" {
+			c.removeBrandAsset(filepath.Join(mediaPath, strings.TrimPrefix(config.OGLogo, "/media/")), filepath.Join(targetDir, filename))
+		}
 
 		relativePath, err := c.processBinaryImage(request.OGLogoBase64, filename, targetDir)
 		if err != nil {
@@ -587,6 +584,19 @@ func (c *ConfigService) processBase64Assets(mediaPath string, request *BrandConf
 	}
 
 	return &config, nil
+}
+
+// removeBrandAsset deletes a replaced or removed brand asset synchronously. It skips the
+// delete when oldPath is the path about to be written (keepPath), so a same-name
+// replace keeps the new file. A file already gone counts as removed; any other failure
+// is logged at Warn.
+func (c *ConfigService) removeBrandAsset(oldPath, keepPath string) {
+	if oldPath == keepPath {
+		return
+	}
+	if err := os.Remove(oldPath); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		c.logger.Content().Warn("Failed to remove old brand asset", "path", oldPath, "error", err)
+	}
 }
 
 func (c *ConfigService) getExtensionFromBase64(data string) string {

@@ -15,7 +15,7 @@ import (
 func TestBookingCleanupSkipsATenantWhoseFeatureIsOff(t *testing.T) {
 	logger := workerTestLogger(t)
 	site := newWorkerTestSite(t, nil)
-	worker := NewBookingReconciliationWorker(site.manager, logger)
+	worker := NewBookingReconciliationWorker(site.manager, NewBookingService(logger, nil, nil, nil), logger)
 
 	tenantCtx, err := site.manager.NewContextFromID(workerTestTenant)
 	if err != nil {

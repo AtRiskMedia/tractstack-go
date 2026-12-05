@@ -7,6 +7,8 @@ import (
 	"log/slog"
 	"sync"
 	"time"
+
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/utilities"
 )
 
 // LogEntry represents a single log entry to be sent to the client.
@@ -86,9 +88,16 @@ func (b *LogBroadcaster) run() {
 			}
 			b.mu.Unlock()
 		case message := <-b.broadcast:
-			b.distribute(message)
+			b.distributeRecovered(message)
 		}
 	}
+}
+
+// distributeRecovered runs distribute with its own recover: run must never stop, or
+// RegisterClient and UnregisterClient (unbuffered sends) would block forever.
+func (b *LogBroadcaster) distributeRecovered(message []byte) {
+	defer utilities.Recover("log broadcast", b.logger, nil)
+	b.distribute(message)
 }
 
 // distribute sends a log message to all clients whose filters match.

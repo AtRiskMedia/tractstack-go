@@ -156,6 +156,21 @@ var tables = []string{
 		created_at TIMESTAMP NOT NULL,
 		updated_at TIMESTAMP NOT NULL
 	)`,
+	`CREATE TABLE IF NOT EXISTS email_outbox (
+		id TEXT PRIMARY KEY,
+		category TEXT NOT NULL,
+		template_name TEXT NOT NULL,
+		recipients TEXT NOT NULL,
+		data TEXT NOT NULL,
+		status TEXT NOT NULL,
+		attempts INTEGER NOT NULL DEFAULT 0,
+		next_run_at TIMESTAMP NOT NULL,
+		claimed_at TIMESTAMP,
+		sent_at TIMESTAMP,
+		last_error TEXT,
+		created_at TIMESTAMP NOT NULL,
+		updated_at TIMESTAMP NOT NULL
+	)`,
 	`CREATE TABLE IF NOT EXISTS bunny_webhook_events (
 		event_id TEXT PRIMARY KEY,
 		video_guid TEXT,
@@ -249,5 +264,6 @@ var indexes = []string{
 	`CREATE INDEX IF NOT EXISTS idx_admin_tokens_expires ON admin_tokens(expires_at)`,
 	`CREATE INDEX IF NOT EXISTS idx_vpj_due ON video_pipeline_jobs(stage, next_run_at)`,
 	`CREATE INDEX IF NOT EXISTS idx_vpj_aai ON video_pipeline_jobs(aai_transcript_id)`,
+	`CREATE INDEX IF NOT EXISTS idx_email_outbox_due ON email_outbox(status, next_run_at)`,
 	`CREATE INDEX IF NOT EXISTS idx_transcript_moments_t ON transcript_moments(transcript_id, position)`,
 }

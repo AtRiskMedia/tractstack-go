@@ -12,6 +12,7 @@ import (
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/tursoretry"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/utilities"
 	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 	_ "github.com/mattn/go-sqlite3" // we got Turso
 )
@@ -198,6 +199,9 @@ func retirePool(db *Database, logger *logging.ChanneledLogger) {
 	key := db.poolKey
 	logger.Database().Info("Database pool retired; closing after the grace period", "poolKey", key, "tenantID", db.TenantID, "grace", poolCloseGrace)
 	time.AfterFunc(poolCloseGrace, func() {
+		// Close runs driver code; the pool has already left the map, so a recovered
+		// panic leaves nothing inconsistent.
+		defer utilities.Recover("retire database pool", logger.Database(), nil)
 		if err := conn.Close(); err != nil {
 			logger.Database().Error("Failed to close a retired database pool", "poolKey", key, "error", err)
 		}

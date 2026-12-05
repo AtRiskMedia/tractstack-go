@@ -138,8 +138,7 @@ func (a *AuthService) CreateLead(firstName, email, password, contactPersona, sho
 		}
 		activationURL := fmt.Sprintf("%s/storykeep/init?token=%s", siteURL, token)
 
-		_ = a.emailWorker.Enqueue(EmailJob{
-			TenantID:     tenantCtx.TenantID,
+		if err := a.emailWorker.Enqueue(tenantCtx, EmailJob{
 			To:           []string{email},
 			Category:     "system",
 			TemplateName: "lead-activation",
@@ -147,7 +146,9 @@ func (a *AuthService) CreateLead(firstName, email, password, contactPersona, sho
 				"FirstName":     firstName,
 				"ActivationURL": activationURL,
 			},
-		})
+		}); err != nil {
+			a.logger.Auth().Error("Failed to queue lead activation email", "tenantId", tenantCtx.TenantID, "error", err)
+		}
 	}
 
 	return &CreateLeadResult{

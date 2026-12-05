@@ -137,7 +137,7 @@ func newSysOpTestSite(t *testing.T, multiTenant bool, tenantIDs ...string) *syso
 		c.ConfigService = configService
 		c.AuthService = services.NewAuthService(c.Logger, nil, configService)
 		c.LogBroadcaster = logging.GetBroadcaster()
-		c.SysOpBroadcaster = messaging.NewSysOpBroadcaster(cm)
+		c.SysOpBroadcaster = messaging.NewSysOpBroadcaster(cm, c.Logger)
 		go c.SysOpBroadcaster.Run()
 		c.SysOpService = services.NewSysOpService(cm, c.TenantManager, nil, c.Logger)
 		site.cm = cm
