@@ -1,7 +1,18 @@
 // Package booking defines the core domain entities for the native booking engine.
 package booking
 
-import "time"
+import (
+	"regexp"
+	"time"
+)
+
+// traceIDPattern is a ULID: 26 characters of Crockford base32, as the checkout makes them.
+var traceIDPattern = regexp.MustCompile(`^[0-9A-HJKMNP-TV-Z]{26}$`)
+
+// ValidTraceID reports whether id has the shape of a booking trace id.
+func ValidTraceID(id string) bool {
+	return traceIDPattern.MatchString(id)
+}
 
 // BookingStatus represents the current state of a booking lifecycle.
 type BookingStatus string

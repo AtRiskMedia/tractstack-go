@@ -19,10 +19,35 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/utilities"
 	"github.com/AtRiskMedia/tractstack-go/pkg/config"
+	"golang.org/x/sync/singleflight"
 )
 
-// ErrBookingNotFound used for error return value
-var ErrBookingNotFound = errors.New("booking not found for trace ID")
+var (
+	// ErrBookingNotFound means no booking has the trace id.
+	ErrBookingNotFound = errors.New("booking not found for trace ID")
+	// ErrBookingNotPending means the booking is no longer a hold: confirmed or cancelled.
+	ErrBookingNotPending = errors.New("booking is not pending")
+	// ErrPaymentRequired means the booking can be confirmed only by a paid order.
+	ErrPaymentRequired = errors.New("booking requires payment")
+	// ErrSlotUnavailable means the time, with the buffer gap after it, is taken.
+	ErrSlotUnavailable = errors.New("time slot is not available")
+)
+
+// BookingInputError is a hold request the schedule or the catalogue does not allow.
+// Its message is shown to the visitor.
+type BookingInputError struct {
+	Message string
+}
+
+func (e *BookingInputError) Error() string { return e.Message }
+
+func bookingInputError(message string) error { return &BookingInputError{Message: message} }
+
+// HoldResult is the slot a hold took, with the end the server computed.
+type HoldResult struct {
+	StartTime time.Time
+	EndTime   time.Time
+}
 
 const remoteConfirmationEmailMaxWait = 60 * time.Second
 
@@ -33,6 +58,8 @@ type BookingService struct {
 	emailWorker       *EmailWorker
 	googleCalendarSvc *GoogleCalendarService
 	locks             sync.Map // Maps tenantID string to *sync.Mutex for WAL-mode queueing
+	busyCache         sync.Map // Maps tenantID string to *busyWindow
+	busyFetch         singleflight.Group
 }
 
 // NewBookingService creates a new booking service instance.
@@ -114,62 +141,49 @@ func (s *BookingService) SendUnsentRemoteConfirmations(tenantCtx *tenant.Context
 	return len(traceIDs), nil
 }
 
-// GetAvailability returns overlapping bookings for a given time window to support availability math,
-// with the owner's busy times from Google Calendar added as bookings. Without the busy
-// times there is no answer: a slot the owner is busy in must not be offered.
-func (s *BookingService) GetAvailability(tenantCtx *tenant.Context, start, end time.Time) ([]*booking.Booking, error) {
-	repo := tenantCtx.BookingRepo()
-
-	existingBookings, err := repo.FindOverlapping(tenantCtx.TenantID, start, end)
+// GetAvailability returns the busy intervals in a time window: the site's own bookings
+// that are not cancelled and the owner's busy times from Google Calendar. Without the
+// busy times there is no answer: a slot the owner is busy in must not be offered.
+func (s *BookingService) GetAvailability(ctx context.Context, tenantCtx *tenant.Context, start, end time.Time) ([]TimeRange, error) {
+	existingBookings, err := tenantCtx.BookingRepo().FindOverlapping(tenantCtx.TenantID, start, end)
 	if err != nil {
 		return nil, fmt.Errorf("failed to fetch overlapping bookings: %w", err)
 	}
 
-	busyRanges, err := s.googleCalendarSvc.GetBusyRanges(context.Background(), tenantCtx, start, end)
+	busyRanges, err := s.busyRanges(ctx, tenantCtx, start, end)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load Google busy ranges: %w", err)
 	}
-	for idx, busy := range busyRanges {
-		existingBookings = append(existingBookings, &booking.Booking{
-			ID:               fmt.Sprintf("google_busy_%d", idx),
-			ResourceIDs:      []string{},
-			StartTime:        busy.Start.UTC(),
-			EndTime:          busy.End.UTC(),
-			Status:           booking.StatusConfirmed,
-			AppointmentMode:  booking.AppointmentModeInPerson,
-			GoogleSyncStatus: booking.GoogleSyncSynced,
-			CreatedAt:        time.Now().UTC(),
-		})
-	}
 
-	return existingBookings, nil
+	out := make([]TimeRange, 0, len(existingBookings)+len(busyRanges))
+	for _, b := range existingBookings {
+		out = append(out, TimeRange{Start: b.StartTime.UTC(), End: b.EndTime.UTC()})
+	}
+	for _, busy := range busyRanges {
+		out = append(out, TimeRange{Start: busy.Start.UTC(), End: busy.End.UTC()})
+	}
+	return out, nil
 }
 
-// HoldSlot attempts to lock a time slot for a user, using a tenant-level mutex before writing to the DB.
-// It enforces UnavailableHours checks and saves the initial hold as pending.
-func (s *BookingService) HoldSlot(ctx context.Context, tenantCtx *tenant.Context, traceID string, resourceIDs []string, leadID string, start, end time.Time, appointmentModeRaw string) error {
-	mu := s.getTenantLock(tenantCtx.TenantID)
-	mu.Lock()
-	defer mu.Unlock()
-
-	// Check if client disconnected/timed out while waiting for the WAL queue
-	if ctx.Err() != nil {
-		return fmt.Errorf("client aborted request before lock acquisition: %w", ctx.Err())
+// HoldSlot holds a time slot for a lead as a PENDING booking. The slot must fit the
+// schedule as the booking calendar builds it (the weekday's business hours in the shop
+// time zone, on the 15-minute grid from opening), and the slot plus the buffer gap after
+// it must not overlap a booking, an unavailable block or the owner's Google busy time.
+// The length is the server's, from the booked services; the client's end is not used.
+func (s *BookingService) HoldSlot(ctx context.Context, tenantCtx *tenant.Context, traceID string, resourceIDs []string, leadID string, start time.Time, appointmentModeRaw string) (*HoldResult, error) {
+	if !booking.ValidTraceID(traceID) {
+		return nil, bookingInputError("Invalid booking reference.")
 	}
-
-	// 0. Reject if in past
 	if start.Before(time.Now()) {
-		return fmt.Errorf("requested start time is in the past")
+		return nil, bookingInputError("This time has already passed.")
 	}
 
-	// Strict Backend Duration Validation ---
-	// Fetch the requested resources to calculate the true required duration
-	resources, err := s.resourceService.GetByIDs(tenantCtx, resourceIDs)
+	resources, err := s.holdResources(tenantCtx, resourceIDs)
 	if err != nil {
-		return fmt.Errorf("failed to validate resource durations: %w", err)
+		return nil, err
 	}
 
-	var rawMinutes float64 = 0
+	var rawMinutes float64
 	for _, res := range resources {
 		if val, ok := res.OptionsPayload["bookingLengthMinutes"]; ok {
 			// JSON unmarshaler converts numbers to float64 for any/interface{} types
@@ -183,53 +197,35 @@ func (s *BookingService) HoldSlot(ctx context.Context, tenantCtx *tenant.Context
 	interval := 15.0
 	snappedMinutes := math.Ceil(rawMinutes/interval) * interval
 
-	// Max Duration 0 (or unset) means no limit.
-	maxLength := float64(tenantCtx.Config.BrandConfig.Scheduling.MaxLengthMinutes)
-	limited := maxLength > 0
-	if limited && snappedMinutes > maxLength {
+	// Max Duration 0 means no limit; a value above 0 caps the length.
+	scheduling := tenantCtx.Config.BrandConfig.Scheduling
+	maxLength := float64(scheduling.MaxLengthMinutes)
+	if maxLength > 0 && snappedMinutes > maxLength {
 		snappedMinutes = maxLength
 	}
 
-	// Enforce a minimum 15m duration if a booking is required but missing duration config
-	if snappedMinutes == 0 && len(resources) > 0 {
-		snappedMinutes = 15.0
+	// A service with no length takes one 15-minute step.
+	if snappedMinutes == 0 {
+		snappedMinutes = interval
 	}
 
-	// Override the user-provided end time with the securely calculated end time
-	secureEnd := start.Add(time.Duration(snappedMinutes) * time.Minute)
-
-	// Final sanity check against global max length limit
-	if limited && secureEnd.Sub(start).Minutes() > maxLength {
-		return fmt.Errorf("requested duration exceeds maximum allowed length")
+	end := start.Add(time.Duration(snappedMinutes) * time.Minute)
+	if err := checkScheduleSlot(scheduling, start, end); err != nil {
+		return nil, err
 	}
-	// -----------------------------------------------
+	blockUntil := end.Add(time.Duration(scheduling.BufferGapsMinutes) * time.Minute)
 
-	// 1. Check Unavailable Hours (Strict Backend Validation)
-	for _, block := range tenantCtx.Config.BrandConfig.Scheduling.UnavailableHours {
+	for _, block := range scheduling.UnavailableHours {
 		blockStart, err1 := time.Parse(time.RFC3339, block.Start)
 		blockEnd, err2 := time.Parse(time.RFC3339, block.End)
-		if err1 == nil && err2 == nil {
-			if start.Before(blockEnd) && secureEnd.After(blockStart) {
-				return fmt.Errorf("time slot overlaps with unavailable hours")
-			}
+		if err1 == nil && err2 == nil && start.Before(blockEnd) && blockUntil.After(blockStart) {
+			return nil, ErrSlotUnavailable
 		}
-	}
-
-	repo := tenantCtx.BookingRepo()
-
-	// 2. Check for overlapping database bookings EXACTLY within the locked context
-	overlapping, err := repo.FindOverlapping(tenantCtx.TenantID, start, secureEnd)
-	if err != nil {
-		return fmt.Errorf("failed to check availability: %w", err)
-	}
-
-	if len(overlapping) > 0 {
-		return fmt.Errorf("time slot is no longer available")
 	}
 
 	serviceResources, err := s.resolveBookingServiceResources(tenantCtx, resources)
 	if err != nil {
-		return fmt.Errorf("failed to resolve booking service resources: %w", err)
+		return nil, fmt.Errorf("failed to resolve booking service resources: %w", err)
 	}
 
 	appointmentMode := booking.AppointmentMode(strings.ToUpper(strings.TrimSpace(appointmentModeRaw)))
@@ -238,16 +234,43 @@ func (s *BookingService) HoldSlot(ctx context.Context, tenantCtx *tenant.Context
 	}
 	appointmentMode, err = s.resolveAppointmentMode(tenantCtx, appointmentMode, serviceResources)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
-	// 3. Create the Booking (Defaulting to Pending)
+	busy, err := s.busyRanges(ctx, tenantCtx, start, blockUntil)
+	if err != nil {
+		return nil, fmt.Errorf("failed to load Google busy ranges: %w", err)
+	}
+	for _, r := range busy {
+		if start.Before(r.End) && blockUntil.After(r.Start) {
+			return nil, ErrSlotUnavailable
+		}
+	}
+
+	mu := s.getTenantLock(tenantCtx.TenantID)
+	mu.Lock()
+	defer mu.Unlock()
+
+	// Check if client disconnected/timed out while waiting for the WAL queue
+	if ctx.Err() != nil {
+		return nil, fmt.Errorf("client aborted request before lock acquisition: %w", ctx.Err())
+	}
+
+	repo := tenantCtx.BookingRepo()
+	overlapping, err := repo.FindOverlapping(tenantCtx.TenantID, start, blockUntil)
+	if err != nil {
+		return nil, fmt.Errorf("failed to check availability: %w", err)
+	}
+	if len(overlapping) > 0 {
+		return nil, ErrSlotUnavailable
+	}
+
 	newBooking := &booking.Booking{
 		ID:                    traceID,
 		ResourceIDs:           resourceIDs,
 		LeadID:                leadID,
 		StartTime:             start,
-		EndTime:               secureEnd,
+		EndTime:               end,
 		Status:                booking.StatusPending,
 		AppointmentMode:       appointmentMode,
 		GoogleSyncStatus:      booking.GoogleSyncNotSynced,
@@ -256,8 +279,13 @@ func (s *BookingService) HoldSlot(ctx context.Context, tenantCtx *tenant.Context
 		CreatedAt:             time.Now().UTC(),
 	}
 
-	if err := repo.Store(tenantCtx.TenantID, newBooking); err != nil {
-		return fmt.Errorf("failed to store booking hold: %w", err)
+	// The guarded insert also covers another process writing the same database.
+	stored, err := repo.StoreIfFree(tenantCtx.TenantID, newBooking, blockUntil)
+	if err != nil {
+		return nil, fmt.Errorf("failed to store booking hold: %w", err)
+	}
+	if !stored {
+		return nil, ErrSlotUnavailable
 	}
 
 	s.logger.System().Info("Booking slot held successfully",
@@ -265,7 +293,40 @@ func (s *BookingService) HoldSlot(ctx context.Context, tenantCtx *tenant.Context
 		"tenantId", tenantCtx.TenantID,
 		"durationMinutes", snappedMinutes)
 
-	return nil
+	return &HoldResult{StartTime: start, EndTime: end}, nil
+}
+
+// holdResources loads the hold's resources: the list must not be empty, every id must
+// exist, and at least one must be a service (category service or a booking length).
+func (s *BookingService) holdResources(tenantCtx *tenant.Context, resourceIDs []string) ([]*content.ResourceNode, error) {
+	if len(resourceIDs) == 0 {
+		return nil, bookingInputError("Choose a service to book.")
+	}
+	unique := make([]string, 0, len(resourceIDs))
+	seen := make(map[string]bool, len(resourceIDs))
+	for _, id := range resourceIDs {
+		if !seen[id] {
+			seen[id] = true
+			unique = append(unique, id)
+		}
+	}
+	resources, err := s.resourceService.GetByIDs(tenantCtx, unique)
+	if err != nil {
+		return nil, fmt.Errorf("failed to load booked resources: %w", err)
+	}
+	if len(resources) != len(unique) {
+		return nil, bookingInputError("A booked item no longer exists.")
+	}
+	for _, res := range resources {
+		if isBookingService(res) {
+			return resources, nil
+		}
+	}
+	return nil, bookingInputError("Choose a service to book.")
+}
+
+func isBookingService(res *content.ResourceNode) bool {
+	return res != nil && ((res.CategorySlug != nil && *res.CategorySlug == "service") || hasBookingLength(res.OptionsPayload))
 }
 
 func (s *BookingService) resolveBookingServiceResources(tenantCtx *tenant.Context, resources []*content.ResourceNode) ([]*content.ResourceNode, error) {
@@ -276,7 +337,7 @@ func (s *BookingService) resolveBookingServiceResources(tenantCtx *tenant.Contex
 			continue
 		}
 
-		if (resource.CategorySlug != nil && *resource.CategorySlug == "service") || hasBookingLength(resource.OptionsPayload) {
+		if isBookingService(resource) {
 			serviceMap[resource.ID] = resource
 		}
 
@@ -309,7 +370,7 @@ func (s *BookingService) resolveAppointmentMode(
 	}
 
 	if requestedMode == booking.AppointmentModeRemote && !scheduling.AllowRemote {
-		return "", fmt.Errorf("remote booking is disabled for this tenant")
+		return "", bookingInputError("Remote appointments are not offered.")
 	}
 
 	finalMode := requestedMode
@@ -325,7 +386,7 @@ func (s *BookingService) resolveAppointmentMode(
 		}
 
 		if finalMode == booking.AppointmentModeRemote && !allowRemote {
-			return "", fmt.Errorf("service %s does not allow remote booking", resource.ID)
+			return "", bookingInputError(fmt.Sprintf("%s is not offered as a remote appointment.", resource.Title))
 		}
 	}
 
@@ -357,39 +418,76 @@ func parseBoolPayload(value interface{}) bool {
 	}
 }
 
-// ConfirmBooking finalizes a pending booking, transitioning it to CONFIRMED.
-func (s *BookingService) ConfirmBooking(tenantCtx *tenant.Context, traceID string, shopifyOrderID *string) error {
+// ConfirmFreeBooking confirms a hold that needs no payment, for POST /bookings/confirm.
+// The booking must exist (ErrBookingNotFound) and be PENDING (ErrBookingNotPending),
+// and its services must be free (ErrPaymentRequired).
+func (s *BookingService) ConfirmFreeBooking(tenantCtx *tenant.Context, traceID string) error {
 	mu := s.getTenantLock(tenantCtx.TenantID)
 	mu.Lock()
 	defer mu.Unlock()
 
-	repo := tenantCtx.BookingRepo()
-
-	b, err := repo.FindByID(tenantCtx.TenantID, traceID)
+	b, err := tenantCtx.BookingRepo().FindByID(tenantCtx.TenantID, traceID)
 	if err != nil {
 		return fmt.Errorf("failed to retrieve booking for confirmation: %w", err)
 	}
 	if b == nil {
 		return ErrBookingNotFound
 	}
-	var validatedResources []*content.ResourceNode
-	// Verify free cart bypass is legitimate
-	if shopifyOrderID == nil {
-		validatedResources, err = s.resourceService.GetByIDs(tenantCtx, b.ResourceIDs)
-		if err != nil {
-			return fmt.Errorf("failed to retrieve resources for validation: %w", err)
-		}
-		for _, res := range validatedResources {
-			// A service made in StoryKeep is stored with an empty gid; only one linked
-			// to a Shopify product has a price.
-			if gid, _ := res.OptionsPayload["gid"].(string); gid != "" {
-				return fmt.Errorf("unauthorized: cannot natively confirm paid resource %s", res.ID)
-			}
-		}
+	if b.Status != booking.StatusPending {
+		return ErrBookingNotPending
 	}
 
-	if err := repo.UpdateStatus(tenantCtx.TenantID, traceID, booking.StatusConfirmed, shopifyOrderID); err != nil {
+	resources, err := s.resourceService.GetByIDs(tenantCtx, b.ResourceIDs)
+	if err != nil {
+		return fmt.Errorf("failed to retrieve resources for validation: %w", err)
+	}
+	paid, err := s.bookingNeedsPayment(tenantCtx, resources)
+	if err != nil {
+		return err
+	}
+	if paid {
+		return ErrPaymentRequired
+	}
+
+	return s.confirmPending(tenantCtx, b, nil, resources)
+}
+
+// ConfirmBooking confirms a hold paid by the Shopify order shopifyOrderID (orders/paid).
+// A booking already confirmed by the same order is left as it is (a redelivered
+// webhook); one cancelled, or confirmed by another order, gives ErrBookingNotPending.
+func (s *BookingService) ConfirmBooking(tenantCtx *tenant.Context, traceID string, shopifyOrderID string) error {
+	mu := s.getTenantLock(tenantCtx.TenantID)
+	mu.Lock()
+	defer mu.Unlock()
+
+	b, err := tenantCtx.BookingRepo().FindByID(tenantCtx.TenantID, traceID)
+	if err != nil {
+		return fmt.Errorf("failed to retrieve booking for confirmation: %w", err)
+	}
+	if b == nil {
+		return ErrBookingNotFound
+	}
+	if b.Status == booking.StatusConfirmed && b.ShopifyOrderID != nil && *b.ShopifyOrderID == shopifyOrderID {
+		return nil
+	}
+	if b.Status != booking.StatusPending {
+		return ErrBookingNotPending
+	}
+
+	return s.confirmPending(tenantCtx, b, &shopifyOrderID, nil)
+}
+
+// confirmPending moves the PENDING booking b to CONFIRMED, then starts the calendar
+// event and queues the confirmation. The caller holds the tenant lock.
+func (s *BookingService) confirmPending(tenantCtx *tenant.Context, b *booking.Booking, shopifyOrderID *string, validatedResources []*content.ResourceNode) error {
+	repo := tenantCtx.BookingRepo()
+	traceID := b.ID
+	confirmed, err := repo.ConfirmPending(tenantCtx.TenantID, traceID, shopifyOrderID)
+	if err != nil {
 		return fmt.Errorf("failed to confirm booking: %w", err)
+	}
+	if !confirmed {
+		return ErrBookingNotPending
 	}
 
 	s.logger.System().Info("Booking confirmed", "traceId", traceID, "tenantId", tenantCtx.TenantID)
@@ -509,8 +607,14 @@ func (s *BookingService) CancelBooking(tenantCtx *tenant.Context, traceID string
 
 func (s *BookingService) syncConfirmedBookingToGoogle(tenantCtx *tenant.Context, traceID string) {
 	repo := tenantCtx.BookingRepo()
-	if err := repo.UpdateGoogleSyncPending(tenantCtx.TenantID, traceID); err != nil {
-		s.logger.System().Warn("Failed to mark google sync pending", "tenantId", tenantCtx.TenantID, "traceId", traceID, "error", err)
+	// One create per booking: only the call that claims it goes on.
+	claimed, err := repo.ClaimGoogleCreate(tenantCtx.TenantID, traceID)
+	if err != nil {
+		s.logger.System().Warn("Failed to claim google create", "tenantId", tenantCtx.TenantID, "traceId", traceID, "error", err)
+		return
+	}
+	if !claimed {
+		return
 	}
 
 	b, err := repo.FindByID(tenantCtx.TenantID, traceID)

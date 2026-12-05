@@ -55,7 +55,7 @@ func TestHoldLeadProof(t *testing.T) {
 
 	hold := func(authorization string) int {
 		body, _ := json.Marshal(map[string]any{
-			"traceId": "01JTRACE", "resourceIds": []string{"x"}, "leadId": "lead-a",
+			"traceId": security.GenerateULID(), "resourceIds": []string{"x"}, "leadId": "lead-a",
 			"startTime": time.Now().Add(time.Hour), "endTime": time.Now().Add(2 * time.Hour), "appointmentMode": "IN_PERSON",
 		})
 		req := httptest.NewRequest(http.MethodPost, "/api/v1/bookings/hold", bytes.NewReader(body))

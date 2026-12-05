@@ -3,6 +3,7 @@ package services
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -116,7 +117,15 @@ func (s *SaleService) ProcessOrdersPaid(tenantCtx *tenant.Context, order Shopify
 	}
 
 	if b != nil {
-		if err := s.bookingService.ConfirmBooking(tenantCtx, traceID, &orderID); err != nil {
+		err := s.bookingService.ConfirmBooking(tenantCtx, traceID, orderID)
+		if errors.Is(err, ErrBookingNotPending) {
+			// Cancelled, or confirmed by another order: the payment has no booking to
+			// confirm. Answering an error would only make Shopify retry it.
+			s.logger.System().Warn("Paid order for a booking that is no longer pending", "tenantId", tenantCtx.TenantID, "traceId", traceID, "shopifyOrderId", orderID)
+			s.enqueueOrphanedPaymentEmail(tenantCtx, traceID, orderID)
+			return nil
+		}
+		if err != nil {
 			return fmt.Errorf("failed to confirm booking from paid order: %w", err)
 		}
 		return nil

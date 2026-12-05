@@ -30,12 +30,15 @@ func TestRemoteConfirmationSweepSendsUnsent(t *testing.T) {
 
 	store := func(id string, mode booking.AppointmentMode, start, created time.Time, sync booking.GoogleSyncStatus, sent bool) {
 		t.Helper()
-		if err := repo.Store(o.tenantCtx.TenantID, &booking.Booking{
-			ID: id, ResourceIDs: []string{}, LeadID: bookingTestLead,
-			StartTime: start, EndTime: start.Add(30 * time.Minute),
-			Status: booking.StatusConfirmed, AppointmentMode: mode,
-			ConfirmationEmailSent: sent, CreatedAt: created,
-		}); err != nil {
+		sentFlag := 0
+		if sent {
+			sentFlag = 1
+		}
+		// Rows written directly: the fixtures overlap, which the hold insert refuses.
+		if _, err := conn.Exec(
+			`INSERT INTO bookings (id, resource_ids, lead_id, start_time, end_time, status, appointment_mode, google_sync_status, confirmation_email_sent, created_at) VALUES (?, '[]', ?, ?, ?, ?, ?, ?, ?, ?)`,
+			id, bookingTestLead, start, start.Add(30*time.Minute), string(booking.StatusConfirmed), string(mode), string(booking.GoogleSyncNotSynced), sentFlag, created,
+		); err != nil {
 			t.Fatal(err)
 		}
 		if sync != booking.GoogleSyncNotSynced {

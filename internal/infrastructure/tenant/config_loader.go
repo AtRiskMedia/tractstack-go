@@ -119,6 +119,10 @@ func LoadTenantConfig(tenantID string, _ *logging.ChanneledLogger) (*Config, err
 	return &tenantConfig, nil
 }
 
+// DefaultMaxLengthMinutes is the booking Max Duration of a schedule with no value for it
+// (a site that never saved one). A saved 0 means no limit.
+const DefaultMaxLengthMinutes = 180
+
 // LoadBrandConfig loads brand configuration for a specific tenant
 func LoadBrandConfig(tenantID string) (*types.BrandConfig, error) {
 	brandPath := filepath.Join(config.BackendPath, "config", tenantID, "brand.json")
@@ -151,7 +155,7 @@ func LoadBrandConfig(tenantID string) (*types.BrandConfig, error) {
 			DesignLibrary:      &types.DesignLibraryConfig{},
 			ShowShopifyHelper:  true,
 			Scheduling: types.Scheduling{
-				MaxLengthMinutes: 180,
+				MaxLengthMinutes: DefaultMaxLengthMinutes,
 				AllowRemote:      false,
 				RemoteOnly:       false,
 			},
@@ -167,6 +171,16 @@ func LoadBrandConfig(tenantID string) (*types.BrandConfig, error) {
 	var brand types.BrandConfig
 	if err := json.Unmarshal(data, &brand); err != nil {
 		return nil, fmt.Errorf("failed to parse brand config: %w", err)
+	}
+	// A schedule with no Max Duration value starts at the default; a stored 0 stays 0.
+	var stored struct {
+		Scheduling *struct {
+			MaxLengthMinutes *int `json:"maxLengthMinutes"`
+		} `json:"SCHEDULING"`
+	}
+	if err := json.Unmarshal(data, &stored); err == nil &&
+		(stored.Scheduling == nil || stored.Scheduling.MaxLengthMinutes == nil) {
+		brand.Scheduling.MaxLengthMinutes = DefaultMaxLengthMinutes
 	}
 
 	// Load known resources separately

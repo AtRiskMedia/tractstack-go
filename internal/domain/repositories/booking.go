@@ -13,9 +13,15 @@ type BookingRepository interface {
 	FindOverlapping(tenantID string, start, end time.Time) ([]*booking.Booking, error)
 	FindAllPaginated(tenantID string, limit, offset int, status string) ([]*booking.Booking, int, error)
 	GetMetrics(tenantID string, now time.Time) (*booking.BookingMetrics, error)
-	Store(tenantID string, b *booking.Booking) error
+	// StoreIfFree inserts b unless a booking that is not cancelled overlaps b's start
+	// up to blockUntil; it returns false when one does.
+	StoreIfFree(tenantID string, b *booking.Booking, blockUntil time.Time) (bool, error)
+	// ConfirmPending moves a PENDING booking to CONFIRMED; false when it was not PENDING.
+	ConfirmPending(tenantID, id string, shopifyOrderID *string) (bool, error)
 	UpdateStatus(tenantID, id string, status booking.BookingStatus, shopifyOrderID *string) error
-	UpdateGoogleSyncPending(tenantID, id string) error
+	// ClaimGoogleCreate claims a confirmed booking's calendar event creation; false when
+	// it has an event or a create is already claimed.
+	ClaimGoogleCreate(tenantID, id string) (bool, error)
 	UpdateGoogleSyncSuccess(tenantID, id string, googleEventID, meetURL *string) error
 	UpdateGoogleDeletePending(tenantID, id string) error
 	UpdateGoogleDeleteSuccess(tenantID, id string) error

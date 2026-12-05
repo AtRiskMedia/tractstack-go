@@ -181,21 +181,17 @@ func (r *SQLBookingRepository) FindOverlapping(tenantID string, start, end time.
 	return bookings, nil
 }
 
-// Store securely persists a new booking, wrapping the write in a transaction to respect WAL concurrency constraints.
-func (r *SQLBookingRepository) Store(tenantID string, b *booking.Booking) error {
-	tx, err := r.db.Begin()
-	if err != nil {
-		return fmt.Errorf("failed to begin transaction for store: %w", err)
-	}
-	defer func() {
-		if rollbackErr := tx.Rollback(); rollbackErr != nil && rollbackErr != sql.ErrTxDone {
-			r.logger.System().Warn("Failed to rollback transaction", "error", rollbackErr)
-		}
-	}()
-
+// StoreIfFree inserts a new booking only if no booking that is not cancelled overlaps
+// its start up to blockUntil (its end plus the buffer gap). It returns false when one
+// does. The check and the insert are one statement, so two processes writing the same
+// database cannot both take the slot.
+func (r *SQLBookingRepository) StoreIfFree(tenantID string, b *booking.Booking, blockUntil time.Time) (bool, error) {
 	query := `
 		INSERT INTO bookings (id, resource_ids, lead_id, start_time, end_time, status, shopify_order_id, appointment_mode, google_event_id, google_meet_url, google_sync_status, google_last_error, confirmation_email_sent, link_added_email_sent, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+		SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+		WHERE NOT EXISTS (
+			SELECT 1 FROM bookings WHERE status != ? AND start_time < ? AND end_time > ?
+		)`
 
 	var shopifyOrderID sql.NullString
 	if b.ShopifyOrderID != nil {
@@ -204,10 +200,10 @@ func (r *SQLBookingRepository) Store(tenantID string, b *booking.Booking) error 
 
 	resourceIDsBytes, err := json.Marshal(b.ResourceIDs)
 	if err != nil {
-		return fmt.Errorf("failed to serialize resource ids: %w", err)
+		return false, fmt.Errorf("failed to serialize resource ids: %w", err)
 	}
 
-	_, err = tx.Exec(query,
+	res, err := r.db.Exec(query,
 		b.ID,
 		string(resourceIDsBytes),
 		b.LeadID,
@@ -223,12 +219,39 @@ func (r *SQLBookingRepository) Store(tenantID string, b *booking.Booking) error 
 		boolToSQLiteInt(b.ConfirmationEmailSent),
 		boolToSQLiteInt(b.LinkAddedEmailSent),
 		b.CreatedAt,
+		string(booking.StatusCancelled),
+		blockUntil,
+		b.StartTime,
 	)
 	if err != nil {
-		return fmt.Errorf("failed to insert booking: %w", err)
+		return false, fmt.Errorf("failed to insert booking: %w", err)
 	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("failed to read inserted booking count: %w", err)
+	}
+	return affected == 1, nil
+}
 
-	return tx.Commit()
+// ConfirmPending moves a booking from PENDING to CONFIRMED, saving the Shopify order id
+// when one is given. It returns false when the booking was not PENDING.
+func (r *SQLBookingRepository) ConfirmPending(tenantID, id string, shopifyOrderID *string) (bool, error) {
+	var shopifyOrderIDNull sql.NullString
+	if shopifyOrderID != nil {
+		shopifyOrderIDNull = sql.NullString{String: *shopifyOrderID, Valid: true}
+	}
+	res, err := r.db.Exec(
+		`UPDATE bookings SET status = ?, shopify_order_id = COALESCE(?, shopify_order_id) WHERE id = ? AND status = ?`,
+		string(booking.StatusConfirmed), shopifyOrderIDNull, id, string(booking.StatusPending),
+	)
+	if err != nil {
+		return false, fmt.Errorf("failed to confirm booking: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("failed to read confirmed booking count: %w", err)
+	}
+	return affected == 1, nil
 }
 
 // UpdateStatus transitions a booking's state (e.g., from PENDING to CONFIRMED) and optionally saves the Shopify Order ID.
@@ -261,16 +284,25 @@ func (r *SQLBookingRepository) UpdateStatus(tenantID, id string, status booking.
 	return tx.Commit()
 }
 
-// UpdateGoogleSyncPending marks a booking as pending google sync.
-func (r *SQLBookingRepository) UpdateGoogleSyncPending(tenantID, id string) error {
-	_, err := r.db.Exec(
-		`UPDATE bookings SET google_sync_status = ?, google_last_error = NULL WHERE id = ? AND status != ?`,
-		string(booking.GoogleSyncPending), id, string(booking.StatusCancelled),
+// ClaimGoogleCreate marks a confirmed booking with no calendar event as having its
+// event creation in flight (google sync PENDING). It returns false when the booking is
+// not confirmed, already has an event, or another create already claimed it, so one
+// booking gets at most one create.
+func (r *SQLBookingRepository) ClaimGoogleCreate(tenantID, id string) (bool, error) {
+	res, err := r.db.Exec(
+		`UPDATE bookings SET google_sync_status = ?, google_last_error = NULL
+		 WHERE id = ? AND status = ? AND google_event_id IS NULL AND google_sync_status IN (?, ?)`,
+		string(booking.GoogleSyncPending), id, string(booking.StatusConfirmed),
+		string(booking.GoogleSyncNotSynced), string(booking.GoogleSyncFailed),
 	)
 	if err != nil {
-		return fmt.Errorf("failed to update google sync pending: %w", err)
+		return false, fmt.Errorf("failed to claim google create: %w", err)
 	}
-	return nil
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("failed to read claimed booking count: %w", err)
+	}
+	return affected == 1, nil
 }
 
 // UpdateGoogleSyncSuccess stores successful google event linkage.
