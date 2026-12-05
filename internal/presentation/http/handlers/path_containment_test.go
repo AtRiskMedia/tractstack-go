@@ -3,7 +3,9 @@ package handlers
 import (
 	"bytes"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
+	"hash/crc32"
 	"image"
 	"image/png"
 	"net/http"
@@ -341,5 +343,55 @@ func TestBrandSaveEchoKeepsAssets(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(brandDir, filepath.Base(value))); err != nil {
 			t.Errorf("%s file: %v", key, err)
 		}
+	}
+}
+
+// Every upload route answers 400 "unsupported or invalid image data" for a type that
+// does not match the bytes, too many bytes or too many pixels, and writes nothing.
+func TestImageUploadRefusalsAre400(t *testing.T) {
+	site := newFeaturesTestSite(t, devLikeEnv(), devLikeBrand())
+	logger := quietLogger(t)
+	imageHandlers := NewImageFileHandlers(nil, logger)
+	resourceHandlers := NewResourceHandlers(nil, nil, logger)
+	tenantCtx := &tenant.Context{TenantID: "default", Config: &tenant.Config{TenantID: "default"}}
+	setTenant := func(c *gin.Context) { c.Set("tenant", tenantCtx) }
+	site.router.POST("/nodes/images/og", setTenant, imageHandlers.UploadOGImage)
+	site.router.POST("/nodes/files/create", setTenant, imageHandlers.CreateFile)
+	site.router.POST("/nodes/resources/create", setTenant, resourceHandlers.CreateResource)
+
+	// A 1x1 PNG whose header claims 20000x1 pixels (IHDR CRC recomputed).
+	var tall bytes.Buffer
+	if err := png.Encode(&tall, image.NewRGBA(image.Rect(0, 0, 1, 1))); err != nil {
+		t.Fatal(err)
+	}
+	wide := tall.Bytes()
+	binary.BigEndian.PutUint32(wide[16:20], 20000)
+	binary.BigEndian.PutUint32(wide[29:33], crc32.ChecksumIEEE(wide[12:29]))
+	big := make([]byte, 10<<20+1)
+	copy(big, wide)
+
+	for name, data := range map[string]string{
+		"mismatch": "data:image/png;base64," + base64.StdEncoding.EncodeToString([]byte("<html><script>alert(1)</script></html>")),
+		"pixels":   "data:image/png;base64," + base64.StdEncoding.EncodeToString(wide),
+		"bytes":    "data:image/png;base64," + base64.StdEncoding.EncodeToString(big),
+	} {
+		og, _ := json.Marshal(map[string]string{"data": data, "filename": "01JABCDEFGHJKMNPQRSTVWXYZ0-1.png"})
+		file, _ := json.Marshal(map[string]string{"base64Data": data})
+		resource, _ := json.Marshal(map[string]any{"title": "R", "slug": "r", "oneliner": "x", "categorySlug": "people", "optionsPayload": map[string]any{"image": data}})
+		brand, _ := json.Marshal(map[string]string{"LOGO_BASE64": data})
+		for _, request := range []struct{ method, target, body string }{
+			{http.MethodPost, "/nodes/images/og", string(og)},
+			{http.MethodPost, "/nodes/files/create", string(file)},
+			{http.MethodPost, "/nodes/resources/create", string(resource)},
+			{http.MethodPut, "/config/brand", string(brand)},
+		} {
+			recorder := site.do(request.method, request.target, request.body)
+			if recorder.Code != http.StatusBadRequest || !strings.Contains(recorder.Body.String(), "unsupported or invalid image data") {
+				t.Errorf("%s %s = %d: %s; want 400 unsupported or invalid image data", name, request.target, recorder.Code, recorder.Body.String())
+			}
+		}
+	}
+	if _, err := os.Stat(filepath.Join(site.dir, "media", "images", "og")); !os.IsNotExist(err) {
+		t.Errorf("a refused upload wrote media (err %v)", err)
 	}
 }

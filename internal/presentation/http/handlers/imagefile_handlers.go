@@ -2,6 +2,7 @@
 package handlers
 
 import (
+	"errors"
 	"net/http"
 	"path/filepath"
 	"strings"
@@ -155,9 +156,10 @@ func (h *ImageFileHandlers) CreateFile(c *gin.Context) {
 		return
 	}
 
-	// Validate base64 data format
-	if !strings.Contains(requestData.Base64Data, "data:image/") {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid base64 image data"})
+	// Validate the image data: type, magic bytes, size and pixels
+	if _, _, err := media.ParseImageDataURL(requestData.Base64Data); err != nil {
+		h.logger.Content().Warn("Refused content image upload", "error", err)
+		c.JSON(http.StatusBadRequest, gin.H{"error": media.ErrInvalidImage.Error()})
 		return
 	}
 
@@ -172,6 +174,10 @@ func (h *ImageFileHandlers) CreateFile(c *gin.Context) {
 	src, srcSet, err := processor.ProcessContentImageWithSizes(requestData.Base64Data, fileID)
 	if err != nil {
 		h.logger.Content().Error("Failed to process content image", "error", err, "fileID", fileID)
+		if errors.Is(err, media.ErrInvalidImage) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": media.ErrInvalidImage.Error()})
+			return
+		}
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to process image"})
 		return
 	}
@@ -265,9 +271,10 @@ func (h *ImageFileHandlers) UploadOGImage(c *gin.Context) {
 		return
 	}
 
-	// Validate base64 data format
-	if !strings.Contains(req.Data, "data:image/") {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid base64 image data"})
+	// Validate the image data: type, magic bytes, size and pixels
+	if _, _, err := media.ParseImageDataURL(req.Data); err != nil {
+		h.logger.Content().Warn("Refused OG image upload", "error", err)
+		c.JSON(http.StatusBadRequest, gin.H{"error": media.ErrInvalidImage.Error()})
 		return
 	}
 
@@ -295,6 +302,10 @@ func (h *ImageFileHandlers) UploadOGImage(c *gin.Context) {
 	originalPath, thumbnailPaths, err := processor.ProcessOGImageWithThumbnails(req.Data, nodeID)
 	if err != nil {
 		h.logger.Content().Error("Failed to process OG image", "error", err, "nodeID", nodeID)
+		if errors.Is(err, media.ErrInvalidImage) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": media.ErrInvalidImage.Error()})
+			return
+		}
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to process image"})
 		return
 	}

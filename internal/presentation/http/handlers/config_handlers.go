@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/application/services"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/media"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/AtRiskMedia/tractstack-go/internal/presentation/http/middleware"
@@ -156,6 +157,11 @@ func (h *ConfigHandlers) UpdateBrandConfig(c *gin.Context) {
 	}); err != nil {
 		if errors.Is(err, services.ErrBrandAssetValue) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		if errors.Is(err, media.ErrInvalidImage) {
+			h.logger.System().Warn("Refused brand asset upload", "error", err, "tenantId", tenantCtx.TenantID)
+			c.JSON(http.StatusBadRequest, gin.H{"error": media.ErrInvalidImage.Error()})
 			return
 		}
 		h.logger.System().Error("Failed to update brand config", "error", err, "tenantId", tenantCtx.TenantID)

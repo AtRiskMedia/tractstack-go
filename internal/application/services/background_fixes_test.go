@@ -81,8 +81,11 @@ func TestProcessBase64AssetsReplaceSameNameKeepsFile(t *testing.T) {
 		}
 	}
 
-	newPNG := "data:image/png;base64," + base64.StdEncoding.EncodeToString([]byte("new logo"))
-	newSVG := "data:image/svg+xml;base64," + base64.StdEncoding.EncodeToString([]byte("<svg/>"))
+	// A real 1x1 PNG and a minimal SVG: uploads are checked by content (plan 12).
+	newPNGBytes := onePixelPNG(t)
+	svgSource := `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1 1"><rect width="1" height="1"/></svg>`
+	newPNG := "data:image/png;base64," + base64.StdEncoding.EncodeToString(newPNGBytes)
+	newSVG := "data:image/svg+xml;base64," + base64.StdEncoding.EncodeToString([]byte(svgSource))
 	request := &BrandConfigUpdateRequest{
 		LogoBase64:     newPNG,
 		WordmarkBase64: newSVG,
@@ -112,7 +115,7 @@ func TestProcessBase64AssetsReplaceSameNameKeepsFile(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 
 	data, err := os.ReadFile(oldLogo)
-	if err != nil || string(data) != "new logo" {
+	if err != nil || string(data) != string(newPNGBytes) {
 		t.Errorf("logo.png = %q, %v; want the new file kept", data, err)
 	}
 	if got.Logo != "/media/images/brand/logo.png" || got.Wordmark != "/media/images/brand/wordmark.svg" {
@@ -121,7 +124,8 @@ func TestProcessBase64AssetsReplaceSameNameKeepsFile(t *testing.T) {
 	if _, err := os.Stat(oldWordmark); !os.IsNotExist(err) {
 		t.Errorf("old wordmark.png still there (err %v)", err)
 	}
-	if data, err := os.ReadFile(filepath.Join(brandDir, "wordmark.svg")); err != nil || string(data) != "<svg/>" {
+	// The SVG as SanitizeSVG writes it (nothing in it is removed).
+	if data, err := os.ReadFile(filepath.Join(brandDir, "wordmark.svg")); err != nil || string(data) != `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1 1"><rect width="1" height="1"></rect></svg>` {
 		t.Errorf("wordmark.svg = %q, %v", data, err)
 	}
 }

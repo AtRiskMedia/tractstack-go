@@ -5,6 +5,7 @@ package services
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -507,6 +508,16 @@ func (s *ResourceService) UpsertShopifyResource(tenantCtx *tenant.Context, resou
 	// 6. Image Processing and Change Detection
 	mediaPath := tenant.MediaPath(tenantCtx.TenantID)
 	processor := media.NewImageProcessor(mediaPath)
+	// Images are fetched only from Shopify's CDN and the tenant's own store domain.
+	imageHosts := []string{"cdn.shopify.com", tenantCtx.Config.ShopifyStoreDomain}
+	fetchImage := func(sourceURL, fileID string) (string, *string, error) {
+		src, srcSet, err := processor.ProcessURL(sourceURL, fileID, imageHosts)
+		if errors.Is(err, media.ErrImageURLRefused) {
+			s.logger.Content().Warn("Refused image URL", "host", media.ImageURLHost(sourceURL), "error", err,
+				"tenantId", tenantCtx.TenantID, "gid", targetGID)
+		}
+		return src, srcSet, err
+	}
 
 	// Process Main Image
 	activeMainFileID := ""
@@ -527,7 +538,7 @@ func (s *ResourceService) UpsertShopifyResource(tenantCtx *tenant.Context, resou
 
 	if incomingMainURL != "" && (incomingMainURL != storedMainURL || activeMainFileID == "") {
 		newFileID := security.GenerateULID()
-		src, srcSet, err := processor.ProcessURL(incomingMainURL, newFileID)
+		src, srcSet, err := fetchImage(incomingMainURL, newFileID)
 		if err == nil {
 			imageFile := &content.ImageFileNode{
 				ID:             newFileID,
@@ -577,7 +588,7 @@ func (s *ResourceService) UpsertShopifyResource(tenantCtx *tenant.Context, resou
 
 		if incoming.SourceURL != "" && (incoming.SourceURL != stored.SourceURL || useFileID == "") {
 			newFileID := security.GenerateULID()
-			src, srcSet, err := processor.ProcessURL(incoming.SourceURL, newFileID)
+			src, srcSet, err := fetchImage(incoming.SourceURL, newFileID)
 			if err == nil {
 				imageFile := &content.ImageFileNode{
 					ID:             newFileID,

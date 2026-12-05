@@ -33,14 +33,19 @@ const (
 var (
 	assetSegmentRe = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
 
-	assetExtBlocklist = map[string]struct{}{
-		".astro": {}, ".ts": {}, ".tsx": {}, ".jsx": {},
-		".mjs": {}, ".cjs": {}, ".php": {}, ".sh": {},
+	// assetExtAllowlist is every file type an asset may be created, written, uploaded,
+	// unzipped or renamed to. Existing files of other types stay listed and deletable.
+	assetExtAllowlist = map[string]struct{}{
+		".png": {}, ".jpg": {}, ".jpeg": {}, ".gif": {}, ".webp": {}, ".avif": {}, ".svg": {}, ".ico": {},
+		".woff": {}, ".woff2": {}, ".ttf": {}, ".otf": {},
+		".css": {}, ".js": {}, ".json": {}, ".txt": {}, ".md": {}, ".csv": {}, ".pdf": {},
+		".wasm": {}, ".data": {}, ".unityweb": {}, ".glb": {}, ".mp3": {}, ".ogg": {},
+		".zip": {},
 	}
 
 	assetTextExts = map[string]struct{}{
 		".js": {}, ".css": {}, ".json": {}, ".txt": {},
-		".md": {}, ".html": {}, ".svg": {}, ".csv": {},
+		".md": {}, ".svg": {}, ".csv": {},
 	}
 
 	ErrAssetNotFound      = errors.New("asset not found")
@@ -159,11 +164,20 @@ func validateAssetRelPath(rel string) error {
 			return fmt.Errorf("%w: invalid segment %q", ErrAssetInvalidPath, p)
 		}
 	}
-	ext := strings.ToLower(filepath.Ext(cleaned))
-	if ext != "" {
-		if _, blocked := assetExtBlocklist[ext]; blocked {
-			return fmt.Errorf("%w: extension %s blocked", ErrAssetInvalidPath, ext)
+	return nil
+}
+
+// validateAssetFileType refuses a file name whose extension is not on
+// assetExtAllowlist, including a name with no extension. It applies to files being
+// created, written, uploaded, unzipped or renamed to, never to directories or to
+// reading, listing and deleting what exists.
+func validateAssetFileType(rel string) error {
+	ext := strings.ToLower(filepath.Ext(filepath.ToSlash(rel)))
+	if _, ok := assetExtAllowlist[ext]; !ok {
+		if ext == "" {
+			return fmt.Errorf("%w: a file needs an allowed extension", ErrAssetInvalidPath)
 		}
+		return fmt.Errorf("%w: file type %s not allowed", ErrAssetInvalidPath, ext)
 	}
 	return nil
 }
@@ -278,6 +292,9 @@ func (s *ExtendAssetService) PutFile(tenantID, rel, content string) error {
 	if err != nil {
 		return err
 	}
+	if err := validateAssetFileType(rel); err != nil {
+		return err
+	}
 	if !isTextAsset(rel) {
 		return ErrAssetNotText
 	}
@@ -310,11 +327,17 @@ func (s *ExtendAssetService) Rename(tenantID, from, to string) error {
 	if err != nil {
 		return err
 	}
-	if _, err := os.Stat(fromAbs); err != nil {
+	fromInfo, err := os.Stat(fromAbs)
+	if err != nil {
 		if os.IsNotExist(err) {
 			return ErrAssetNotFound
 		}
 		return err
+	}
+	if !fromInfo.IsDir() {
+		if err := validateAssetFileType(to); err != nil {
+			return err
+		}
 	}
 	if _, err := os.Stat(toAbs); err == nil {
 		return ErrAssetExists
@@ -524,6 +547,9 @@ func (s *ExtendAssetService) streamUpload(tenantID, rel string, r io.Reader, rem
 	if err != nil {
 		return err
 	}
+	if err := validateAssetFileType(rel); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
 		return err
 	}
@@ -613,6 +639,17 @@ func (s *ExtendAssetService) Unzip(tenantID, zipRel, targetRel string, keep bool
 	var totalUncompressed int64
 	if len(zr.File) > assetMaxUnzipEntries {
 		return fmt.Errorf("%w: too many entries", ErrAssetUnzipRejected)
+	}
+	// Every file entry must be an allowed type before anything is unpacked, so a
+	// refused zip leaves nothing behind.
+	for _, f := range zr.File {
+		name := filepath.ToSlash(f.Name)
+		if name == "" || strings.HasSuffix(name, "/") || f.FileInfo().IsDir() {
+			continue
+		}
+		if err := validateAssetFileType(name); err != nil {
+			return fmt.Errorf("%w: %s: %v", ErrAssetUnzipRejected, name, err)
+		}
 	}
 	for _, f := range zr.File {
 		if f.Mode()&os.ModeSymlink != 0 {

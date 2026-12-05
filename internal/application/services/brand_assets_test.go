@@ -1,15 +1,31 @@
 package services
 
 import (
+	"bytes"
+	"encoding/base64"
 	"errors"
+	"image"
+	"image/png"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/types"
+	mediapkg "github.com/AtRiskMedia/tractstack-go/internal/infrastructure/media"
 )
 
 func strPtr(s string) *string { return &s }
+
+// onePixelPNG is a valid 1x1 PNG.
+func onePixelPNG(t *testing.T) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, image.NewRGBA(image.Rect(0, 0, 1, 1))); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
 
 // brandMedia makes a media root holding the five brand assets named in current and
 // returns it with the brand directory.
@@ -150,4 +166,39 @@ func TestBrandAssetForeignPathRejected(t *testing.T) {
 		t.Errorf("file outside the media root removed: %v", err)
 	}
 	assertBrandFiles(t, brandDir, "logo.svg", "wordmark.png", "favicon.ico", "og-v1.png", "oglogo-v1.png")
+}
+
+// An SVG favicon goes through the same sanitiser as the logo: the type, not the field,
+// decides. Its file keeps the drawing and loses the script.
+func TestBrandFaviconSVGIsSanitised(t *testing.T) {
+	media, brandDir, current := brandMedia(t)
+	service := NewConfigService(workerTestLogger(t))
+	svg := `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" onload="alert(1)"><script>alert(2)</script><foreignObject><p>x</p></foreignObject><rect width="16" height="16" fill="red"/></svg>`
+	request := &BrandConfigUpdateRequest{FaviconBase64: "data:image/svg+xml;base64," + base64.StdEncoding.EncodeToString([]byte(svg))}
+
+	got, replaced, err := service.processBase64Assets(media, request, current)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Favicon != "/media/images/brand/favicon.svg" || len(replaced) != 1 || replaced[0] != current.Favicon {
+		t.Fatalf("FAVICON = %q, replaced %v", got.Favicon, replaced)
+	}
+	data, err := os.ReadFile(filepath.Join(brandDir, "favicon.svg"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, banned := range []string{"script", "onload", "foreignObject", "alert"} {
+		if strings.Contains(string(data), banned) {
+			t.Errorf("favicon.svg contains %q: %s", banned, data)
+		}
+	}
+	if !strings.Contains(string(data), `viewBox="0 0 16 16"`) || !strings.Contains(string(data), `fill="red"`) {
+		t.Errorf("favicon.svg lost the drawing: %s", data)
+	}
+
+	// A favicon whose bytes are not what its data URL says is refused before any write.
+	bad := &BrandConfigUpdateRequest{FaviconBase64: "data:image/x-icon;base64," + base64.StdEncoding.EncodeToString([]byte(svg))}
+	if _, _, err := service.processBase64Assets(media, bad, current); !errors.Is(err, mediapkg.ErrInvalidImage) {
+		t.Errorf("mismatched favicon: err = %v, want mediapkg.ErrInvalidImage", err)
+	}
 }

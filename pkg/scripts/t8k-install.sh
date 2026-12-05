@@ -793,11 +793,34 @@ configure_nginx() {
   sudo mkdir -p /etc/nginx/sites-available /etc/nginx/sites-enabled
   local config_file="/etc/nginx/sites-available/${config_name}.conf"
 
+  # Uploaded SVG (and HTML in /custom/) is served with CSP sandbox, so it cannot run
+  # script on the site origin. nginx refuses a variable defined by two map blocks, and
+  # one host can carry a main install and dedicated sites, so the name is per install;
+  # nginx variable names cannot contain "-", which site ids may.
+  local csp_var
+  if [[ "${INSTALL_TYPE}" == "dedicated" ]]; then
+    csp_var="t8k_${SITE_ID//-/_}_upload_csp"
+  else
+    csp_var="t8k_default_upload_csp"
+  fi
+  local csp_map
+  csp_map=$(
+    cat <<EOF
+map \$uri \$${csp_var} {
+    default "";
+    ~*^/media/.+\.svg\$ "sandbox";
+    ~*^/custom/.+\.(svg|html?)\$ "sandbox";
+}
+EOF
+  )
+
   local nginx_config
   case "${INSTALL_TYPE}" in
   "prod")
     nginx_config=$(
       cat <<EOF
+${csp_map}
+
 server {
     listen 80;
     server_name www.${DOMAIN};
@@ -836,13 +859,18 @@ server {
         alias /home/t8k/t8k-go-server/config/default/media/;
         expires 30d;
         add_header Cache-Control "public, immutable";
+        add_header X-Content-Type-Options nosniff always;
+        add_header Content-Security-Policy \$${csp_var} always;
     }
 
     location /custom/ {
         alias /home/t8k/t8k-go-server/config/default/custom/;
         etag on;
-        add_header Cache-Control "no-cache";
+        include mime.types;
         types { application/wasm wasm; }
+        add_header Cache-Control "no-cache";
+        add_header X-Content-Type-Options nosniff always;
+        add_header Content-Security-Policy \$${csp_var} always;
     }
 }
 EOF
@@ -851,6 +879,8 @@ EOF
   "multi")
     nginx_config=$(
       cat <<EOF
+${csp_map}
+
 server {
     listen 80;
     server_name www.${DOMAIN};
@@ -893,6 +923,8 @@ server {
         alias /home/t8k/t8k-go-server/config/\$tenant_dir/media/;
         expires 30d;
         add_header Cache-Control "public, immutable";
+        add_header X-Content-Type-Options nosniff always;
+        add_header Content-Security-Policy \$${csp_var} always;
     }
 
     location /custom/ {
@@ -902,8 +934,11 @@ server {
         }
         alias /home/t8k/t8k-go-server/config/\$tenant_dir/custom/;
         etag on;
-        add_header Cache-Control "no-cache";
+        include mime.types;
         types { application/wasm wasm; }
+        add_header Cache-Control "no-cache";
+        add_header X-Content-Type-Options nosniff always;
+        add_header Content-Security-Policy \$${csp_var} always;
     }
 }
 EOF
@@ -912,6 +947,8 @@ EOF
   "dedicated")
     nginx_config=$(
       cat <<EOF
+${csp_map}
+
 server {
     listen 80;
     server_name www.${DOMAIN};
@@ -950,13 +987,18 @@ server {
         alias /home/t8k/sites/${SITE_ID}/t8k-go-server/config/default/media/;
         expires 30d;
         add_header Cache-Control "public, immutable";
+        add_header X-Content-Type-Options nosniff always;
+        add_header Content-Security-Policy \$${csp_var} always;
     }
 
     location /custom/ {
         alias /home/t8k/sites/${SITE_ID}/t8k-go-server/config/default/custom/;
         etag on;
-        add_header Cache-Control "no-cache";
+        include mime.types;
         types { application/wasm wasm; }
+        add_header Cache-Control "no-cache";
+        add_header X-Content-Type-Options nosniff always;
+        add_header Content-Security-Policy \$${csp_var} always;
     }
 }
 EOF

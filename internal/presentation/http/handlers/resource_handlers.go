@@ -2,6 +2,7 @@
 package handlers
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"path/filepath"
@@ -273,7 +274,7 @@ func (h *ResourceHandlers) CreateResource(c *gin.Context) {
 
 			fileIDs, err := h.processResourceImages(tenantCtx, &resource)
 			if err != nil {
-				c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to process resource images"})
+				resourceImageError(c, err)
 				return
 			}
 
@@ -297,7 +298,7 @@ func (h *ResourceHandlers) CreateResource(c *gin.Context) {
 
 	fileIDs, err := h.processResourceImages(tenantCtx, &resource)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to process resource images"})
+		resourceImageError(c, err)
 		return
 	}
 
@@ -389,7 +390,7 @@ func (h *ResourceHandlers) UpdateResource(c *gin.Context) {
 	// Step 4: Process any new Base64 images in the payload.
 	newFileIDs, err := h.processResourceImages(tenantCtx, &updatedResource)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to process resource images"})
+		resourceImageError(c, err)
 		return
 	}
 
@@ -519,4 +520,14 @@ func resourcesETag(tenantCtx *tenant.Context) string {
 		return ""
 	}
 	return fmt.Sprintf(`W/"%d"`, version.UnixNano())
+}
+
+// resourceImageError answers a failed resource image: 400 for refused image data, else
+// a generic 500. processResourceImages has logged the details.
+func resourceImageError(c *gin.Context, err error) {
+	if errors.Is(err, media.ErrInvalidImage) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": media.ErrInvalidImage.Error()})
+		return
+	}
+	c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to process resource images"})
 }

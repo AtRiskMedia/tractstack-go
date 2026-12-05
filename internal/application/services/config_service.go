@@ -3,7 +3,6 @@ package services
 
 import (
 	"database/sql"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +15,7 @@ import (
 	"time"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/types"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/media"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/tursoretry"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/security"
@@ -454,46 +454,52 @@ type brandAsset struct {
 	value    *string // the URL field: nil keeps, "" removes, else must equal current
 	upload   string  // the base64 twin
 	current  *string // the field in the config being built
-	filename func(upload string) string
-	svgSplit bool // logo and wordmark: SVG goes through processSVG
+	filename func(ext string) string
 	versions bool // OG and OG logo: a new upload bumps STYLES_VER
+	mime     string
+	raw      []byte
 }
 
-// processBase64Assets applies the five asset fields to the config. It writes uploads
-// and returns the media paths of the assets they replaced (unless the same path was
-// written) and of the assets set to "". Nothing is removed here: the caller removes
-// them once the config is saved.
+// processBase64Assets applies the five asset fields to the config. It checks every
+// URL field and every upload (media.ParseImageDataURL) before writing anything, writes
+// the uploads (an SVG sanitised, whichever field it is), and returns the media paths
+// of the assets they replaced (unless the same path was written) and of the assets set
+// to "". Nothing is removed here: the caller removes them once the config is saved.
 func (c *ConfigService) processBase64Assets(mediaPath string, request *BrandConfigUpdateRequest, currentConfig *types.BrandConfig) (*types.BrandConfig, []string, error) {
 	config := *currentConfig
 
-	if err := os.MkdirAll(filepath.Join(mediaPath, "images/brand"), 0o755); err != nil {
-		return nil, nil, fmt.Errorf("failed to create media directory: %w", err)
-	}
-	targetDir := filepath.Join(mediaPath, "images/brand")
-
 	newVersion := time.Now().Unix()
-	assets := []brandAsset{
-		{key: "LOGO", value: request.Logo, upload: request.LogoBase64, current: &config.Logo, svgSplit: true,
-			filename: func(upload string) string { return "logo" + c.getExtensionFromBase64(upload) }},
-		{key: "WORDMARK", value: request.Wordmark, upload: request.WordmarkBase64, current: &config.Wordmark, svgSplit: true,
-			filename: func(upload string) string { return "wordmark" + c.getExtensionFromBase64(upload) }},
+	assets := []*brandAsset{
+		{key: "LOGO", value: request.Logo, upload: request.LogoBase64, current: &config.Logo,
+			filename: func(ext string) string { return "logo." + ext }},
+		{key: "WORDMARK", value: request.Wordmark, upload: request.WordmarkBase64, current: &config.Wordmark,
+			filename: func(ext string) string { return "wordmark." + ext }},
 		{key: "FAVICON", value: request.Favicon, upload: request.FaviconBase64, current: &config.Favicon,
-			filename: func(upload string) string { return "favicon" + c.getExtensionFromBase64(upload) }},
+			filename: func(ext string) string { return "favicon." + ext }},
 		{key: "OG", value: request.OG, upload: request.OGBase64, current: &config.OG, versions: true,
-			filename: func(upload string) string {
-				return fmt.Sprintf("og-v%d%s", newVersion, c.getExtensionFromBase64(upload))
-			}},
+			filename: func(ext string) string { return fmt.Sprintf("og-v%d.%s", newVersion, ext) }},
 		{key: "OGLOGO", value: request.OGLogo, upload: request.OGLogoBase64, current: &config.OGLogo, versions: true,
-			filename: func(upload string) string {
-				return fmt.Sprintf("oglogo-v%d%s", newVersion, c.getExtensionFromBase64(upload))
-			}},
+			filename: func(ext string) string { return fmt.Sprintf("oglogo-v%d.%s", newVersion, ext) }},
 	}
 
-	// Check every URL field before writing anything.
+	// Check every URL field and every upload before writing anything.
 	for _, asset := range assets {
-		if asset.upload == "" && asset.value != nil && *asset.value != "" && *asset.value != *asset.current {
+		if asset.upload != "" {
+			mime, raw, err := media.ParseImageDataURL(asset.upload)
+			if err != nil {
+				return nil, nil, fmt.Errorf("%s: %w", asset.key, err)
+			}
+			asset.mime, asset.raw = mime, raw
+			continue
+		}
+		if asset.value != nil && *asset.value != "" && *asset.value != *asset.current {
 			return nil, nil, fmt.Errorf("%s %w", asset.key, ErrBrandAssetValue)
 		}
+	}
+
+	targetDir := filepath.Join(mediaPath, "images/brand")
+	if err := os.MkdirAll(targetDir, 0o755); err != nil {
+		return nil, nil, fmt.Errorf("failed to create media directory: %w", err)
 	}
 
 	var replaced []string
@@ -501,17 +507,11 @@ func (c *ConfigService) processBase64Assets(mediaPath string, request *BrandConf
 		old := *asset.current
 		switch {
 		case asset.upload != "":
-			filename := asset.filename(asset.upload)
-			var relativePath string
-			var err error
-			if asset.svgSplit && strings.Contains(asset.upload, "data:image/svg+xml") {
-				relativePath, err = c.processSVG(asset.upload, filename, targetDir)
-			} else {
-				relativePath, err = c.processBinaryImage(asset.upload, filename, targetDir)
-			}
-			if err != nil {
+			filename := asset.filename(media.ExtensionForMIME(asset.mime))
+			if _, err := media.WriteImageFile(targetDir, filename, asset.mime, asset.raw); err != nil {
 				return nil, nil, fmt.Errorf("failed to process %s: %w", asset.key, err)
 			}
+			relativePath := "/media/" + filepath.ToSlash(filepath.Join("images/brand", filename))
 			*asset.current = relativePath
 			if asset.versions {
 				config.StylesVer = newVersion
@@ -549,67 +549,6 @@ func (c *ConfigService) RemoveBrandAssets(mediaPath string, mediaURLs []string) 
 			c.logger.Content().Warn("Failed to remove old brand asset", "path", path, "error", err)
 		}
 	}
-}
-
-func (c *ConfigService) getExtensionFromBase64(data string) string {
-	switch {
-	case strings.Contains(data, "data:image/svg+xml"):
-		return ".svg"
-	case strings.Contains(data, "data:image/png"):
-		return ".png"
-	case strings.Contains(data, "data:image/jpeg") || strings.Contains(data, "data:image/jpg"):
-		return ".jpg"
-	case strings.Contains(data, "data:image/x-icon") || strings.Contains(data, "data:image/vnd.microsoft.icon"):
-		return ".ico"
-	case strings.Contains(data, "data:image/webp"):
-		return ".webp"
-	default:
-		return ".png" // Fallback
-	}
-}
-
-func (c *ConfigService) processSVG(data, filename, targetDir string) (string, error) {
-	svgPattern := regexp.MustCompile(`^data:image/svg\+xml;base64,`)
-	if !svgPattern.MatchString(data) {
-		return "", fmt.Errorf("invalid SVG base64 format")
-	}
-
-	// Strip prefix and decode
-	b64Data := svgPattern.ReplaceAllString(data, "")
-	decoded, err := base64.StdEncoding.DecodeString(b64Data)
-	if err != nil {
-		return "", fmt.Errorf("failed to decode base64: %w", err)
-	}
-
-	// Write as UTF-8 text
-	fullPath := filepath.Join(targetDir, filename)
-	if err := os.WriteFile(fullPath, decoded, 0o644); err != nil {
-		return "", fmt.Errorf("failed to write SVG file: %w", err)
-	}
-
-	return "/media/" + filepath.Join("images/brand", filename), nil
-}
-
-func (c *ConfigService) processBinaryImage(data, filename, targetDir string) (string, error) {
-	binaryPattern := regexp.MustCompile(`^data:image/[^;]+;base64,`)
-	if !binaryPattern.MatchString(data) {
-		return "", fmt.Errorf("invalid binary image base64 format")
-	}
-
-	// Strip prefix and decode
-	b64Data := binaryPattern.ReplaceAllString(data, "")
-	decoded, err := base64.StdEncoding.DecodeString(b64Data)
-	if err != nil {
-		return "", fmt.Errorf("failed to decode base64: %w", err)
-	}
-
-	// Write as binary
-	fullPath := filepath.Join(targetDir, filename)
-	if err := os.WriteFile(fullPath, decoded, 0o644); err != nil {
-		return "", fmt.Errorf("failed to write binary file: %w", err)
-	}
-
-	return "/media/" + filepath.Join("images/brand", filename), nil
 }
 
 func (c *ConfigService) updateBrandConfigFields(config *types.BrandConfig, request *BrandConfigUpdateRequest) *types.BrandConfig {
