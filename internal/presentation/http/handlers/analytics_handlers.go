@@ -2,15 +2,16 @@ package handlers
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/application/services"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/adapters"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/types"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
@@ -67,16 +68,27 @@ func (h *AnalyticsHandlers) HandleEpinetSankey(c *gin.Context) {
 	h.logger.Analytics().Debug("Received epinet analytics request", "method", c.Request.Method, "path", c.Request.URL.Path)
 
 	epinetID := c.Param("id")
-	startHour, endHour := h.parseTimeRange(c)
+	startHour, endHour, err := parseTimeRange(c)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
 
-	cacheStatus := tenantCtx.CacheManager.GetRangeCacheStatus(tenantCtx.TenantID, epinetID, startHour, endHour)
-	if cacheStatus.Action != "proceed" {
-		h.triggerBackgroundWarming(tenantCtx, startHour, cacheStatus)
-		c.JSON(http.StatusOK, gin.H{
-			"epinet":             gin.H{"status": "loading"},
-			"userCounts":         []services.UserCount{},
-			"hourlyNodeActivity": make(services.HourlyActivity),
-		})
+	epinetIDs, err := h.getEpinetIDs(tenantCtx)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to get epinet IDs"})
+		return
+	}
+	if !slices.Contains(epinetIDs, epinetID) {
+		c.JSON(http.StatusNotFound, gin.H{"error": "epinet not found"})
+		return
+	}
+
+	if !h.rangeReady(c, tenantCtx, []string{epinetID}, startHour, endHour, gin.H{
+		"epinet":             gin.H{"status": "loading"},
+		"userCounts":         []services.UserCount{},
+		"hourlyNodeActivity": make(services.HourlyActivity),
+	}) {
 		return
 	}
 
@@ -123,9 +135,25 @@ func (h *AnalyticsHandlers) HandleEpinetSankey(c *gin.Context) {
 	})
 }
 
-func (h *AnalyticsHandlers) parseTimeRange(c *gin.Context) (int, int) {
-	startHour, _ := strconv.Atoi(c.DefaultQuery("startHour", "168"))
-	endHour, _ := strconv.Atoi(c.DefaultQuery("endHour", "0"))
+// maxAnalyticsEndHour is the largest endHour served: one hour newer than the oldest
+// startHour, so the range always holds at least one hour.
+const maxAnalyticsEndHour = utilities.MaxAnalyticsHour - 1
+
+// parseTimeRange reads startHour (default 168) and endHour (default 0), as hour
+// offsets back from now. A value that is not an int is an error ("invalid
+// startHour" or "invalid endHour"; callers answer 400). Numbers are clamped before
+// the ordering fix, so endHour + 1 cannot overflow: a negative startHour becomes
+// 168 and a negative endHour 0, endHour is at most 672 and startHour at most 673,
+// and a startHour not older than endHour becomes endHour + 1.
+func parseTimeRange(c *gin.Context) (int, int, error) {
+	startHour, err := strconv.Atoi(c.DefaultQuery("startHour", "168"))
+	if err != nil {
+		return 0, 0, errors.New("invalid startHour")
+	}
+	endHour, err := strconv.Atoi(c.DefaultQuery("endHour", "0"))
+	if err != nil {
+		return 0, 0, errors.New("invalid endHour")
+	}
 
 	if startHour < 0 {
 		startHour = 168
@@ -133,11 +161,13 @@ func (h *AnalyticsHandlers) parseTimeRange(c *gin.Context) (int, int) {
 	if endHour < 0 {
 		endHour = 0
 	}
+	endHour = min(endHour, maxAnalyticsEndHour)
+	startHour = min(startHour, utilities.MaxAnalyticsHour)
 	if startHour <= endHour {
 		startHour = endHour + 1
 	}
 
-	return startHour, endHour
+	return startHour, endHour, nil
 }
 
 func (h *AnalyticsHandlers) getEpinetIDs(tenantCtx *tenant.Context) ([]string, error) {
@@ -155,39 +185,43 @@ func (h *AnalyticsHandlers) getEpinetIDs(tenantCtx *tenant.Context) ([]string, e
 	return ids, nil
 }
 
-func (h *AnalyticsHandlers) triggerBackgroundWarming(tenantCtx *tenant.Context, startHour int, status types.RangeCacheStatus) {
-	locker := caching.GetGlobalWarmingLock()
-	lockKey := fmt.Sprintf("warm:hourly:%s:%d", tenantCtx.TenantID, startHour)
-
-	if locker.TryLock(lockKey) {
-		log.Printf("Lock acquired for '%s'. Starting background analytics warming.", lockKey)
-		utilities.Go("analytics warming "+tenantCtx.TenantID, h.logger.Analytics(), func() {
-			defer locker.Unlock(lockKey)
-			bgCtx, err := h.tenantManager.NewContextFromID(tenantCtx.TenantID)
-			if err != nil {
-				log.Printf("ERROR: Failed to create background context for warming tenant %s: %v", tenantCtx.TenantID, err)
-				return
-			}
-			defer func() {
-				if err := bgCtx.Close(); err != nil {
-					h.logger.System().Error("Failed to close background context after warming", "error", err, "tenantId", bgCtx.TenantID)
-				}
-			}()
-
-			writeCache := adapters.NewWriteOnlyAnalyticsCacheAdapter(bgCtx.CacheManager)
-			if status.Action == "refresh_current" {
-				if err := h.warmingService.WarmRecentHours(bgCtx, writeCache, status.MissingHours); err != nil {
-					log.Printf("ERROR: Rapid refresh for key '%s' failed: %v", lockKey, err)
-				}
-			} else {
-				if err := h.warmingService.WarmHourlyEpinetData(bgCtx, writeCache, startHour); err != nil {
-					log.Printf("ERROR: Full warming for key '%s' failed: %v", lockKey, err)
-				}
-			}
-		})
-	} else {
-		log.Printf("Cache warming already in progress for key '%s'. Skipping new task.", lockKey)
+// rangeReady reports whether every bin the request reads is cached and fresh. When
+// not, it asks for a warm and writes the answer: the loading body, or 503 while the
+// tenant backs off after a failed warm.
+func (h *AnalyticsHandlers) rangeReady(c *gin.Context, tenantCtx *tenant.Context, epinetIDs []string, startHour, endHour int, loading gin.H) bool {
+	status := tenantCtx.CacheManager.GetRangeCacheStatus(tenantCtx.TenantID, epinetIDs, startHour, endHour)
+	if status.Action == "proceed" {
+		return true
 	}
+	if h.startWarm(tenantCtx, startHour, status) == services.WarmBackingOff {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "analytics are temporarily unavailable"})
+		return false
+	}
+	c.JSON(http.StatusOK, loading)
+	return false
+}
+
+// startWarm asks the warming service for one background warm of the tenant: the
+// recent-hours refresh for a gap within the newest hours, the full warm otherwise.
+func (h *AnalyticsHandlers) startWarm(tenantCtx *tenant.Context, startHour int, status types.RangeCacheStatus) services.WarmStart {
+	tenantID := tenantCtx.TenantID
+	return h.warmingService.StartWarm(tenantID, status, func() error {
+		bgCtx, err := h.tenantManager.NewContextFromID(tenantID)
+		if err != nil {
+			return fmt.Errorf("failed to create background context: %w", err)
+		}
+		defer func() {
+			if err := bgCtx.Close(); err != nil {
+				h.logger.System().Error("Failed to close background context after warming", "error", err, "tenantId", bgCtx.TenantID)
+			}
+		}()
+
+		writeCache := adapters.NewWriteOnlyAnalyticsCacheAdapter(bgCtx.CacheManager)
+		if status.Action == "refresh_current" {
+			return h.warmingService.WarmRecentHours(bgCtx, writeCache, status.MissingHours)
+		}
+		return h.warmingService.WarmHourlyEpinetData(bgCtx, writeCache, startHour)
+	})
 }
 
 // HandleDashboardAnalytics handles GET /api/v1/analytics/dashboard
@@ -201,19 +235,19 @@ func (h *AnalyticsHandlers) HandleDashboardAnalytics(c *gin.Context) {
 	start := time.Now()
 	h.logger.Analytics().Debug("Received dashboard analytics request", "method", c.Request.Method, "path", c.Request.URL.Path)
 
-	startHour, endHour := h.parseTimeRange(c)
+	startHour, endHour, err := parseTimeRange(c)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
 	epinetIDs, err := h.getEpinetIDs(tenantCtx)
-	if err != nil || len(epinetIDs) == 0 {
+	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to get epinet IDs for analytics"})
 		return
 	}
-	epinetID := epinetIDs[0]
 
-	cacheStatus := tenantCtx.CacheManager.GetRangeCacheStatus(tenantCtx.TenantID, epinetID, startHour, endHour)
-
-	if cacheStatus.Action != "proceed" {
-		h.triggerBackgroundWarming(tenantCtx, startHour, cacheStatus)
-		c.JSON(http.StatusOK, gin.H{"dashboard": gin.H{"status": "loading"}})
+	// With no epinets there is nothing to warm: ComputeDashboard returns the empty dashboard.
+	if len(epinetIDs) > 0 && !h.rangeReady(c, tenantCtx, epinetIDs, startHour, endHour, gin.H{"dashboard": gin.H{"status": "loading"}}) {
 		return
 	}
 
@@ -240,18 +274,22 @@ func (h *AnalyticsHandlers) HandleStoryfragmentAnalytics(c *gin.Context) {
 	start := time.Now()
 	h.logger.Analytics().Debug("Received storyfragment analytics request", "method", c.Request.Method, "path", c.Request.URL.Path)
 
-	startHour, endHour := h.parseTimeRange(c)
+	startHour, endHour, err := parseTimeRange(c)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
 	epinetIDs, err := h.getEpinetIDs(tenantCtx)
-	if err != nil || len(epinetIDs) == 0 {
+	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to get epinet IDs"})
 		return
 	}
-	epinetID := epinetIDs[0]
+	if len(epinetIDs) == 0 {
+		c.JSON(http.StatusOK, gin.H{"storyfragments": []services.StoryfragmentAnalytics{}})
+		return
+	}
 
-	cacheStatus := tenantCtx.CacheManager.GetRangeCacheStatus(tenantCtx.TenantID, epinetID, startHour, endHour)
-	if cacheStatus.Action != "proceed" {
-		h.triggerBackgroundWarming(tenantCtx, startHour, cacheStatus)
-		c.JSON(http.StatusOK, gin.H{"storyfragments": gin.H{"status": "loading"}})
+	if !h.rangeReady(c, tenantCtx, epinetIDs, startHour, endHour, gin.H{"storyfragments": gin.H{"status": "loading"}}) {
 		return
 	}
 
@@ -261,7 +299,7 @@ func (h *AnalyticsHandlers) HandleStoryfragmentAnalytics(c *gin.Context) {
 		return
 	}
 
-	h.logger.Analytics().Info("Storyfragment analytics request completed", "epinetId", epinetID, "startHour", startHour, "endHour", endHour, "duration", time.Since(start))
+	h.logger.Analytics().Info("Storyfragment analytics request completed", "epinetCount", len(epinetIDs), "startHour", startHour, "endHour", endHour, "duration", time.Since(start))
 	h.logger.Perf().Info("Performance for HandleStoryfragmentAnalytics request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
 
 	c.JSON(http.StatusOK, gin.H{"storyfragments": storyfragments})
@@ -278,18 +316,19 @@ func (h *AnalyticsHandlers) HandleLeadMetrics(c *gin.Context) {
 	start := time.Now()
 	h.logger.Analytics().Debug("Received lead analytics request", "method", c.Request.Method, "path", c.Request.URL.Path)
 
-	startHour, endHour := h.parseTimeRange(c)
+	startHour, endHour, err := parseTimeRange(c)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
 	epinetIDs, err := h.getEpinetIDs(tenantCtx)
-	if err != nil || len(epinetIDs) == 0 {
+	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to get epinet IDs"})
 		return
 	}
-	epinetID := epinetIDs[0]
 
-	cacheStatus := tenantCtx.CacheManager.GetRangeCacheStatus(tenantCtx.TenantID, epinetID, startHour, endHour)
-	if cacheStatus.Action != "proceed" {
-		h.triggerBackgroundWarming(tenantCtx, startHour, cacheStatus)
-		c.JSON(http.StatusOK, gin.H{"leads": gin.H{"status": "loading"}})
+	// Lead counts come from the database; with no epinets there is nothing to warm.
+	if len(epinetIDs) > 0 && !h.rangeReady(c, tenantCtx, epinetIDs, startHour, endHour, gin.H{"leads": gin.H{"status": "loading"}}) {
 		return
 	}
 
@@ -316,24 +355,29 @@ func (h *AnalyticsHandlers) HandleAllAnalytics(c *gin.Context) {
 	start := time.Now()
 	h.logger.Analytics().Debug("Received all analytics request", "method", c.Request.Method, "path", c.Request.URL.Path)
 
-	startHour, endHour := h.parseTimeRange(c)
+	startHour, endHour, err := parseTimeRange(c)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
 	epinetIDs, err := h.getEpinetIDs(tenantCtx)
-	if err != nil || len(epinetIDs) == 0 {
+	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to get epinet IDs"})
+		return
+	}
+	if len(epinetIDs) == 0 {
+		h.respondAllAnalyticsWithoutEpinets(c, tenantCtx, startHour, endHour)
 		return
 	}
 	epinetID := epinetIDs[0]
 
-	cacheStatus := tenantCtx.CacheManager.GetRangeCacheStatus(tenantCtx.TenantID, epinetID, startHour, endHour)
-	if cacheStatus.Action != "proceed" {
-		h.triggerBackgroundWarming(tenantCtx, startHour, cacheStatus)
-		c.JSON(http.StatusOK, gin.H{
-			"dashboard":          gin.H{"status": "loading"},
-			"leads":              gin.H{"status": "loading"},
-			"epinet":             gin.H{"status": "loading"},
-			"userCounts":         []services.UserCount{},
-			"hourlyNodeActivity": make(services.HourlyActivity),
-		})
+	if !h.rangeReady(c, tenantCtx, epinetIDs, startHour, endHour, gin.H{
+		"dashboard":          gin.H{"status": "loading"},
+		"leads":              gin.H{"status": "loading"},
+		"epinet":             gin.H{"status": "loading"},
+		"userCounts":         []services.UserCount{},
+		"hourlyNodeActivity": make(services.HourlyActivity),
+	}) {
 		return
 	}
 
@@ -447,6 +491,30 @@ func (h *AnalyticsHandlers) HandleAllAnalytics(c *gin.Context) {
 	})
 }
 
+// respondAllAnalyticsWithoutEpinets answers /analytics/all for a tenant with no
+// epinets: the empty dashboard and journey, and the lead metrics, which come from
+// the database and need no epinet. No warm is started.
+func (h *AnalyticsHandlers) respondAllAnalyticsWithoutEpinets(c *gin.Context, tenantCtx *tenant.Context, startHour, endHour int) {
+	dashboard, err := h.dashboardAnalyticsService.ComputeDashboard(tenantCtx, startHour, endHour)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	leadMetrics, err := h.leadAnalyticsService.ComputeLeadMetrics(tenantCtx, startHour, endHour)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"dashboard":          dashboard,
+		"leads":              leadMetrics,
+		"epinet":             &services.SankeyDiagram{Title: "User Journey Flow", Nodes: []services.SankeyNode{}, Links: []services.SankeyLink{}},
+		"userCounts":         []services.UserCount{},
+		"hourlyNodeActivity": make(services.HourlyActivity),
+		"availableFilters":   []services.AvailableFilter{},
+	})
+}
+
 // HandleContentSummary processes requests for high-level content performance metrics.
 func (h *AnalyticsHandlers) HandleContentSummary(c *gin.Context) {
 	tenantCtx, exists := middleware.GetTenantContext(c)
@@ -458,19 +526,19 @@ func (h *AnalyticsHandlers) HandleContentSummary(c *gin.Context) {
 	start := time.Now()
 	h.logger.Analytics().Debug("Received content summary request", "method", c.Request.Method, "path", c.Request.URL.Path)
 
-	startHour, endHour := h.parseTimeRange(c)
+	startHour, endHour, err := parseTimeRange(c)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
 	epinetIDs, err := h.getEpinetIDs(tenantCtx)
-	if err != nil || len(epinetIDs) == 0 {
+	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to get epinet IDs"})
 		return
 	}
-	epinetID := epinetIDs[0]
 
-	cacheStatus := tenantCtx.CacheManager.GetRangeCacheStatus(tenantCtx.TenantID, epinetID, startHour, endHour)
-
-	if cacheStatus.Action != "proceed" {
-		h.triggerBackgroundWarming(tenantCtx, startHour, cacheStatus)
-		c.JSON(http.StatusOK, gin.H{"hotContent": nil})
+	// With no epinets there is nothing to warm: ComputeDashboard returns no hot content.
+	if len(epinetIDs) > 0 && !h.rangeReady(c, tenantCtx, epinetIDs, startHour, endHour, gin.H{"hotContent": nil}) {
 		return
 	}
 

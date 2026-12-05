@@ -76,11 +76,8 @@ func (s *LeadAnalyticsService) getTotalVisitors(tenantCtx *tenant.Context, hourK
 		if epinet == nil {
 			continue
 		}
-		for _, hourKey := range hourKeys {
-			bin, exists := tenantCtx.CacheManager.GetHourlyEpinetBin(tenantCtx.TenantID, epinet.ID, hourKey)
-			if !exists {
-				continue
-			}
+		bins, _ := tenantCtx.CacheManager.GetHourlyEpinetRange(tenantCtx.TenantID, epinet.ID, hourKeys)
+		for _, bin := range bins {
 			for _, stepData := range bin.Data.Steps {
 				for visitorID := range stepData.Visitors {
 					uniqueVisitors[visitorID] = true
@@ -184,12 +181,8 @@ func (s *LeadAnalyticsService) getEngagedVisitors(tenantCtx *tenant.Context, hou
 		if epinet == nil {
 			continue
 		}
-		for _, hourKey := range hourKeys {
-			bin, exists := tenantCtx.CacheManager.GetHourlyEpinetBin(tenantCtx.TenantID, epinet.ID, hourKey)
-			if !exists {
-				continue
-			}
-
+		bins, _ := tenantCtx.CacheManager.GetHourlyEpinetRange(tenantCtx.TenantID, epinet.ID, hourKeys)
+		for _, bin := range bins {
 			visitorEventCount := make(map[string]int)
 			for _, stepData := range bin.Data.Steps {
 				for visitorID := range stepData.Visitors {

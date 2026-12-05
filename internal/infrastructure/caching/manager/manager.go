@@ -112,44 +112,59 @@ func (m *Manager) InitializeTenant(tenantID string) {
 	}
 }
 
-// GetRangeCacheStatus checks the cache status for a range of hourly analytics bins to determine if fetching is required.
-func (m *Manager) GetRangeCacheStatus(tenantID, epinetID string, startHour, endHour int) types.RangeCacheStatus {
+// recentRefreshHours is how many of the newest hours (offsets 0..23) a gap may
+// span and still be filled by the recent-hours refresh instead of a full warm.
+const recentRefreshHours = 24
+
+// GetRangeCacheStatus checks every epinet's hourly bins for the range. A bin that is
+// absent, or older than its TTL, counts as missing for the whole range, and each
+// missing hour is listed once. The action is "proceed" when nothing is missing,
+// "refresh_current" (the recent-hours refresh) when every missing hour is within the
+// newest recentRefreshHours hours, and "load_range" (the full warm) otherwise.
+func (m *Manager) GetRangeCacheStatus(tenantID string, epinetIDs []string, startHour, endHour int) types.RangeCacheStatus {
 	hourKeys := utilities.GetHourKeysForCustomRange(startHour, endHour)
 
 	now := time.Now().UTC()
-	currentHourKey := utilities.FormatHourKey(time.Date(now.Year(), now.Month(), now.Day(), now.Hour(), 0, 0, 0, time.UTC))
+	currentHour := time.Date(now.Year(), now.Month(), now.Day(), now.Hour(), 0, 0, 0, time.UTC)
+	currentHourKey := utilities.FormatHourKey(currentHour)
+	recentCutoff := currentHour.Add(-time.Duration(recentRefreshHours-1) * time.Hour)
 
 	var missingHours []string
+	listed := make(map[string]bool)
 	currentHourExpired := false
 	historicalMissing := false
+	onlyRecent := true
 
-	foundBins, missingKeys := m.GetHourlyEpinetRange(tenantID, epinetID, hourKeys)
-
-	for _, missingKey := range missingKeys {
-		missingHours = append(missingHours, missingKey)
-		if missingKey == currentHourKey {
+	addMissing := func(hourKey string) {
+		if listed[hourKey] {
+			return
+		}
+		listed[hourKey] = true
+		missingHours = append(missingHours, hourKey)
+		if hourKey == currentHourKey {
 			currentHourExpired = true
 		} else {
 			historicalMissing = true
 		}
+		if hour, err := utilities.ParseHourKeyToDate(hourKey); err != nil || hour.Before(recentCutoff) {
+			onlyRecent = false
+		}
 	}
 
-	for hourKey, bin := range foundBins {
-		isExpired := false
-		ttl := config.AnalyticsBinTTL
-		if hourKey == currentHourKey {
-			ttl = config.CurrentHourTTL
-		}
-		if time.Since(bin.ComputedAt) > ttl {
-			isExpired = true
+	for _, epinetID := range epinetIDs {
+		foundBins, missingKeys := m.GetHourlyEpinetRange(tenantID, epinetID, hourKeys)
+
+		for _, missingKey := range missingKeys {
+			addMissing(missingKey)
 		}
 
-		if isExpired {
-			missingHours = append(missingHours, hourKey)
+		for hourKey, bin := range foundBins {
+			ttl := config.AnalyticsBinTTL
 			if hourKey == currentHourKey {
-				currentHourExpired = true
-			} else {
-				historicalMissing = true
+				ttl = config.CurrentHourTTL
+			}
+			if time.Since(bin.ComputedAt) > ttl {
+				addMissing(hourKey)
 			}
 		}
 	}
@@ -158,7 +173,7 @@ func (m *Manager) GetRangeCacheStatus(tenantID, epinetID string, startHour, endH
 	switch {
 	case len(missingHours) == 0:
 		action = "proceed"
-	case currentHourExpired && !historicalMissing:
+	case onlyRecent:
 		action = "refresh_current"
 	default:
 		action = "load_range"

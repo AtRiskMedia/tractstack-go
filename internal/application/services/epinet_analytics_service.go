@@ -87,13 +87,20 @@ func (s *EpinetAnalyticsService) ComputeEpinetSankey(tenantCtx *tenant.Context, 
 
 	stepUserSets := make(map[int]map[string]map[string]bool)
 	nodeNames := make(map[string]string)
+	// firstStepData holds, per node id, the step data of the oldest bin that has the
+	// node; the visitor-type filter on the first step reads it.
+	firstStepData := make(map[string]*types.HourlyEpinetStepData)
 
+	bins, _ := tenantCtx.CacheManager.GetHourlyEpinetRange(tenantCtx.TenantID, epinetID, hourKeys)
 	for _, hourKey := range hourKeys {
-		bin, exists := tenantCtx.CacheManager.GetHourlyEpinetBin(tenantCtx.TenantID, epinetID, hourKey)
+		bin, exists := bins[hourKey]
 		if !exists {
 			continue
 		}
 		for nodeID, stepData := range bin.Data.Steps {
+			if _, seen := firstStepData[nodeID]; !seen {
+				firstStepData[nodeID] = stepData
+			}
 			mangledID := strings.ReplaceAll(nodeID, "_", "-")
 			stepIndex := stepData.StepIndex
 
@@ -317,16 +324,7 @@ func (s *EpinetAnalyticsService) ComputeEpinetSankey(tenantCtx *tenant.Context, 
 					continue
 				}
 
-				var stepDataForVisitorCheck *types.HourlyEpinetStepData
-				for _, hourKey := range hourKeys {
-					if bin, exists := tenantCtx.CacheManager.GetHourlyEpinetBin(tenantCtx.TenantID, epinetID, hourKey); exists {
-						originalNodeID := strings.ReplaceAll(nodeID, "-", "_")
-						if sd, ok := bin.Data.Steps[originalNodeID]; ok {
-							stepDataForVisitorCheck = sd
-							break
-						}
-					}
-				}
+				stepDataForVisitorCheck := firstStepData[strings.ReplaceAll(nodeID, "-", "_")]
 
 				if stepDataForVisitorCheck != nil && !s.shouldIncludeVisitor(visitorID, filters, stepDataForVisitorCheck) {
 					continue

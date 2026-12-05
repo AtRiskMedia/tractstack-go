@@ -65,52 +65,8 @@ func (s *AnalyticsService) GetFilteredVisitorCounts(tenantCtx *tenant.Context, e
 		hourKeys = s.getHourKeysForTimeRange(168)
 	}
 
-	visitorEventCount := make(map[string]int)
-	for _, hourKey := range hourKeys {
-		bin, exists := tenantCtx.CacheManager.GetHourlyEpinetBin(tenantCtx.TenantID, epinetID, hourKey)
-		if !exists {
-			continue
-		}
-		for _, stepData := range bin.Data.Steps {
-			for visitorID := range stepData.Visitors {
-				if s.shouldIncludeVisitor(visitorID, &SankeyFilters{VisitorType: visitorType}, stepData) {
-					visitorEventCount[visitorID]++
-				}
-			}
-		}
-	}
-
-	var userCounts []UserCount
-	for id, count := range visitorEventCount {
-		// Check if visitor is known by looking in any step data that contains this visitor
-		isKnown := false
-		for _, hourKey := range hourKeys {
-			if bin, exists := tenantCtx.CacheManager.GetHourlyEpinetBin(tenantCtx.TenantID, epinetID, hourKey); exists {
-				for _, stepData := range bin.Data.Steps {
-					if stepData.KnownVisitors[id] {
-						isKnown = true
-						break
-					}
-				}
-				if isKnown {
-					break
-				}
-			}
-		}
-
-		userCounts = append(userCounts, UserCount{
-			ID:      id,
-			Count:   count,
-			IsKnown: isKnown,
-		})
-	}
-
-	sort.Slice(userCounts, func(i, j int) bool {
-		if userCounts[i].Count != userCounts[j].Count {
-			return userCounts[i].Count > userCounts[j].Count
-		}
-		return userCounts[i].ID < userCounts[j].ID
-	})
+	bins, _ := tenantCtx.CacheManager.GetHourlyEpinetRange(tenantCtx.TenantID, epinetID, hourKeys)
+	userCounts := countVisitors(bins, visitorType)
 
 	s.logger.Analytics().Info("Successfully retrieved filtered visitor counts", "tenantId", tenantCtx.TenantID, "epinetId", epinetID, "visitorType", visitorType, "count", len(userCounts), "duration", time.Since(start))
 	s.logger.Perf().Info("Performance for GetFilteredVisitorCounts", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
@@ -118,17 +74,44 @@ func (s *AnalyticsService) GetFilteredVisitorCounts(tenantCtx *tenant.Context, e
 	return userCounts, nil
 }
 
-func (s *AnalyticsService) shouldIncludeVisitor(visitorID string, filters *SankeyFilters, stepData *types.HourlyEpinetStepData) bool {
-	if filters == nil {
-		return true
+// countVisitors makes one pass over the bins. Per visitor it counts the steps that
+// pass the visitor-type filter, judged by that step's own known flag, and marks the
+// visitor known if any step in the bins knows them. Visitors with no counted step
+// are left out. Sorted by count, highest first, then by id.
+func countVisitors(bins map[string]*types.HourlyEpinetBin, visitorType string) []UserCount {
+	counts := make(map[string]int)
+	known := make(map[string]bool)
+	for _, bin := range bins {
+		for _, stepData := range bin.Data.Steps {
+			for visitorID := range stepData.Visitors {
+				isKnown := stepData.KnownVisitors[visitorID]
+				if isKnown {
+					known[visitorID] = true
+				}
+				if visitorTypeIncludes(visitorType, isKnown) {
+					counts[visitorID]++
+				}
+			}
+		}
 	}
 
-	if filters.SelectedUserID != nil && *filters.SelectedUserID != visitorID {
-		return false
+	var userCounts []UserCount
+	for id, count := range counts {
+		userCounts = append(userCounts, UserCount{ID: id, Count: count, IsKnown: known[id]})
 	}
+	sort.Slice(userCounts, func(i, j int) bool {
+		if userCounts[i].Count != userCounts[j].Count {
+			return userCounts[i].Count > userCounts[j].Count
+		}
+		return userCounts[i].ID < userCounts[j].ID
+	})
+	return userCounts
+}
 
-	isKnown := stepData.KnownVisitors[visitorID]
-	switch filters.VisitorType {
+// visitorTypeIncludes applies the "known" and "anonymous" visitor filters; any other
+// value includes everyone.
+func visitorTypeIncludes(visitorType string, isKnown bool) bool {
+	switch visitorType {
 	case "known":
 		return isKnown
 	case "anonymous":

@@ -66,25 +66,18 @@ func (as *AnalyticsStore) GetTenantCache(tenantID string) (*types.TenantAnalytic
 // Hourly Epinet Bin Operations
 // =============================================================================
 
-// GetHourlyEpinetBin retrieves an hourly epinet bin
+// GetHourlyEpinetBin retrieves an hourly epinet bin. It logs nothing: it is called
+// per hour, and the range read (GetHourlyEpinetRange) logs once per call.
 func (as *AnalyticsStore) GetHourlyEpinetBin(tenantID, epinetID, hourKey string) (*types.HourlyEpinetBin, bool) {
-	start := time.Now()
 	cache, exists := as.GetTenantCache(tenantID)
 	if !exists {
-		if as.logger != nil {
-			as.logger.Cache().Debug("Cache operation", "operation", "get", "type", "epinet_bin", "tenantId", tenantID, "epinetId", epinetID, "hourKey", hourKey, "hit", false, "reason", "tenant_not_initialized", "duration", time.Since(start))
-		}
 		return nil, false
 	}
 
 	cache.Mu.RLock()
 	defer cache.Mu.RUnlock()
 
-	binKey := epinetID + ":" + hourKey
-	bin, found := cache.EpinetBins[binKey]
-	if as.logger != nil {
-		as.logger.Cache().Debug("Cache operation", "operation", "get", "type", "epinet_bin", "tenantId", tenantID, "epinetId", epinetID, "hourKey", hourKey, "hit", found, "duration", time.Since(start))
-	}
+	bin, found := cache.EpinetBins[epinetID+":"+hourKey]
 	return bin, found
 }
 

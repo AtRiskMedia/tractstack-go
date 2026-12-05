@@ -136,7 +136,7 @@ type SankeyLink struct {
 
 // RangeCacheStatus communicates the state of a requested range of hourly bins.
 type RangeCacheStatus struct {
-	Action             string // "proceed", "refresh_current", "load_range"
+	Action             string // "proceed", "refresh_current" (gap within the newest 24 hours), "load_range"
 	CurrentHourExpired bool
 	HistoricalComplete bool
 	MissingHours       []string

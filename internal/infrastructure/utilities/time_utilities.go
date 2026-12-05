@@ -8,6 +8,10 @@ import (
 	"time"
 )
 
+// MaxAnalyticsHour is the oldest analytics hour offset kept and served (0 is the
+// current hour). Analytics ranges and warms cover offsets 0..MaxAnalyticsHour.
+const MaxAnalyticsHour = 673
+
 // FormatHourKey formats a time as an hour key in YYYY-MM-DD-HH format
 func FormatHourKey(t time.Time) string {
 	return fmt.Sprintf("%d-%02d-%02d-%02d", t.Year(), t.Month(), t.Day(), t.Hour())
@@ -65,9 +69,13 @@ func GetHourKeysForTimeRange(hours int) []string {
 	return hourKeys
 }
 
-// GetHourKeysForCustomRange generates hour keys for a custom range
+// GetHourKeysForCustomRange generates hour keys for a custom range, oldest first.
+// Both offsets are clamped to [0, MaxAnalyticsHour], so no input gives more than
+// MaxAnalyticsHour+1 keys.
 func GetHourKeysForCustomRange(startHour, endHour int) []string {
 	var hourKeys []string
+	startHour = clampAnalyticsHour(startHour)
+	endHour = clampAnalyticsHour(endHour)
 
 	now := time.Now().UTC()
 	currentHour := time.Date(now.Year(), now.Month(), now.Day(), now.Hour(), 0, 0, 0, time.UTC)
@@ -87,6 +95,10 @@ func GetHourKeysForCustomRange(startHour, endHour int) []string {
 	}
 
 	return hourKeys
+}
+
+func clampAnalyticsHour(hour int) int {
+	return min(max(hour, 0), MaxAnalyticsHour)
 }
 
 // GetMissingHoursFromZero finds missing hours from hour 0 to first cached hour

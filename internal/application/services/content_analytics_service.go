@@ -45,8 +45,9 @@ func (s *ContentAnalyticsService) GetHourlyNodeActivity(tenantCtx *tenant.Contex
 	}
 
 	hourlyActivity := make(HourlyActivity)
+	bins, _ := tenantCtx.CacheManager.GetHourlyEpinetRange(tenantCtx.TenantID, epinetID, hourKeys)
 	for _, hourKey := range hourKeys {
-		bin, exists := tenantCtx.CacheManager.GetHourlyEpinetBin(tenantCtx.TenantID, epinetID, hourKey)
+		bin, exists := bins[hourKey]
 		if !exists {
 			continue
 		}
@@ -139,12 +140,8 @@ func (s *ContentAnalyticsService) GetStoryfragmentAnalytics(tenantCtx *tenant.Co
 	}
 
 	for _, epinetID := range epinetIDs {
-		for _, hourKey := range hourKeys {
-			bin, exists := tenantCtx.CacheManager.GetHourlyEpinetBin(tenantCtx.TenantID, epinetID, hourKey)
-			if !exists {
-				continue
-			}
-
+		bins, _ := tenantCtx.CacheManager.GetHourlyEpinetRange(tenantCtx.TenantID, epinetID, hourKeys)
+		for _, bin := range bins {
 			for stepID, stepData := range bin.Data.Steps {
 				if s.isStoryFragmentStep(stepID) {
 					contentID := s.extractContentIDFromNodeID(stepID)

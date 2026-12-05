@@ -132,18 +132,17 @@ func (s *DashboardAnalyticsService) computeVisitorBreakdowns(tenantCtx *tenant.C
 	anonymousVisitors := make(map[string]bool)
 
 	for _, epinet := range epinets {
-		for _, hourKey := range hourKeys {
-			if bin, exists := tenantCtx.CacheManager.GetHourlyEpinetBin(tenantCtx.TenantID, epinet.ID, hourKey); exists {
-				for _, stepData := range bin.Data.Steps {
-					for visitorID := range stepData.Visitors {
-						allVisitors[visitorID] = true
-					}
-					for visitorID := range stepData.KnownVisitors {
-						knownVisitors[visitorID] = true
-					}
-					for visitorID := range stepData.AnonymousVisitors {
-						anonymousVisitors[visitorID] = true
-					}
+		bins, _ := tenantCtx.CacheManager.GetHourlyEpinetRange(tenantCtx.TenantID, epinet.ID, hourKeys)
+		for _, bin := range bins {
+			for _, stepData := range bin.Data.Steps {
+				for visitorID := range stepData.Visitors {
+					allVisitors[visitorID] = true
+				}
+				for visitorID := range stepData.KnownVisitors {
+					knownVisitors[visitorID] = true
+				}
+				for visitorID := range stepData.AnonymousVisitors {
+					anonymousVisitors[visitorID] = true
 				}
 			}
 		}
@@ -157,8 +156,9 @@ func (s *DashboardAnalyticsService) computeLineData(tenantCtx *tenant.Context, e
 	eventsByVerbAndHour := make(map[string]map[string]int)
 
 	for _, epinet := range epinets {
+		bins, _ := tenantCtx.CacheManager.GetHourlyEpinetRange(tenantCtx.TenantID, epinet.ID, hourKeys)
 		for _, hourKey := range hourKeys {
-			if bin, exists := tenantCtx.CacheManager.GetHourlyEpinetBin(tenantCtx.TenantID, epinet.ID, hourKey); exists {
+			if bin, exists := bins[hourKey]; exists {
 				for nodeID, stepData := range bin.Data.Steps {
 					// Parse nodeID to extract verb
 					// Format: "commitmentAction_StoryFragment_VERB_contentID"
@@ -219,8 +219,9 @@ func (s *DashboardAnalyticsService) computeHotContent(tenantCtx *tenant.Context,
 	validContentIDs := 0
 
 	for _, epinet := range epinets {
+		bins, _ := tenantCtx.CacheManager.GetHourlyEpinetRange(tenantCtx.TenantID, epinet.ID, hourKeys)
 		for _, hourKey := range hourKeys {
-			if bin, exists := tenantCtx.CacheManager.GetHourlyEpinetBin(tenantCtx.TenantID, epinet.ID, hourKey); exists {
+			if bin, exists := bins[hourKey]; exists {
 
 				s.logger.Analytics().Debug("Processing epinet bin",
 					"epinetId", epinet.ID,

@@ -10,6 +10,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/analytics"
@@ -55,6 +56,13 @@ type WarmingService struct {
 	epinetService        *EpinetService
 	imageFileService     *ImageFileService
 	contentMapService    *ContentMapService
+
+	// warmMu guards warmFailures and orders StartWarm against recorded results.
+	warmMu sync.Mutex
+	// warmFailures holds, per tenant, the time of the last failed analytics warm.
+	warmFailures map[string]time.Time
+	// clock replaces time.Now in tests; nil means time.Now.
+	clock func() time.Time
 }
 
 // NewWarmingService creates a new instance of WarmingService with required dependencies.
@@ -247,15 +255,20 @@ func (ws *WarmingService) groupEventsByHour(actions []analytics.ActionEvent, bel
 	return grouped
 }
 
+// The warm's count queries; each is served by its time index
+// (idx_actions_created_at, idx_heldbeliefs_updated_at).
+const (
+	countActionEventsQuery = `SELECT COUNT(*) FROM actions WHERE created_at >= ? AND created_at < ?`
+	countBeliefEventsQuery = `SELECT COUNT(*) FROM heldbeliefs WHERE updated_at >= ? AND updated_at < ?`
+)
+
 func (ws *WarmingService) countEventsInRange(tenantCtx *tenant.Context, startTime, endTime time.Time) (int, error) {
 	var actionCount, beliefCount int
-	actionQuery := `SELECT COUNT(*) FROM actions WHERE created_at >= ? AND created_at < ?`
-	err := tenantCtx.Database.Conn.QueryRow(actionQuery, startTime, endTime).Scan(&actionCount)
+	err := tenantCtx.Database.Conn.QueryRow(countActionEventsQuery, startTime, endTime).Scan(&actionCount)
 	if err != nil {
 		return 0, fmt.Errorf("failed to count action events: %w", err)
 	}
-	beliefQuery := `SELECT COUNT(*) FROM heldbeliefs WHERE updated_at >= ? AND updated_at < ?`
-	err = tenantCtx.Database.Conn.QueryRow(beliefQuery, startTime, endTime).Scan(&beliefCount)
+	err = tenantCtx.Database.Conn.QueryRow(countBeliefEventsQuery, startTime, endTime).Scan(&beliefCount)
 	if err != nil {
 		return 0, fmt.Errorf("failed to count belief events: %w", err)
 	}
@@ -283,17 +296,11 @@ func (ws *WarmingService) getActionEventsForRange(tenantCtx *tenant.Context, sta
 		return events, nil
 	}
 
-	verbPlaceholders := strings.Repeat("?,", len(analysis.ActionVerbs)-1) + "?"
 	args := []any{startTime, endTime}
 	for verb := range analysis.ActionVerbs {
 		args = append(args, verb)
 	}
-
-	query := fmt.Sprintf(`
-        SELECT object_id, object_type, verb, fingerprint_id, created_at
-        FROM actions
-        WHERE created_at >= ? AND created_at < ? AND verb IN (%s)
-    `, verbPlaceholders)
+	query := actionEventsQuery(len(analysis.ActionVerbs))
 
 	rows, err := tenantCtx.Database.Conn.Query(query, args...)
 	if err != nil {
@@ -324,6 +331,17 @@ func (ws *WarmingService) getActionEventsForRange(tenantCtx *tenant.Context, sta
 		events = append(events, event)
 	}
 	return events, nil
+}
+
+// actionEventsQuery is the warm's action query for verbCount verbs (at least one);
+// it is served by idx_actions_verb_created_at (verb, created_at).
+func actionEventsQuery(verbCount int) string {
+	verbPlaceholders := strings.Repeat("?,", verbCount-1) + "?"
+	return fmt.Sprintf(`
+        SELECT object_id, object_type, verb, fingerprint_id, created_at
+        FROM actions
+        WHERE created_at >= ? AND created_at < ? AND verb IN (%s)
+    `, verbPlaceholders)
 }
 
 func (ws *WarmingService) getEpinets(tenantCtx *tenant.Context) ([]types.EpinetConfig, error) {
@@ -573,42 +591,8 @@ func (ws *WarmingService) getBeliefEventsForRange(tenantCtx *tenant.Context, sta
 		return events, nil
 	}
 
-	var conditions []string
-	var args []any
-	args = append(args, startTime, endTime)
-
-	if len(analysis.IdentifyAsValues) > 0 {
-		placeholders := strings.Repeat("?,", len(analysis.IdentifyAsValues)-1) + "?"
-		conditions = append(conditions, fmt.Sprintf("(b.scale = 'custom' AND hb.object IN (%s))", placeholders))
-		for val := range analysis.IdentifyAsValues {
-			args = append(args, val)
-		}
-	}
-
-	if len(analysis.BeliefValues) > 0 {
-		placeholders := strings.Repeat("?,", len(analysis.BeliefValues)-1) + "?"
-		conditions = append(conditions, fmt.Sprintf("(b.scale != 'custom' AND hb.verb IN (%s))", placeholders))
-		for val := range analysis.BeliefValues {
-			args = append(args, val)
-		}
-	}
-
-	query := fmt.Sprintf(`
-		SELECT
-			hb.belief_id,
-			hb.fingerprint_id,
-			hb.verb,
-			hb.object,
-			hb.updated_at,
-			b.slug,
-			b.title,
-			b.scale
-		FROM heldbeliefs hb
-		JOIN beliefs b ON hb.belief_id = b.id
-		WHERE
-			hb.updated_at >= ? AND hb.updated_at < ?
-			AND (%s)
-	`, strings.Join(conditions, " OR "))
+	query, valueArgs := beliefEventsQuery(analysis)
+	args := append([]any{startTime, endTime}, valueArgs...)
 
 	rows, err := tenantCtx.Database.Conn.Query(query, args...)
 	if err != nil {
@@ -648,6 +632,48 @@ func (ws *WarmingService) getBeliefEventsForRange(tenantCtx *tenant.Context, sta
 		events = append(events, event)
 	}
 	return events, nil
+}
+
+// beliefEventsQuery is the warm's belief query for the analysis' values (at least
+// one belief or identifyAs value), with the value arguments that follow the start
+// and end times; it is served by idx_heldbeliefs_updated_at.
+func beliefEventsQuery(analysis *EpinetAnalysis) (string, []any) {
+	var conditions []string
+	var args []any
+
+	if len(analysis.IdentifyAsValues) > 0 {
+		placeholders := strings.Repeat("?,", len(analysis.IdentifyAsValues)-1) + "?"
+		conditions = append(conditions, fmt.Sprintf("(b.scale = 'custom' AND hb.object IN (%s))", placeholders))
+		for val := range analysis.IdentifyAsValues {
+			args = append(args, val)
+		}
+	}
+
+	if len(analysis.BeliefValues) > 0 {
+		placeholders := strings.Repeat("?,", len(analysis.BeliefValues)-1) + "?"
+		conditions = append(conditions, fmt.Sprintf("(b.scale != 'custom' AND hb.verb IN (%s))", placeholders))
+		for val := range analysis.BeliefValues {
+			args = append(args, val)
+		}
+	}
+
+	query := fmt.Sprintf(`
+		SELECT
+			hb.belief_id,
+			hb.fingerprint_id,
+			hb.verb,
+			hb.object,
+			hb.updated_at,
+			b.slug,
+			b.title,
+			b.scale
+		FROM heldbeliefs hb
+		JOIN beliefs b ON hb.belief_id = b.id
+		WHERE
+			hb.updated_at >= ? AND hb.updated_at < ?
+			AND (%s)
+	`, strings.Join(conditions, " OR "))
+	return query, args
 }
 
 func (ws *WarmingService) beliefEventMatchesStep(event analytics.BeliefEvent, step types.EpinetStep) bool {
@@ -778,7 +804,7 @@ func (ws *WarmingService) getNodeName(step types.EpinetStep, contextValue string
 
 // WarmHourlyEpinetData pre-computes analytics bins for Epinets over a historical time range.
 func (ws *WarmingService) WarmHourlyEpinetData(tenantCtx *tenant.Context, cache interfaces.WriteOnlyAnalyticsCache, hoursBack int) error {
-	const fullAnalyticsRange = 674
+	const fullAnalyticsRange = utilities.MaxAnalyticsHour + 1
 
 	log.Printf("Starting analytics cache warming for tenant '%s' - full %d hour range (requested: %d)",
 		tenantCtx.TenantID, fullAnalyticsRange, hoursBack)
@@ -894,9 +920,9 @@ func (ws *WarmingService) WarmRecentHours(tenantCtx *tenant.Context, cache inter
 	}
 
 	now := time.Now().UTC()
-	oldestHour, err := utilities.ParseHourKeyToDate(missingHourKeys[len(missingHourKeys)-1])
+	oldestHour, err := oldestHourOf(missingHourKeys)
 	if err != nil {
-		ws.logger.Cache().Error("Invalid hour key during rapid catch-up", "tenantId", tenantCtx.TenantID, "hourKey", missingHourKeys[len(missingHourKeys)-1], "error", err)
+		ws.logger.Cache().Error("Invalid hour key during rapid catch-up", "tenantId", tenantCtx.TenantID, "error", err)
 		return fmt.Errorf("invalid hour key: %w", err)
 	}
 
@@ -946,4 +972,21 @@ func (ws *WarmingService) WarmRecentHours(tenantCtx *tenant.Context, cache inter
 	log.Printf("Rapid catch-up completed for tenant '%s'", tenantCtx.TenantID)
 	ws.logger.Cache().Info("Rapid catch-up completed", "tenantId", tenantCtx.TenantID)
 	return nil
+}
+
+// oldestHourOf returns the start of the oldest hour among the keys, in whatever
+// order they come (GetRangeCacheStatus lists missing hours oldest first, then
+// expired ones in map order).
+func oldestHourOf(hourKeys []string) (time.Time, error) {
+	var oldest time.Time
+	for i, hourKey := range hourKeys {
+		hour, err := utilities.ParseHourKeyToDate(hourKey)
+		if err != nil {
+			return time.Time{}, err
+		}
+		if i == 0 || hour.Before(oldest) {
+			oldest = hour
+		}
+	}
+	return oldest, nil
 }
