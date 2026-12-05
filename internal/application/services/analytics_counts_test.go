@@ -41,19 +41,9 @@ type countsTestStep map[string]bool
 func storeCountsTestBin(cm *manager.Manager, hourKey string, steps map[string]countsTestStep) {
 	data := &types.HourlyEpinetData{Steps: map[string]*types.HourlyEpinetStepData{}}
 	for nodeID, visitors := range steps {
-		sd := &types.HourlyEpinetStepData{
-			Visitors:          map[string]bool{},
-			KnownVisitors:     map[string]bool{},
-			AnonymousVisitors: map[string]bool{},
-			Name:              nodeID,
-		}
+		sd := &types.HourlyEpinetStepData{Visitors: map[string]bool{}, Name: nodeID}
 		for id, known := range visitors {
-			sd.Visitors[id] = true
-			if known {
-				sd.KnownVisitors[id] = true
-			} else {
-				sd.AnonymousVisitors[id] = true
-			}
+			sd.Visitors[id] = known
 		}
 		data.Steps[nodeID] = sd
 	}
@@ -61,11 +51,12 @@ func storeCountsTestBin(cm *manager.Manager, hourKey string, steps map[string]co
 }
 
 // filteredVisitorCountsBefore is the algorithm GetFilteredVisitorCounts used before
-// plan 11: a count pass over every hour, then, per visitor, a rescan of every hour
-// until a step knows the visitor.
+// plan 11 (a count pass over every hour, then, per visitor, a rescan of every hour
+// until a step knows the visitor), reading the known flag from the step's one
+// visitor map (plan 11 step 8) where it read KnownVisitors.
 func filteredVisitorCountsBefore(tenantCtx *tenant.Context, epinetID, visitorType string, hourKeys []string) []UserCount {
 	include := func(visitorID string, stepData *types.HourlyEpinetStepData) bool {
-		isKnown := stepData.KnownVisitors[visitorID]
+		isKnown := stepData.Visitors[visitorID]
 		switch visitorType {
 		case "known":
 			return isKnown
@@ -95,7 +86,7 @@ func filteredVisitorCountsBefore(tenantCtx *tenant.Context, epinetID, visitorTyp
 		for _, hourKey := range hourKeys {
 			if bin, exists := tenantCtx.CacheManager.GetHourlyEpinetBin(tenantCtx.TenantID, epinetID, hourKey); exists {
 				for _, stepData := range bin.Data.Steps {
-					if stepData.KnownVisitors[id] {
+					if stepData.Visitors[id] {
 						isKnown = true
 						break
 					}

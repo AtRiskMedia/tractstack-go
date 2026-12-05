@@ -135,6 +135,19 @@ func (as *AnalyticsStore) GetHourlyEpinetRange(tenantID, epinetID string, hourKe
 	return found, missing
 }
 
+// TouchRequest sets the tenant's LastRequest to now.
+func (as *AnalyticsStore) TouchRequest(tenantID string) {
+	cache, exists := as.GetTenantCache(tenantID)
+	if !exists {
+		as.InitializeTenant(tenantID)
+		cache, _ = as.GetTenantCache(tenantID)
+	}
+
+	cache.Mu.Lock()
+	defer cache.Mu.Unlock()
+	cache.LastRequest = time.Now().UTC()
+}
+
 // =============================================================================
 // Hourly Content Bin Operations
 // =============================================================================

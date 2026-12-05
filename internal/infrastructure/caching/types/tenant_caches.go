@@ -94,7 +94,11 @@ type TenantAnalyticsCache struct {
 	// Cache metadata
 	LastFullHour string // Last processed hour key
 	LastUpdated  time.Time
-	Mu           sync.RWMutex // Exported for access
+	// LastRequest is when an analytics request last read this tenant's bins (set by
+	// the analytics handlers, never by warms); the cleanup worker drops the bins of a
+	// tenant idle for a day.
+	LastRequest time.Time
+	Mu          sync.RWMutex // Exported for access
 }
 
 // FullContentMapItem represents a complete content item within the cached content map.

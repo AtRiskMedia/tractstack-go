@@ -112,15 +112,29 @@ func (w *Worker) performCleanup(ctx context.Context) {
 	}
 }
 
+// analyticsIdleEviction is how long a tenant's analytics bins are kept with no
+// analytics request reading them.
+const analyticsIdleEviction = 24 * time.Hour
+
+// analyticsPurgeCutoff is the hour key of the oldest hour analytics serve
+// (now - MaxAnalyticsHour); bins with an older hour key are never read again.
+func analyticsPurgeCutoff(now time.Time) string {
+	currentHour := time.Date(now.Year(), now.Month(), now.Day(), now.Hour(), 0, 0, 0, time.UTC)
+	return utilities.FormatHourKey(currentHour.Add(-time.Duration(utilities.MaxAnalyticsHour) * time.Hour))
+}
+
 // cleanupTenant performs TTL-based cleanup for a single tenant
 func (w *Worker) cleanupTenant(tenantID string) int {
 	var totalCleaned int
 	now := time.Now().UTC()
 
+	// Bins whose hour is older than the 674 served hours go first, whatever the
+	// cache type (hour keys compare as text).
+	w.cache.PurgeExpiredBins(tenantID, analyticsPurgeCutoff(now))
+
 	manager, ok := w.cache.(*manager.Manager)
 	if !ok {
-		w.cache.PurgeExpiredBins(tenantID, "expired")
-		return 1
+		return 0
 	}
 
 	// 1. Content Cache Cleanup (24 hour TTL)
@@ -264,6 +278,21 @@ func (w *Worker) cleanupTenant(tenantID string) int {
 	analyticsCache, err := manager.GetTenantAnalyticsCache(tenantID)
 	if err == nil && analyticsCache != nil {
 		analyticsCache.Mu.Lock()
+
+		// A tenant nobody has asked for analytics for a day loses all its bins; the
+		// next request warms them again.
+		if time.Since(analyticsCache.LastRequest) > analyticsIdleEviction {
+			evicted := len(analyticsCache.EpinetBins) + len(analyticsCache.ContentBins) + len(analyticsCache.SiteBins)
+			if evicted > 0 {
+				analyticsCache.EpinetBins = make(map[string]*types.HourlyEpinetBin)
+				analyticsCache.ContentBins = make(map[string]*types.HourlyContentBin)
+				analyticsCache.SiteBins = make(map[string]*types.HourlySiteBin)
+				totalCleaned += evicted
+				if w.logger != nil {
+					w.logger.Cache().Info("Evicted analytics bins of an idle tenant", "tenantId", tenantID, "bins", evicted, "lastRequest", analyticsCache.LastRequest)
+				}
+			}
+		}
 
 		for binKey, bin := range analyticsCache.EpinetBins {
 			var ttl time.Duration

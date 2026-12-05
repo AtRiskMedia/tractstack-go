@@ -83,8 +83,7 @@ func countVisitors(bins map[string]*types.HourlyEpinetBin, visitorType string) [
 	known := make(map[string]bool)
 	for _, bin := range bins {
 		for _, stepData := range bin.Data.Steps {
-			for visitorID := range stepData.Visitors {
-				isKnown := stepData.KnownVisitors[visitorID]
+			for visitorID, isKnown := range stepData.Visitors {
 				if isKnown {
 					known[visitorID] = true
 				}

@@ -1,6 +1,7 @@
 package services
 
 import (
+	"sort"
 	"strings"
 	"time"
 
@@ -9,10 +10,24 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/utilities"
 )
 
-// HourlyActivity maps hour keys to node activity data.
-type HourlyActivity map[string]map[string]struct {
-	Events     map[string]int `json:"events"`
-	VisitorIDs []string       `json:"visitorIds"`
+// HourlyActivity is the hourly node activity of a range. Each visitor id appears
+// once, in Visitors; Hours maps hour key -> content id -> that content's activity in
+// the hour, whose Visitors are indexes into the top-level list.
+type HourlyActivity struct {
+	Visitors []string                                `json:"visitors"`
+	Hours    map[string]map[string]*HourNodeActivity `json:"hours"`
+}
+
+// HourNodeActivity is one content item's activity in one hour: event counts by verb,
+// and its unique visitors as indexes into HourlyActivity.Visitors (ascending).
+type HourNodeActivity struct {
+	Events   map[string]int `json:"events"`
+	Visitors []int          `json:"visitors"`
+}
+
+// NewHourlyActivity returns an empty HourlyActivity (no visitors, no hours).
+func NewHourlyActivity() *HourlyActivity {
+	return &HourlyActivity{Visitors: []string{}, Hours: map[string]map[string]*HourNodeActivity{}}
 }
 
 // StoryfragmentAnalytics contains analytics data for a specific story fragment.
@@ -34,8 +49,9 @@ func NewContentAnalyticsService(logger *logging.ChanneledLogger) *ContentAnalyti
 	}
 }
 
-// GetHourlyNodeActivity retrieves activity data for nodes grouped by hour.
-func (s *ContentAnalyticsService) GetHourlyNodeActivity(tenantCtx *tenant.Context, epinetID string, startHour, endHour *int) (HourlyActivity, error) {
+// GetHourlyNodeActivity retrieves activity data for nodes grouped by hour. Each
+// content's visitor set is built once per hour, from every step of that content.
+func (s *ContentAnalyticsService) GetHourlyNodeActivity(tenantCtx *tenant.Context, epinetID string, startHour, endHour *int) (*HourlyActivity, error) {
 	start := time.Now()
 	var hourKeys []string
 	if startHour != nil && endHour != nil {
@@ -44,7 +60,18 @@ func (s *ContentAnalyticsService) GetHourlyNodeActivity(tenantCtx *tenant.Contex
 		hourKeys = s.getHourKeysForTimeRange(168)
 	}
 
-	hourlyActivity := make(HourlyActivity)
+	activity := NewHourlyActivity()
+	visitorIndex := make(map[string]int)
+	indexOf := func(visitorID string) int {
+		if i, ok := visitorIndex[visitorID]; ok {
+			return i
+		}
+		i := len(activity.Visitors)
+		visitorIndex[visitorID] = i
+		activity.Visitors = append(activity.Visitors, visitorID)
+		return i
+	}
+
 	bins, _ := tenantCtx.CacheManager.GetHourlyEpinetRange(tenantCtx.TenantID, epinetID, hourKeys)
 	for _, hourKey := range hourKeys {
 		bin, exists := bins[hourKey]
@@ -52,10 +79,8 @@ func (s *ContentAnalyticsService) GetHourlyNodeActivity(tenantCtx *tenant.Contex
 			continue
 		}
 
-		hourNodeData := make(map[string]struct {
-			Events     map[string]int `json:"events"`
-			VisitorIDs []string       `json:"visitorIds"`
-		})
+		events := make(map[string]map[string]int)
+		visitorSets := make(map[string]map[int]struct{})
 
 		for nodeID, stepData := range bin.Data.Steps {
 			if len(stepData.Visitors) == 0 {
@@ -83,41 +108,35 @@ func (s *ContentAnalyticsService) GetHourlyNodeActivity(tenantCtx *tenant.Contex
 				continue
 			}
 
-			if _, ok := hourNodeData[contentID]; !ok {
-				hourNodeData[contentID] = struct {
-					Events     map[string]int `json:"events"`
-					VisitorIDs []string       `json:"visitorIds"`
-				}{Events: make(map[string]int), VisitorIDs: []string{}}
+			if events[contentID] == nil {
+				events[contentID] = make(map[string]int)
+				visitorSets[contentID] = make(map[int]struct{})
 			}
-
-			currentData := hourNodeData[contentID]
-			currentData.Events[verb] += len(stepData.Visitors)
-
-			visitorSet := make(map[string]struct{})
-			for _, vID := range currentData.VisitorIDs {
-				visitorSet[vID] = struct{}{}
+			events[contentID][verb] += len(stepData.Visitors)
+			for visitorID := range stepData.Visitors {
+				visitorSets[contentID][indexOf(visitorID)] = struct{}{}
 			}
-			for vID := range stepData.Visitors {
-				visitorSet[vID] = struct{}{}
-			}
-
-			var newVisitorList []string
-			for vID := range visitorSet {
-				newVisitorList = append(newVisitorList, vID)
-			}
-			currentData.VisitorIDs = newVisitorList
-
-			hourNodeData[contentID] = currentData
 		}
-		if len(hourNodeData) > 0 {
-			hourlyActivity[hourKey] = hourNodeData
+
+		if len(events) == 0 {
+			continue
 		}
+		hourNodes := make(map[string]*HourNodeActivity, len(events))
+		for contentID, verbCounts := range events {
+			indexes := make([]int, 0, len(visitorSets[contentID]))
+			for i := range visitorSets[contentID] {
+				indexes = append(indexes, i)
+			}
+			sort.Ints(indexes)
+			hourNodes[contentID] = &HourNodeActivity{Events: verbCounts, Visitors: indexes}
+		}
+		activity.Hours[hourKey] = hourNodes
 	}
 
-	s.logger.Analytics().Info("Successfully computed hourly node activity", "tenantId", tenantCtx.TenantID, "epinetId", epinetID, "hourCount", len(hourKeys), "activityHours", len(hourlyActivity), "duration", time.Since(start))
+	s.logger.Analytics().Info("Successfully computed hourly node activity", "tenantId", tenantCtx.TenantID, "epinetId", epinetID, "hourCount", len(hourKeys), "activityHours", len(activity.Hours), "visitors", len(activity.Visitors), "duration", time.Since(start))
 	s.logger.Perf().Info("Performance for GetHourlyNodeActivity", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
 
-	return hourlyActivity, nil
+	return activity, nil
 }
 
 // GetStoryfragmentAnalytics retrieves analytics for specific story fragments within a time range.

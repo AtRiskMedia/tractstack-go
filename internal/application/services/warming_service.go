@@ -697,7 +697,20 @@ func (ws *WarmingService) beliefEventMatchesStep(event analytics.BeliefEvent, st
 	}
 }
 
-func (ws *WarmingService) buildStepsFromEvents(epinet types.EpinetConfig, actionEvents []analytics.ActionEvent, beliefEvents []analytics.BeliefEvent, contentMap map[string]types.FullContentMapItem, knownFingerprints map[string]bool) map[string]*types.HourlyEpinetStepData {
+// visitorInterner gives one shared string per visitor id for the length of one warm,
+// so every bin the warm writes holds the same string for a visitor. It lives only for
+// that warm; a process-wide table would never shrink.
+type visitorInterner map[string]string
+
+func (in visitorInterner) intern(id string) string {
+	if shared, ok := in[id]; ok {
+		return shared
+	}
+	in[id] = id
+	return id
+}
+
+func (ws *WarmingService) buildStepsFromEvents(epinet types.EpinetConfig, actionEvents []analytics.ActionEvent, beliefEvents []analytics.BeliefEvent, contentMap map[string]types.FullContentMapItem, knownFingerprints map[string]bool, ids visitorInterner) map[string]*types.HourlyEpinetStepData {
 	type potentialNode struct {
 		id        string
 		name      string
@@ -754,19 +767,12 @@ func (ws *WarmingService) buildStepsFromEvents(epinet types.EpinetConfig, action
 			if len(validStepsAchieved) == 0 || validStepsAchieved[node.stepIndex-1] {
 				if finalSteps[node.id] == nil {
 					finalSteps[node.id] = &types.HourlyEpinetStepData{
-						Visitors:          make(map[string]bool),
-						KnownVisitors:     make(map[string]bool),
-						AnonymousVisitors: make(map[string]bool),
-						Name:              node.name,
-						StepIndex:         node.stepIndex,
+						Visitors:  make(map[string]bool),
+						Name:      node.name,
+						StepIndex: node.stepIndex,
 					}
 				}
-				finalSteps[node.id].Visitors[visitorID] = true
-				if knownFingerprints[visitorID] {
-					finalSteps[node.id].KnownVisitors[visitorID] = true
-				} else {
-					finalSteps[node.id].AnonymousVisitors[visitorID] = true
-				}
+				finalSteps[node.id].Visitors[ids.intern(visitorID)] = knownFingerprints[visitorID]
 				validStepsAchieved[node.stepIndex] = true
 			}
 		}
@@ -839,6 +845,7 @@ func (ws *WarmingService) WarmHourlyEpinetData(tenantCtx *tenant.Context, cache 
 		batchSizeInHours = weeklyBatchSize
 	}
 
+	ids := make(visitorInterner)
 	for startHourOffset := 0; startHourOffset < fullAnalyticsRange; startHourOffset += batchSizeInHours {
 		endHourOffset := min(startHourOffset+batchSizeInHours, fullAnalyticsRange)
 		batchStartTime := now.Add(-time.Duration(endHourOffset) * time.Hour)
@@ -871,7 +878,7 @@ func (ws *WarmingService) WarmHourlyEpinetData(tenantCtx *tenant.Context, cache 
 
 				var steps map[string]*types.HourlyEpinetStepData
 				if hasEvents {
-					steps = ws.buildStepsFromEvents(epinet, events.ActionEvents, events.BeliefEvents, contentMap, knownFingerprints)
+					steps = ws.buildStepsFromEvents(epinet, events.ActionEvents, events.BeliefEvents, contentMap, knownFingerprints, ids)
 				} else {
 					steps = make(map[string]*types.HourlyEpinetStepData)
 				}
@@ -946,13 +953,14 @@ func (ws *WarmingService) WarmRecentHours(tenantCtx *tenant.Context, cache inter
 		return fmt.Errorf("recent hours warming failed for tenant '%s': could not get known fingerprints: %w", tenantCtx.TenantID, err)
 	}
 
+	ids := make(visitorInterner)
 	for _, hourKey := range missingHourKeys {
 		for _, epinet := range epinets {
 			events, hasEvents := eventsByHour[hourKey]
 
 			var steps map[string]*types.HourlyEpinetStepData
 			if hasEvents {
-				steps = ws.buildStepsFromEvents(epinet, events.ActionEvents, events.BeliefEvents, contentMap, knownFingerprints)
+				steps = ws.buildStepsFromEvents(epinet, events.ActionEvents, events.BeliefEvents, contentMap, knownFingerprints, ids)
 			} else {
 				steps = make(map[string]*types.HourlyEpinetStepData)
 			}

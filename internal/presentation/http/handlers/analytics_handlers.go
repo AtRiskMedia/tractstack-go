@@ -84,11 +84,12 @@ func (h *AnalyticsHandlers) HandleEpinetSankey(c *gin.Context) {
 		return
 	}
 
-	if !h.rangeReady(c, tenantCtx, []string{epinetID}, startHour, endHour, gin.H{
+	ready, refreshing := h.rangeReady(c, tenantCtx, []string{epinetID}, startHour, endHour, gin.H{
 		"epinet":             gin.H{"status": "loading"},
 		"userCounts":         []services.UserCount{},
-		"hourlyNodeActivity": make(services.HourlyActivity),
-	}) {
+		"hourlyNodeActivity": services.NewHourlyActivity(),
+	})
+	if !ready {
 		return
 	}
 
@@ -127,12 +128,36 @@ func (h *AnalyticsHandlers) HandleEpinetSankey(c *gin.Context) {
 	h.logger.Analytics().Info("Epinet analytics request completed", "epinetId", epinetID, "startHour", startHour, "endHour", endHour, "duration", time.Since(start))
 	h.logger.Perf().Info("Performance for HandleEpinetSankey request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
 
-	c.JSON(http.StatusOK, gin.H{
+	body := gin.H{
 		"epinet":             epinet,
-		"userCounts":         userCounts,
 		"hourlyNodeActivity": hourlyNodeActivity,
 		"availableFilters":   availableFilters,
-	})
+	}
+	setUserCounts(body, userCounts)
+	respondAnalytics(c, body, refreshing)
+}
+
+// maxUserCounts caps the userCounts list (20 pages of the user picker).
+const maxUserCounts = 1000
+
+// setUserCounts puts the visitor counts (already sorted, highest first) in the
+// body, keeping the first maxUserCounts and setting userCountsTruncated when it cut.
+func setUserCounts(body gin.H, userCounts []services.UserCount) {
+	if len(userCounts) > maxUserCounts {
+		userCounts = userCounts[:maxUserCounts]
+		body["userCountsTruncated"] = true
+	}
+	body["userCounts"] = userCounts
+}
+
+// respondAnalytics answers 200 with the body, adding a top-level "refreshing": true
+// when it was computed from older bins while a refresh runs. It is a separate field:
+// every UI caller treats status "refreshing" as still loading.
+func respondAnalytics(c *gin.Context, body gin.H, refreshing bool) {
+	if refreshing {
+		body["refreshing"] = true
+	}
+	c.JSON(http.StatusOK, body)
 }
 
 // maxAnalyticsEndHour is the largest endHour served: one hour newer than the oldest
@@ -185,20 +210,28 @@ func (h *AnalyticsHandlers) getEpinetIDs(tenantCtx *tenant.Context) ([]string, e
 	return ids, nil
 }
 
-// rangeReady reports whether every bin the request reads is cached and fresh. When
-// not, it asks for a warm and writes the answer: the loading body, or 503 while the
-// tenant backs off after a failed warm.
-func (h *AnalyticsHandlers) rangeReady(c *gin.Context, tenantCtx *tenant.Context, epinetIDs []string, startHour, endHour int, loading gin.H) bool {
+// rangeReady records the analytics request (for the idle eviction) and reports
+// whether the request can be answered from the cache. When every bin is cached and
+// fresh it is ready. Otherwise it asks for a warm; if any bin of the range exists it
+// is still ready, with refreshing true (stale data while the warm runs, also while
+// backing off). With no bin at all it writes the answer itself: the loading body,
+// or 503 while the tenant backs off after a failed warm.
+func (h *AnalyticsHandlers) rangeReady(c *gin.Context, tenantCtx *tenant.Context, epinetIDs []string, startHour, endHour int, loading gin.H) (ready, refreshing bool) {
+	tenantCtx.CacheManager.TouchAnalyticsRequest(tenantCtx.TenantID)
 	status := tenantCtx.CacheManager.GetRangeCacheStatus(tenantCtx.TenantID, epinetIDs, startHour, endHour)
 	if status.Action == "proceed" {
-		return true
+		return true, false
 	}
-	if h.startWarm(tenantCtx, startHour, status) == services.WarmBackingOff {
+	started := h.startWarm(tenantCtx, startHour, status)
+	if status.FoundAny {
+		return true, true
+	}
+	if started == services.WarmBackingOff {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "analytics are temporarily unavailable"})
-		return false
+		return false, false
 	}
 	c.JSON(http.StatusOK, loading)
-	return false
+	return false, false
 }
 
 // startWarm asks the warming service for one background warm of the tenant: the
@@ -247,8 +280,13 @@ func (h *AnalyticsHandlers) HandleDashboardAnalytics(c *gin.Context) {
 	}
 
 	// With no epinets there is nothing to warm: ComputeDashboard returns the empty dashboard.
-	if len(epinetIDs) > 0 && !h.rangeReady(c, tenantCtx, epinetIDs, startHour, endHour, gin.H{"dashboard": gin.H{"status": "loading"}}) {
-		return
+	refreshing := false
+	if len(epinetIDs) > 0 {
+		ready, stale := h.rangeReady(c, tenantCtx, epinetIDs, startHour, endHour, gin.H{"dashboard": gin.H{"status": "loading"}})
+		if !ready {
+			return
+		}
+		refreshing = stale
 	}
 
 	dashboard, err := h.dashboardAnalyticsService.ComputeDashboard(tenantCtx, startHour, endHour)
@@ -260,7 +298,7 @@ func (h *AnalyticsHandlers) HandleDashboardAnalytics(c *gin.Context) {
 	h.logger.Analytics().Info("Dashboard analytics request completed", "startHour", startHour, "endHour", endHour, "duration", time.Since(start))
 	h.logger.Perf().Info("Performance for HandleDashboardAnalytics request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
 
-	c.JSON(http.StatusOK, gin.H{"dashboard": dashboard})
+	respondAnalytics(c, gin.H{"dashboard": dashboard}, refreshing)
 }
 
 // HandleStoryfragmentAnalytics handles GET /api/v1/analytics/storyfragments
@@ -289,7 +327,8 @@ func (h *AnalyticsHandlers) HandleStoryfragmentAnalytics(c *gin.Context) {
 		return
 	}
 
-	if !h.rangeReady(c, tenantCtx, epinetIDs, startHour, endHour, gin.H{"storyfragments": gin.H{"status": "loading"}}) {
+	ready, refreshing := h.rangeReady(c, tenantCtx, epinetIDs, startHour, endHour, gin.H{"storyfragments": gin.H{"status": "loading"}})
+	if !ready {
 		return
 	}
 
@@ -302,7 +341,7 @@ func (h *AnalyticsHandlers) HandleStoryfragmentAnalytics(c *gin.Context) {
 	h.logger.Analytics().Info("Storyfragment analytics request completed", "epinetCount", len(epinetIDs), "startHour", startHour, "endHour", endHour, "duration", time.Since(start))
 	h.logger.Perf().Info("Performance for HandleStoryfragmentAnalytics request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
 
-	c.JSON(http.StatusOK, gin.H{"storyfragments": storyfragments})
+	respondAnalytics(c, gin.H{"storyfragments": storyfragments}, refreshing)
 }
 
 // HandleLeadMetrics handles GET /api/v1/analytics/leads
@@ -328,8 +367,13 @@ func (h *AnalyticsHandlers) HandleLeadMetrics(c *gin.Context) {
 	}
 
 	// Lead counts come from the database; with no epinets there is nothing to warm.
-	if len(epinetIDs) > 0 && !h.rangeReady(c, tenantCtx, epinetIDs, startHour, endHour, gin.H{"leads": gin.H{"status": "loading"}}) {
-		return
+	refreshing := false
+	if len(epinetIDs) > 0 {
+		ready, stale := h.rangeReady(c, tenantCtx, epinetIDs, startHour, endHour, gin.H{"leads": gin.H{"status": "loading"}})
+		if !ready {
+			return
+		}
+		refreshing = stale
 	}
 
 	leadMetrics, err := h.leadAnalyticsService.ComputeLeadMetrics(tenantCtx, startHour, endHour)
@@ -341,7 +385,7 @@ func (h *AnalyticsHandlers) HandleLeadMetrics(c *gin.Context) {
 	h.logger.Analytics().Info("Lead analytics request completed", "startHour", startHour, "endHour", endHour, "duration", time.Since(start))
 	h.logger.Perf().Info("Performance for HandleLeadMetrics request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
 
-	c.JSON(http.StatusOK, gin.H{"leads": leadMetrics})
+	respondAnalytics(c, gin.H{"leads": leadMetrics}, refreshing)
 }
 
 // HandleAllAnalytics provides a composite analytics response.
@@ -371,13 +415,14 @@ func (h *AnalyticsHandlers) HandleAllAnalytics(c *gin.Context) {
 	}
 	epinetID := epinetIDs[0]
 
-	if !h.rangeReady(c, tenantCtx, epinetIDs, startHour, endHour, gin.H{
+	ready, refreshing := h.rangeReady(c, tenantCtx, epinetIDs, startHour, endHour, gin.H{
 		"dashboard":          gin.H{"status": "loading"},
 		"leads":              gin.H{"status": "loading"},
 		"epinet":             gin.H{"status": "loading"},
 		"userCounts":         []services.UserCount{},
-		"hourlyNodeActivity": make(services.HourlyActivity),
-	}) {
+		"hourlyNodeActivity": services.NewHourlyActivity(),
+	})
+	if !ready {
 		return
 	}
 
@@ -385,7 +430,7 @@ func (h *AnalyticsHandlers) HandleAllAnalytics(c *gin.Context) {
 	var leadMetrics *services.LeadMetrics
 	var epinet *services.SankeyDiagram
 	var userCounts []services.UserCount
-	var hourlyNodeActivity services.HourlyActivity
+	var hourlyNodeActivity *services.HourlyActivity
 	var availableFilters []services.AvailableFilter
 	var wg sync.WaitGroup
 	errChan := make(chan error, 5)
@@ -481,14 +526,15 @@ func (h *AnalyticsHandlers) HandleAllAnalytics(c *gin.Context) {
 	h.logger.Analytics().Info("All analytics request completed", "startHour", startHour, "endHour", endHour, "duration", time.Since(start))
 	h.logger.Perf().Info("Performance for HandleAllAnalytics request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
 
-	c.JSON(http.StatusOK, gin.H{
+	body := gin.H{
 		"dashboard":          dashboard,
 		"leads":              leadMetrics,
 		"epinet":             epinet,
-		"userCounts":         userCounts,
 		"hourlyNodeActivity": hourlyNodeActivity,
 		"availableFilters":   availableFilters,
-	})
+	}
+	setUserCounts(body, userCounts)
+	respondAnalytics(c, body, refreshing)
 }
 
 // respondAllAnalyticsWithoutEpinets answers /analytics/all for a tenant with no
@@ -510,7 +556,7 @@ func (h *AnalyticsHandlers) respondAllAnalyticsWithoutEpinets(c *gin.Context, te
 		"leads":              leadMetrics,
 		"epinet":             &services.SankeyDiagram{Title: "User Journey Flow", Nodes: []services.SankeyNode{}, Links: []services.SankeyLink{}},
 		"userCounts":         []services.UserCount{},
-		"hourlyNodeActivity": make(services.HourlyActivity),
+		"hourlyNodeActivity": services.NewHourlyActivity(),
 		"availableFilters":   []services.AvailableFilter{},
 	})
 }
@@ -538,8 +584,13 @@ func (h *AnalyticsHandlers) HandleContentSummary(c *gin.Context) {
 	}
 
 	// With no epinets there is nothing to warm: ComputeDashboard returns no hot content.
-	if len(epinetIDs) > 0 && !h.rangeReady(c, tenantCtx, epinetIDs, startHour, endHour, gin.H{"hotContent": nil}) {
-		return
+	refreshing := false
+	if len(epinetIDs) > 0 {
+		ready, stale := h.rangeReady(c, tenantCtx, epinetIDs, startHour, endHour, gin.H{"hotContent": nil, "status": "loading"})
+		if !ready {
+			return
+		}
+		refreshing = stale
 	}
 
 	dashboard, err := h.dashboardAnalyticsService.ComputeDashboard(tenantCtx, startHour, endHour)
@@ -551,7 +602,7 @@ func (h *AnalyticsHandlers) HandleContentSummary(c *gin.Context) {
 	h.logger.Analytics().Info("Content summary request completed", "hotContentCount", len(dashboard.HotContent), "duration", time.Since(start))
 	h.logger.Perf().Info("Performance for HandleContentSummary", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
 
-	c.JSON(http.StatusOK, gin.H{"hotContent": dashboard.HotContent})
+	respondAnalytics(c, gin.H{"hotContent": dashboard.HotContent}, refreshing)
 }
 
 // HandleLeadsDownload processes requests to export lead data as a downloadable file.

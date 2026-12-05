@@ -43,6 +43,12 @@ func TestRangeCacheStatusChecksEveryEpinet(t *testing.T) {
 	if status.Action == "proceed" {
 		t.Fatal("a missing hour of the second epinet was not seen")
 	}
+	if !status.FoundAny {
+		t.Error("FoundAny false although bins exist")
+	}
+	if got := m.GetRangeCacheStatus(rangeStatusTenant, []string{"no-bins"}, 168, 0); got.FoundAny || got.Action != "load_range" {
+		t.Errorf("an epinet with no bins: %+v; want load_range and FoundAny false", got)
+	}
 	if len(status.MissingHours) != 30 {
 		t.Errorf("%d missing hours; want 30, each listed once", len(status.MissingHours))
 	}

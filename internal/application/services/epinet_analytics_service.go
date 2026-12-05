@@ -520,7 +520,7 @@ func (s *EpinetAnalyticsService) shouldIncludeVisitor(visitorID string, filters 
 
 	isKnown := false
 	if stepData != nil {
-		isKnown = stepData.KnownVisitors[visitorID]
+		isKnown = stepData.Visitors[visitorID]
 	}
 
 	switch filters.VisitorType {

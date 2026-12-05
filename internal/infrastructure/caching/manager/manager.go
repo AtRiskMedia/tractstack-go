@@ -134,6 +134,7 @@ func (m *Manager) GetRangeCacheStatus(tenantID string, epinetIDs []string, start
 	currentHourExpired := false
 	historicalMissing := false
 	onlyRecent := true
+	foundAny := false
 
 	addMissing := func(hourKey string) {
 		if listed[hourKey] {
@@ -153,6 +154,9 @@ func (m *Manager) GetRangeCacheStatus(tenantID string, epinetIDs []string, start
 
 	for _, epinetID := range epinetIDs {
 		foundBins, missingKeys := m.GetHourlyEpinetRange(tenantID, epinetID, hourKeys)
+		if len(foundBins) > 0 {
+			foundAny = true
+		}
 
 		for _, missingKey := range missingKeys {
 			addMissing(missingKey)
@@ -184,7 +188,15 @@ func (m *Manager) GetRangeCacheStatus(tenantID string, epinetIDs []string, start
 		CurrentHourExpired: currentHourExpired,
 		HistoricalComplete: !historicalMissing,
 		MissingHours:       missingHours,
+		FoundAny:           foundAny,
 	}
+}
+
+// TouchAnalyticsRequest records that an analytics request read the tenant's bins
+// now. Only the analytics handlers call it; warms do not, so the idle eviction sees
+// whether anyone is looking.
+func (m *Manager) TouchAnalyticsRequest(tenantID string) {
+	m.analyticsStore.TouchRequest(tenantID)
 }
 
 // GetHourlyEpinetBin retrieves a cached hourly bin for a specific Epinet.

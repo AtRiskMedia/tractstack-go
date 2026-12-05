@@ -135,14 +135,13 @@ func (s *DashboardAnalyticsService) computeVisitorBreakdowns(tenantCtx *tenant.C
 		bins, _ := tenantCtx.CacheManager.GetHourlyEpinetRange(tenantCtx.TenantID, epinet.ID, hourKeys)
 		for _, bin := range bins {
 			for _, stepData := range bin.Data.Steps {
-				for visitorID := range stepData.Visitors {
+				for visitorID, isKnown := range stepData.Visitors {
 					allVisitors[visitorID] = true
-				}
-				for visitorID := range stepData.KnownVisitors {
-					knownVisitors[visitorID] = true
-				}
-				for visitorID := range stepData.AnonymousVisitors {
-					anonymousVisitors[visitorID] = true
+					if isKnown {
+						knownVisitors[visitorID] = true
+					} else {
+						anonymousVisitors[visitorID] = true
+					}
 				}
 			}
 		}

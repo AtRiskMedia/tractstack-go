@@ -22,11 +22,11 @@ type HourlyEpinetData struct {
 
 // HourlyEpinetStepData contains visitor data for a specific epinet step
 type HourlyEpinetStepData struct {
-	Visitors          map[string]bool `json:"visitors"`          // Set of visitor IDs
-	KnownVisitors     map[string]bool `json:"knownVisitors"`     // Set of known visitor IDs
-	AnonymousVisitors map[string]bool `json:"anonymousVisitors"` // Set of anonymous visitor IDs
-	Name              string          `json:"name"`
-	StepIndex         int             `json:"stepIndex"`
+	// Visitors holds every visitor who reached the step in the hour; the value is
+	// true when the visitor was known (had a lead) when the bin was computed.
+	Visitors  map[string]bool `json:"visitors"`
+	Name      string          `json:"name"`
+	StepIndex int             `json:"stepIndex"`
 }
 
 // HourlyEpinetTransitionData contains visitor transition data between steps
@@ -140,6 +140,9 @@ type RangeCacheStatus struct {
 	CurrentHourExpired bool
 	HistoricalComplete bool
 	MissingHours       []string
+	// FoundAny is true when any bin of the range exists, fresh or expired: the
+	// request can then be answered from what exists while a refresh runs.
+	FoundAny bool
 }
 
 // EpinetConfig represents a simplified epinet structure for analytics processing.

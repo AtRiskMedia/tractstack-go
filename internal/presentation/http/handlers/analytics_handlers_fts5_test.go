@@ -22,9 +22,9 @@ import (
 )
 
 // newAnalyticsTestRouter serves the analytics routes for one tenant whose database
-// has the full schema and the given epinet ids. It returns the router and the
-// warming service the handlers use.
-func newAnalyticsTestRouter(t *testing.T, tenantID string, epinetIDs ...string) (*gin.Engine, *services.WarmingService) {
+// has the full schema and the given epinet ids. It returns the router, the warming
+// service the handlers use and the tenant context (to seed bins).
+func newAnalyticsTestRouter(t *testing.T, tenantID string, epinetIDs ...string) (*gin.Engine, *services.WarmingService, *tenant.Context) {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
 
@@ -82,7 +82,7 @@ func newAnalyticsTestRouter(t *testing.T, tenantID string, epinetIDs ...string) 
 	router.GET("/analytics/leads", setTenant, h.HandleLeadMetrics)
 	router.GET("/analytics/all", setTenant, h.HandleAllAnalytics)
 	router.GET("/analytics/content-summary", setTenant, h.HandleContentSummary)
-	return router, warming
+	return router, warming, tenantCtx
 }
 
 func getJSON(t *testing.T, router *gin.Engine, path string) (int, map[string]any) {
@@ -109,7 +109,7 @@ func assertNoWarmStarted(t *testing.T, warming *services.WarmingService, tenantI
 // An unknown epinet id gets 404 before any cache check, and starts no warm.
 func TestEpinetSankeyUnknownID404(t *testing.T) {
 	tenantID := "epinet-404-tenant"
-	router, warming := newAnalyticsTestRouter(t, tenantID, "known-epinet")
+	router, warming, _ := newAnalyticsTestRouter(t, tenantID, "known-epinet")
 
 	code, body := getJSON(t, router, "/analytics/epinet/no-such-epinet")
 	if code != http.StatusNotFound || body["error"] != "epinet not found" {
@@ -122,7 +122,7 @@ func TestEpinetSankeyUnknownID404(t *testing.T) {
 // from every range handler, and no warm starts.
 func TestAllAnalyticsNoEpinets(t *testing.T) {
 	tenantID := "no-epinets-tenant"
-	router, warming := newAnalyticsTestRouter(t, tenantID)
+	router, warming, _ := newAnalyticsTestRouter(t, tenantID)
 
 	code, body := getJSON(t, router, "/analytics/all")
 	if code != http.StatusOK {
@@ -142,6 +142,9 @@ func TestAllAnalyticsNoEpinets(t *testing.T) {
 	}
 	if uc, ok := body["userCounts"].([]any); !ok || len(uc) != 0 {
 		t.Errorf("/all userCounts %v; want []", body["userCounts"])
+	}
+	if activity, ok := body["hourlyNodeActivity"].(map[string]any); !ok || activity["visitors"] == nil || activity["hours"] == nil {
+		t.Errorf("/all hourlyNodeActivity %v; want {visitors: [], hours: {}}", body["hourlyNodeActivity"])
 	}
 	if af, ok := body["availableFilters"].([]any); !ok || len(af) != 0 {
 		t.Errorf("/all availableFilters %v; want []", body["availableFilters"])
