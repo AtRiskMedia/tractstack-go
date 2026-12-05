@@ -63,7 +63,8 @@ func SetupRoutes(container *container.Container, streamCtx context.Context) *gin
 	// API routes with tenant middleware
 	api := r.Group("/api/v1")
 	api.Use(middleware.TenantMiddleware(container.TenantManager))
-	api.Use(middleware.DomainValidationMiddleware(container.TenantManager))
+	// After the tenant is resolved and before any route's own auth: an Origin must be the tenant's.
+	api.Use(middleware.TenantOriginMiddleware(container.Logger))
 
 	registerTenantRoutes(hooksAPI, api, container, sysopHandlers, multiTenantHandlers, streamCtx)
 
@@ -262,7 +263,7 @@ func registerTenantRoutes(
 	googleGroup := api.Group("/google")
 	googleGroup.Use(authHandlers.AuthMiddleware())
 	{
-		googleGroup.GET("/oauth/start", googleHandlers.HandleOAuthStart)
+		googleGroup.POST("/oauth/start", googleHandlers.HandleOAuthStart)
 		googleGroup.GET("/oauth/status", googleHandlers.HandleOAuthStatus)
 		googleGroup.POST("/oauth/disconnect", authHandlers.AdminOnlyMiddleware(), googleHandlers.HandleOAuthDisconnect)
 	}

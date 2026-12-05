@@ -147,6 +147,21 @@ func TestEnsureTenantRegistryFreshInstallSeedsDefault(t *testing.T) {
 	}
 }
 
+// The fresh-install seed registers no domain: "*" means nothing to the origin rule, so
+// it is not written.
+func TestEnsureTenantRegistrySeedsNoWildcard(t *testing.T) {
+	useTestBackend(t)
+	registry, err := EnsureTenantRegistry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range []*Registry{registry, readRegistryFile(t)} {
+		if domains := r.Tenants["default"].Domains; len(domains) != 0 {
+			t.Fatalf("seeded default domains %q; want none", domains)
+		}
+	}
+}
+
 func TestEnsureTenantRegistryRefusesWhenTenantConfigExists(t *testing.T) {
 	cases := map[string]func(t *testing.T){
 		"missing file": func(t *testing.T) {},
@@ -198,7 +213,6 @@ func TestUpdateRegistryConcurrentKeepsAllRows(t *testing.T) {
 				default:
 				}
 				_ = detector.GetTenantStatus("default")
-				_ = detector.ValidateDomain("default", "example.com")
 				for range detector.GetRegistry().Tenants {
 				}
 			}

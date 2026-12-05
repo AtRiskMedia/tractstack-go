@@ -300,7 +300,8 @@ func UpdateRegistry(fn func(*Registry) error) (*Registry, error) {
 
 // EnsureTenantRegistry is called once at boot, before the tenant manager is built.
 // When tenants.json is missing, or holds no tenants, it seeds a registry with only
-// "default" as "inactive" (awaiting setup), but only on a fresh install: if any
+// "default" as "inactive" (awaiting setup) with no domains ("*" is not seeded: no
+// origin rule reads it as "any"), but only on a fresh install: if any
 // tenant config directory holds an env.json, it returns an error naming them and
 // writes nothing, so a lost registry stops boot instead of exposing setup.
 func EnsureTenantRegistry() (*Registry, error) {
@@ -328,7 +329,7 @@ func EnsureTenantRegistry() (*Registry, error) {
 		Tenants: map[string]Info{
 			"default": {
 				TenantID:     "default",
-				Domains:      []string{"*"},
+				Domains:      []string{},
 				Status:       "inactive",
 				DatabaseType: "",
 			},

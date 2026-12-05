@@ -84,26 +84,6 @@ func (d *Detector) hasConfigDirectory(tenantID string) bool {
 	return false
 }
 
-// ValidateDomain checks if the request domain is allowed for the tenant
-func (d *Detector) ValidateDomain(tenantID, domain string) bool {
-	tenantInfo, exists := d.registry.Load().Tenants[tenantID]
-	if !exists {
-		return false
-	}
-
-	// Check if any domain is allowed
-	for _, allowedDomain := range tenantInfo.Domains {
-		if allowedDomain == "*" {
-			return true
-		}
-		if strings.EqualFold(allowedDomain, domain) {
-			return true
-		}
-	}
-
-	return false
-}
-
 // GetTenantStatus returns the current status of a tenant
 func (d *Detector) GetTenantStatus(tenantID string) string {
 	if tenantInfo, exists := d.registry.Load().Tenants[tenantID]; exists {

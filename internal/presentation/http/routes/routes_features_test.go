@@ -99,7 +99,7 @@ var openRoutes = []string{
 	"GET /api/v1/bunny/library/status",
 	"POST /api/v1/bunny/library/apply-recommended",
 	"GET /api/v1/google/oauth/callback",
-	"GET /api/v1/google/oauth/start",
+	"POST /api/v1/google/oauth/start",
 	"GET /api/v1/google/oauth/status",
 	"POST /api/v1/google/oauth/disconnect",
 	"GET /api/v1/config/brand",
