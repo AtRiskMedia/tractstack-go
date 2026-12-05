@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -142,11 +143,30 @@ func (h *ConfigHandlers) UpdateBrandConfig(c *gin.Context) {
 	// The update is applied to the published brand config, and the asset and CSS files
 	// are written, inside UpdateBrand, which serialises brand saves. Replaced or
 	// removed asset files are deleted only once the new brand.json is saved.
+	// Each changed field is checked against the caller's role and its rule first, on
+	// the published config, so a refused update writes nothing.
+	principal := getPrincipal(c)
+	lookups := services.BrandLookups{
+		StoryFragmentSlugExists: func(slug string) (bool, error) {
+			node, err := tenantCtx.StoryFragmentRepo().FindBySlug(tenantCtx.TenantID, slug)
+			return node != nil, err
+		},
+		TractStackSlugExists: func(slug string) (bool, error) {
+			node, err := tenantCtx.TractStackRepo().FindBySlug(tenantCtx.TenantID, slug)
+			return node != nil, err
+		},
+	}
 	var replacedAssets []string
+	homeSlugChanged := false
 	if _, err := h.configService.UpdateBrand(tenantCtx, func(cfg *tenant.Config) error {
 		if cfg.BrandConfig == nil {
 			return errors.New("Brand configuration not loaded")
 		}
+		changed, err := services.AuthoriseBrandUpdate(principal, cfg.BrandConfig, &request, tenantCtx.Domains, lookups)
+		if err != nil {
+			return err
+		}
+		homeSlugChanged = slices.Contains(changed, "HOME_SLUG")
 		updatedConfig, replaced, err := h.configService.ProcessBrandConfigUpdate(mediaPath, &request, cfg.BrandConfig)
 		if err != nil {
 			return err
@@ -155,6 +175,14 @@ func (h *ConfigHandlers) UpdateBrandConfig(c *gin.Context) {
 		replacedAssets = replaced
 		return nil
 	}); err != nil {
+		if refused, ok := services.IsBrandUpdateError(err); ok {
+			status := http.StatusBadRequest
+			if refused.Forbidden {
+				status = http.StatusForbidden
+			}
+			c.JSON(status, gin.H{"error": refused.Message})
+			return
+		}
 		if errors.Is(err, services.ErrBrandAssetValue) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
@@ -169,6 +197,10 @@ func (h *ConfigHandlers) UpdateBrandConfig(c *gin.Context) {
 		return
 	}
 	h.configService.RemoveBrandAssets(mediaPath, replacedAssets)
+	// The home slug is baked into cached disclosure-widget links.
+	if homeSlugChanged && tenantCtx.CacheManager != nil {
+		tenantCtx.CacheManager.InvalidateHTMLChunkCache(tenantCtx.TenantID)
+	}
 
 	h.logger.System().Info("Update brand config request completed", "duration", time.Since(start))
 	h.logger.Perf().Info("Performance for UpdateBrandConfig request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)

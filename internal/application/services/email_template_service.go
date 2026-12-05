@@ -87,14 +87,12 @@ func (s *EmailTemplateService) ListTemplates(tenantID string) (map[string][]tena
 
 // Compile renders the EmailTemplate into its final subject and HTML body strings.
 // This serves as the single source of truth for rendering logic used by both
-// the background worker and the real-time previewer.
-func (s *EmailTemplateService) Compile(tmpl *EmailTemplate, data map[string]any, brand *types.BrandConfig) (string, string, error) {
-	siteURL := "https://tractstack.com"
+// the background worker and the real-time previewer. siteBase is the tenant's link
+// base (TenantSiteBase); with an empty base, scheme-less links are dropped.
+func (s *EmailTemplateService) Compile(tmpl *EmailTemplate, data map[string]any, brand *types.BrandConfig, siteBase string) (string, string, error) {
+	siteURL := strings.TrimSpace(siteBase)
 	footerText := ""
 	if brand != nil {
-		if s := strings.TrimSpace(brand.SiteURL); s != "" {
-			siteURL = s
-		}
 		footerText = strings.TrimSpace(brand.Slogan)
 	}
 

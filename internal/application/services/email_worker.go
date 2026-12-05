@@ -236,7 +236,7 @@ func (w *EmailWorker) send(tenantCtx *tenant.Context, message *emailoutbox.Messa
 		return fmt.Errorf("failed to retrieve template schema: %w", err)
 	}
 
-	compiledSubject, finalHTML, err := w.emailTemplateService.Compile(templateConfig, message.Data, tenantCtx.Config.BrandConfig)
+	compiledSubject, finalHTML, err := w.emailTemplateService.Compile(templateConfig, message.Data, tenantCtx.Config.BrandConfig, TenantSiteBase(tenantCtx))
 	if err != nil {
 		return fmt.Errorf("failed to compile email: %w", err)
 	}

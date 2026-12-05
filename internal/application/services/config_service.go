@@ -89,6 +89,9 @@ type BrandConfigUpdateRequest struct {
 
 	// Shopify booking sub-system
 	Scheduling *types.Scheduling `json:"SCHEDULING,omitempty"`
+
+	// The Shopify page's setup helper; "dismiss" stores false
+	ShowShopifyHelper *bool `json:"SHOW_SHOPIFY_HELPER,omitempty"`
 }
 
 // AdvancedConfigUpdateRequest holds the request structure for advanced config updates
@@ -137,6 +140,8 @@ func NormalizeBrandSender(request *BrandConfigUpdateRequest) error {
 	}
 	return nil
 }
+
+var hexColourPattern = regexp.MustCompile("^[a-fA-F0-9]{6}$")
 
 // ErrBrandAssetValue marks a brand asset field whose value is neither empty nor the
 // stored one: stored asset paths are only ever the ones the server wrote.
@@ -605,11 +610,13 @@ func (c *ConfigService) updateBrandConfigFields(config *types.BrandConfig, reque
 
 	// The five asset fields are applied by processBase64Assets.
 
-	if request.SiteInit != nil {
-		config.SiteInit = *request.SiteInit
-	}
+	// SITE_INIT is one-way: ProcessBrandConfigUpdate sets it when the request sends
+	// true, and false is ignored (the hydration home-slug step echoes it).
 	if request.OpenDemo != nil {
 		config.OpenDemo = *request.OpenDemo
+	}
+	if request.ShowShopifyHelper != nil {
+		config.ShowShopifyHelper = *request.ShowShopifyHelper
 	}
 
 	// Update known resources (already properly protected with != nil)
@@ -686,24 +693,11 @@ func (c *ConfigService) saveDesignLibrary(tenantID string, designLibrary *types.
 }
 
 func (c *ConfigService) updateBrandColorsInCustomCSS(mediaPath, brandColours string) error {
-	// Parse comma-separated colors
-	colors := strings.Split(brandColours, ",")
-	if len(colors) != 8 {
-		return fmt.Errorf("expected 8 brand colors, got %d", len(colors))
-	}
-
-	// Validate colors are valid hex
-	hexPattern := regexp.MustCompile("^[a-fA-F0-9]{6}$")
-	for i, color := range colors {
-		color = strings.TrimSpace(color)
-		if len(color) != 6 {
-			return fmt.Errorf("invalid hex color at position %d: %s", i+1, color)
-		}
-		// Validate hex characters
-		if !hexPattern.MatchString(color) {
-			return fmt.Errorf("invalid hex color at position %d: %s", i+1, color)
-		}
-		colors[i] = color
+	// AuthoriseBrandUpdate has already refused an invalid value with a 400; this
+	// parse only trims the eight colours.
+	colors, err := parseBrandColours(brandColours)
+	if err != nil {
+		return err
 	}
 
 	// CSS file paths

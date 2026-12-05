@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"net/url"
 	"strings"
 	"time"
 
@@ -309,11 +310,11 @@ func (a *AuthService) RequestPasswordReset(email string, tenantCtx *tenant.Conte
 	if err := tenantCtx.AdminTokenRepo().Store(tok); err != nil {
 		return
 	}
-	base := resetLinkBase(tenantCtx)
+	base := TenantSiteBase(tenantCtx)
 	if base == "" {
 		return
 	}
-	resetURL := fmt.Sprintf("%s/storykeep/reset?token=%s", strings.TrimRight(base, "/"), raw)
+	resetURL := fmt.Sprintf("%s/storykeep/reset?token=%s", base, raw)
 	if err := a.emailWorker.Enqueue(tenantCtx, EmailJob{
 		To:           []string{admin.Email},
 		Category:     "system",
@@ -328,19 +329,53 @@ func (a *AuthService) RequestPasswordReset(email string, tenantCtx *tenant.Conte
 	}
 }
 
-func resetLinkBase(tenantCtx *tenant.Context) string {
-	if tenantCtx.Config.BrandConfig != nil && tenantCtx.Config.BrandConfig.SiteURL != "" {
-		return tenantCtx.Config.BrandConfig.SiteURL
+// TenantSiteBase is the base of every link the server emails (password reset, lead
+// activation, email templates). When the tenant has registered hosts (not "*", not
+// localhost or 127.0.0.1), SITE_URL is used only if its host is one of them, else
+// https://<first such host>. With no registered host (self-host and dev installs,
+// "*"), SITE_URL as stored, which only the main admin can set. Otherwise "", and
+// callers send no link. It never falls back to a host the tenant does not own.
+func TenantSiteBase(tenantCtx *tenant.Context) string {
+	siteURL := ""
+	if tenantCtx.Config != nil && tenantCtx.Config.BrandConfig != nil {
+		siteURL = strings.TrimRight(strings.TrimSpace(tenantCtx.Config.BrandConfig.SiteURL), "/")
 	}
-	for _, d := range tenantCtx.Domains {
-		if d != "" && d != "*" && !strings.HasPrefix(d, "localhost") && !strings.HasPrefix(d, "127.0.0.1") {
-			if strings.HasPrefix(d, "http://") || strings.HasPrefix(d, "https://") {
-				return d
-			}
-			return "https://" + d
+	hosts := registeredHosts(tenantCtx.Domains)
+	if len(hosts) == 0 {
+		return siteURL
+	}
+	if siteURL != "" {
+		if u, err := url.Parse(siteURL); err == nil && containsString(hosts, strings.ToLower(u.Hostname())) {
+			return siteURL
 		}
 	}
-	return ""
+	return "https://" + hosts[0]
+}
+
+// registeredHosts returns the lower-case host of each registered domain, skipping "*",
+// localhost and 127.0.0.1. An entry may carry a scheme and port
+// ("http://localhost:4321").
+func registeredHosts(domains []string) []string {
+	var hosts []string
+	for _, d := range domains {
+		d = strings.TrimSpace(d)
+		if d == "" || d == "*" {
+			continue
+		}
+		if !strings.Contains(d, "://") {
+			d = "https://" + d
+		}
+		u, err := url.Parse(d)
+		if err != nil {
+			continue
+		}
+		host := strings.ToLower(u.Hostname())
+		if host == "" || host == "localhost" || host == "127.0.0.1" {
+			continue
+		}
+		hosts = append(hosts, host)
+	}
+	return hosts
 }
 
 // PasswordTokenStatus returns whether a raw reset token is valid.

@@ -462,11 +462,11 @@ func TestEmailOutboxDataRoundTripCompilesShippedTemplates(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
-		wantSubject, wantHTML, err := templates.Compile(tmpl, original, brand)
+		wantSubject, wantHTML, err := templates.Compile(tmpl, original, brand, TenantSiteBase(o.tenantCtx))
 		if err != nil {
 			t.Fatalf("%s from the original data: %v", name, err)
 		}
-		gotSubject, gotHTML, err := templates.Compile(tmpl, due[0].Data, brand)
+		gotSubject, gotHTML, err := templates.Compile(tmpl, due[0].Data, brand, TenantSiteBase(o.tenantCtx))
 		if err != nil {
 			t.Fatalf("%s from the round-tripped data: %v", name, err)
 		}

@@ -90,7 +90,7 @@ func (h *EmailTemplateHandlers) HandleSaveTemplate(c *gin.Context) {
 		return
 	}
 
-	siteURL := tenantCtx.Config.BrandConfig.SiteURL
+	siteURL := services.TenantSiteBase(tenantCtx)
 	rawHTML, err := services.ParseEmailBlocks(templateData.Blocks, siteURL, map[string]any{})
 	if err != nil {
 		h.logger.System().Warn("Pre-flight validation failed: invalid blocks", "error", err, "tenantId", tenantCtx.TenantID)
@@ -132,7 +132,7 @@ func (h *EmailTemplateHandlers) HandlePreviewTemplate(c *gin.Context) {
 		return
 	}
 
-	subject, body, err := h.emailTemplateService.Compile(&req.Template, req.Data, tenantCtx.Config.BrandConfig)
+	subject, body, err := h.emailTemplateService.Compile(&req.Template, req.Data, tenantCtx.Config.BrandConfig, services.TenantSiteBase(tenantCtx))
 	if err != nil {
 		h.logger.System().Error("Failed to compile email preview", "error", err, "tenantId", tenantCtx.TenantID)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to compile preview"})

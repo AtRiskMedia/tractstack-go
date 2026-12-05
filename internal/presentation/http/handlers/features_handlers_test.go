@@ -23,6 +23,9 @@ type featuresTestSite struct {
 	t      *testing.T
 	router *gin.Engine
 	dir    string
+	// principal is the signed-in caller every request carries: the main admin unless a
+	// test sets another (nil is signed out).
+	principal *services.AdminPrincipal
 }
 
 func newFeaturesTestSite(t *testing.T, env map[string]any, brand map[string]any) *featuresTestSite {
@@ -33,7 +36,11 @@ func newFeaturesTestSite(t *testing.T, env map[string]any, brand map[string]any)
 	config.BackendPath = t.TempDir()
 	t.Cleanup(func() { config.BackendPath = previous })
 
-	site := &featuresTestSite{t: t, dir: filepath.Join(config.BackendPath, "config", "default")}
+	site := &featuresTestSite{
+		t:         t,
+		dir:       filepath.Join(config.BackendPath, "config", "default"),
+		principal: &services.AdminPrincipal{Role: "admin", IsMain: true, Username: "admin"},
+	}
 	if err := os.MkdirAll(site.dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -58,6 +65,9 @@ func newFeaturesTestSite(t *testing.T, env map[string]any, brand map[string]any)
 			t.Fatalf("load tenant config: %v", err)
 		}
 		c.Set("tenant", &tenant.Context{TenantID: "default", Config: cfg})
+		if site.principal != nil {
+			setPrincipal(c, site.principal)
+		}
 	})
 	site.router.GET("/config/features", configHandlers.GetFeatures)
 	site.router.PUT("/config/features", configHandlers.UpdateFeature)

@@ -131,12 +131,9 @@ func (a *AuthService) CreateLead(firstName, email, password, contactPersona, sho
 		return nil, fmt.Errorf("token generation failed")
 	}
 
-	if a.emailWorker != nil {
-		siteURL := tenantCtx.Config.BrandConfig.SiteURL
-		if siteURL == "" {
-			siteURL = "https://tractstack.com"
-		}
-		activationURL := fmt.Sprintf("%s/storykeep/init?token=%s", siteURL, token)
+	// No link base (no registered host and no SITE_URL): no activation email.
+	if siteBase := TenantSiteBase(tenantCtx); a.emailWorker != nil && siteBase != "" {
+		activationURL := fmt.Sprintf("%s/storykeep/init?token=%s", siteBase, token)
 
 		if err := a.emailWorker.Enqueue(tenantCtx, EmailJob{
 			To:           []string{email},
