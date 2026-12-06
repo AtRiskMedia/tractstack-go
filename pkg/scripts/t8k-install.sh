@@ -860,7 +860,7 @@ server {
     ssl_certificate_key /home/t8k/etc/letsencrypt/live/${DOMAIN}/privkey.pem;
     
     location / {
-        proxy_pass http://localhost:${ALLOCATED_ASTRO_PORT};
+        proxy_pass http://127.0.0.1:${ALLOCATED_ASTRO_PORT};
         proxy_set_header Host \$host;
         proxy_set_header X-Real-IP \$remote_addr;
         proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
@@ -920,7 +920,7 @@ server {
     ssl_certificate_key /home/t8k/etc/letsencrypt/live/${DOMAIN}/privkey.pem;
     
     location / {
-        proxy_pass http://localhost:${ALLOCATED_ASTRO_PORT};
+        proxy_pass http://127.0.0.1:${ALLOCATED_ASTRO_PORT};
         proxy_set_header Host \$host;
         proxy_set_header X-Real-IP \$remote_addr;
         proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
@@ -988,7 +988,7 @@ server {
     ssl_certificate_key /home/t8k/etc/letsencrypt/live/${DOMAIN}/privkey.pem;
     
     location / {
-        proxy_pass http://localhost:${ALLOCATED_ASTRO_PORT};
+        proxy_pass http://127.0.0.1:${ALLOCATED_ASTRO_PORT};
         proxy_set_header Host \$host;
         proxy_set_header X-Real-IP \$remote_addr;
         proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
@@ -1192,7 +1192,7 @@ if (fs.existsSync(portsFile)) {
     const appPath = (siteId === 'main') ? '/home/t8k/src/my-tractstack' : `/home/t8k/sites/${siteId}/src/my-tractstack`;
     const appName = `astro-${siteId}`;
     if (fs.existsSync(path.join(appPath, 'dist/server/entry.mjs'))) {
-      apps.push({ name: appName, script: 'dist/server/entry.mjs', cwd: appPath, env: { NODE_ENV: 'production', PORT: astroPort, HOST: '0.0.0.0' } });
+      apps.push({ name: appName, script: 'dist/server/entry.mjs', cwd: appPath, env: { NODE_ENV: 'production', PORT: astroPort, HOST: '127.0.0.1' } });
     }
   });
 }
