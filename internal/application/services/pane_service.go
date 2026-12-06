@@ -713,13 +713,6 @@ func (s *PaneService) BulkUpdateFilePaneRelationships(tenantCtx *tenant.Context,
 		if paneID == "" {
 			return fmt.Errorf("pane ID cannot be empty")
 		}
-		existing, err := paneRepo.FindByID(tenantCtx.TenantID, paneID)
-		if err != nil {
-			return fmt.Errorf("failed to verify pane %s exists: %w", paneID, err)
-		}
-		if existing == nil {
-			return fmt.Errorf("pane %s not found", paneID)
-		}
 	}
 
 	if err := paneRepo.UpdateFilePaneRelationships(tenantCtx.TenantID, relationships); err != nil {

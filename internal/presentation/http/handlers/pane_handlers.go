@@ -389,6 +389,9 @@ func (h *PaneHandlers) BulkUpdateFilePaneRelationships(c *gin.Context) {
 	}
 
 	if err := h.paneService.BulkUpdateFilePaneRelationships(tenantCtx, relationships); err != nil {
+		if respondReferenceError(c, err) {
+			return
+		}
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}

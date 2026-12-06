@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/entities/content"
+	"github.com/AtRiskMedia/tractstack-go/internal/domain/repositories"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/security"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
@@ -169,6 +170,18 @@ func (s *ImageFileService) Delete(tenantCtx *tenant.Context, id string) error {
 	s.logger.Perf().Info("Performance for DeleteImageFile", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "imageFileId", id)
 
 	return nil
+}
+
+// DeleteIfUnused deletes an image file that a caller no longer needs. A file that a
+// pane or another resource still uses is kept, which is logged and is not an error.
+func (s *ImageFileService) DeleteIfUnused(tenantCtx *tenant.Context, id string) error {
+	err := s.Delete(tenantCtx, id)
+	var inUse *repositories.InUseError
+	if errors.As(err, &inUse) {
+		s.logger.Content().Info("Kept an image file that is still in use", "tenantId", tenantCtx.TenantID, "imagefileId", id, "usedBy", len(inUse.UsedBy))
+		return nil
+	}
+	return err
 }
 
 // removeDiskFiles removes an image's src and srcSet files from disk. Only paths under

@@ -122,14 +122,18 @@ func (r *ImageFileRepository) Store(tenantID string, imageFile *content.ImageFil
 	return nil
 }
 
-// Delete removes an image file record from the persistence layer by ID.
+// Delete removes an image file record by ID, unless a pane or a resource still uses
+// it: then it returns an InUseError listing them and deletes nothing.
 func (r *ImageFileRepository) Delete(tenantID, id string) error {
 	query := `DELETE FROM files WHERE id = ?`
 
 	start := time.Now()
 	r.logger.Database().Debug("Executing file delete", "id", id)
 
-	_, err := r.db.Exec(query, id)
+	err := deleteUnlessUsed(r.db, "files", "file", id, []string{
+		`SELECT p.id, p.title FROM file_panes fp JOIN panes p ON p.id = fp.pane_id WHERE fp.file_id = ? ORDER BY p.title`,
+		`SELECT r.id, r.title FROM file_resources fr JOIN resources r ON r.id = fr.resource_id WHERE fr.file_id = ? ORDER BY r.title`,
+	}, nil)
 	if err != nil {
 		r.logger.Database().Error("File delete failed", "error", err.Error(), "id", id)
 		return fmt.Errorf("failed to delete file: %w", err)

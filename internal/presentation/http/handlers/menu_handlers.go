@@ -231,6 +231,9 @@ func (h *MenuHandlers) DeleteMenu(c *gin.Context) {
 	}
 
 	if err := h.menuService.Delete(tenantCtx, menuID); err != nil {
+		if respondReferenceError(c, err) {
+			return
+		}
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}

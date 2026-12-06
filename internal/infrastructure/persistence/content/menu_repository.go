@@ -149,14 +149,16 @@ func (r *MenuRepository) Update(tenantID string, menu *content.MenuNode) error {
 	return nil
 }
 
-// Delete removes a menu node from the persistence layer by its ID.
+// Delete removes a menu by its ID, unless a page still uses it: then it returns an
+// InUseError listing those pages and deletes nothing.
 func (r *MenuRepository) Delete(tenantID, id string) error {
 	query := `DELETE FROM menus WHERE id = ?`
 
 	start := time.Now()
 	r.logger.Database().Debug("Executing menu delete", "id", id)
 
-	_, err := r.db.Exec(query, id)
+	err := deleteUnlessUsed(r.db, "menus", "menu", id,
+		[]string{`SELECT id, title FROM storyfragments WHERE menu_id = ? ORDER BY title`}, nil)
 	if err != nil {
 		r.logger.Database().Error("Menu delete failed", "error", err.Error(), "id", id)
 		return fmt.Errorf("failed to delete menu: %w", err)

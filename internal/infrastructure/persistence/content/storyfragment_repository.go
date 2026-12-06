@@ -141,6 +141,10 @@ func (r *StoryFragmentRepository) Store(tenantID string, storyFragment *content.
 		}
 	}()
 
+	if err := requirePageParents(tx, storyFragment); err != nil {
+		return err
+	}
+
 	query := `INSERT INTO storyfragments (id, title, slug, tractstack_id, menu_id, tailwind_background_colour, social_image_path, created, changed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
 	if _, err := tx.Exec(query, storyFragment.ID, storyFragment.Title, storyFragment.Slug, storyFragment.TractStackID, storyFragment.MenuID, storyFragment.TailwindBgColour, storyFragment.SocialImagePath, storyFragment.Created, storyFragment.Changed); err != nil {
 		return fmt.Errorf("failed to insert storyfragment: %w", err)
@@ -171,6 +175,10 @@ func (r *StoryFragmentRepository) Update(tenantID string, storyFragment *content
 		}
 	}()
 
+	if err := requirePageParents(tx, storyFragment); err != nil {
+		return err
+	}
+
 	query := `UPDATE storyfragments SET title = ?, slug = ?, tractstack_id = ?, menu_id = ?, tailwind_background_colour = ?, social_image_path = ?, changed = ? WHERE id = ?`
 	if _, err := tx.Exec(query, storyFragment.Title, storyFragment.Slug, storyFragment.TractStackID, storyFragment.MenuID, storyFragment.TailwindBgColour, storyFragment.SocialImagePath, storyFragment.Changed, storyFragment.ID); err != nil {
 		return fmt.Errorf("failed to update storyfragment: %w", err)
@@ -192,6 +200,19 @@ func (r *StoryFragmentRepository) Update(tenantID string, storyFragment *content
 	}
 
 	r.cache.SetStoryFragment(tenantID, storyFragment)
+	return nil
+}
+
+// requirePageParents checks that the tractstack and the menu a page names exist.
+func requirePageParents(tx *sql.Tx, storyFragment *content.StoryFragmentNode) error {
+	if err := requireRows(tx, "tractstacks", "tractstack", []string{storyFragment.TractStackID}); err != nil {
+		return err
+	}
+	if storyFragment.MenuID != nil {
+		if err := requireRows(tx, "menus", "menu", []string{*storyFragment.MenuID}); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -606,6 +627,10 @@ func (r *StoryFragmentRepository) UpdatePaneRelationships(_, storyFragmentID str
 			}
 		}
 	}()
+
+	if err := requireRows(tx, "panes", "pane", paneIDs); err != nil {
+		return err
+	}
 
 	// Delete existing relationships
 	_, err = tx.Exec("DELETE FROM storyfragment_panes WHERE storyfragment_id = ?", storyFragmentID)

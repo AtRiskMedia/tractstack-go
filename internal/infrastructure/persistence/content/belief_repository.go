@@ -178,14 +178,18 @@ func (r *BeliefRepository) Update(tenantID string, belief *content.BeliefNode) e
 	return nil
 }
 
-// Delete removes a belief node from the persistence layer and invalidates its presence in the cache.
+// Delete removes a belief and, in the same transaction, every visitor's held row for
+// it.
 func (r *BeliefRepository) Delete(tenantID, id string) error {
 	query := `DELETE FROM beliefs WHERE id = ?`
 
 	start := time.Now()
 	r.logger.Database().Debug("Executing belief delete", "id", id)
 
-	_, err := r.db.Exec(query, id)
+	err := deleteUnlessUsed(r.db, "beliefs", "belief", id, nil, func(tx *sql.Tx) error {
+		_, err := tx.Exec(`DELETE FROM heldbeliefs WHERE belief_id = ?`, id)
+		return err
+	})
 	if err != nil {
 		r.logger.Database().Error("Belief delete failed", "error", err.Error(), "id", id)
 		return fmt.Errorf("failed to delete belief: %w", err)

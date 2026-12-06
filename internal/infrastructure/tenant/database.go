@@ -24,6 +24,12 @@ var (
 	connectionPools = make(map[string]*sql.DB)
 	poolMutex       = &sync.RWMutex{}
 
+	// sqliteCreateMutex is held while a local SQLite pool is opened and first pinged.
+	// The first connection to a new file switches it to write-ahead logging, and SQLite
+	// refuses that switch while another connection is opening the same file, so
+	// creators of local pools take turns. Turso pools are opened without it.
+	sqliteCreateMutex = &sync.Mutex{}
+
 	// poolCloseGrace is how long a pool retired by ReloadTenant stays open, so requests
 	// still holding the old context can finish.
 	poolCloseGrace = 2 * time.Minute
@@ -122,6 +128,24 @@ func NewDatabase(cfg *Config, logger *logging.ChanneledLogger) (*Database, error
 		logger.Database().Info("Turso connection established", "tenantID", cfg.TenantID, "database", cfg.TursoDatabase)
 		useTurso = true
 	} else {
+		sqliteCreateMutex.Lock()
+		defer sqliteCreateMutex.Unlock()
+
+		// A creator that waited for the lock finds the pool the first one made.
+		poolMutex.RLock()
+		existing, created := connectionPools[poolKey]
+		poolMutex.RUnlock()
+		if created {
+			return &Database{
+				Conn:     existing,
+				TenantID: cfg.TenantID,
+				UseTurso: false,
+				isPooled: true,
+				poolKey:  poolKey,
+				logger:   logger,
+			}, nil
+		}
+
 		logger.Database().Debug("Using SQLite fallback", "tenantID", cfg.TenantID, "path", cfg.SQLitePath)
 
 		dbDir := filepath.Dir(cfg.SQLitePath)

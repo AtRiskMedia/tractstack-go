@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -561,6 +562,20 @@ func (r *PaneRepository) UpdateFilePaneRelationships(tenantID string, relationsh
 	}()
 
 	totalRelationships := 0
+
+	var paneIDs, allFileIDs []string
+	for paneID, fileIDs := range relationships {
+		paneIDs = append(paneIDs, paneID)
+		allFileIDs = append(allFileIDs, fileIDs...)
+	}
+	sort.Strings(paneIDs)
+	sort.Strings(allFileIDs)
+	if err := requireRows(tx, "panes", "pane", paneIDs); err != nil {
+		return err
+	}
+	if err := requireRows(tx, "files", "file", allFileIDs); err != nil {
+		return err
+	}
 
 	for paneID, fileIDs := range relationships {
 		if _, err := tx.Exec("DELETE FROM file_panes WHERE pane_id = ?", paneID); err != nil {

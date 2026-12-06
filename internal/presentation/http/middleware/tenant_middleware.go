@@ -2,6 +2,7 @@
 package middleware
 
 import (
+	"database/sql"
 	"errors"
 	"fmt"
 	"math"
@@ -10,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/types"
+	"github.com/AtRiskMedia/tractstack-go/internal/application/services"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/security"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/gin-gonic/gin"
@@ -147,29 +148,27 @@ func TenantMiddleware(tenantManager *tenant.Manager) gin.HandlerFunc {
 
 			if signed && !sessionExists {
 				var dbFingerprintID string
+				var dbLeadID sql.NullString
 				var latestVisitID string
 
 				query := `
-					SELECT f.id, v.id 
+					SELECT f.id, f.lead_id, v.id 
 					FROM fingerprints f 
 					JOIN visits v ON f.id = v.fingerprint_id 
 					WHERE f.id = ? 
 					ORDER BY v.created_at DESC 
 					LIMIT 1`
 
-				err := tenantCtx.Database.Conn.QueryRowContext(c.Request.Context(), query, cookieFingerprintID).Scan(&dbFingerprintID, &latestVisitID)
+				err := tenantCtx.Database.Conn.QueryRowContext(c.Request.Context(), query, cookieFingerprintID).Scan(&dbFingerprintID, &dbLeadID, &latestVisitID)
 
 				if err == nil && dbFingerprintID == cookieFingerprintID {
-					restoredSession := &types.SessionData{
-						SessionID:     cookieSessionID,
-						FingerprintID: cookieFingerprintID,
-						VisitID:       latestVisitID,
-						CreatedAt:     time.Now().UTC(),
-						LastActivity:  time.Now().UTC(),
-						ExpiresAt:     time.Now().UTC().Add(24 * time.Hour),
-						IsExpired:     false,
+					// The session comes back with its belief state, as a new session
+					// has: without it every belief the visitor sets would be dropped.
+					var leadID *string
+					if dbLeadID.Valid && dbLeadID.String != "" {
+						leadID = &dbLeadID.String
 					}
-					tenantCtx.CacheManager.SetSession(tenantCtx.TenantID, restoredSession)
+					services.CacheVisitorSession(tenantCtx, logger, cookieSessionID, cookieFingerprintID, latestVisitID, leadID)
 
 					logger.Tenant().Info("Restored session from fingerprint cookie",
 						"sessionId", cookieSessionID,

@@ -241,6 +241,9 @@ func (h *ImageFileHandlers) DeleteFile(c *gin.Context) {
 	}
 
 	if err := h.imageFileService.Delete(tenantCtx, fileID); err != nil {
+		if respondReferenceError(c, err) {
+			return
+		}
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}

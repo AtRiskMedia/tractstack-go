@@ -408,7 +408,7 @@ func (h *ResourceHandlers) UpdateResource(c *gin.Context) {
 		utilities.Go("resource file cleanup "+tenantCtx.TenantID, h.logger.Content(), func() {
 			h.logger.Content().Info("Starting background cleanup of orphaned resource files", "count", len(orphanedFileIDs))
 			for _, orphanID := range orphanedFileIDs {
-				if err := h.imageFileService.Delete(tenantCtx, orphanID); err != nil {
+				if err := h.imageFileService.DeleteIfUnused(tenantCtx, orphanID); err != nil {
 					h.logger.Content().Error("Failed to delete orphaned file during background cleanup", "error", err, "fileId", orphanID)
 				}
 			}

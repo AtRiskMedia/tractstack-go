@@ -4,12 +4,15 @@ package content_test
 
 import (
 	"database/sql"
+	"errors"
 	"log/slog"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
 	entity "github.com/AtRiskMedia/tractstack-go/internal/domain/entities/content"
+	"github.com/AtRiskMedia/tractstack-go/internal/domain/repositories"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/manager"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/database"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/fts"
@@ -172,4 +175,189 @@ func TestPaneDeleteManyRollsBack(t *testing.T) {
 		`SELECT COUNT(*) FROM pane_content_fts WHERE pane_id = 'p'`:    1,
 		`SELECT COUNT(*) FROM markdowns WHERE id = 'md'`:               1,
 	})
+}
+
+func (f *fkFixture) pages() *content.StoryFragmentRepository {
+	return content.NewStoryFragmentRepository(f.db, f.cache, f.logger, f.fts)
+}
+
+func (f *fkFixture) exec(t *testing.T, statements ...string) {
+	t.Helper()
+	for _, statement := range statements {
+		if _, err := f.db.Exec(statement); err != nil {
+			t.Fatalf("%s: %v", statement, err)
+		}
+	}
+}
+
+func wantInUse(t *testing.T, err error, kind string, titles ...string) {
+	t.Helper()
+	var inUse *repositories.InUseError
+	if !errors.As(err, &inUse) {
+		t.Fatalf("error = %v, want an InUseError", err)
+	}
+	if inUse.Kind != kind || inUse.Error() != kind+" is in use" {
+		t.Errorf("kind = %q, message = %q", inUse.Kind, inUse.Error())
+	}
+	var got []string
+	for _, user := range inUse.UsedBy {
+		if user.ID == "" {
+			t.Errorf("a user of the %s has no id: %+v", kind, user)
+		}
+		got = append(got, user.Title)
+	}
+	if !slices.Equal(got, titles) {
+		t.Errorf("used by %v, want %v", got, titles)
+	}
+}
+
+func wantMissing(t *testing.T, err error, kind string, ids ...string) {
+	t.Helper()
+	var missing *repositories.MissingReferenceError
+	if !errors.As(err, &missing) {
+		t.Fatalf("error = %v, want a MissingReferenceError", err)
+	}
+	if missing.Kind != kind || !slices.Equal(missing.IDs, ids) {
+		t.Errorf("missing %s %v, want %s %v", missing.Kind, missing.IDs, kind, ids)
+	}
+}
+
+// A menu a page uses is not deleted and the pages are listed; an unused one goes.
+func TestMenuDeleteInUse(t *testing.T) {
+	f := newFKFixture(t)
+	f.exec(t,
+		`INSERT INTO menus (id, title, theme, options_payload) VALUES ('m', 'Main', 'default', '[]'), ('m-free', 'Free', 'default', '[]')`,
+		`INSERT INTO storyfragments (id, title, slug, tractstack_id, menu_id) VALUES ('sf2', 'Zebra', 'zebra', 'ts', 'm'), ('sf3', 'About us', 'about', 'ts', 'm')`,
+	)
+	menus := content.NewMenuRepository(f.db, f.cache, f.logger)
+
+	wantInUse(t, menus.Delete(fkTenant, "m"), "menu", "About us", "Zebra")
+	if err := menus.Delete(fkTenant, "m-free"); err != nil {
+		t.Fatalf("delete an unused menu: %v", err)
+	}
+	f.expect(t, map[string]int{
+		`SELECT COUNT(*) FROM menus WHERE id = 'm'`:      1,
+		`SELECT COUNT(*) FROM menus WHERE id = 'm-free'`: 0,
+	})
+}
+
+// A tractstack that pages belong to is not deleted and the pages are listed.
+func TestTractStackDeleteInUse(t *testing.T) {
+	f := newFKFixture(t)
+	f.exec(t, `INSERT INTO tractstacks (id, title, slug) VALUES ('ts-free', 'Free', 'free')`)
+	tractStacks := content.NewTractStackRepository(f.db, f.cache, f.logger)
+
+	wantInUse(t, tractStacks.Delete(fkTenant, "ts"), "tractstack", "Page")
+	if err := tractStacks.Delete(fkTenant, "ts-free"); err != nil {
+		t.Fatalf("delete an unused tractstack: %v", err)
+	}
+	f.expect(t, map[string]int{
+		`SELECT COUNT(*) FROM tractstacks WHERE id = 'ts'`:      1,
+		`SELECT COUNT(*) FROM tractstacks WHERE id = 'ts-free'`: 0,
+	})
+}
+
+// Deleting a belief deletes the visitors' held rows for it, and only for it.
+func TestBeliefDeleteHeldByVisitor(t *testing.T) {
+	f := newFKFixture(t)
+	f.exec(t,
+		`INSERT INTO beliefs (id, title, slug, scale) VALUES ('b', 'Likes tea', 'likes-tea', 'yn'), ('b2', 'Other', 'other', 'yn')`,
+		`INSERT INTO fingerprints (id) VALUES ('fp1'), ('fp2')`,
+		`INSERT INTO heldbeliefs (id, belief_id, fingerprint_id, verb) VALUES ('h1', 'b', 'fp1', 'BELIEVES_YES'), ('h2', 'b', 'fp2', 'BELIEVES_NO'), ('h3', 'b2', 'fp1', 'BELIEVES_YES')`,
+	)
+	if err := content.NewBeliefRepository(f.db, f.cache, f.logger).Delete(fkTenant, "b"); err != nil {
+		t.Fatalf("delete a held belief: %v", err)
+	}
+	f.expect(t, map[string]int{
+		`SELECT COUNT(*) FROM beliefs WHERE id = 'b'`:             0,
+		`SELECT COUNT(*) FROM heldbeliefs WHERE belief_id = 'b'`:  0,
+		`SELECT COUNT(*) FROM heldbeliefs WHERE belief_id = 'b2'`: 1,
+		`SELECT COUNT(*) FROM beliefs WHERE id = 'b2'`:            1,
+		`SELECT COUNT(*) FROM fingerprints`:                       2,
+	})
+}
+
+// A file a pane or a resource uses is not deleted and its users are listed.
+func TestImageFileRepositoryDeleteInUse(t *testing.T) {
+	f := newFKFixture(t)
+	f.exec(t,
+		`INSERT INTO files (id, filename, alt_description, url) VALUES ('f-res', 'r.webp', '', '/media/images/r.webp'), ('f-free', 'x.webp', '', '/media/images/x.webp')`,
+		`INSERT INTO resources (id, title, slug, oneliner, options_payload) VALUES ('r', 'Product', 'product', '', '{}')`,
+		`INSERT INTO file_resources (id, file_id, resource_id) VALUES ('fr', 'f-res', 'r')`,
+	)
+	files := content.NewImageFileRepository(f.db, f.cache, f.logger)
+
+	wantInUse(t, files.Delete(fkTenant, "f"), "file", "P", "P2")
+	wantInUse(t, files.Delete(fkTenant, "f-res"), "file", "Product")
+	if err := files.Delete(fkTenant, "f-free"); err != nil {
+		t.Fatalf("delete an unused file: %v", err)
+	}
+	f.expect(t, map[string]int{`SELECT COUNT(*) FROM files`: 2})
+}
+
+// Placing a pane that does not exist on a page is refused, and the page keeps the
+// panes it had.
+func TestUpdatePaneRelationshipsRejectsUnknownPane(t *testing.T) {
+	f := newFKFixture(t)
+	err := f.pages().UpdatePaneRelationships(fkTenant, "sf", []string{"p2", "gone-1", "p", "gone-2"})
+	wantMissing(t, err, "pane", "gone-1", "gone-2")
+	f.expect(t, map[string]int{
+		`SELECT COUNT(*) FROM storyfragment_panes`:                 1,
+		`SELECT COUNT(*) FROM storyfragment_panes WHERE id = 'sp'`: 1,
+	})
+
+	if err := f.pages().UpdatePaneRelationships(fkTenant, "sf", []string{"p2", "p"}); err != nil {
+		t.Fatalf("placing existing panes: %v", err)
+	}
+	f.expect(t, map[string]int{
+		`SELECT COUNT(*) FROM storyfragment_panes WHERE pane_id = 'p2' AND weight = 0`: 1,
+		`SELECT COUNT(*) FROM storyfragment_panes WHERE pane_id = 'p' AND weight = 1`:  1,
+	})
+}
+
+// Linking a file or a pane that does not exist is refused, and the old links stay.
+func TestUpdateFilePaneRelationshipsRejectsUnknownFile(t *testing.T) {
+	f := newFKFixture(t)
+	err := f.panes().UpdateFilePaneRelationships(fkTenant, map[string][]string{"p": {"f", "gone-file"}})
+	wantMissing(t, err, "file", "gone-file")
+	err = f.panes().UpdateFilePaneRelationships(fkTenant, map[string][]string{"gone-pane": {"f"}})
+	wantMissing(t, err, "pane", "gone-pane")
+	f.expect(t, map[string]int{
+		`SELECT COUNT(*) FROM file_panes`:                 2,
+		`SELECT COUNT(*) FROM file_panes WHERE id = 'fp'`: 1,
+	})
+
+	if err := f.panes().UpdateFilePaneRelationships(fkTenant, map[string][]string{"p": {}}); err != nil {
+		t.Fatalf("clearing a pane's files: %v", err)
+	}
+	f.expect(t, map[string]int{`SELECT COUNT(*) FROM file_panes WHERE pane_id = 'p'`: 0})
+}
+
+// A page that names a menu or a tractstack that does not exist is not stored.
+func TestStoryFragmentRejectsUnknownMenuAndTractStack(t *testing.T) {
+	f := newFKFixture(t)
+	f.exec(t, `INSERT INTO menus (id, title, theme, options_payload) VALUES ('m', 'Main', 'default', '[]')`)
+	goneMenu, menu := "gone-menu", "m"
+	now := time.Now().UTC()
+
+	err := f.pages().Store(fkTenant, &entity.StoryFragmentNode{ID: "new", Title: "New", Slug: "new", TractStackID: "ts", MenuID: &goneMenu, Created: now})
+	wantMissing(t, err, "menu", "gone-menu")
+	err = f.pages().Store(fkTenant, &entity.StoryFragmentNode{ID: "new", Title: "New", Slug: "new", TractStackID: "gone-ts", Created: now})
+	wantMissing(t, err, "tractstack", "gone-ts")
+	err = f.pages().Update(fkTenant, &entity.StoryFragmentNode{ID: "sf", Title: "Changed", Slug: "page", TractStackID: "ts", MenuID: &goneMenu})
+	wantMissing(t, err, "menu", "gone-menu")
+	err = f.pages().Update(fkTenant, &entity.StoryFragmentNode{ID: "sf", Title: "Changed", Slug: "page", TractStackID: "gone-ts"})
+	wantMissing(t, err, "tractstack", "gone-ts")
+	f.expect(t, map[string]int{
+		`SELECT COUNT(*) FROM storyfragments`:                                    1,
+		`SELECT COUNT(*) FROM storyfragments WHERE id = 'sf' AND title = 'Page'`: 1,
+	})
+
+	if err := f.pages().Store(fkTenant, &entity.StoryFragmentNode{ID: "new", Title: "New", Slug: "new", TractStackID: "ts", MenuID: &menu, Created: now}); err != nil {
+		t.Fatalf("store a page with an existing menu: %v", err)
+	}
+	if err := f.pages().Update(fkTenant, &entity.StoryFragmentNode{ID: "sf", Title: "Changed", Slug: "page", TractStackID: "ts", MenuID: &menu}); err != nil {
+		t.Fatalf("update a page with an existing menu: %v", err)
+	}
+	f.expect(t, map[string]int{`SELECT COUNT(*) FROM storyfragments WHERE menu_id = 'm'`: 2})
 }

@@ -242,6 +242,9 @@ func (h *BeliefHandlers) DeleteBelief(c *gin.Context) {
 
 	err := h.beliefService.Delete(tenantCtx, beliefID)
 	if err != nil {
+		if respondReferenceError(c, err) {
+			return
+		}
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}

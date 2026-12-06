@@ -5,9 +5,11 @@ package services
 import (
 	"fmt"
 	"regexp"
+	"sort"
 	"time"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/entities/content"
+	"github.com/AtRiskMedia/tractstack-go/internal/domain/repositories"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/security"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
@@ -252,6 +254,14 @@ func (s *BeliefService) Delete(tenantCtx *tenant.Context, id string) error {
 		return fmt.Errorf("belief %s not found", id)
 	}
 
+	panes, err := s.panesUsingBelief(tenantCtx, id)
+	if err != nil {
+		return fmt.Errorf("failed to check what uses belief %s: %w", id, err)
+	}
+	if len(panes) > 0 {
+		return &repositories.InUseError{Kind: "belief", ID: id, UsedBy: panes}
+	}
+
 	err = beliefRepo.Delete(tenantCtx.TenantID, id)
 	if err != nil {
 		return fmt.Errorf("failed to delete belief %s: %w", id, err)
@@ -270,4 +280,27 @@ func (s *BeliefService) Delete(tenantCtx *tenant.Context, id string) error {
 	s.logger.Perf().Info("Performance for DeleteBelief", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "beliefId", id)
 
 	return nil
+}
+
+// panesUsingBelief lists the panes whose stored content names the belief: as a held or
+// withheld belief, or in a belief widget. It reads every pane from the database.
+func (s *BeliefService) panesUsingBelief(tenantCtx *tenant.Context, beliefID string) ([]repositories.UsageRef, error) {
+	dependencies, err := tenantCtx.BulkRepo().ScanBeliefDependencies(tenantCtx.TenantID)
+	if err != nil {
+		return nil, err
+	}
+	paneIDs := dependencies[beliefID]
+	if len(paneIDs) == 0 {
+		return nil, nil
+	}
+	panes, err := tenantCtx.PaneRepo().FindByIDs(tenantCtx.TenantID, paneIDs)
+	if err != nil {
+		return nil, err
+	}
+	users := make([]repositories.UsageRef, 0, len(panes))
+	for _, pane := range panes {
+		users = append(users, repositories.UsageRef{ID: pane.ID, Title: pane.Title})
+	}
+	sort.Slice(users, func(i, j int) bool { return users[i].Title < users[j].Title })
+	return users, nil
 }

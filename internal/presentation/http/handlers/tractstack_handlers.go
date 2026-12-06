@@ -246,6 +246,9 @@ func (h *TractStackHandlers) DeleteTractStack(c *gin.Context) {
 	}
 
 	if err := h.tractStackService.Delete(tenantCtx, tractStackID); err != nil {
+		if respondReferenceError(c, err) {
+			return
+		}
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}

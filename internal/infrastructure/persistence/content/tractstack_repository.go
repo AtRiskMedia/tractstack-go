@@ -156,14 +156,16 @@ func (r *TractStackRepository) Update(tenantID string, tractStack *content.Tract
 	return nil
 }
 
-// Delete removes a TractStack node from the persistence layer by its ID.
+// Delete removes a TractStack by its ID, unless a page still belongs to it: then it
+// returns an InUseError listing those pages and deletes nothing.
 func (r *TractStackRepository) Delete(tenantID, id string) error {
 	query := `DELETE FROM tractstacks WHERE id = ?`
 
 	start := time.Now()
 	r.logger.Database().Debug("Executing tractstack delete", "id", id)
 
-	_, err := r.db.Exec(query, id)
+	err := deleteUnlessUsed(r.db, "tractstacks", "tractstack", id,
+		[]string{`SELECT id, title FROM storyfragments WHERE tractstack_id = ? ORDER BY title`}, nil)
 	if err != nil {
 		r.logger.Database().Error("Tractstack delete failed", "error", err.Error(), "id", id)
 		return fmt.Errorf("failed to delete tractstack: %w", err)

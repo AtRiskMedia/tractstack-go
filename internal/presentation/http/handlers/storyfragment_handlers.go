@@ -302,6 +302,9 @@ func (h *StoryFragmentHandlers) CreateStoryFragment(c *gin.Context) {
 	}
 
 	if err := h.storyFragmentService.Create(tenantCtx, &sf); err != nil {
+		if respondReferenceError(c, err) {
+			return
+		}
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
@@ -357,6 +360,9 @@ func (h *StoryFragmentHandlers) UpdateStoryFragment(c *gin.Context) {
 	}
 
 	if err := h.storyFragmentService.Update(tenantCtx, &sf); err != nil {
+		if respondReferenceError(c, err) {
+			return
+		}
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
@@ -548,6 +554,9 @@ func (h *StoryFragmentHandlers) UpdateStoryFragmentComplete(c *gin.Context) {
 
 	// Update the storyfragment
 	if err := h.storyFragmentService.UpdateComplete(tenantCtx, &payload); err != nil {
+		if respondReferenceError(c, err) {
+			return
+		}
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}

@@ -576,6 +576,15 @@ func (s *SessionService) HandleProfileSession(tenantCtx *tenant.Context, profile
 }
 
 func (s *SessionService) updateCacheStates(tenantCtx *tenant.Context, sessionID, fingerprintID, visitID string, leadID *string) {
+	CacheVisitorSession(tenantCtx, s.logger, sessionID, fingerprintID, visitID, leadID)
+}
+
+// CacheVisitorSession puts a visitor's session in the cache together with everything a
+// session needs: the fingerprint's belief state (kept when it is already cached; else
+// created, with a known lead's stored beliefs loaded from the database) and the visit
+// state. Every path that makes or restores a session goes through it, so a session
+// never exists without its belief state.
+func CacheVisitorSession(tenantCtx *tenant.Context, logger *logging.ChanneledLogger, sessionID, fingerprintID, visitID string, leadID *string) {
 	cacheManager := tenantCtx.CacheManager
 
 	sessionData := &types.SessionData{
@@ -601,13 +610,13 @@ func (s *SessionService) updateCacheStates(tenantCtx *tenant.Context, sessionID,
 		if leadID != nil {
 			loadedBeliefs, err := tenantCtx.EventRepo().LoadFingerprintBeliefs(fingerprintID)
 			if err != nil {
-				s.logger.Auth().Error("Failed to load fingerprint beliefs from database",
+				logger.Auth().Error("Failed to load fingerprint beliefs from database",
 					"error", err.Error(),
 					"fingerprintId", fingerprintID,
 					"leadId", *leadID)
 			} else {
 				beliefs = loadedBeliefs
-				s.logger.Auth().Debug("Loaded fingerprint beliefs from database",
+				logger.Auth().Debug("Loaded fingerprint beliefs from database",
 					"fingerprintId", fingerprintID,
 					"beliefCount", len(beliefs))
 			}

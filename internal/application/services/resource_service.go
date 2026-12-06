@@ -361,7 +361,7 @@ func (s *ResourceService) deleteResourceByID(tenantCtx *tenant.Context, id strin
 	if len(fileIDs) > 0 {
 		s.logger.Content().Info("Deleting associated image files for resource", "resourceId", id, "fileCount", len(fileIDs))
 		for _, fileID := range fileIDs {
-			if err := s.imageFileService.Delete(tenantCtx, fileID); err != nil {
+			if err := s.imageFileService.DeleteIfUnused(tenantCtx, fileID); err != nil {
 				// Log errors for individual file deletions but don't stop the overall process.
 				s.logger.Content().Error("Failed to delete associated image file", "error", err, "fileId", fileID, "resourceId", id)
 			}
@@ -698,7 +698,7 @@ func (s *ResourceService) UpsertShopifyResource(tenantCtx *tenant.Context, resou
 	// 8. Post-Sync Orchestration
 	if operation != "none" {
 		for _, fileID := range filesToDelete {
-			if err := s.imageFileService.Delete(tenantCtx, fileID); err != nil {
+			if err := s.imageFileService.DeleteIfUnused(tenantCtx, fileID); err != nil {
 				s.logger.Content().Warn("Failed to cleanup replaced shopify image", "error", err, "fileId", fileID)
 			}
 		}
@@ -740,7 +740,7 @@ func (s *ResourceService) freeShopifyProductSlug(tenantCtx *tenant.Context, base
 // write failed: their rows and their files on disk.
 func (s *ResourceService) removeCreatedShopifyFiles(tenantCtx *tenant.Context, fileIDs []string) {
 	for _, fileID := range fileIDs {
-		if err := s.imageFileService.Delete(tenantCtx, fileID); err != nil {
+		if err := s.imageFileService.DeleteIfUnused(tenantCtx, fileID); err != nil {
 			s.logger.Content().Error("Failed to remove an image file of a failed Shopify sync", "error", err, "fileId", fileID)
 		}
 	}
