@@ -191,6 +191,14 @@ func TestWorkersSkipATenantWhoseFeatureIsOff(t *testing.T) {
 	logger := workerTestLogger(t)
 	site := newWorkerTestSite(t, nil)
 	shopifyWorker := NewShopifyReconciliationWorker(nil, site.manager, logger)
+	// The reconcile pass reads when the tenant last succeeded before it calls the service.
+	syncCtx, err := site.manager.NewContextFromID(workerTestTenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := syncCtx.Database.Conn.Exec(`CREATE TABLE IF NOT EXISTS shopify_sync_state (id INTEGER PRIMARY KEY CHECK (id = 1), last_success_at TEXT)`); err != nil {
+		t.Fatal(err)
+	}
 	videoWorker := NewVideoPipelineWorker(nil, site.manager, logger)
 	youtubeWorker := NewYouTubeWorker(nil, site.manager, logger)
 
@@ -200,7 +208,7 @@ func TestWorkersSkipATenantWhoseFeatureIsOff(t *testing.T) {
 		moduleKey string
 		pass      func()
 	}{
-		{"shopify reconciliation", "ENABLE_STORE", "SHOPIFY_STOREFRONT_TOKEN", func() { shopifyWorker.performReconciliation(workerTestTenant) }},
+		{"shopify reconciliation", "ENABLE_STORE", "SHOPIFY_STOREFRONT_TOKEN", func() { shopifyWorker.performReconciliation(context.Background(), workerTestTenant) }},
 		{"video pipeline", "ENABLE_VIDEO", "BUNNY_LIBRARY_ID", func() { videoWorker.processTenant(workerTestTenant, false) }},
 		{"youtube broadcast tracking", "ENABLE_YOUTUBE", "YOUTUBE_REFRESH_TOKEN", func() { youtubeWorker.trackTenantBroadcasts(context.Background(), workerTestTenant) }},
 	}

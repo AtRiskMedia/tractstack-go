@@ -47,6 +47,8 @@ var (
 	ErrHoldSecretMismatch = errors.New("hold secret does not match")
 	// ErrSlotUnavailable means the time, with the buffer gap after it, is taken.
 	ErrSlotUnavailable = errors.New("time slot is not available")
+	// ErrServiceUnavailable means a booked item's Shopify product is unavailable or deleted.
+	ErrServiceUnavailable = errors.New("service is not available")
 )
 
 // BookingInputError is a hold request the schedule or the catalogue does not allow.
@@ -228,6 +230,13 @@ func (s *BookingService) HoldSlot(ctx context.Context, tenantCtx *tenant.Context
 	resources, err := s.holdResources(tenantCtx, resourceIDs)
 	if err != nil {
 		return nil, err
+	}
+	offered, err := s.bookingOffered(tenantCtx, resources)
+	if err != nil {
+		return nil, err
+	}
+	if !offered {
+		return nil, ErrServiceUnavailable
 	}
 
 	var rawMinutes float64

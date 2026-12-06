@@ -199,6 +199,7 @@ var tables = []string{
 		received_at TIMESTAMP NOT NULL,
 		updated_at TIMESTAMP NOT NULL
 	)`,
+	`CREATE TABLE IF NOT EXISTS shopify_sync_state (id INTEGER PRIMARY KEY CHECK (id = 1), last_success_at TEXT)`,
 	`CREATE TABLE IF NOT EXISTS bunny_webhook_events (
 		event_id TEXT PRIMARY KEY,
 		video_guid TEXT,

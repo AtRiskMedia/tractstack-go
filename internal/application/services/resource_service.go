@@ -26,12 +26,16 @@ type ResourceService struct {
 	imageFileService  *ImageFileService
 }
 
-var legacyShopifyServiceFields = []string{
-	"gid",
-	"shopifyData",
-	"shopifyImage",
-	"shopifyImageSourceUrl",
-}
+// shopifyStatusField is the optionsPayload key that says whether Shopify still offers a
+// product: shopifyStatusAvailable, shopifyStatusUnavailable (Shopify returned no product
+// for its gid) or shopifyStatusDeleted (a products/delete webhook). A missing key reads as
+// available. The product row, its images and every link to it are kept in all three.
+const (
+	shopifyStatusField       = "shopifyStatus"
+	shopifyStatusAvailable   = "available"
+	shopifyStatusUnavailable = "unavailable"
+	shopifyStatusDeleted     = "deleted"
+)
 
 // NewResourceService creates a new resource service singleton
 func NewResourceService(logger *logging.ChanneledLogger, contentMapService *ContentMapService, imageFileService *ImageFileService) *ResourceService {
@@ -40,20 +44,6 @@ func NewResourceService(logger *logging.ChanneledLogger, contentMapService *Cont
 		contentMapService: contentMapService,
 		imageFileService:  imageFileService,
 	}
-}
-
-func clearShopifyLinkage(options map[string]any) map[string]any {
-	if options == nil {
-		return map[string]any{}
-	}
-	clean := make(map[string]any, len(options))
-	for k, v := range options {
-		clean[k] = v
-	}
-	for _, key := range legacyShopifyServiceFields {
-		delete(clean, key)
-	}
-	return clean
 }
 
 func getResourceCategory(resource *content.ResourceNode) string {
@@ -449,8 +439,22 @@ func optionValuesEqual(a, b any) bool {
 	return bytes.Equal(aJSON, bJSON)
 }
 
+// shopifyImageFetch downloads one Shopify image and writes its responsive files. It is
+// the processor's ProcessURL; tests replace it, because ProcessURL fetches only from
+// Shopify's https hosts.
+var shopifyImageFetch = func(processor *media.ImageProcessor, sourceURL, fileID string, allowedHosts []string) (string, *string, error) {
+	return processor.ProcessURL(sourceURL, fileID, allowedHosts)
+}
+
+// shopifySlugTries is how many slugs a new product tries: product-<handle>, then -2 to -20.
+const shopifySlugTries = 20
+
 // UpsertShopifyResource handles single-item synchronization from a Shopify webhook or reconciliation scan.
 // It merges fresh Shopify data with existing local metadata to preserve tracking keys like 'group' or 'serviceBound'.
+// A product Shopify returned is available. On update the slug, the action and the
+// oneliner are StoryKeep's and are kept; on create the slug gets a suffix when taken.
+// Each distinct image URL is downloaded at most once per call, and the image files this
+// call created are removed again when the product cannot be saved.
 func (s *ResourceService) UpsertShopifyResource(tenantCtx *tenant.Context, resource *content.ResourceNode) (string, error) {
 	start := time.Now()
 
@@ -484,7 +488,12 @@ func (s *ResourceService) UpsertShopifyResource(tenantCtx *tenant.Context, resou
 				resource.OptionsPayload[k] = v
 			}
 		}
+		resource.Slug = existing.Slug
+		resource.ActionLisp = existing.ActionLisp
+		resource.OneLiner = existing.OneLiner
 	}
+	// Set after the merge, which would otherwise copy a stored "unavailable" back.
+	resource.OptionsPayload[shopifyStatusField] = shopifyStatusAvailable
 
 	// 5. Canonicalize Shopify image warm fields when missing/empty.
 	// This keeps manual import payloads aligned with reconcile/webhook payload shape.
@@ -510,13 +519,42 @@ func (s *ResourceService) UpsertShopifyResource(tenantCtx *tenant.Context, resou
 	processor := media.NewImageProcessor(mediaPath)
 	// Images are fetched only from Shopify's CDN and the tenant's own store domain.
 	imageHosts := []string{"cdn.shopify.com", tenantCtx.Config.ShopifyStoreDomain}
-	fetchImage := func(sourceURL, fileID string) (string, *string, error) {
-		src, srcSet, err := processor.ProcessURL(sourceURL, fileID, imageHosts)
-		if errors.Is(err, media.ErrImageURLRefused) {
-			s.logger.Content().Warn("Refused image URL", "host", media.ImageURLHost(sourceURL), "error", err,
-				"tenantId", tenantCtx.TenantID, "gid", targetGID)
+	// The file id each source URL resolved to in this call ("" when it failed), so a URL
+	// shared by the main image and its variants is downloaded once.
+	urlFileIDs := make(map[string]string)
+	var createdFileIDs []string
+	fetchImage := func(sourceURL, altText string) string {
+		if fileID, done := urlFileIDs[sourceURL]; done {
+			return fileID
 		}
-		return src, srcSet, err
+		urlFileIDs[sourceURL] = ""
+		newFileID := security.GenerateULID()
+		src, srcSet, err := shopifyImageFetch(processor, sourceURL, newFileID, imageHosts)
+		if err != nil {
+			if errors.Is(err, media.ErrImageURLRefused) {
+				s.logger.Content().Warn("Refused image URL", "host", media.ImageURLHost(sourceURL), "error", err,
+					"tenantId", tenantCtx.TenantID, "gid", targetGID)
+			}
+			return ""
+		}
+		imageFile := &content.ImageFileNode{
+			ID:             newFileID,
+			NodeType:       "File",
+			Filename:       filepath.Base(src),
+			AltDescription: altText,
+			Src:            src,
+			SrcSet:         srcSet,
+		}
+		if err := s.imageFileService.Create(tenantCtx, imageFile); err != nil {
+			// No row was written, so only the files on disk are removed.
+			s.logger.Content().Warn("Failed to record a Shopify image; its files are removed", "error", err,
+				"tenantId", tenantCtx.TenantID, "gid", targetGID, "fileId", newFileID)
+			s.imageFileService.removeDiskFiles(tenantCtx.TenantID, newFileID, src, srcSet)
+			return ""
+		}
+		createdFileIDs = append(createdFileIDs, newFileID)
+		urlFileIDs[sourceURL] = newFileID
+		return newFileID
 	}
 
 	// Process Main Image
@@ -537,24 +575,15 @@ func (s *ResourceService) UpsertShopifyResource(tenantCtx *tenant.Context, resou
 	var filesToDelete []string
 
 	if incomingMainURL != "" && (incomingMainURL != storedMainURL || activeMainFileID == "") {
-		newFileID := security.GenerateULID()
-		src, srcSet, err := fetchImage(incomingMainURL, newFileID)
-		if err == nil {
-			imageFile := &content.ImageFileNode{
-				ID:             newFileID,
-				NodeType:       "File",
-				Filename:       filepath.Base(src),
-				AltDescription: resource.Title,
-				Src:            src,
-				SrcSet:         srcSet,
+		if newFileID := fetchImage(incomingMainURL, resource.Title); newFileID != "" {
+			if activeMainFileID != "" {
+				filesToDelete = append(filesToDelete, activeMainFileID)
 			}
-			if err := s.imageFileService.Create(tenantCtx, imageFile); err == nil {
-				if activeMainFileID != "" {
-					filesToDelete = append(filesToDelete, activeMainFileID)
-				}
-				activeMainFileID = newFileID
-			}
+			activeMainFileID = newFileID
 		}
+	} else if incomingMainURL != "" {
+		// The stored main image is current: variants showing the same URL use its file.
+		urlFileIDs[incomingMainURL] = activeMainFileID
 	}
 	if activeMainFileID != "" {
 		resource.OptionsPayload["image"] = activeMainFileID
@@ -587,24 +616,12 @@ func (s *ResourceService) UpsertShopifyResource(tenantCtx *tenant.Context, resou
 		useFileID := stored.FileID
 
 		if incoming.SourceURL != "" && (incoming.SourceURL != stored.SourceURL || useFileID == "") {
-			newFileID := security.GenerateULID()
-			src, srcSet, err := fetchImage(incoming.SourceURL, newFileID)
-			if err == nil {
-				imageFile := &content.ImageFileNode{
-					ID:             newFileID,
-					NodeType:       "File",
-					Filename:       filepath.Base(src),
-					AltDescription: fmt.Sprintf("%s - variant", resource.Title),
-					Src:            src,
-					SrcSet:         srcSet,
+			if newFileID := fetchImage(incoming.SourceURL, fmt.Sprintf("%s - variant", resource.Title)); newFileID != "" && newFileID != useFileID {
+				if stored.FileID != "" {
+					filesToDelete = append(filesToDelete, stored.FileID)
 				}
-				if err := s.imageFileService.Create(tenantCtx, imageFile); err == nil {
-					if stored.FileID != "" {
-						filesToDelete = append(filesToDelete, stored.FileID)
-					}
-					useFileID = newFileID
-					variantChangeDetected = true
-				}
+				useFileID = newFileID
+				variantChangeDetected = true
 			}
 		}
 
@@ -621,6 +638,20 @@ func (s *ResourceService) UpsertShopifyResource(tenantCtx *tenant.Context, resou
 		resource.OptionsPayload["shopifyImage"] = string(mapData)
 	}
 
+	// A file can serve several variants: link it once, and never delete one in use.
+	allActiveFileIDs = uniqueStrings(allActiveFileIDs)
+	active := make(map[string]bool, len(allActiveFileIDs))
+	for _, id := range allActiveFileIDs {
+		active[id] = true
+	}
+	replaced := make([]string, 0, len(filesToDelete))
+	for _, id := range uniqueStrings(filesToDelete) {
+		if !active[id] {
+			replaced = append(replaced, id)
+		}
+	}
+	filesToDelete = replaced
+
 	// 7. Persistence
 	resourceRepo := tenantCtx.ResourceRepo()
 	operation := "none"
@@ -629,17 +660,19 @@ func (s *ResourceService) UpsertShopifyResource(tenantCtx *tenant.Context, resou
 	if existing != nil {
 		incomingData, _ := resource.OptionsPayload["shopifyData"].(string)
 		existingData, _ := existing.OptionsPayload["shopifyData"].(string)
+		existingStatus, _ := existing.OptionsPayload[shopifyStatusField].(string)
 
 		hasChanged := variantChangeDetected ||
 			resource.Title != existing.Title ||
-			resource.OneLiner != existing.OneLiner ||
 			incomingData != existingData ||
+			existingStatus != shopifyStatusAvailable ||
 			!optionValuesEqual(resource.OptionsPayload["image"], existing.OptionsPayload["image"])
 
 		if hasChanged {
 			resource.ID = existing.ID
 			resource.CategorySlug = &productCategory
 			if err := resourceRepo.Update(tenantCtx.TenantID, resource, allActiveFileIDs); err != nil {
+				s.removeCreatedShopifyFiles(tenantCtx, createdFileIDs)
 				return "", fmt.Errorf("failed to update shopify resource %s: %w", resource.ID, err)
 			}
 			operation = "updated"
@@ -649,7 +682,14 @@ func (s *ResourceService) UpsertShopifyResource(tenantCtx *tenant.Context, resou
 			resource.ID = security.GenerateULID()
 		}
 		resource.CategorySlug = &productCategory
+		slug, err := s.freeShopifyProductSlug(tenantCtx, resource.Slug)
+		if err != nil {
+			s.removeCreatedShopifyFiles(tenantCtx, createdFileIDs)
+			return "", err
+		}
+		resource.Slug = slug
 		if err := resourceRepo.Store(tenantCtx.TenantID, resource, allActiveFileIDs); err != nil {
+			s.removeCreatedShopifyFiles(tenantCtx, createdFileIDs)
 			return "", fmt.Errorf("failed to create shopify resource: %w", err)
 		}
 		operation = "created"
@@ -677,6 +717,47 @@ func (s *ResourceService) UpsertShopifyResource(tenantCtx *tenant.Context, resou
 	return operation, nil
 }
 
+// freeShopifyProductSlug returns base when no resource has it, else the first free of
+// base-2 to base-20.
+func (s *ResourceService) freeShopifyProductSlug(tenantCtx *tenant.Context, base string) (string, error) {
+	for try := 1; try <= shopifySlugTries; try++ {
+		slug := base
+		if try > 1 {
+			slug = fmt.Sprintf("%s-%d", base, try)
+		}
+		taken, err := tenantCtx.ResourceRepo().FindBySlug(tenantCtx.TenantID, slug)
+		if err != nil {
+			return "", fmt.Errorf("failed to check slug %s: %w", slug, err)
+		}
+		if taken == nil {
+			return slug, nil
+		}
+	}
+	return "", fmt.Errorf("no free slug for %s after %d tries", base, shopifySlugTries)
+}
+
+// removeCreatedShopifyFiles deletes the image files an upsert created before its product
+// write failed: their rows and their files on disk.
+func (s *ResourceService) removeCreatedShopifyFiles(tenantCtx *tenant.Context, fileIDs []string) {
+	for _, fileID := range fileIDs {
+		if err := s.imageFileService.Delete(tenantCtx, fileID); err != nil {
+			s.logger.Content().Error("Failed to remove an image file of a failed Shopify sync", "error", err, "fileId", fileID)
+		}
+	}
+}
+
+func uniqueStrings(values []string) []string {
+	seen := make(map[string]bool, len(values))
+	out := make([]string, 0, len(values))
+	for _, v := range values {
+		if !seen[v] {
+			seen[v] = true
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
 func hasUsableShopifyVariantSourceMap(raw string) bool {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -699,72 +780,34 @@ func hasUsableShopifyVariantSourceMap(raw string) bool {
 	return false
 }
 
-// SyncShopifyDeletion handles the removal of a resource triggered by a Shopify deletion event.
-// It is idempotent: if the resource is not found, it returns "none" and no error.
-func (s *ResourceService) SyncShopifyDeletion(tenantCtx *tenant.Context, gid string) (string, error) {
-	start := time.Now()
-
+// SetShopifyProductStatus writes status into shopifyStatus on every product row with
+// the gid, with a targeted write that keeps every other field, the row, its images and
+// every service linked to it. It returns "marked" when a row changed and "none" when no
+// product has the gid or every one already has the status.
+func (s *ResourceService) SetShopifyProductStatus(tenantCtx *tenant.Context, gid, status string) (string, error) {
 	if gid == "" {
-		return "", fmt.Errorf("shopify GID cannot be empty for deletion")
+		return "", fmt.Errorf("shopify GID cannot be empty")
 	}
-
-	// 1. Ensure cache is populated for lookup (in-memory scan)
-	// We check both categories where Shopify resources might live.
 	products, err := s.GetByCategory(tenantCtx, "product")
 	if err != nil {
-		return "", fmt.Errorf("failed to load products for deletion lookup: %w", err)
-	}
-	services, err := s.GetByCategory(tenantCtx, "service")
-	if err != nil {
-		return "", fmt.Errorf("failed to load services for deletion lookup: %w", err)
+		return "", fmt.Errorf("failed to load products for the Shopify status: %w", err)
 	}
 
-	// 2. Collect all canonical products and linked services by GID.
-	var productIDs []string
-	var linkedServices []*content.ResourceNode
-	for _, p := range products {
-		if val, ok := p.OptionsPayload["gid"].(string); ok && val == gid {
-			productIDs = append(productIDs, p.ID)
+	operation := "none"
+	for _, product := range products {
+		if productGID, _ := product.OptionsPayload["gid"].(string); productGID != gid {
+			continue
 		}
-	}
-	for _, svc := range services {
-		if val, ok := svc.OptionsPayload["gid"].(string); ok && val == gid {
-			linkedServices = append(linkedServices, svc)
+		if current, _ := product.OptionsPayload[shopifyStatusField].(string); current == status {
+			continue
 		}
-	}
-
-	// 3. Idempotent check: if not found, we are done.
-	if len(productIDs) == 0 && len(linkedServices) == 0 {
-		s.logger.Content().Debug("Shopify resource not found for deletion; skipping",
-			"tenantId", tenantCtx.TenantID,
-			"gid", gid)
-		return "none", nil
-	}
-
-	// 4. Delete canonical product rows for this gid.
-	for _, productID := range productIDs {
-		if err := s.deleteResourceByID(tenantCtx, productID); err != nil {
-			return "", fmt.Errorf("failed to delete Shopify-linked product %s: %w", productID, err)
+		if err := tenantCtx.ResourceRepo().MergeOptionsPayloadFields(tenantCtx.TenantID, product.ID, map[string]any{shopifyStatusField: status}); err != nil {
+			return "", fmt.Errorf("failed to set the Shopify status of product %s: %w", product.ID, err)
 		}
+		operation = "marked"
+		s.logger.Content().Info("Shopify product status set", "tenantId", tenantCtx.TenantID, "resourceId", product.ID, "gid", gid, "status", status)
 	}
-
-	// 5. Strip Shopify linkage from services and retain service rows.
-	for _, svc := range linkedServices {
-		next := *svc
-		next.OptionsPayload = clearShopifyLinkage(svc.OptionsPayload)
-		if err := s.Update(tenantCtx, &next, nil); err != nil {
-			return "", fmt.Errorf("failed to strip Shopify linkage from service %s: %w", svc.ID, err)
-		}
-	}
-
-	s.logger.Content().Info("Shopify resource deleted successfully",
-		"tenantId", tenantCtx.TenantID,
-		"gid", gid,
-		"productCount", len(productIDs),
-		"serviceCount", len(linkedServices),
-		"duration", time.Since(start))
-
-	return "updated", nil
+	return operation, nil
 }
 
 // GetByBunnyGUID finds the bunny-video resource for a Bunny video guid. It scans the
@@ -864,6 +907,31 @@ func GuardBunnyVideoUpdate(existing *content.ResourceNode, incoming *content.Res
 		} else {
 			delete(incoming.OptionsPayload, field)
 		}
+	}
+	return true
+}
+
+// GuardShopifyProductUpdate protects a Shopify product from editor writes. When the
+// existing resource is a product with a gid, the stored title (Shopify's) and the stored
+// shopifyStatus (the sync's) are overlaid onto the incoming node, so an editor save made
+// from a stale copy cannot mark a product Shopify dropped as available again. It returns
+// true when the guard applied. The existing node is a shared cache pointer and is only read.
+func GuardShopifyProductUpdate(existing *content.ResourceNode, incoming *content.ResourceNode) bool {
+	if existing == nil || incoming == nil || getResourceCategory(existing) != "product" {
+		return false
+	}
+	if gid, _ := existing.OptionsPayload["gid"].(string); gid == "" {
+		return false
+	}
+
+	incoming.Title = existing.Title
+	if incoming.OptionsPayload == nil {
+		incoming.OptionsPayload = make(map[string]any)
+	}
+	if stored, found := existing.OptionsPayload[shopifyStatusField]; found {
+		incoming.OptionsPayload[shopifyStatusField] = stored
+	} else {
+		delete(incoming.OptionsPayload, shopifyStatusField)
 	}
 	return true
 }

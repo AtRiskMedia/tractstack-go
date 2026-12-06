@@ -56,7 +56,7 @@ type ShopifyWebhookWorker struct {
 	now             func() time.Time
 	lastPurgeDay    string
 	// handle processes one delivery; tests replace it.
-	handle func(tenantCtx *tenant.Context, delivery *shopifywebhook.Delivery) error
+	handle func(ctx context.Context, tenantCtx *tenant.Context, delivery *shopifywebhook.Delivery) error
 }
 
 // NewShopifyWebhookWorker builds the worker; Start runs it.
@@ -195,14 +195,14 @@ func (w *ShopifyWebhookWorker) processContext(ctx context.Context, tenantCtx *te
 		case <-ctx.Done():
 			return
 		default:
-			w.processDelivery(tenantCtx, repo, delivery)
+			w.processDelivery(ctx, tenantCtx, repo, delivery)
 		}
 	}
 }
 
 // processDelivery claims and processes one row. A panic counts as a failed attempt, and
 // the next row is still processed.
-func (w *ShopifyWebhookWorker) processDelivery(tenantCtx *tenant.Context, repo repositories.ShopifyWebhookRepository, delivery *shopifywebhook.Delivery) {
+func (w *ShopifyWebhookWorker) processDelivery(ctx context.Context, tenantCtx *tenant.Context, repo repositories.ShopifyWebhookRepository, delivery *shopifywebhook.Delivery) {
 	tenantID := tenantCtx.TenantID
 	claimed, err := repo.Claim(tenantID, delivery.WebhookID, w.now())
 	if err != nil {
@@ -219,7 +219,7 @@ func (w *ShopifyWebhookWorker) processDelivery(tenantCtx *tenant.Context, repo r
 	})
 
 	start := time.Now()
-	if err := w.handle(tenantCtx, delivery); err != nil {
+	if err := w.handle(ctx, tenantCtx, delivery); err != nil {
 		w.recordFailure(tenantCtx, repo, delivery, attempt, err)
 		return
 	}
@@ -255,7 +255,7 @@ func (w *ShopifyWebhookWorker) recordFailure(tenantCtx *tenant.Context, repo rep
 }
 
 // dispatch does the work of one delivery by topic. An unknown topic is done with no work.
-func (w *ShopifyWebhookWorker) dispatch(tenantCtx *tenant.Context, delivery *shopifywebhook.Delivery) error {
+func (w *ShopifyWebhookWorker) dispatch(ctx context.Context, tenantCtx *tenant.Context, delivery *shopifywebhook.Delivery) error {
 	body := []byte(delivery.Body)
 	switch delivery.Topic {
 	case "orders/paid":
@@ -293,11 +293,12 @@ func (w *ShopifyWebhookWorker) dispatch(tenantCtx *tenant.Context, delivery *sho
 			w.logger.System().Debug("Ignoring webhook for untracked Shopify resource", "gid", gid, "topic", delivery.Topic)
 			return nil
 		}
+		// A deleted product is marked, never removed: services keep their gid and stay paid.
 		var op string
 		if delivery.Topic == "products/delete" {
-			op, err = w.resourceService.SyncShopifyDeletion(tenantCtx, gid)
+			op, err = w.shopifyService.MarkProductDeleted(tenantCtx, gid)
 		} else {
-			op, err = w.shopifyService.SyncProductByGID(tenantCtx, gid)
+			op, err = w.shopifyService.SyncProductByGID(ctx, tenantCtx, gid)
 		}
 		if err != nil {
 			return fmt.Errorf("failed to sync Shopify resource %s: %w", gid, err)

@@ -3,14 +3,17 @@ package services
 
 import (
 	"bytes"
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/entities/content"
@@ -40,7 +43,79 @@ type ShopifyService struct {
 	tenantManager   *tenant.Manager
 	resourceService *ResourceService
 	requestGroup    singleflight.Group
+	// productLocks holds one *sync.Mutex per "tenantID|gid": the webhook worker and the
+	// reconcile worker never sync the same product at the same time.
+	productLocks sync.Map
 }
+
+// shopifyErrorBodyLimit caps how much of a failed Storefront response an error carries.
+const shopifyErrorBodyLimit = 512
+
+// shopifyNodesBatch is the most ids one Storefront nodes query takes.
+const shopifyNodesBatch = 250
+
+// ErrShopifySyncHeld means Shopify returned no product for tracked products in a way
+// that looks like a misconfiguration (the channel carries no products, or most tracked
+// products vanished at once), so none of them was marked.
+var ErrShopifySyncHeld = errors.New("shopify sync held")
+
+// shopifyProductNodesQuery reads tracked products by gid. The answer has one entry per
+// id, in order, null for an id the storefront cannot access.
+const shopifyProductNodesQuery = `
+        query ($ids: [ID!]!) {
+          nodes(ids: $ids) {
+            ... on Product {
+              id
+              title
+              handle
+              description
+              vendor
+              tags
+              options {
+                name
+                values
+              }
+              images(first: 20) {
+                edges {
+                  node {
+                    url
+                    altText
+                  }
+                }
+              }
+              variants(first: 250) {
+                edges {
+                  node {
+                    id
+                    title
+                    price {
+                      amount
+                      currencyCode
+                    }
+                    image {
+                      url
+                    }
+                    compareAtPrice {
+                      amount
+                      currencyCode
+                    }
+                    sku
+                    availableForSale
+                    requiresShipping
+                    selectedOptions {
+                      name
+                      value
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+    `
+
+// shopifyChannelCanaryQuery asks whether the token's channel carries any product at all.
+const shopifyChannelCanaryQuery = `query { products(first: 1) { edges { node { id } } } }`
 
 type shopifyVariantImagePayload struct {
 	FileID    string `json:"fileId,omitempty"`
@@ -117,23 +192,6 @@ func (s *ShopifyService) FetchProducts(tenantCtx *tenant.Context, queryStr strin
 	}
 
 	v, err, _ := s.requestGroup.Do(cacheKey, func() (any, error) {
-		token := tenantCtx.Config.ShopifyStorefrontToken
-		domain := tenantCtx.Config.ShopifyStoreDomain
-		apiVersion := tenantCtx.Config.ShopifyAPIVersion
-
-		if token == "" || domain == "" {
-			return nil, fmt.Errorf("shopify credentials missing for tenant %s", tenantCtx.TenantID)
-		}
-		if apiVersion == "" {
-			return nil, fmt.Errorf("shopify api version not configured for tenant %s", tenantCtx.TenantID)
-		}
-
-		cleanDomain := strings.TrimSuffix(domain, "/")
-		if !strings.HasPrefix(cleanDomain, "http") {
-			cleanDomain = "https://" + cleanDomain
-		}
-		url := fmt.Sprintf("%s/api/%s/graphql.json", cleanDomain, apiVersion)
-
 		queryTemplate := `
         query ($cursor: String, $query: String) {
           products(first: 25, after: $cursor, query: $query) {
@@ -201,35 +259,6 @@ func (s *ShopifyService) FetchProducts(tenantCtx *tenant.Context, queryStr strin
 			variables["cursor"] = *cursor
 		}
 
-		reqBody := map[string]any{
-			"query":     queryTemplate,
-			"variables": variables,
-		}
-		jsonBody, _ := json.Marshal(reqBody)
-
-		req, err := http.NewRequest("POST", url, bytes.NewBuffer(jsonBody))
-		if err != nil {
-			return nil, fmt.Errorf("failed to create shopify request: %w", err)
-		}
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Shopify-Storefront-Private-Token", token)
-
-		client := &http.Client{Timeout: config.ShopifyRequestTimeout}
-		resp, err := client.Do(req)
-		if err != nil {
-			return nil, fmt.Errorf("shopify request failed: %w", err)
-		}
-		defer func() {
-			if closeErr := resp.Body.Close(); closeErr != nil {
-				s.logger.System().Warn("Failed to close Shopify response body", "error", closeErr)
-			}
-		}()
-
-		if resp.StatusCode != http.StatusOK {
-			b, _ := io.ReadAll(resp.Body)
-			return nil, fmt.Errorf("shopify api error: %s %s", resp.Status, string(b))
-		}
-
 		var result struct {
 			Data struct {
 				Products struct {
@@ -237,15 +266,10 @@ func (s *ShopifyService) FetchProducts(tenantCtx *tenant.Context, queryStr strin
 					Edges    []any          `json:"edges"`
 				} `json:"products"`
 			} `json:"data"`
-			Errors []any `json:"errors"`
 		}
-
-		if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-			return nil, fmt.Errorf("failed to decode shopify response: %w", err)
-		}
-
-		if len(result.Errors) > 0 {
-			return nil, fmt.Errorf("graphql errors: %v", result.Errors)
+		// The shared fetch serves every waiting caller, so no one caller's request cancels it.
+		if err := s.shopifyStorefrontQuery(context.Background(), tenantCtx, queryTemplate, variables, &result.Data); err != nil {
+			return nil, err
 		}
 
 		finalProducts := make([]map[string]any, 0, len(result.Data.Products.Edges))
@@ -306,30 +330,17 @@ func (s *ShopifyService) FetchProducts(tenantCtx *tenant.Context, queryStr strin
 	return v.(map[string]any), nil
 }
 
-// ReconcileAll performs targeted background synchronization of tracked Shopify products.
-func (s *ShopifyService) ReconcileAll(tenantCtx *tenant.Context) (int, int, int, error) {
-	localProducts, _ := s.resourceService.GetByCategory(tenantCtx, "product")
-
-	var allGIDs []string
-	gidToResource := make(map[string]*content.ResourceNode)
-
-	for _, local := range localProducts {
-		if gid, ok := local.OptionsPayload["gid"].(string); ok && gid != "" {
-			allGIDs = append(allGIDs, gid)
-			gidToResource[gid] = local
-		}
-	}
-
-	if len(allGIDs) == 0 {
-		return 0, 0, 0, nil
-	}
-
+// shopifyStorefrontQuery posts one GraphQL query to the tenant's Storefront API and
+// decodes its data into out. An HTTP status other than 200 (with at most
+// shopifyErrorBodyLimit bytes of the body), a body that is not JSON, GraphQL errors
+// (throttling included) and an answer without data are errors. The token is never in
+// an error.
+func (s *ShopifyService) shopifyStorefrontQuery(ctx context.Context, tenantCtx *tenant.Context, query string, variables map[string]any, out any) error {
 	token := tenantCtx.Config.ShopifyStorefrontToken
 	domain := tenantCtx.Config.ShopifyStoreDomain
 	apiVersion := tenantCtx.Config.ShopifyAPIVersion
-
 	if token == "" || domain == "" || apiVersion == "" {
-		return 0, 0, 0, fmt.Errorf("shopify credentials or api version missing for tenant %s", tenantCtx.TenantID)
+		return fmt.Errorf("shopify credentials or api version missing for tenant %s", tenantCtx.TenantID)
 	}
 
 	cleanDomain := strings.TrimSuffix(domain, "/")
@@ -338,151 +349,206 @@ func (s *ShopifyService) ReconcileAll(tenantCtx *tenant.Context) (int, int, int,
 	}
 	url := fmt.Sprintf("%s/api/%s/graphql.json", cleanDomain, apiVersion)
 
-	queryTemplate := `
-        query ($ids: [ID!]!) {
-          nodes(ids: $ids) {
-            ... on Product {
-              id
-              title
-              handle
-              description
-              vendor
-              tags
-              options {
-                name
-                values
-              }
-              images(first: 20) {
-                edges {
-                  node {
-                    url
-                    altText
-                  }
-                }
-              }
-              variants(first: 250) {
-                edges {
-                  node {
-                    id
-                    title
-                    price {
-                      amount
-                      currencyCode
-                    }
-                    image {
-                      url
-                    }
-                    compareAtPrice {
-                      amount
-                      currencyCode
-                    }
-                    sku
-                    availableForSale
-                    requiresShipping
-                    selectedOptions {
-                      name
-                      value
-                    }
-                  }
-                }
-              }
-            }
-          }
-        }
-    `
+	if variables == nil {
+		variables = map[string]any{}
+	}
+	body, err := json.Marshal(map[string]any{"query": query, "variables": variables})
+	if err != nil {
+		return fmt.Errorf("failed to encode shopify request: %w", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	if err != nil {
+		return fmt.Errorf("failed to create shopify request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Shopify-Storefront-Private-Token", token)
 
 	client := &http.Client{Timeout: config.ShopifyRequestTimeout}
-	batchSize := 250
-	totalProcessed := len(allGIDs)
-	reconciledCount := 0
-	deletedCount := 0
-
-	for i := 0; i < len(allGIDs); i += batchSize {
-		end := i + batchSize
-		if end > len(allGIDs) {
-			end = len(allGIDs)
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("shopify request failed: %w", err)
+	}
+	defer func() {
+		if closeErr := resp.Body.Close(); closeErr != nil {
+			s.logger.System().Warn("Failed to close Shopify response body", "error", closeErr)
 		}
+	}()
+
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, shopifyErrorBodyLimit))
+		return fmt.Errorf("shopify api error: %s %s", resp.Status, string(b))
+	}
+
+	var envelope struct {
+		Data   json.RawMessage `json:"data"`
+		Errors []any           `json:"errors"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&envelope); err != nil {
+		return fmt.Errorf("failed to decode shopify response: %w", err)
+	}
+	if len(envelope.Errors) > 0 {
+		return fmt.Errorf("graphql errors: %v", envelope.Errors)
+	}
+	if len(envelope.Data) == 0 || string(envelope.Data) == "null" {
+		return fmt.Errorf("shopify response has no data")
+	}
+	if err := json.Unmarshal(envelope.Data, out); err != nil {
+		return fmt.Errorf("failed to decode shopify data: %w", err)
+	}
+	return nil
+}
+
+// fetchProductNodes reads the products for ids, one entry per id in order (nil for an
+// id Shopify returned null for). An answer whose length differs from the ids is an error.
+func (s *ShopifyService) fetchProductNodes(ctx context.Context, tenantCtx *tenant.Context, ids []string) ([]any, error) {
+	var data struct {
+		Nodes []any `json:"nodes"`
+	}
+	if err := s.shopifyStorefrontQuery(ctx, tenantCtx, shopifyProductNodesQuery, map[string]any{"ids": ids}, &data); err != nil {
+		return nil, err
+	}
+	if len(data.Nodes) != len(ids) {
+		return nil, fmt.Errorf("shopify returned %d nodes for %d ids", len(data.Nodes), len(ids))
+	}
+	return data.Nodes, nil
+}
+
+// channelHasProducts reports whether the token's channel carries any product. Zero
+// means the channel, not the products, is wrong: a missing product is then not marked.
+// Its own failure is an error, never "empty".
+func (s *ShopifyService) channelHasProducts(ctx context.Context, tenantCtx *tenant.Context) (bool, error) {
+	var data struct {
+		Products struct {
+			Edges []any `json:"edges"`
+		} `json:"products"`
+	}
+	if err := s.shopifyStorefrontQuery(ctx, tenantCtx, shopifyChannelCanaryQuery, nil, &data); err != nil {
+		return false, fmt.Errorf("shopify channel check failed: %w", err)
+	}
+	return len(data.Products.Edges) > 0, nil
+}
+
+// lockProduct serialises work on one tenant's product. It returns the unlock.
+func (s *ShopifyService) lockProduct(tenantID, gid string) func() {
+	lock, _ := s.productLocks.LoadOrStore(tenantID+"|"+gid, &sync.Mutex{})
+	mu := lock.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
+}
+
+// ReconcileAll syncs every tracked product (a product row with a gid, except those
+// Shopify deleted, which never come back) in two phases. It first fetches every chunk;
+// then, when any product is missing, it holds the marks if the channel carries no
+// product at all or more than half of the tracked products (and more than 2) are
+// missing; then it applies the updates, and the unavailable marks unless held. It
+// returns the tracked, updated and marked counts. A failed query, a failed product, a
+// failed channel check and a held pass are errors.
+func (s *ShopifyService) ReconcileAll(ctx context.Context, tenantCtx *tenant.Context) (int, int, int, error) {
+	localProducts, err := s.resourceService.GetByCategory(tenantCtx, "product")
+	if err != nil {
+		return 0, 0, 0, fmt.Errorf("failed to load tracked products: %w", err)
+	}
+
+	var allGIDs []string
+	seen := make(map[string]bool)
+	for _, local := range localProducts {
+		gid, _ := local.OptionsPayload["gid"].(string)
+		if gid == "" || seen[gid] {
+			continue
+		}
+		if status, _ := local.OptionsPayload[shopifyStatusField].(string); status == shopifyStatusDeleted {
+			continue
+		}
+		seen[gid] = true
+		allGIDs = append(allGIDs, gid)
+	}
+	tracked := len(allGIDs)
+	if tracked == 0 {
+		return 0, 0, 0, nil
+	}
+
+	// 1. Fetch: nothing is written until every chunk is in.
+	nodes := make(map[string]map[string]any, tracked)
+	var missing []string
+	for i := 0; i < tracked; i += shopifyNodesBatch {
+		end := min(i+shopifyNodesBatch, tracked)
 		chunkIDs := allGIDs[i:end]
-
-		reqBody := map[string]any{
-			"query": queryTemplate,
-			"variables": map[string]any{
-				"ids": chunkIDs,
-			},
-		}
-		jsonBody, _ := json.Marshal(reqBody)
-
-		req, err := http.NewRequest("POST", url, bytes.NewBuffer(jsonBody))
+		chunk, err := s.fetchProductNodes(ctx, tenantCtx, chunkIDs)
 		if err != nil {
-			s.logger.System().Error("Failed to create shopify nodes request", "error", err)
-			continue
+			return tracked, 0, 0, fmt.Errorf("failed to fetch tracked products: %w", err)
 		}
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Shopify-Storefront-Private-Token", token)
-
-		resp, err := client.Do(req)
-		if err != nil {
-			s.logger.System().Error("Shopify nodes request failed", "error", err)
-			continue
-		}
-
-		var result struct {
-			Data struct {
-				Nodes []any `json:"nodes"`
-			} `json:"data"`
-			Errors []any `json:"errors"`
-		}
-
-		if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-			_ = resp.Body.Close()
-			s.logger.System().Error("Failed to decode shopify nodes response", "error", err)
-			continue
-		}
-		_ = resp.Body.Close()
-
-		if len(result.Errors) > 0 {
-			s.logger.System().Error("Graphql errors in nodes fetch", "errors", result.Errors)
-			continue
-		}
-
-		for idx, nodeRaw := range result.Data.Nodes {
-			requestedGID := chunkIDs[idx]
-
-			if nodeRaw == nil {
-				op, err := s.resourceService.SyncShopifyDeletion(tenantCtx, requestedGID)
-				if err != nil {
-					s.logger.System().Error("Failed to prune orphaned Shopify resource", "error", err, "gid", requestedGID)
-				} else if op == "deleted" {
-					deletedCount++
-				}
+		for idx, raw := range chunk {
+			if raw == nil {
+				missing = append(missing, chunkIDs[idx])
 				continue
 			}
-
-			node, ok := nodeRaw.(map[string]any)
+			node, ok := raw.(map[string]any)
 			if !ok {
-				continue
+				return tracked, 0, 0, fmt.Errorf("unexpected node for %s", chunkIDs[idx])
 			}
-
-			localEntity := gidToResource[requestedGID]
-			category := "product"
-			if localEntity != nil && localEntity.CategorySlug != nil {
-				category = *localEntity.CategorySlug
-			}
-
-			resource := s.transformGraphQLNode(node, category)
-			op, err := s.resourceService.UpsertShopifyResource(tenantCtx, resource)
-			if err != nil {
-				s.logger.System().Error("Failed to reconcile product", "error", err, "gid", requestedGID)
-				continue
-			}
-
-			if op != "none" {
-				reconciledCount++
-			}
+			nodes[chunkIDs[idx]] = node
 		}
 	}
 
-	return totalProcessed, reconciledCount, deletedCount, nil
+	// 2. Decide whether the missing products may be marked.
+	var holdErr error
+	if len(missing) > 0 {
+		hasProducts, err := s.channelHasProducts(ctx, tenantCtx)
+		switch {
+		case err != nil:
+			holdErr = err
+		case !hasProducts:
+			holdErr = fmt.Errorf("%w: the channel returns no products; %d of %d tracked products missing", ErrShopifySyncHeld, len(missing), tracked)
+		case len(missing) > 2 && len(missing)*2 > tracked:
+			holdErr = fmt.Errorf("%w: %d of %d tracked products missing", ErrShopifySyncHeld, len(missing), tracked)
+		}
+	}
+
+	// 3. Apply: the updates always, the marks only when not held.
+	reconciled, marked, failed := 0, 0, 0
+	for _, gid := range allGIDs {
+		node, ok := nodes[gid]
+		if !ok {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return tracked, reconciled, marked, err
+		}
+		unlock := s.lockProduct(tenantCtx.TenantID, gid)
+		op, err := s.resourceService.UpsertShopifyResource(tenantCtx, s.transformGraphQLNode(node, "product"))
+		unlock()
+		if err != nil {
+			failed++
+			s.logger.System().Error("Failed to reconcile product", "error", err, "gid", gid, "tenantId", tenantCtx.TenantID)
+			continue
+		}
+		if op != "none" {
+			reconciled++
+		}
+	}
+	if holdErr != nil {
+		return tracked, reconciled, marked, holdErr
+	}
+	for _, gid := range missing {
+		if err := ctx.Err(); err != nil {
+			return tracked, reconciled, marked, err
+		}
+		unlock := s.lockProduct(tenantCtx.TenantID, gid)
+		op, err := s.resourceService.SetShopifyProductStatus(tenantCtx, gid, shopifyStatusUnavailable)
+		unlock()
+		if err != nil {
+			failed++
+			s.logger.System().Error("Failed to mark a missing product unavailable", "error", err, "gid", gid, "tenantId", tenantCtx.TenantID)
+			continue
+		}
+		if op == "marked" {
+			marked++
+		}
+	}
+	if failed > 0 {
+		return tracked, reconciled, marked, fmt.Errorf("%d of %d tracked products failed to sync", failed, tracked)
+	}
+	return tracked, reconciled, marked, nil
 }
 
 // CreateCart creates a new cart via the Shopify Storefront API with optional attributes and identity.
@@ -727,137 +793,45 @@ func toMapSlice(raw any) []map[string]any {
 	}
 }
 
-// SyncProductByGID performs a targeted Storefront GraphQL fetch and synchronization for a single resource.
-func (s *ShopifyService) SyncProductByGID(tenantCtx *tenant.Context, gid string) (string, error) {
-	token := tenantCtx.Config.ShopifyStorefrontToken
-	domain := tenantCtx.Config.ShopifyStoreDomain
-	apiVersion := tenantCtx.Config.ShopifyAPIVersion
+// SyncProductByGID syncs one product from the Storefront API. A product Shopify returns
+// is upserted (and is available); one it returns null for is marked unavailable, unless
+// the channel carries no product at all, which is an error and marks nothing.
+func (s *ShopifyService) SyncProductByGID(ctx context.Context, tenantCtx *tenant.Context, gid string) (string, error) {
+	unlock := s.lockProduct(tenantCtx.TenantID, gid)
+	defer unlock()
 
-	if token == "" || domain == "" || apiVersion == "" {
-		return "", fmt.Errorf("shopify credentials or api version missing for tenant %s", tenantCtx.TenantID)
+	var data struct {
+		Nodes []any `json:"nodes"`
+	}
+	if err := s.shopifyStorefrontQuery(ctx, tenantCtx, shopifyProductNodesQuery, map[string]any{"ids": []string{gid}}, &data); err != nil {
+		return "", fmt.Errorf("targeted shopify sync failed: %w", err)
+	}
+	if len(data.Nodes) > 1 {
+		return "", fmt.Errorf("shopify returned %d nodes for 1 id", len(data.Nodes))
 	}
 
-	cleanDomain := strings.TrimSuffix(domain, "/")
-	if !strings.HasPrefix(cleanDomain, "http") {
-		cleanDomain = "https://" + cleanDomain
-	}
-	url := fmt.Sprintf("%s/api/%s/graphql.json", cleanDomain, apiVersion)
-
-	queryTemplate := `
-        query ($ids: [ID!]!) {
-          nodes(ids: $ids) {
-            ... on Product {
-              id
-              title
-              handle
-              description
-              vendor
-              tags
-              options {
-                name
-                values
-              }
-              images(first: 20) {
-                edges {
-                  node {
-                    url
-                    altText
-                  }
-                }
-              }
-              variants(first: 250) {
-                edges {
-                  node {
-                    id
-                    title
-                    price {
-                      amount
-                      currencyCode
-                    }
-                    image {
-                      url
-                    }
-                    compareAtPrice {
-                      amount
-                      currencyCode
-                    }
-                    sku
-                    availableForSale
-                    requiresShipping
-                    selectedOptions {
-                      name
-                      value
-                    }
-                  }
-                }
-              }
-            }
-          }
-        }
-    `
-
-	reqBody := map[string]any{
-		"query": queryTemplate,
-		"variables": map[string]any{
-			"ids": []string{gid},
-		},
-	}
-	jsonBody, _ := json.Marshal(reqBody)
-
-	req, err := http.NewRequest("POST", url, bytes.NewBuffer(jsonBody))
-	if err != nil {
-		return "", fmt.Errorf("failed to create targeted sync request: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Shopify-Storefront-Private-Token", token)
-
-	client := &http.Client{Timeout: config.ShopifyRequestTimeout}
-	resp, err := client.Do(req)
-	if err != nil {
-		return "", fmt.Errorf("targeted shopify sync request failed: %w", err)
-	}
-	defer func() {
-		if closeErr := resp.Body.Close(); closeErr != nil {
-			s.logger.System().Warn("Failed to close Shopify response body", "error", closeErr)
+	if len(data.Nodes) == 0 || data.Nodes[0] == nil {
+		hasProducts, err := s.channelHasProducts(ctx, tenantCtx)
+		if err != nil {
+			return "", err
 		}
-	}()
-
-	var result struct {
-		Data struct {
-			Nodes []any `json:"nodes"`
-		} `json:"data"`
-		Errors []any `json:"errors"`
+		if !hasProducts {
+			return "", fmt.Errorf("%w: the channel returns no products; %s not marked", ErrShopifySyncHeld, gid)
+		}
+		return s.resourceService.SetShopifyProductStatus(tenantCtx, gid, shopifyStatusUnavailable)
 	}
 
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-		return "", fmt.Errorf("failed to decode targeted sync response: %w", err)
-	}
-
-	if len(result.Errors) > 0 {
-		return "", fmt.Errorf("graphql errors in targeted sync: %v", result.Errors)
-	}
-
-	if len(result.Data.Nodes) == 0 || result.Data.Nodes[0] == nil {
-		return s.resourceService.SyncShopifyDeletion(tenantCtx, gid)
-	}
-
-	node, ok := result.Data.Nodes[0].(map[string]any)
+	node, ok := data.Nodes[0].(map[string]any)
 	if !ok {
 		return "", fmt.Errorf("invalid node data structure for gid %s", gid)
 	}
+	return s.resourceService.UpsertShopifyResource(tenantCtx, s.transformGraphQLNode(node, "product"))
+}
 
-	// Determine category by existing resource or default
-	category := "product"
-	products, _ := s.resourceService.GetByCategory(tenantCtx, "product")
-	for _, p := range products {
-		if g, ok := p.OptionsPayload["gid"].(string); ok && g == gid {
-			if p.CategorySlug != nil {
-				category = *p.CategorySlug
-			}
-			break
-		}
-	}
-
-	resource := s.transformGraphQLNode(node, category)
-	return s.resourceService.UpsertShopifyResource(tenantCtx, resource)
+// MarkProductDeleted marks the product rows with the gid deleted after a products/delete
+// webhook. Nothing is removed: the admin deletes the product in StoryKeep, services first.
+func (s *ShopifyService) MarkProductDeleted(tenantCtx *tenant.Context, gid string) (string, error) {
+	unlock := s.lockProduct(tenantCtx.TenantID, gid)
+	defer unlock()
+	return s.resourceService.SetShopifyProductStatus(tenantCtx, gid, shopifyStatusDeleted)
 }

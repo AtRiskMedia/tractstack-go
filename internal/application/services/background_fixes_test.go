@@ -28,11 +28,12 @@ func TestUpsertShopifyResourceUncomparableImage(t *testing.T) {
 
 	const gid = "gid://shopify/Product/1"
 	insertBunnyTestResource(t, tenantCtx, "product-1", "product-1", "product", map[string]any{
-		"gid":   gid,
-		"image": []any{"a"},
+		"gid":           gid,
+		"image":         []any{"a"},
+		"shopifyStatus": "available",
 	})
 
-	// Same title and one-liner as stored, so the comparison under test decides alone:
+	// Same title and status as stored, so the comparison under test decides alone:
 	// the stored image is copied into the payload and compares equal, nothing changes.
 	incoming := &content.ResourceNode{
 		Title:          "A video",

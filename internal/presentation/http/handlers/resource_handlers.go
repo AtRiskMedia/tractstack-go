@@ -383,6 +383,8 @@ func (h *ResourceHandlers) UpdateResource(c *gin.Context) {
 	services.GuardYouTubeVideoUpdate(existingResource, &updatedResource)
 	// And for a youtube-playlist resource.
 	services.GuardYouTubePlaylistUpdate(existingResource, &updatedResource)
+	// A Shopify product's title is Shopify's and its availability is the sync's.
+	services.GuardShopifyProductUpdate(existingResource, &updatedResource)
 
 	// Step 3: Compare payloads to find files that are being replaced.
 	orphanedFileIDs := h.findOrphanedFileIDs(existingResource, &updatedResource)

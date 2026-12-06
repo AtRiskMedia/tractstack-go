@@ -166,6 +166,8 @@ func (h *BookingHandlers) HandleHoldSlot(c *gin.Context) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": inputErr.Message})
 		case errors.Is(err, services.ErrSlotUnavailable):
 			c.JSON(http.StatusConflict, gin.H{"error": "This time is no longer available."})
+		case errors.Is(err, services.ErrServiceUnavailable):
+			c.JSON(http.StatusConflict, gin.H{"error": "This service is not available right now."})
 		default:
 			h.logger.System().Error("Failed to hold booking slot", "error", err, "traceId", req.TraceID, "tenantId", tenantCtx.TenantID)
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "The time could not be held. Please try again."})

@@ -156,6 +156,52 @@ func (s *BookingService) bookingNeedsPayment(tenantCtx *tenant.Context, resource
 	return false, nil
 }
 
+// bookingOffered reports whether Shopify still offers every product behind the booked
+// resources: a booked product itself, the product with a booked resource's gid, and any
+// product whose serviceBound is a booked service. A product marked unavailable or
+// deleted is not offered; a product without the mark is.
+func (s *BookingService) bookingOffered(tenantCtx *tenant.Context, resources []*content.ResourceNode) (bool, error) {
+	gids := map[string]bool{}
+	serviceSlugs := map[string]bool{}
+	for _, res := range resources {
+		if res == nil {
+			continue
+		}
+		if getResourceCategory(res) == "product" && !shopifyProductOffered(res) {
+			return false, nil
+		}
+		if gid, _ := res.OptionsPayload["gid"].(string); gid != "" {
+			gids[gid] = true
+		}
+		if isBookingService(res) {
+			serviceSlugs[res.Slug] = true
+		}
+	}
+	if len(gids) == 0 && len(serviceSlugs) == 0 {
+		return true, nil
+	}
+
+	products, err := s.resourceService.GetByFilters(tenantCtx, nil, []string{"product"}, nil)
+	if err != nil {
+		return false, fmt.Errorf("failed to load products for the availability check: %w", err)
+	}
+	for _, product := range products {
+		gid, _ := product.OptionsPayload["gid"].(string)
+		bound, _ := product.OptionsPayload["serviceBound"].(string)
+		linked := (gid != "" && gids[gid]) || (bound != "" && serviceSlugs[strings.TrimSpace(bound)])
+		if linked && !shopifyProductOffered(product) {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// shopifyProductOffered is false for a product the sync marked unavailable or deleted.
+func shopifyProductOffered(product *content.ResourceNode) bool {
+	status, _ := product.OptionsPayload[shopifyStatusField].(string)
+	return status != shopifyStatusUnavailable && status != shopifyStatusDeleted
+}
+
 // bookingPaidBy reports whether a paid order's lines cover the booked resources, the
 // paid rule bookingNeedsPayment applies, line by line: a resource with a Shopify gid (a
 // service or a product) is covered by a line mapped to a product with the same gid; a

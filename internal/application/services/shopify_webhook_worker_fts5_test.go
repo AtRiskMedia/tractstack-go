@@ -80,7 +80,7 @@ func TestShopifyWebhookWorkerClaimIsExclusive(t *testing.T) {
 	s := newWebhookTestSite(t)
 	s.record(t, "w1", "orders/paid", "{}")
 	var calls atomic.Int32
-	s.worker.handle = func(*tenant.Context, *shopifywebhook.Delivery) error {
+	s.worker.handle = func(context.Context, *tenant.Context, *shopifywebhook.Delivery) error {
 		calls.Add(1)
 		return nil
 	}
@@ -93,7 +93,7 @@ func TestShopifyWebhookWorkerClaimIsExclusive(t *testing.T) {
 	var wg sync.WaitGroup
 	for range 4 {
 		delivery := *due[0]
-		wg.Go(func() { s.worker.processDelivery(s.outbox.tenantCtx, repo, &delivery) })
+		wg.Go(func() { s.worker.processDelivery(context.Background(), s.outbox.tenantCtx, repo, &delivery) })
 	}
 	wg.Wait()
 	if n := calls.Load(); n != 1 {
@@ -109,7 +109,9 @@ func TestShopifyWebhookWorkerClaimIsExclusive(t *testing.T) {
 func TestShopifyWebhookWorkerBackoffThenFailed(t *testing.T) {
 	s := newWebhookTestSite(t)
 	s.record(t, "w1", "orders/paid", `{"id":1}`)
-	s.worker.handle = func(*tenant.Context, *shopifywebhook.Delivery) error { return errors.New("database is locked") }
+	s.worker.handle = func(context.Context, *tenant.Context, *shopifywebhook.Delivery) error {
+		return errors.New("database is locked")
+	}
 
 	for i, wait := range shopifyWebhookBackoff {
 		s.pass()
@@ -224,7 +226,7 @@ func TestShopifyWebhookWorkerRecoversPanickingRow(t *testing.T) {
 	s := newWebhookTestSite(t)
 	s.record(t, "bad", "orders/paid", "{}")
 	s.record(t, "good", "orders/paid", "{}")
-	s.worker.handle = func(_ *tenant.Context, d *shopifywebhook.Delivery) error {
+	s.worker.handle = func(_ context.Context, _ *tenant.Context, d *shopifywebhook.Delivery) error {
 		if d.WebhookID == "bad" {
 			panic("boom")
 		}
@@ -246,7 +248,7 @@ func TestShopifyWebhookWorkerOrderTopicsFirst(t *testing.T) {
 	s.record(t, "o1", "orders/paid", "{}")
 	s.record(t, "r1", "refunds/create", "{}")
 	var order []string
-	s.worker.handle = func(_ *tenant.Context, d *shopifywebhook.Delivery) error {
+	s.worker.handle = func(_ context.Context, _ *tenant.Context, d *shopifywebhook.Delivery) error {
 		order = append(order, d.WebhookID)
 		return nil
 	}
@@ -296,6 +298,9 @@ func TestShopifyTablesCreated(t *testing.T) {
 	want := "webhook_id topic event_id shop_domain triggered_at body status attempts next_run_at claimed_at processed_at last_error received_at updated_at"
 	if got := joinNames(columns("shopify_webhooks")); got != want {
 		t.Errorf("shopify_webhooks columns = %s", got)
+	}
+	if got := joinNames(columns("shopify_sync_state")); got != "id last_success_at" {
+		t.Errorf("shopify_sync_state columns = %s", got)
 	}
 	full := joinNames(columns("sales"))
 	if _, err := conn.Exec(`DROP TABLE sales`); err != nil {

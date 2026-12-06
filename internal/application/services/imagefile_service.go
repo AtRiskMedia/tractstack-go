@@ -148,21 +148,8 @@ func (s *ImageFileService) Delete(tenantCtx *tenant.Context, id string) error {
 		return nil
 	}
 
-	// Step 2: Delete the physical files from disk. Only paths under the tenant's
-	// media/images directory are removed.
-	diskPaths, refused := imageFileDiskPaths(tenant.MediaPath(tenantCtx.TenantID), imageFileToDelete.Src, imageFileToDelete.SrcSet)
-	for _, refusedPath := range refused {
-		s.logger.Content().Warn("Refused to delete image file outside the media images directory", "path", refusedPath, "imagefileId", id)
-	}
-	for _, absolutePath := range diskPaths {
-		err := os.Remove(absolutePath)
-		// We log an error but don't fail the whole operation if a file doesn't exist.
-		if err != nil && !os.IsNotExist(err) {
-			s.logger.Content().Error("Failed to delete physical image file", "path", absolutePath, "error", err)
-		} else if err == nil {
-			s.logger.Content().Debug("Successfully deleted physical image file", "path", absolutePath)
-		}
-	}
+	// Step 2: Delete the physical files from disk.
+	s.removeDiskFiles(tenantCtx.TenantID, id, imageFileToDelete.Src, imageFileToDelete.SrcSet)
 
 	// Step 3: Delete the database record.
 	err = imageFileRepo.Delete(tenantCtx.TenantID, id)
@@ -182,6 +169,25 @@ func (s *ImageFileService) Delete(tenantCtx *tenant.Context, id string) error {
 	s.logger.Perf().Info("Performance for DeleteImageFile", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "imageFileId", id)
 
 	return nil
+}
+
+// removeDiskFiles removes an image's src and srcSet files from disk. Only paths under
+// the tenant's media/images directory are removed; a missing file is not an error. It
+// also serves files written for an image whose row was never stored.
+func (s *ImageFileService) removeDiskFiles(tenantID, id, src string, srcSet *string) {
+	diskPaths, refused := imageFileDiskPaths(tenant.MediaPath(tenantID), src, srcSet)
+	for _, refusedPath := range refused {
+		s.logger.Content().Warn("Refused to delete image file outside the media images directory", "path", refusedPath, "imagefileId", id)
+	}
+	for _, absolutePath := range diskPaths {
+		err := os.Remove(absolutePath)
+		// We log an error but don't fail the whole operation if a file doesn't exist.
+		if err != nil && !os.IsNotExist(err) {
+			s.logger.Content().Error("Failed to delete physical image file", "path", absolutePath, "error", err)
+		} else if err == nil {
+			s.logger.Content().Debug("Successfully deleted physical image file", "path", absolutePath)
+		}
+	}
 }
 
 // imageFileDiskPaths returns the files on disk behind an image file record: its src
