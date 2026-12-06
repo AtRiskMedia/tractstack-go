@@ -45,6 +45,7 @@ func dropFromPool(t *testing.T, cfg *Config) {
 // A Turso tenant's connection goes through the retrying driver: a query whose first
 // request gets no response succeeds on the second.
 func TestNewDatabaseRetriesTursoQuery(t *testing.T) {
+	allowLocalTursoURL(t)
 	srv := tursotest.New(t)
 	cfg := &Config{TenantID: "turso-retry-test", TursoEnabled: true, TursoDatabase: srv.URL, TursoToken: "token"}
 	t.Cleanup(func() { dropFromPool(t, cfg) })
@@ -67,20 +68,27 @@ func TestNewDatabaseRetriesTursoQuery(t *testing.T) {
 	}
 }
 
-func TestNewDatabaseReportsTursoPingFailure(t *testing.T) {
-	cfg := &Config{TenantID: "turso-ping-test", TursoEnabled: true, TursoDatabase: "libsql://db.example?unknown=1", TursoToken: "token"}
+// A stored URL with a query string is refused before anything is opened: nothing is
+// pooled and no SQLite file is created in its place.
+func TestNewDatabaseRefusesStoredURLWithQuery(t *testing.T) {
+	sqlitePath := filepath.Join(t.TempDir(), "db", "tractstack.db")
+	cfg := &Config{TenantID: "turso-query-test", TursoEnabled: true, TursoDatabase: "libsql://db.turso.io?unknown=1", TursoToken: "token", SQLitePath: sqlitePath}
 	t.Cleanup(func() { dropFromPool(t, cfg) })
 
 	_, err := NewDatabase(cfg, quietLogger(t))
-	if err == nil || !strings.Contains(err.Error(), "turso ping failed for tenant turso-ping-test") {
-		t.Fatalf("got %v, want the ping failure", err)
+	if !errors.Is(err, ErrTursoURL) || !strings.Contains(err.Error(), "turso-query-test") {
+		t.Fatalf("got %v, want the URL refusal naming the tenant", err)
+	}
+	if strings.Contains(err.Error(), "unknown=1") || strings.Contains(err.Error(), "token") {
+		t.Fatalf("the refusal carries the URL or token: %v", err)
 	}
 	poolMutex.RLock()
 	_, pooled := connectionPools[getPoolKey(cfg)]
 	poolMutex.RUnlock()
 	if pooled {
-		t.Fatal("a connection that failed its ping was pooled")
+		t.Fatal("a refused URL was pooled")
 	}
+	assertNoFile(t, sqlitePath)
 }
 
 // failingOpens is a connector whose first failures connections fail.

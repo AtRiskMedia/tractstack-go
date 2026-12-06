@@ -291,6 +291,57 @@ func TestConsumePasswordReset_EditorSingleUse(t *testing.T) {
 	}
 }
 
+// A reset link for the main admin stores the new hash in env.json (not the admins row),
+// through SetMainAdminPassword, and the new password signs in.
+func TestConsumePasswordReset_MainUpdatesEnvHash(t *testing.T) {
+	useResilienceBackend(t)
+	ctx, db := setupAuthTenant(t, "env-password-ok")
+	defer db.Close()
+	logger := workerTestLogger(t)
+	auth := &AuthService{configService: NewConfigService(logger)}
+
+	repo := persistenceUser.NewSQLAdminRepository(&database.DB{DB: db}, nil)
+	mainAdmin, err := repo.FindByUsername("admin")
+	if err != nil || mainAdmin == nil {
+		t.Fatal(err)
+	}
+	rowHash := mainAdmin.PasswordHash
+
+	raw := "main-reset-token-raw-value-32ch!"
+	sum := sha256.Sum256([]byte(raw))
+	tokenRepo := persistenceUser.NewSQLAdminTokenRepository(&database.DB{DB: db}, nil)
+	if err := tokenRepo.Store(&domainUser.AdminToken{
+		ID:        security.GenerateULID(),
+		AdminID:   mainAdmin.ID,
+		Purpose:   "reset",
+		TokenHash: hex.EncodeToString(sum[:]),
+		ExpiresAt: time.Now().UTC().Add(time.Hour),
+		CreatedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := auth.ConsumePasswordReset(raw, "new-main-password", ctx); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := tenant.LoadTenantConfig("default", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bcrypt.CompareHashAndPassword([]byte(stored.AdminPasswordHash), []byte("new-main-password")) != nil {
+		t.Fatal("env.json does not hold the new password's hash")
+	}
+	if after, _ := repo.FindByUsername("admin"); after == nil || after.PasswordHash != rowHash {
+		t.Fatal("the main admin's row hash changed")
+	}
+	if !auth.AuthenticateAdminUsername("admin", "new-main-password", ctx).Success {
+		t.Fatal("the new password does not sign in")
+	}
+	if auth.AuthenticateAdminUsername("admin", "env-password-ok", ctx).Success {
+		t.Fatal("the old password still signs in")
+	}
+}
+
 func TestPrincipalFromAdmin_McpAndMainTV(t *testing.T) {
 	admin := &domainUser.Admin{
 		ID: "1", Username: "admin", Role: "admin", IsMain: true,

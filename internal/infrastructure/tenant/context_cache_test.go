@@ -429,7 +429,7 @@ func TestReloadTenantRetiresChangedPool(t *testing.T) {
 	oldConn := old.Database.Conn
 
 	// The config now maps to a Turso pool key; nothing is opened by the reload.
-	writeTenantFile(t, "t1", "env.json", `{"TURSO_DATABASE_URL":"libsql://db.example.turso.io"}`)
+	writeTenantFile(t, "t1", "env.json", `{"TURSO_ENABLED":true,"TURSO_DATABASE_URL":"libsql://db.example.turso.io","TURSO_AUTH_TOKEN":"token"}`)
 	m.ReloadTenant("t1")
 
 	poolMutex.RLock()

@@ -243,9 +243,8 @@ func (a *AuthService) ChangeOwnPassword(p *AdminPrincipal, current, next string,
 		if a.configService == nil {
 			return "", fmt.Errorf("config service unavailable")
 		}
-		req := &AdvancedConfigUpdateRequest{AdminPassword: next}
 		updated, err := a.configService.UpdateAdvanced(tenantCtx, func(cfg *tenant.Config) error {
-			return a.configService.ProcessAdvancedConfigUpdate(req, cfg)
+			return a.configService.SetMainAdminPassword(cfg, next)
 		})
 		if err != nil {
 			return "", err
@@ -400,9 +399,8 @@ func (a *AuthService) ConsumePasswordReset(raw, newPassword string, tenantCtx *t
 		if a.configService == nil {
 			return fmt.Errorf("config service unavailable")
 		}
-		req := &AdvancedConfigUpdateRequest{AdminPassword: newPassword}
 		if _, err := a.configService.UpdateAdvanced(tenantCtx, func(cfg *tenant.Config) error {
-			return a.configService.ProcessAdvancedConfigUpdate(req, cfg)
+			return a.configService.SetMainAdminPassword(cfg, newPassword)
 		}); err != nil {
 			return err
 		}

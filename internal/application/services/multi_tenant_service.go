@@ -73,6 +73,10 @@ func (s *MultiTenantService) ProvisionTenant(req ProvisionRequest) error {
 	if err := s.validateProvisionRequest(req); err != nil {
 		return err
 	}
+	// Checked before anything is written: a token needs a Turso database's own URL.
+	if err := tenant.ValidateProvisionDatabase(req.TursoDatabaseURL, req.TursoAuthToken); err != nil {
+		return err
+	}
 
 	jwtSecret, err := security.GenerateSecureKey(64)
 	if err != nil {

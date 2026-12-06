@@ -22,7 +22,6 @@ import (
 type AdvancedConfigStatusResponse struct {
 	TursoConfigured            bool                 `json:"tursoConfigured"`
 	TursoTokenSet              bool                 `json:"tursoTokenSet"`
-	AdminPasswordSet           bool                 `json:"adminPasswordSet"`
 	AAIAPIKeySet               bool                 `json:"aaiAPIKeySet"`
 	TursoEnabled               bool                 `json:"tursoEnabled"`
 	ShopifyStorefrontTokenSet  bool                 `json:"shopifyStorefrontTokenSet"`
@@ -328,7 +327,6 @@ func (h *ConfigHandlers) GetAdvancedConfig(c *gin.Context) {
 	status := AdvancedConfigStatusResponse{
 		TursoConfigured:            tenantCtx.Config.TursoDatabase != "",
 		TursoTokenSet:              tenantCtx.Config.TursoToken != "",
-		AdminPasswordSet:           tenantCtx.Config.AdminPasswordHash != "",
 		AAIAPIKeySet:               tenantCtx.Config.AAIAPIKey != "",
 		TursoEnabled:               tenantCtx.Config.TursoEnabled,
 		ShopifyStorefrontTokenSet:  tenantCtx.Config.ShopifyStorefrontToken != "",
@@ -366,6 +364,11 @@ func (h *ConfigHandlers) GetAdvancedConfig(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"data": status})
 }
 
+var (
+	shopifyStoreDomainPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*\.myshopify\.com$`)
+	shopifyAdminSlugPattern   = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
+)
+
 // UpdateAdvancedConfig handles PUT /api/v1/config/advanced
 func (h *ConfigHandlers) UpdateAdvancedConfig(c *gin.Context) {
 	tenantCtx, exists := middleware.GetTenantContext(c)
@@ -377,47 +380,18 @@ func (h *ConfigHandlers) UpdateAdvancedConfig(c *gin.Context) {
 	start := time.Now()
 	h.logger.System().Debug("Received update advanced config request", "method", c.Request.Method, "path", c.Request.URL.Path)
 
-	// Define local request struct to include new fields without modifying service interface yet
-	var request struct {
-		services.AdvancedConfigUpdateRequest
-		ShopifyStorefrontToken  string `json:"SHOPIFY_STOREFRONT_TOKEN"`
-		ShopifyAPISecret        string `json:"SHOPIFY_API_SECRET"`
-		ShopifyStoreDomain      string `json:"SHOPIFY_STORE_DOMAIN"`
-		ShopifyAPIVersion       string `json:"SHOPIFY_API_VERSION"`
-		ShopifyAdminSlug        string `json:"SHOPIFY_ADMIN_SLUG"`
-		UserSetupWebhooks       bool   `json:"USER_SETUP_WEBHOOKS"`
-		ResendAPIKey            string `json:"RESEND_API_KEY"`
-		GoogleOAuthClientID     string `json:"GOOGLE_OAUTH_CLIENT_ID"`
-		GoogleOAuthClientSecret string `json:"GOOGLE_OAUTH_CLIENT_SECRET"`
-		GoogleCalendarID        string `json:"GOOGLE_CALENDAR_ID"`
-		YouTubePrivacyAccepted  bool   `json:"YOUTUBE_PRIVACY_ACCEPTED"`
-	}
-
+	var request services.AdvancedConfigUpdateRequest
 	if err := c.ShouldBindJSON(&request); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request format"})
 		return
 	}
 
-	if request.AdminPassword != "" {
+	// Keys, credentials and the fields that decide where they are sent are the main
+	// admin's. Checked before anything else runs.
+	if request.MainOnlyFieldSet() {
 		p := getPrincipal(c)
 		if p == nil || !p.IsMain {
-			c.JSON(http.StatusForbidden, gin.H{"error": "Only the main site admin can change the main admin password"})
-			return
-		}
-	}
-
-	// Validate Turso pair requirement
-	hasTursoURL := request.TursoDatabaseURL != ""
-	hasTursoToken := request.TursoAuthToken != ""
-	if hasTursoURL != hasTursoToken {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Both Turso Database URL and Auth Token must be provided together"})
-		return
-	}
-
-	// Test Turso connection if credentials provided
-	if hasTursoURL && hasTursoToken {
-		if err := h.configService.TestTursoConnection(request.TursoDatabaseURL, request.TursoAuthToken); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "Turso connection test failed: " + err.Error()})
+			c.JSON(http.StatusForbidden, gin.H{"error": "Only the main site admin can change keys and credentials"})
 			return
 		}
 	}
@@ -434,6 +408,23 @@ func (h *ConfigHandlers) UpdateAdvancedConfig(c *gin.Context) {
 		matched, _ := regexp.MatchString(`^\d{4}-\d{2}$`, request.ShopifyAPIVersion)
 		if !matched {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "Shopify API Version must match YYYY-MM format (e.g., 2026-01)"})
+			return
+		}
+	}
+
+	// The store domain decides where the Shopify tokens are sent: only a myshopify.com
+	// store. Both identifiers are stored trimmed and in lower case.
+	if request.ShopifyStoreDomain != "" {
+		request.ShopifyStoreDomain = strings.ToLower(strings.TrimSpace(request.ShopifyStoreDomain))
+		if !shopifyStoreDomainPattern.MatchString(request.ShopifyStoreDomain) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "Shopify Store Domain must look like your-shop.myshopify.com"})
+			return
+		}
+	}
+	if request.ShopifyAdminSlug != "" {
+		request.ShopifyAdminSlug = strings.ToLower(strings.TrimSpace(request.ShopifyAdminSlug))
+		if !shopifyAdminSlugPattern.MatchString(request.ShopifyAdminSlug) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "Shopify Admin Slug must be only the store slug: letters, digits and hyphens"})
 			return
 		}
 	}
@@ -458,42 +449,7 @@ func (h *ConfigHandlers) UpdateAdvancedConfig(c *gin.Context) {
 
 	// Every change is applied to a copy of the published config and saved in one write.
 	if _, err := h.configService.UpdateAdvanced(tenantCtx, func(cfg *tenant.Config) error {
-		if request.ShopifyStorefrontToken != "" {
-			cfg.ShopifyStorefrontToken = request.ShopifyStorefrontToken
-		}
-		if request.ShopifyAPISecret != "" {
-			cfg.ShopifyAPISecret = request.ShopifyAPISecret
-		}
-		if request.ShopifyStoreDomain != "" {
-			cfg.ShopifyStoreDomain = request.ShopifyStoreDomain
-		}
-		if request.ShopifyAPIVersion != "" {
-			cfg.ShopifyAPIVersion = request.ShopifyAPIVersion
-		}
-		if request.ShopifyAdminSlug != "" {
-			cfg.ShopifyAdminSlug = request.ShopifyAdminSlug
-		}
-		cfg.UserSetupWebhooks = request.UserSetupWebhooks
-		// The acceptance cannot be withdrawn while a channel is stored; Disconnect YouTube
-		// clears it together with everything else.
-		if cfg.YouTubeChannelID == "" {
-			cfg.YouTubePrivacyAccepted = request.YouTubePrivacyAccepted
-		}
-		if request.ResendAPIKey != "" {
-			cfg.ResendAPIKey = request.ResendAPIKey
-		}
-		if request.GoogleOAuthClientID != "" {
-			cfg.GoogleOAuthClientID = request.GoogleOAuthClientID
-		}
-		if request.GoogleOAuthClientSecret != "" {
-			cfg.GoogleOAuthClientSecret = request.GoogleOAuthClientSecret
-		}
-		if request.GoogleCalendarID != "" {
-			cfg.GoogleCalendarID = request.GoogleCalendarID
-		}
-
-		// Legacy advanced config fields
-		if err := h.configService.ProcessAdvancedConfigUpdate(&request.AdvancedConfigUpdateRequest, cfg); err != nil {
+		if err := h.configService.ProcessAdvancedConfigUpdate(&request, cfg); err != nil {
 			return err
 		}
 

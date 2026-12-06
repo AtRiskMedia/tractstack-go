@@ -2,7 +2,6 @@
 package services
 
 import (
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,7 +16,6 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/types"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/media"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/tursoretry"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/security"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/utilities"
@@ -94,16 +92,11 @@ type BrandConfigUpdateRequest struct {
 	ShowShopifyHelper *bool `json:"SHOW_SHOPIFY_HELPER,omitempty"`
 }
 
-// AdvancedConfigUpdateRequest holds the request structure for advanced config updates
+// AdvancedConfigUpdateRequest is the body of PUT /config/advanced. An omitted or empty
+// field keeps what is stored. The database settings, the main admin's password and the
+// Google OAuth tokens are not part of it: they are set by setup, the account page and
+// the OAuth flow.
 type AdvancedConfigUpdateRequest struct {
-	TursoDatabaseURL        string `json:"turso_database_url,omitempty"`
-	TursoAuthToken          string `json:"turso_auth_token,omitempty"`
-	EmailHost               string `json:"email_host,omitempty"`
-	EmailPort               int    `json:"email_port,omitempty"`
-	EmailUser               string `json:"email_user,omitempty"`
-	EmailPass               string `json:"email_pass,omitempty"`
-	EmailFrom               string `json:"email_from,omitempty"`
-	AdminPassword           string `json:"admin_password,omitempty"`
 	AAIAPIKey               string `json:"aai_api_key,omitempty"`
 	ShopifyStorefrontToken  string `json:"SHOPIFY_STOREFRONT_TOKEN,omitempty"`
 	ShopifyAPISecret        string `json:"SHOPIFY_API_SECRET,omitempty"`
@@ -111,16 +104,27 @@ type AdvancedConfigUpdateRequest struct {
 	ShopifyAPIVersion       string `json:"SHOPIFY_API_VERSION,omitempty"`
 	ShopifyAdminSlug        string `json:"SHOPIFY_ADMIN_SLUG,omitempty"`
 	UserSetupWebhooks       *bool  `json:"USER_SETUP_WEBHOOKS,omitempty"`
+	YouTubePrivacyAccepted  *bool  `json:"YOUTUBE_PRIVACY_ACCEPTED,omitempty"`
 	ResendAPIKey            string `json:"RESEND_API_KEY,omitempty"`
 	GoogleOAuthClientID     string `json:"GOOGLE_OAUTH_CLIENT_ID,omitempty"`
 	GoogleOAuthClientSecret string `json:"GOOGLE_OAUTH_CLIENT_SECRET,omitempty"`
 	GoogleCalendarID        string `json:"GOOGLE_CALENDAR_ID,omitempty"`
-	GoogleAccessToken       string `json:"GOOGLE_ACCESS_TOKEN,omitempty"`
-	GoogleRefreshToken      string `json:"GOOGLE_REFRESH_TOKEN,omitempty"`
-	GoogleTokenExpiry       string `json:"GOOGLE_TOKEN_EXPIRY,omitempty"`
 	BunnyAPIKey             string `json:"BUNNY_API_KEY,omitempty"`
 	BunnyLibraryID          string `json:"BUNNY_LIBRARY_ID,omitempty"`
-	TursoEnabled            *bool  `json:"turso_enabled,omitempty"`
+}
+
+// MainOnlyFieldSet reports whether the request changes a key, a credential or a field
+// that decides where one is sent. Only the main admin may change those.
+func (r *AdvancedConfigUpdateRequest) MainOnlyFieldSet() bool {
+	return r.AAIAPIKey != "" ||
+		r.ShopifyStorefrontToken != "" ||
+		r.ShopifyAPISecret != "" ||
+		r.ShopifyStoreDomain != "" ||
+		r.ResendAPIKey != "" ||
+		r.GoogleOAuthClientID != "" ||
+		r.GoogleOAuthClientSecret != "" ||
+		r.BunnyAPIKey != "" ||
+		r.BunnyLibraryID != ""
 }
 
 // NormalizeBrandSender trims the From email and From name of a brand update and refuses
@@ -208,19 +212,6 @@ func (c *ConfigService) ProcessAdvancedConfigUpdate(
 	request *AdvancedConfigUpdateRequest,
 	cfg *tenant.Config,
 ) error {
-	if request.TursoDatabaseURL != "" {
-		cfg.TursoDatabase = request.TursoDatabaseURL
-	}
-	if request.TursoAuthToken != "" {
-		cfg.TursoToken = request.TursoAuthToken
-	}
-	if request.AdminPassword != "" {
-		hash, err := bcrypt.GenerateFromPassword([]byte(request.AdminPassword), bcrypt.DefaultCost)
-		if err != nil {
-			return fmt.Errorf("failed to hash admin password: %w", err)
-		}
-		cfg.AdminPasswordHash = string(hash)
-	}
 	if request.AAIAPIKey != "" {
 		cfg.AAIAPIKey = request.AAIAPIKey
 	}
@@ -236,6 +227,17 @@ func (c *ConfigService) ProcessAdvancedConfigUpdate(
 	if request.ShopifyAPIVersion != "" {
 		cfg.ShopifyAPIVersion = request.ShopifyAPIVersion
 	}
+	if request.ShopifyAdminSlug != "" {
+		cfg.ShopifyAdminSlug = request.ShopifyAdminSlug
+	}
+	if request.UserSetupWebhooks != nil {
+		cfg.UserSetupWebhooks = *request.UserSetupWebhooks
+	}
+	// The acceptance cannot be withdrawn while a channel is stored; Disconnect YouTube
+	// clears it together with everything else.
+	if request.YouTubePrivacyAccepted != nil && cfg.YouTubeChannelID == "" {
+		cfg.YouTubePrivacyAccepted = *request.YouTubePrivacyAccepted
+	}
 	if request.ResendAPIKey != "" {
 		cfg.ResendAPIKey = request.ResendAPIKey
 	}
@@ -248,24 +250,23 @@ func (c *ConfigService) ProcessAdvancedConfigUpdate(
 	if request.GoogleCalendarID != "" {
 		cfg.GoogleCalendarID = request.GoogleCalendarID
 	}
-	if request.GoogleAccessToken != "" {
-		cfg.GoogleAccessToken = request.GoogleAccessToken
-	}
-	if request.GoogleRefreshToken != "" {
-		cfg.GoogleRefreshToken = request.GoogleRefreshToken
-	}
-	if request.GoogleTokenExpiry != "" {
-		cfg.GoogleTokenExpiry = request.GoogleTokenExpiry
-	}
 	if request.BunnyAPIKey != "" {
 		cfg.BunnyAPIKey = request.BunnyAPIKey
 	}
 	if request.BunnyLibraryID != "" {
 		cfg.BunnyLibraryID = request.BunnyLibraryID
 	}
-	if request.TursoEnabled != nil {
-		cfg.TursoEnabled = *request.TursoEnabled
+	return nil
+}
+
+// SetMainAdminPassword stores the bcrypt hash of the main admin's new password in cfg.
+// It is the body of an UpdateAdvanced apply; the caller has checked the password.
+func (c *ConfigService) SetMainAdminPassword(cfg *tenant.Config, password string) error {
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	if err != nil {
+		return fmt.Errorf("failed to hash admin password: %w", err)
 	}
+	cfg.AdminPasswordHash = string(hash)
 	return nil
 }
 
@@ -284,40 +285,6 @@ func (c *ConfigService) EnsureAAIWebhookSecret(cfg *tenant.Config) error {
 		return fmt.Errorf("failed to generate the AssemblyAI webhook secret: %w", err)
 	}
 	cfg.AAIWebhookSecret = secret
-	return nil
-}
-
-// TestTursoConnection tests connectivity to a Turso database
-func (c *ConfigService) TestTursoConnection(databaseURL, authToken string) error {
-	if databaseURL == "" || authToken == "" {
-		return fmt.Errorf("database URL and auth token are required")
-	}
-
-	// Create connection string
-	connectionString := fmt.Sprintf("%s?authToken=%s", databaseURL, authToken)
-
-	// Test connection
-	db, err := sql.Open(tursoretry.DriverName, connectionString)
-	if err != nil {
-		return fmt.Errorf("failed to open database connection: %w", err)
-	}
-	defer func() {
-		if err := db.Close(); err != nil {
-			c.logger.Database().Error("Failed to close Turso connection test", "error", err)
-		}
-	}()
-
-	// Test with simple query
-	var result int
-	err = db.QueryRow("SELECT 1").Scan(&result)
-	if err != nil {
-		return fmt.Errorf("connection test failed: %w", err)
-	}
-
-	if result != 1 {
-		return fmt.Errorf("unexpected test result: %d", result)
-	}
-
 	return nil
 }
 

@@ -3,7 +3,9 @@ package tenant
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -24,6 +26,10 @@ var (
 	// poolCloseGrace is how long a pool retired by ReloadTenant stays open, so requests
 	// still holding the old context can finish.
 	poolCloseGrace = 2 * time.Minute
+
+	// validateTursoURL checks a stored Turso URL before it is opened; tests that open
+	// tursotest's local stand-in replace it.
+	validateTursoURL = ValidateTursoURL
 )
 
 // Database represents a tenant-specific database connection and configuration.
@@ -43,6 +49,19 @@ func NewDatabase(cfg *Config, logger *logging.ChanneledLogger) (*Database, error
 	start := time.Now()
 	logger.Database().Debug("Creating new database connection", "tenantID", cfg.TenantID, "tursoEnabled", cfg.TursoEnabled)
 
+	// A tenant marked as Turso never falls back to an empty local file.
+	if cfg.TursoEnabled && (cfg.TursoDatabase == "" || cfg.TursoToken == "") {
+		logger.Database().Error("Tenant is marked as Turso but its database URL or token is missing", "tenantID", cfg.TenantID)
+		return nil, fmt.Errorf("tenant %s is marked as Turso but its database URL or token is missing", cfg.TenantID)
+	}
+	wantTurso := wantsTurso(cfg)
+	if wantTurso {
+		if err := validateTursoURL(cfg.TursoDatabase); err != nil {
+			logger.Database().Error("Stored Turso database URL refused", "tenantID", cfg.TenantID, "error", err)
+			return nil, fmt.Errorf("tenant %s: %w", cfg.TenantID, err)
+		}
+	}
+
 	poolKey := getPoolKey(cfg)
 
 	poolMutex.RLock()
@@ -58,7 +77,7 @@ func NewDatabase(cfg *Config, logger *logging.ChanneledLogger) (*Database, error
 			logger.Database().Info("Reusing existing pooled database connection",
 				"tenantID", cfg.TenantID,
 				"poolKey", poolKey,
-				"useTurso", cfg.TursoDatabase != "",
+				"useTurso", wantTurso,
 				"duration", time.Since(start))
 		}
 
@@ -70,7 +89,7 @@ func NewDatabase(cfg *Config, logger *logging.ChanneledLogger) (*Database, error
 		return &Database{
 			Conn:     pooledConn,
 			TenantID: cfg.TenantID,
-			UseTurso: cfg.TursoDatabase != "",
+			UseTurso: wantTurso,
 			isPooled: true,
 			poolKey:  poolKey,
 			logger:   logger,
@@ -81,11 +100,10 @@ func NewDatabase(cfg *Config, logger *logging.ChanneledLogger) (*Database, error
 	var err error
 	var useTurso bool
 
-	if cfg.TursoEnabled && cfg.TursoDatabase != "" && cfg.TursoToken != "" {
+	if wantTurso {
 		logger.Database().Debug("Attempting Turso connection", "tenantID", cfg.TenantID, "database", cfg.TursoDatabase)
 
-		connStr := fmt.Sprintf("%s?authToken=%s", cfg.TursoDatabase, cfg.TursoToken)
-		conn, err = sql.Open(tursoretry.DriverName, connStr)
+		conn, err = openTurso(cfg.TursoDatabase, cfg.TursoToken)
 		if err != nil {
 			logger.Database().Error("Turso connection failed", "error", err.Error(), "tenantID", cfg.TenantID)
 			return nil, fmt.Errorf("turso connection failed for tenant %s: %w", cfg.TenantID, err)
@@ -224,11 +242,30 @@ func pingNewTursoConnection(ctx context.Context, conn *sql.DB, tenantID string, 
 	return err
 }
 
-func getPoolKey(config *Config) string {
-	if config.TursoDatabase != "" {
-		return fmt.Sprintf("turso:%s", config.TenantID)
+// openTurso opens a Turso pool through the retrying driver's connector, with the token
+// passed as an option: no error from the driver can contain it.
+func openTurso(databaseURL, token string) (*sql.DB, error) {
+	connector, err := tursoretry.NewConnector(databaseURL, token)
+	if err != nil {
+		return nil, err
 	}
-	return fmt.Sprintf("sqlite:%s", config.SQLitePath)
+	return sql.OpenDB(connector), nil
+}
+
+// wantsTurso reports whether the tenant's database is opened on Turso: the switch, the
+// URL and the token are all set. Anything else is the tenant's local SQLite file.
+func wantsTurso(cfg *Config) bool {
+	return cfg.TursoEnabled && cfg.TursoDatabase != "" && cfg.TursoToken != ""
+}
+
+// getPoolKey names the pool a config opens. A Turso key carries a hash of the URL and
+// token, so other credentials never reuse an old handle; the key never carries either.
+func getPoolKey(cfg *Config) string {
+	if wantsTurso(cfg) {
+		sum := sha256.Sum256([]byte(cfg.TursoDatabase + "\x00" + cfg.TursoToken))
+		return fmt.Sprintf("turso:%s:%s", cfg.TenantID, hex.EncodeToString(sum[:])[:16])
+	}
+	return fmt.Sprintf("sqlite:%s", cfg.SQLitePath)
 }
 
 // Close terminates the underlying database connection.

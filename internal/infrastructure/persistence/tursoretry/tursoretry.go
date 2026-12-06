@@ -1,11 +1,10 @@
-// Package tursoretry registers a database/sql driver that wraps the libsql driver, so
-// that a Turso statement which got no response is retried by database/sql where a
-// retry cannot repeat a write.
+// Package tursoretry wraps the libsql driver's connections, so that a Turso statement
+// which got no response is retried by database/sql where a retry cannot repeat a write.
+// Every Turso pool is opened with sql.OpenDB over NewConnector.
 package tursoretry
 
 import (
 	"context"
-	"database/sql"
 	"database/sql/driver"
 	"errors"
 	"io"
@@ -15,15 +14,8 @@ import (
 	"github.com/tursodatabase/libsql-client-go/libsql"
 )
 
-// DriverName is the name every Turso connection is opened with.
-const DriverName = "turso"
-
-func init() {
-	sql.Register(DriverName, Driver{})
-}
-
 // Driver opens connections with the libsql driver and wraps the ones that reach
-// Turso over HTTP.
+// Turso over HTTP. It is the driver NewConnector's connector reports.
 type Driver struct{}
 
 // httpConn is every database/sql/driver interface the libsql HTTP connection
@@ -52,10 +44,41 @@ func (Driver) Open(dsn string) (driver.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	if h, ok := inner.(httpConn); ok {
-		return &conn{httpConn: h}, nil
+	return wrap(inner), nil
+}
+
+// NewConnector builds a libsql connector for url with the token passed as an option,
+// never in the URL, and wraps each connection it makes as Open does. Open the pool with
+// sql.OpenDB. An empty token is refused by libsql.
+func NewConnector(url, token string) (driver.Connector, error) {
+	inner, err := libsql.NewConnector(url, libsql.WithAuthToken(token))
+	if err != nil {
+		return nil, err
 	}
-	return inner, nil
+	return connector{inner: inner}, nil
+}
+
+type connector struct {
+	inner driver.Connector
+}
+
+func (c connector) Connect(ctx context.Context) (driver.Conn, error) {
+	inner, err := c.inner.Connect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return wrap(inner), nil
+}
+
+func (connector) Driver() driver.Driver { return Driver{} }
+
+// wrap wraps a libsql HTTP connection; a websocket or file connection is returned as
+// the libsql driver made it.
+func wrap(inner driver.Conn) driver.Conn {
+	if h, ok := inner.(httpConn); ok {
+		return &conn{httpConn: h}
+	}
+	return inner
 }
 
 // conn is a libsql HTTP connection. It reports a transport failure as

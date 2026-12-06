@@ -80,9 +80,8 @@ func TestUpdateAdvancedConcurrentWithTokenRefreshNoLostUpdate(t *testing.T) {
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		req := &AdvancedConfigUpdateRequest{AdminPassword: "new-password-123"}
 		if _, err := svc.UpdateAdvanced(stale, func(cfg *tenant.Config) error {
-			return svc.ProcessAdvancedConfigUpdate(req, cfg)
+			return svc.SetMainAdminPassword(cfg, "new-password-123")
 		}); err != nil {
 			t.Error(err)
 		}
