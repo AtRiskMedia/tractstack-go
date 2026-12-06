@@ -11,6 +11,7 @@ import (
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/utilities"
 	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 )
 
@@ -126,7 +127,7 @@ func (s *TailwindService) UpdateTailwindCSS(tenantCtx *tenant.Context, frontendC
 	// Write frontend CSS file
 	frontendPath := filepath.Join(stylesDir, "frontend.css")
 
-	if err := os.WriteFile(frontendPath, []byte(frontendCSS), 0o644); err != nil {
+	if err := utilities.WriteFileAtomic(frontendPath, []byte(frontendCSS), 0o644); err != nil {
 		return 0, fmt.Errorf("failed to write frontend.css: %w", err)
 	}
 

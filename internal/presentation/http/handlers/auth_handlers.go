@@ -327,17 +327,10 @@ func (h *AuthHandlers) PostRefreshToken(c *gin.Context) {
 	start := time.Now()
 	h.logger.Auth().Debug("Received refresh token request", "method", c.Request.Method, "path", c.Request.URL.Path, "tenantId", tenantCtx.TenantID)
 
-	var currentToken string
-	var tokenSource string
-
-	authHeader := c.GetHeader("Authorization")
-	if authHeader != "" && len(authHeader) > 7 && authHeader[:7] == "Bearer " {
-		currentToken = authHeader[7:]
-		tokenSource = "bearer"
-	} else if token, role := authCookieToken(c, tenantCtx.TenantID); token != "" {
-		currentToken = token
-		tokenSource = role + "_cookie"
-	}
+	// The session cookie only: the renewed token goes back in the cookie, never in
+	// the body, so a token sent any other way could not be renewed.
+	currentToken, cookieRole := authCookieToken(c, tenantCtx.TenantID)
+	tokenSource := cookieRole + "_cookie"
 
 	if currentToken == "" {
 		h.logger.Auth().Warn("Refresh token request with no current token", "tenantId", tenantCtx.TenantID)
@@ -359,9 +352,7 @@ func (h *AuthHandlers) PostRefreshToken(c *gin.Context) {
 		return
 	}
 
-	if tokenSource == "admin_cookie" || tokenSource == "editor_cookie" {
-		setAuthCookie(c, tenantCtx, p.Role, newToken)
-	}
+	setAuthCookie(c, tenantCtx, p.Role, newToken)
 
 	h.logger.Auth().Info("Token refresh successful", "tenantId", tenantCtx.TenantID, "role", p.Role, "source", tokenSource, "duration", time.Since(start))
 	h.logger.Perf().Info("Performance for PostRefreshToken request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
@@ -369,7 +360,6 @@ func (h *AuthHandlers) PostRefreshToken(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"role":    p.Role,
-		"token":   newToken,
 		"message": "Token refreshed successfully",
 	})
 }
