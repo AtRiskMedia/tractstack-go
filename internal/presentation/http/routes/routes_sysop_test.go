@@ -427,24 +427,11 @@ func TestSessionMapRejectsForeignOrigin(t *testing.T) {
 	}
 }
 
-// sharedExtendPrefixes are the Extend groups that edit the install's one my-tractstack.
-var sharedExtendPrefixes = []string{"/api/v1/extend/source", "/api/v1/extend/rebuild", "/api/v1/extend/history/source", "/api/v1/extend/history/site"}
+const extendRefusal = "Extend is not available on multi-tenant installs"
 
-// tenantExtendPrefixes are the Extend groups kept per tenant on every install.
-var tenantExtendPrefixes = []string{"/api/v1/extend/custom-css", "/api/v1/extend/assets", "/api/v1/extend/history/assets", "/api/v1/extend/history/custom-css"}
-
-func hasAnyPrefix(path string, prefixes []string) bool {
-	for _, prefix := range prefixes {
-		if path == prefix || strings.HasPrefix(path, prefix+"/") {
-			return true
-		}
-	}
-	return false
-}
-
-const sharedSourceRefusal = "Extend source editing is not available on multi-tenant installs"
-
-func TestExtendSharedRoutesRefusedOnMultiTenant(t *testing.T) {
+// Extend belongs to single-tenant installs: on a multi-tenant install every Extend route
+// is refused after the login, and on a single-tenant one each reaches its handler.
+func TestExtendRefusedOnMultiTenant(t *testing.T) {
 	for _, multiTenant := range []bool{true, false} {
 		name := "single-tenant"
 		if multiTenant {
@@ -456,26 +443,27 @@ func TestExtendSharedRoutesRefusedOnMultiTenant(t *testing.T) {
 			t.Cleanup(func() { config.EnableMultiTenant = previous })
 			site := newRoutesTestSite(t, allConnectedEnv())
 
-			shared, perTenant := 0, 0
+			found := 0
 			for _, info := range site.router.Routes() {
+				if !strings.HasPrefix(info.Path, "/api/v1/extend/") {
+					continue
+				}
+				found++
 				route := info.Method + " " + info.Path
+				if signedOut := site.request(route, true); signedOut.Code != http.StatusUnauthorized {
+					t.Errorf("%s signed out: status %d; want 401", route, signedOut.Code)
+				}
 				recorder := site.request(route, false)
-				refused := recorder.Code == http.StatusForbidden && strings.Contains(recorder.Body.String(), sharedSourceRefusal)
-				switch {
-				case hasAnyPrefix(info.Path, sharedExtendPrefixes):
-					shared++
-					if refused != multiTenant {
-						t.Errorf("%s: status %d, body %q; refused=%t, want %t", route, recorder.Code, recorder.Body.String(), refused, multiTenant)
-					}
-				case hasAnyPrefix(info.Path, tenantExtendPrefixes):
-					perTenant++
-					if recorder.Code == http.StatusForbidden || recorder.Code == http.StatusUnauthorized {
-						t.Errorf("%s: status %d, body %q; want it to reach its handler", route, recorder.Code, recorder.Body.String())
-					}
+				refused := recorder.Code == http.StatusForbidden && strings.Contains(recorder.Body.String(), extendRefusal)
+				if refused != multiTenant {
+					t.Errorf("%s: status %d, body %q; refused=%t, want %t", route, recorder.Code, recorder.Body.String(), refused, multiTenant)
+				}
+				if !multiTenant && (recorder.Code == http.StatusForbidden || recorder.Code == http.StatusUnauthorized) {
+					t.Errorf("%s: status %d, body %q; want it to reach its handler", route, recorder.Code, recorder.Body.String())
 				}
 			}
-			if shared == 0 || perTenant == 0 {
-				t.Fatalf("found %d shared and %d per-tenant Extend routes", shared, perTenant)
+			if found < 20 {
+				t.Fatalf("found %d Extend routes", found)
 			}
 		})
 	}

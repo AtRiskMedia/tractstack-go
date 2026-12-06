@@ -628,6 +628,24 @@ func (h *AnalyticsHandlers) HandleLeadsDownload(c *gin.Context) {
 	h.logger.Analytics().Info("Leads download completed", "tenantId", tenantCtx.TenantID, "duration", time.Since(start))
 }
 
+// HandleLeadsList returns the rows of the leads export as JSON, for the on-screen list.
+func (h *AnalyticsHandlers) HandleLeadsList(c *gin.Context) {
+	tenantCtx, exists := middleware.GetTenantContext(c)
+	if !exists {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
+		return
+	}
+
+	leads, err := h.leadAnalyticsService.ListLeads(tenantCtx)
+	if err != nil {
+		h.logger.Analytics().Error("Leads list failed", "tenantId", tenantCtx.TenantID, "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to list leads"})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{"leads": leads})
+}
+
 // HandlePulse returns real-time activity metrics for the current tenant.
 func (h *AnalyticsHandlers) HandlePulse(c *gin.Context) {
 	tenantCtx, exists := middleware.GetTenantContext(c)

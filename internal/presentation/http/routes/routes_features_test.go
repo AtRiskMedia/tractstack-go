@@ -100,7 +100,6 @@ var openRoutes = []string{
 	"POST /api/v1/bunny/library/apply-recommended",
 	"GET /api/v1/google/oauth/callback",
 	"POST /api/v1/google/oauth/start",
-	"GET /api/v1/google/oauth/status",
 	"POST /api/v1/google/oauth/disconnect",
 	"GET /api/v1/config/brand",
 	"PUT /api/v1/config/brand",
@@ -132,6 +131,7 @@ type routesTestSite struct {
 	router *gin.Engine
 	dir    string
 	token  string
+	admins *sql.DB
 }
 
 // allConnectedEnv is a site with every module connected and every feature switched on.
@@ -214,6 +214,7 @@ func newRoutesTestSiteWith(t *testing.T, env map[string]any, extend func(*contai
 	}
 	t.Cleanup(func() { _ = admins.Close() })
 	createAdminsTable(t, admins)
+	site.admins = admins
 	insertAdmin(t, admins, "main-admin", "admin", true)
 	site.token = signAdminToken(t, routesTestJWTSecret, "default", "main-admin", "admin", true)
 
@@ -481,9 +482,6 @@ func TestOpenRoutesStayReachableWithEveryFeatureOff(t *testing.T) {
 	}
 	if recorder := site.request("GET /api/v1/config/brand", true); recorder.Code != http.StatusOK {
 		t.Errorf("GET /config/brand = %d %s", recorder.Code, recorder.Body.String())
-	}
-	if recorder := site.request("GET /api/v1/google/oauth/status", false); recorder.Code != http.StatusOK {
-		t.Errorf("GET /google/oauth/status = %d %s", recorder.Code, recorder.Body.String())
 	}
 	// Turning a feature back on is how the owner gets out of this state.
 	request := httptest.NewRequest(http.MethodPut, "/api/v1/config/features", strings.NewReader(`{"feature":"video","enabled":true}`))

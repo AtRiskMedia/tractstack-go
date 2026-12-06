@@ -224,36 +224,6 @@ func (h *GoogleHandlers) HandleOAuthCallback(c *gin.Context) {
 	c.Redirect(http.StatusFound, storyKeepRedirect(purpose, "connected"))
 }
 
-// HandleOAuthStatus returns google connection status for StoryKeep.
-func (h *GoogleHandlers) HandleOAuthStatus(c *gin.Context) {
-	tenantCtx, exists := middleware.GetTenantContext(c)
-	if !exists {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
-		return
-	}
-
-	c.JSON(http.StatusOK, gin.H{
-		"success": true,
-		"data": gin.H{
-			"hasGoogleSync":                   tenant.ModuleConnected(tenantCtx.Config, tenant.ModuleCalendar),
-			"googleOauthClientIdSet":          tenantCtx.Config.GoogleOAuthClientID != "",
-			"googleOauthClientSecretSet":      tenantCtx.Config.GoogleOAuthClientSecret != "",
-			"googleCalendarIdSet":             tenantCtx.Config.GoogleCalendarID != "",
-			"googleAccessTokenSet":            tenantCtx.Config.GoogleAccessToken != "",
-			"googleRefreshTokenSet":           tenantCtx.Config.GoogleRefreshToken != "",
-			"googleTokenExpirySet":            tenantCtx.Config.GoogleTokenExpiry != "",
-			"hasYouTube":                      tenant.ModuleConnected(tenantCtx.Config, tenant.ModuleYouTube),
-			"youtubeRefreshTokenSet":          tenantCtx.Config.YouTubeRefreshToken != "",
-			"youtubePrivacyAccepted":          tenantCtx.Config.YouTubePrivacyAccepted,
-			"youtubeChannel":                  youtubeChannelStatus(tenantCtx.Config),
-			"youtubePurgeAt":                  youtubePurgeAt(tenantCtx.Config),
-			"youtubeWebSubStatus":             services.YouTubeWebSubStatus(tenantCtx.Config, time.Now()),
-			"youtubeWebSubExpiresAt":          tenantCtx.Config.YouTubeWebSubExpiresAt,
-			"youtubeWebSubLastNotificationAt": tenantCtx.Config.YouTubeWebSubLastNotice,
-		},
-	})
-}
-
 // HandleOAuthDisconnect clears oauth token state for tenant. With purpose=youtube it
 // deletes every imported YouTube video, revokes the YouTube token at Google and clears
 // everything stored about the channel; the calendar slot is left alone.

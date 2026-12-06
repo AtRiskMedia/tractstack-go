@@ -76,7 +76,6 @@ func newFeaturesTestSite(t *testing.T, env map[string]any, brand map[string]any)
 	site.router.PUT("/config/brand", configHandlers.UpdateBrandConfig)
 	site.router.GET("/config/advanced", configHandlers.GetAdvancedConfig)
 	site.router.PUT("/config/advanced", configHandlers.UpdateAdvancedConfig)
-	site.router.GET("/google/oauth/status", googleHandlers.HandleOAuthStatus)
 	site.router.GET("/google/oauth/callback", googleHandlers.HandleOAuthCallback)
 	return site
 }
@@ -388,7 +387,7 @@ func TestBrandFlags(t *testing.T) {
 	site.writeJSON("env.json", env)
 	check(flags(), map[string]bool{"HAS_CALENDAR": true, "FEATURE_BOOKINGS": true})
 
-	// The two status endpoints give the same Calendar answer as the flag.
+	// The status endpoint gives the same Calendar answer as the flag.
 	var advanced struct {
 		Data struct {
 			HasGoogleSync bool `json:"hasGoogleSync"`
@@ -396,14 +395,11 @@ func TestBrandFlags(t *testing.T) {
 			HasYouTube    bool `json:"hasYouTube"`
 		} `json:"data"`
 	}
-	for _, path := range []string{"/config/advanced", "/google/oauth/status"} {
-		advanced.Data.HasGoogleSync, advanced.Data.HasYouTube = false, false
-		if err := json.Unmarshal(site.do(http.MethodGet, path, "").Body.Bytes(), &advanced); err != nil {
-			t.Fatal(err)
-		}
-		if !advanced.Data.HasGoogleSync || !advanced.Data.HasYouTube {
-			t.Errorf("%s: hasGoogleSync %v, hasYouTube %v, want both true", path, advanced.Data.HasGoogleSync, advanced.Data.HasYouTube)
-		}
+	if err := json.Unmarshal(site.do(http.MethodGet, "/config/advanced", "").Body.Bytes(), &advanced); err != nil {
+		t.Fatal(err)
+	}
+	if !advanced.Data.HasGoogleSync || !advanced.Data.HasYouTube {
+		t.Errorf("/config/advanced: hasGoogleSync %v, hasYouTube %v, want both true", advanced.Data.HasGoogleSync, advanced.Data.HasYouTube)
 	}
 	if !advanced.Data.HasResend {
 		t.Error("hasResend = false, want true")

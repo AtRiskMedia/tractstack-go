@@ -2,6 +2,7 @@
 package handlers
 
 import (
+	"errors"
 	"html/template"
 	"net/http"
 
@@ -104,6 +105,16 @@ func (h *EmailTemplateHandlers) HandleSaveTemplate(c *gin.Context) {
 		return
 	}
 
+	if err := h.emailTemplateService.CheckImages(&templateData, map[string]any{}, siteURL); err != nil {
+		if errors.Is(err, services.ErrEmailImageVariable) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "An image cannot use a variable. Remove the variable from the image, or put the link in a button."})
+			return
+		}
+		h.logger.System().Warn("Pre-flight validation failed: image check", "error", err, "tenantId", tenantCtx.TenantID)
+		c.JSON(http.StatusBadRequest, gin.H{"error": "template compilation error"})
+		return
+	}
+
 	if err := h.emailTemplateService.SaveTemplate(tenantCtx.TenantID, category, templateName, &templateData); err != nil {
 		h.logger.System().Error("Failed to save email template", "error", err, "tenantId", tenantCtx.TenantID)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to persist template"})
@@ -133,6 +144,10 @@ func (h *EmailTemplateHandlers) HandlePreviewTemplate(c *gin.Context) {
 	}
 
 	subject, body, err := h.emailTemplateService.Compile(&req.Template, req.Data, tenantCtx.Config.BrandConfig, services.TenantSiteBase(tenantCtx))
+	if errors.Is(err, services.ErrEmailImageVariable) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "An image cannot use a variable. Remove the variable from the image, or put the link in a button."})
+		return
+	}
 	if err != nil {
 		h.logger.System().Error("Failed to compile email preview", "error", err, "tenantId", tenantCtx.TenantID)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to compile preview"})

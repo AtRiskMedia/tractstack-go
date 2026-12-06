@@ -46,7 +46,9 @@ func (h *AuthHandlers) GetMe(c *gin.Context) {
 	})
 }
 
-// PutMe updates the current user's display name / email.
+// PutMe updates the current user's display name and email. It needs the caller's
+// current password, and when the email changed it issues the new session, since the old
+// one no longer validates.
 func (h *AuthHandlers) PutMe(c *gin.Context) {
 	tenantCtx, exists := middleware.GetTenantContext(c)
 	if !exists {
@@ -59,20 +61,21 @@ func (h *AuthHandlers) PutMe(c *gin.Context) {
 		return
 	}
 	var body struct {
-		DisplayName *string `json:"displayName"`
-		Email       *string `json:"email"`
+		DisplayName     *string `json:"displayName"`
+		Email           *string `json:"email"`
+		CurrentPassword string  `json:"currentPassword"`
 	}
 	if err := c.ShouldBindJSON(&body); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request"})
 		return
 	}
 	svc := services.NewAdminAccountService(h.logger, h.authService)
-	admin, err := svc.UpdateMe(p, body.DisplayName, body.Email, tenantCtx)
+	admin, emailChanged, err := svc.UpdateMe(p, body.DisplayName, body.Email, body.CurrentPassword, tenantCtx)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{
+	response := gin.H{
 		"sub":                admin.ID,
 		"username":           admin.Username,
 		"email":              admin.Email,
@@ -80,7 +83,16 @@ func (h *AuthHandlers) PutMe(c *gin.Context) {
 		"role":               admin.Role,
 		"isMain":             admin.IsMain,
 		"mustChangePassword": admin.MustChangePassword,
-	})
+	}
+	if emailChanged {
+		token, err := h.authService.MintTokenForPrincipal(p, tenantCtx)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Token generation failed"})
+			return
+		}
+		setAuthCookie(c, tenantCtx, admin.Role, token)
+	}
+	c.JSON(http.StatusOK, response)
 }
 
 // PostChangePassword changes the current user's password and re-sets the cookie.

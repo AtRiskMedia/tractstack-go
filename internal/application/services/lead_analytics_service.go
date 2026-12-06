@@ -263,8 +263,18 @@ func (s *LeadAnalyticsService) getAttribution(tenantCtx *tenant.Context) map[str
 	return attribution
 }
 
-// GenerateLeadsCSV exports lead data in CSV format.
-func (s *LeadAnalyticsService) GenerateLeadsCSV(tenantCtx *tenant.Context) ([]byte, error) {
+// LeadRow is one row of the leads export: a lead and the source of one of its visits.
+type LeadRow struct {
+	ID        string `json:"id"`
+	FirstName string `json:"firstName"`
+	Email     string `json:"email"`
+	CreatedAt string `json:"createdAt"`
+	Source    string `json:"source"`
+}
+
+// ListLeads returns the rows of the leads export, newest lead first. The CSV download
+// and the on-screen list both show exactly these rows.
+func (s *LeadAnalyticsService) ListLeads(tenantCtx *tenant.Context) ([]LeadRow, error) {
 	query := `
 		SELECT l.id, l.first_name, l.email, l.created_at,
 		       COALESCE(v.campaign_id, 'direct') as source
@@ -285,15 +295,28 @@ func (s *LeadAnalyticsService) GenerateLeadsCSV(tenantCtx *tenant.Context) ([]by
 		}
 	}()
 
-	var csvContent strings.Builder
-	csvContent.WriteString("ID,First Name,Email,Created At,Source\n")
-
+	leads := []LeadRow{}
 	for rows.Next() {
-		var id, firstName, email, createdAt, source string
-		if err := rows.Scan(&id, &firstName, &email, &createdAt, &source); err != nil {
+		var lead LeadRow
+		if err := rows.Scan(&lead.ID, &lead.FirstName, &lead.Email, &lead.CreatedAt, &lead.Source); err != nil {
 			continue
 		}
-		csvContent.WriteString(fmt.Sprintf("%s,%s,%s,%s,%s\n", id, firstName, email, createdAt, source))
+		leads = append(leads, lead)
+	}
+	return leads, nil
+}
+
+// GenerateLeadsCSV exports lead data in CSV format.
+func (s *LeadAnalyticsService) GenerateLeadsCSV(tenantCtx *tenant.Context) ([]byte, error) {
+	leads, err := s.ListLeads(tenantCtx)
+	if err != nil {
+		return nil, err
+	}
+
+	var csvContent strings.Builder
+	csvContent.WriteString("ID,First Name,Email,Created At,Source\n")
+	for _, lead := range leads {
+		csvContent.WriteString(fmt.Sprintf("%s,%s,%s,%s,%s\n", lead.ID, lead.FirstName, lead.Email, lead.CreatedAt, lead.Source))
 	}
 
 	return []byte(csvContent.String()), nil

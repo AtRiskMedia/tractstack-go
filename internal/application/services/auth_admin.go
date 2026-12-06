@@ -226,6 +226,16 @@ func (a *AuthService) MintTokenForPrincipal(p *AdminPrincipal, tenantCtx *tenant
 	return a.mintAdminToken(p, tenantCtx)
 }
 
+// ownPasswordMatches checks an account's own password: the main admin's against the
+// tenant's stored admin hash, any other account's against its row.
+func ownPasswordMatches(admin *domainUser.Admin, password string, tenantCtx *tenant.Context) bool {
+	hash := admin.PasswordHash
+	if admin.IsMain {
+		hash = tenantCtx.Config.AdminPasswordHash
+	}
+	return bcrypt.CompareHashAndPassword([]byte(hash), []byte(password)) == nil
+}
+
 // ChangeOwnPassword changes the caller's password.
 func (a *AuthService) ChangeOwnPassword(p *AdminPrincipal, current, next string, tenantCtx *tenant.Context) (string, error) {
 	if len(next) < minPasswordLength {
@@ -236,10 +246,10 @@ func (a *AuthService) ChangeOwnPassword(p *AdminPrincipal, current, next string,
 		return "", fmt.Errorf("account not found")
 	}
 
+	if !ownPasswordMatches(admin, current, tenantCtx) {
+		return "", fmt.Errorf("current password is incorrect")
+	}
 	if admin.IsMain {
-		if bcrypt.CompareHashAndPassword([]byte(tenantCtx.Config.AdminPasswordHash), []byte(current)) != nil {
-			return "", fmt.Errorf("current password is incorrect")
-		}
 		if a.configService == nil {
 			return "", fmt.Errorf("config service unavailable")
 		}
@@ -256,9 +266,6 @@ func (a *AuthService) ChangeOwnPassword(p *AdminPrincipal, current, next string,
 		return a.mintAdminToken(np, tenantCtx)
 	}
 
-	if bcrypt.CompareHashAndPassword([]byte(admin.PasswordHash), []byte(current)) != nil {
-		return "", fmt.Errorf("current password is incorrect")
-	}
 	hashed, err := bcrypt.GenerateFromPassword([]byte(next), bcrypt.DefaultCost)
 	if err != nil {
 		return "", err

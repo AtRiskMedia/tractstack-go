@@ -187,7 +187,7 @@ func registerTenantRoutes(
 	api.POST("/youtube/import", authHandlers.AuthMiddleware(), requireYouTube, noWriteDeadline, youtubeHandlers.HandleImport)
 	api.POST("/youtube/sync/:videoId", authHandlers.AuthMiddleware(), requireYouTube, youtubeHandlers.HandleSync)
 	api.POST("/youtube/reconcile", authHandlers.AuthMiddleware(), requireYouTube, noWriteDeadline, youtubeHandlers.HandleReconcile)
-	api.POST("/youtube/websub/subscribe", authHandlers.AuthMiddleware(), requireYouTube, youtubeHandlers.HandleSubscribe)
+	api.POST("/youtube/websub/subscribe", authHandlers.AuthMiddleware(), authHandlers.AdminOnlyMiddleware(), requireYouTube, youtubeHandlers.HandleSubscribe)
 	api.GET("/youtube/settings", authHandlers.AuthMiddleware(), requireYouTube, youtubeHandlers.HandleGetSettings)
 	api.PUT("/youtube/settings", authHandlers.AuthMiddleware(), requireYouTube, youtubeHandlers.HandleUpdateSettings)
 	api.GET("/bunny/libraries", authHandlers.AuthMiddleware(), authHandlers.AdminOnlyMiddleware(), bunnyHandlers.HandleGetLibraries)
@@ -259,12 +259,13 @@ func registerTenantRoutes(
 		recipeGroup.POST("/run-section", noWriteDeadline, pageRecipeHandlers.HandleRunSection)
 	}
 
+	// Connecting and disconnecting Google Calendar or YouTube binds the site to a Google
+	// account, so both are for admins.
 	googleGroup := api.Group("/google")
-	googleGroup.Use(authHandlers.AuthMiddleware())
+	googleGroup.Use(authHandlers.AuthMiddleware(), authHandlers.AdminOnlyMiddleware())
 	{
 		googleGroup.POST("/oauth/start", googleHandlers.HandleOAuthStart)
-		googleGroup.GET("/oauth/status", googleHandlers.HandleOAuthStatus)
-		googleGroup.POST("/oauth/disconnect", authHandlers.AdminOnlyMiddleware(), googleHandlers.HandleOAuthDisconnect)
+		googleGroup.POST("/oauth/disconnect", googleHandlers.HandleOAuthDisconnect)
 	}
 
 	// Config endpoints
@@ -283,9 +284,20 @@ func registerTenantRoutes(
 		configGroup.PUT("/features", authHandlers.AdminOnlyMiddleware(), configHandlers.UpdateFeature)
 	}
 
-	// Extend asset endpoints (admin/editor; per-tenant under config/<tenant>/custom)
+	// Extend is for single-tenant installs, where the site owns its server: admins and
+	// editors edit the site's code, assets and custom.css there. A multi-tenant install
+	// has nothing to extend, so there every Extend route is refused after the login.
+	extendAccess := []gin.HandlerFunc{authHandlers.AuthMiddleware()}
+	if config.EnableMultiTenant {
+		extendAccess = append(extendAccess, func(c *gin.Context) {
+			c.JSON(http.StatusForbidden, gin.H{"error": "Extend is not available on multi-tenant installs"})
+			c.Abort()
+		})
+	}
+
+	// Extend assets (config/<tenant>/custom)
 	extendAssets := api.Group("/extend/assets")
-	extendAssets.Use(authHandlers.AuthMiddleware())
+	extendAssets.Use(extendAccess...)
 	{
 		extendAssets.GET("/tree", extendAssetHandlers.GetTree)
 		extendAssets.GET("/file", extendAssetHandlers.GetFile)
@@ -298,27 +310,17 @@ func registerTenantRoutes(
 		extendAssets.GET("/references", extendAssetHandlers.GetReferences)
 	}
 
-	// Extend custom.css (admin/editor; config/<tenant>/media/css/custom.css; bumps STYLES_VER)
+	// Extend custom.css (config/<tenant>/media/css/custom.css; bumps STYLES_VER)
 	extendCustomCSS := api.Group("/extend/custom-css")
-	extendCustomCSS.Use(authHandlers.AuthMiddleware())
+	extendCustomCSS.Use(extendAccess...)
 	{
 		extendCustomCSS.GET("", extendCustomCSSHandlers.Get)
 		extendCustomCSS.PUT("", extendCustomCSSHandlers.Put)
 	}
 
-	// Extend source, rebuild, and source and site history edit <install>/src/my-tractstack,
-	// which every tenant of a multi-tenant install builds from, so there they are refused
-	// after the login. Elsewhere they are for admins and editors.
-	sharedSource := []gin.HandlerFunc{authHandlers.AuthMiddleware()}
-	if config.EnableMultiTenant {
-		sharedSource = append(sharedSource, func(c *gin.Context) {
-			c.JSON(http.StatusForbidden, gin.H{"error": "Extend source editing is not available on multi-tenant installs"})
-			c.Abort()
-		})
-	}
-
+	// Extend source (<install>/src/my-tractstack)
 	extendSource := api.Group("/extend/source")
-	extendSource.Use(sharedSource...)
+	extendSource.Use(extendAccess...)
 	{
 		extendSource.GET("/tree", extendSourceHandlers.GetTree)
 		extendSource.GET("/file", extendSourceHandlers.GetFile)
@@ -332,36 +334,36 @@ func registerTenantRoutes(
 		extendSource.GET("/routes/:name/usages", extendSourceHandlers.GetRouteUsages)
 	}
 
-	// Extend rebuild: same source auth; GET /latest before /:jobId
+	// Extend rebuild: GET /latest before /:jobId
 	extendRebuild := api.Group("/extend/rebuild")
-	extendRebuild.Use(sharedSource...)
+	extendRebuild.Use(extendAccess...)
 	{
 		extendRebuild.POST("", extendRebuildHandlers.PostRebuild)
 		extendRebuild.GET("/latest", extendRebuildHandlers.GetLatest)
 		extendRebuild.GET("/:jobId", extendRebuildHandlers.GetJob)
 	}
 
-	// Extend design history — per-kind gates match the resources they restore
+	// Extend design history
 	extendHistoryAssets := api.Group("/extend/history/assets")
-	extendHistoryAssets.Use(authHandlers.AuthMiddleware())
+	extendHistoryAssets.Use(extendAccess...)
 	{
 		extendHistoryAssets.GET("", extendHistoryHandlers.GetAssetSlots)
 		extendHistoryAssets.POST("/restore", extendHistoryHandlers.RestoreAsset)
 	}
 	extendHistoryCSS := api.Group("/extend/history/custom-css")
-	extendHistoryCSS.Use(authHandlers.AuthMiddleware())
+	extendHistoryCSS.Use(extendAccess...)
 	{
 		extendHistoryCSS.GET("", extendHistoryHandlers.GetCustomCSSSlots)
 		extendHistoryCSS.POST("/restore", extendHistoryHandlers.RestoreCustomCSS)
 	}
 	extendHistorySource := api.Group("/extend/history/source")
-	extendHistorySource.Use(sharedSource...)
+	extendHistorySource.Use(extendAccess...)
 	{
 		extendHistorySource.GET("", extendHistoryHandlers.GetSourceSlots)
 		extendHistorySource.POST("/restore", extendHistoryHandlers.RestoreSource)
 	}
 	extendHistorySite := api.Group("/extend/history/site")
-	extendHistorySite.Use(sharedSource...)
+	extendHistorySite.Use(extendAccess...)
 	{
 		extendHistorySite.GET("", extendHistoryHandlers.GetSitePoints)
 		extendHistorySite.GET("/:jobId", extendHistoryHandlers.GetSiteManifest)
@@ -451,7 +453,9 @@ func registerTenantRoutes(
 		admin.GET("/orphan-analysis", orphanHandlers.GetOrphanAnalysis)
 		admin.GET("/db/stats", dbHandlers.GetConnectionStats)
 		admin.GET("/pulse", analyticsHandlers.HandlePulse)
-		admin.GET("/leads/download", analyticsHandlers.HandleLeadsDownload)
+		// Every lead's name and email, as a list and as a file: for admins.
+		admin.GET("/leads", authHandlers.AdminOnlyMiddleware(), analyticsHandlers.HandleLeadsList)
+		admin.GET("/leads/download", authHandlers.AdminOnlyMiddleware(), analyticsHandlers.HandleLeadsDownload)
 		api.POST("/aai/aai", authHandlers.AaiAuthMiddleware(), noWriteDeadline, aaiHandlers.PostAai)
 	}
 
