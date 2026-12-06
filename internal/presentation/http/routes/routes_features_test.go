@@ -188,7 +188,7 @@ func newRoutesTestSiteWith(t *testing.T, env map[string]any, extend func(*contai
 		t.Fatal(err)
 	}
 	site.writeJSON("env.json", env)
-	site.writeJSON("brand.json", map[string]any{"ADMIN_EMAIL": "a@example.com", "ADMIN_EMAIL_NAME": "Site"})
+	site.writeJSON("brand.json", map[string]any{"ADMIN_EMAIL": "a@example.com", "ADMIN_EMAIL_NAME": "Site", "SCHEDULING": map[string]any{"timezone": "UTC"}})
 
 	loggerConfig := logging.DefaultLoggerConfig()
 	loggerConfig.OutputToFile = false

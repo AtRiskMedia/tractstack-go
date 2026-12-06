@@ -89,7 +89,7 @@ func (s *workerTestSite) write(changes map[string]any) {
 	}
 	for name, value := range map[string]map[string]any{
 		"env.json":   merged,
-		"brand.json": {"ADMIN_EMAIL": "a@example.com", "ADMIN_EMAIL_NAME": "Site"},
+		"brand.json": {"ADMIN_EMAIL": "a@example.com", "ADMIN_EMAIL_NAME": "Site", "SCHEDULING": map[string]any{"timezone": "UTC"}},
 	} {
 		data, err := json.Marshal(value)
 		if err != nil {

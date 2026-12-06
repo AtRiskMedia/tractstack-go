@@ -28,7 +28,7 @@ func connectedConfig() *Config {
 		YouTubePrivacyAccepted:  true,
 		YouTubeRefreshToken:     "youtube-refresh",
 		YouTubeChannelID:        "UC1",
-		BrandConfig:             &types.BrandConfig{AdminEmail: "a@example.com", AdminEmailName: "Site"},
+		BrandConfig:             &types.BrandConfig{AdminEmail: "a@example.com", AdminEmailName: "Site", Scheduling: types.Scheduling{Timezone: "UTC"}},
 	}
 }
 
@@ -195,5 +195,45 @@ func TestFeatureRules(t *testing.T) {
 	}
 	if FeatureSwitchOn(nil, FeatureVideo) || FeatureEnabled(nil, FeatureVideo) {
 		t.Error("no feature is on without a config")
+	}
+}
+
+// Bookings is in use only with a stored booking time zone that loads; no other feature
+// needs one.
+func TestBookingsNeedsTimezone(t *testing.T) {
+	for _, c := range []struct {
+		timezone string
+		want     bool
+	}{
+		{"", false},
+		{"  ", false},
+		{"Not/AZone", false},
+		{"UTC", true},
+		{"America/Vancouver", true},
+	} {
+		cfg := connectedConfig()
+		cfg.BrandConfig.Scheduling.Timezone = c.timezone
+		cfg.EnableBookings = true
+		if got := FeatureEnabled(cfg, FeatureBookings); got != c.want {
+			t.Errorf("timezone %q: enabled = %v, want %v", c.timezone, got, c.want)
+		}
+		wantMissing := []Setting{}
+		if !c.want {
+			wantMissing = []Setting{SettingTimezone}
+		}
+		if got := MissingSettings(cfg, FeatureBookings); !reflect.DeepEqual(got, wantMissing) {
+			t.Errorf("timezone %q: missing settings = %v, want %v", c.timezone, got, wantMissing)
+		}
+	}
+
+	cfg := connectedConfig()
+	cfg.BrandConfig.Scheduling.Timezone = ""
+	for _, feature := range []Feature{FeatureStore, FeatureVideo, FeatureYouTube} {
+		if err := SetFeatureSwitch(cfg, feature, true); err != nil {
+			t.Fatal(err)
+		}
+		if !FeatureEnabled(cfg, feature) || len(MissingSettings(cfg, feature)) != 0 {
+			t.Errorf("%s needs no time zone", feature)
+		}
 	}
 }

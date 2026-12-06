@@ -169,7 +169,7 @@ func devLikeEnv() map[string]any {
 }
 
 func devLikeBrand() map[string]any {
-	return map[string]any{"ADMIN_EMAIL": "a@example.com", "ADMIN_EMAIL_NAME": "Site"}
+	return map[string]any{"ADMIN_EMAIL": "a@example.com", "ADMIN_EMAIL_NAME": "Site", "SCHEDULING": map[string]any{"timezone": "UTC", "maxLengthMinutes": 180}}
 }
 
 func TestGetFeatures(t *testing.T) {
