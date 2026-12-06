@@ -27,7 +27,7 @@ func TestProvisionTenantRefusesFileURLWithToken(t *testing.T) {
 			TenantID:         "victim",
 			AdminEmail:       "admin@example.com",
 			AdminPassword:    "password-123",
-			Domains:          []string{"victim.example.com"},
+			Domain:           "victim.example.com",
 			TursoDatabaseURL: databaseURL,
 			TursoAuthToken:   "token",
 		})

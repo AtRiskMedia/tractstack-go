@@ -92,26 +92,6 @@ func (d *Detector) GetTenantStatus(tenantID string) string {
 	return "unknown"
 }
 
-// UpdateTenantStatus updates the cached registry status. It copies the published
-// registry, changes the copy and publishes it, so readers never see a map change.
-func (d *Detector) UpdateTenantStatus(tenantID, status, dbType string) {
-	current := d.registry.Load()
-	tenantInfo, exists := current.Tenants[tenantID]
-	if !exists {
-		return
-	}
-	tenantInfo.Status = status
-	if dbType != "" {
-		tenantInfo.DatabaseType = dbType
-	}
-	next := &Registry{Tenants: make(map[string]Info, len(current.Tenants))}
-	for id, info := range current.Tenants {
-		next.Tenants[id] = info
-	}
-	next.Tenants[tenantID] = tenantInfo
-	d.registry.Store(next)
-}
-
 // RefreshRegistry reloads the tenant registry from disk
 func (d *Detector) RefreshRegistry() error {
 	registry, err := LoadTenantRegistry()

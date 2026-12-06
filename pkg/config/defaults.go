@@ -283,7 +283,8 @@ var (
 	// BunnyWebhookEventRetention is how long recorded Bunny webhook event ids are kept
 	BunnyWebhookEventRetention time.Duration
 
-	// MaxTenants sets the maximum number of tenants allowed in memory.
+	// MaxTenants is the most tenants a multi-tenant server provisions, counting every
+	// registry row that is not "inactive"; 0 means no limit.
 	MaxTenants int
 	// MaxSessionsPerTenant is the maximum open SSE streams per tenant; a stream over it
 	// is refused with 429.
@@ -375,6 +376,11 @@ var (
 
 	// SandboxSecret is the secret key used to authorize access to sandbox features.
 	SandboxSecret string
+
+	// ProvisioningSecret is what the SaaS node sends in X-Provisioning-Secret when it calls
+	// /setup/initialize. When set, every initialize needs it; when unset, a multi-tenant
+	// server initializes no tenant but "default".
+	ProvisioningSecret string
 
 	// ExposeAnalytics indicates whether analytics data should be exposed via API.
 	ExposeAnalytics bool
@@ -503,6 +509,9 @@ func load() {
 
 	// Sandbox Access
 	SandboxSecret = getEnvString("SANDBOX_SECRET", "")
+
+	// Tenant provisioning (SaaS node)
+	ProvisioningSecret = getEnvString("PROVISIONING_SECRET", "")
 
 	// Analytics Configuration
 	ExposeAnalytics = getEnvBool("EXPOSE_ANALYTICS", false)

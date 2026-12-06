@@ -145,29 +145,24 @@ func TestReloadTenantPicksUpDiskChange(t *testing.T) {
 	}
 }
 
-func TestPreActivateDoesNotCacheStaleStatus(t *testing.T) {
-	backend := useTestBackend(t)
-	t.Cleanup(func() { closePoolsUnder(backend) })
-	useMultiTenant(t, true)
-	writeTestRegistry(t, map[string]string{"r1": "reserved"})
-	writeTenantFile(t, "r1", "env.json", `{}`)
-	m, err := NewManager(quietLogger(t))
-	if err != nil {
-		t.Fatal(err)
-	}
+// EvictTenant closes the tenant's pool at once: the next context opens a new one.
+func TestEvictTenantClosesPool(t *testing.T) {
+	m := newCacheManager(t, `{"JWT_SECRET":"first"}`)
+	first := mustContext(t, m)
 
-	if err := m.PreActivateAllTenants(); err != nil {
-		t.Fatal(err)
+	m.EvictTenant("t1")
+	if isCachedForTest(m, "t1") {
+		t.Fatal("the context is still cached")
 	}
-	if isCachedForTest(m, "r1") {
-		t.Fatal("pre-activation cached a context")
+	if err := first.Database.Conn.Ping(); err == nil {
+		t.Fatal("the evicted pool is still open")
 	}
-	ctx, err := m.NewContextFromID("r1")
-	if err != nil {
-		t.Fatal(err)
+	second := mustContext(t, m)
+	if second.Database.Conn == first.Database.Conn {
+		t.Fatal("the closed pool was reused")
 	}
-	if want := m.GetDetector().GetTenantStatus("r1"); ctx.Status != want {
-		t.Fatalf("context status %q, registry status %q", ctx.Status, want)
+	if err := second.Database.Conn.Ping(); err != nil {
+		t.Fatalf("the new pool does not answer: %v", err)
 	}
 }
 

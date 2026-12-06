@@ -114,20 +114,14 @@ func TestUpdateAdvancedConcurrentWithTokenRefreshNoLostUpdate(t *testing.T) {
 }
 
 // CompleteSetup clears the hydration token on disk and in the published config, so the
-// next request sees it gone; a wrong token changes nothing.
+// next request sees it gone. The caller's proof is the admin session (the route), not
+// the token.
 func TestCompleteSetupClearsLiveHydrationToken(t *testing.T) {
 	logger := workerTestLogger(t)
 	site := newWorkerTestSite(t, map[string]any{"HYDRATION_TOKEN": "tok"})
 	svc := NewMultiTenantService(site.manager, nil, NewConfigService(logger), logger)
 
-	if err := svc.CompleteSetup(siteContext(t, site), "wrong"); err == nil {
-		t.Fatal("a wrong token was accepted")
-	}
-	if siteContext(t, site).Config.HydrationToken != "tok" || loadSiteConfig(t).HydrationToken != "tok" {
-		t.Fatal("a refused completion changed the token")
-	}
-
-	if err := svc.CompleteSetup(siteContext(t, site), "tok"); err != nil {
+	if err := svc.CompleteSetup(siteContext(t, site)); err != nil {
 		t.Fatal(err)
 	}
 	if got := siteContext(t, site).Config.HydrationToken; got != "" {
@@ -273,7 +267,7 @@ func TestCompleteSetupRefusesInactiveFallback(t *testing.T) {
 		Config:   &tenant.Config{TenantID: "default", Status: "inactive", BrandConfig: &types.BrandConfig{}},
 	}
 
-	if err := svc.CompleteSetup(safeCtx, ""); err == nil {
+	if err := svc.CompleteSetup(safeCtx); err == nil {
 		t.Fatal("the inactive fallback context was accepted")
 	}
 	if _, err := os.Stat(filepath.Join(pkgconfig.BackendPath, "config", "default", "env.json")); !os.IsNotExist(err) {

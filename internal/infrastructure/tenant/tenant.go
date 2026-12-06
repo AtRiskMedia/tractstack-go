@@ -402,8 +402,11 @@ func (m *Manager) RunStartupMigrations() {
 	}
 }
 
-// preActivateSingleTenant activates a single tenant during startup (status transition
-// only). The context it builds is not cached, since its status changes right after.
+// preActivateSingleTenant activates a reserved tenant during startup: a tenant whose
+// initialize stopped after provisioning. RunStartupMigrations has already created its
+// schema and main admin; this seeds the initial content (idempotent), writes "active"
+// and the database type to tenants.json, and drops the cached "reserved" context. The
+// context it builds is not cached.
 func (m *Manager) preActivateSingleTenant(tenantID string) error {
 	ctx, err := m.buildContext(tenantID)
 	if err != nil {
@@ -420,12 +423,29 @@ func (m *Manager) preActivateSingleTenant(tenantID string) error {
 		return fmt.Errorf("database connection test failed for tenant %s: %w", tenantID, err)
 	}
 
-	// Update tenant status to active
+	if err := database.NewTableCreator().SeedInitialContent(ctx.Database.Conn); err != nil {
+		return fmt.Errorf("seeding failed for tenant %s: %w", tenantID, err)
+	}
+
 	dbType := "sqlite3"
 	if ctx.Database.UseTurso {
 		dbType = "turso"
 	}
-	m.detector.UpdateTenantStatus(tenantID, "active", dbType)
+	registry, err := UpdateRegistry(func(r *Registry) error {
+		info, exists := r.Tenants[tenantID]
+		if !exists {
+			return fmt.Errorf("tenant %s is not in the registry", tenantID)
+		}
+		info.Status = "active"
+		info.DatabaseType = dbType
+		r.Tenants[tenantID] = info
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("failed to record tenant %s as active: %w", tenantID, err)
+	}
+	m.detector.SetRegistry(registry)
+	m.ReloadTenant(tenantID)
 
 	return nil
 }
@@ -516,6 +536,26 @@ func (m *Manager) ReloadTenant(tenantID string) {
 		retirePool(old.Database, m.logger)
 	}
 	m.logger.Tenant().Debug("Tenant context reloaded", "tenantId", tenantID)
+}
+
+// EvictTenant drops a tenant's cached context and closes its pooled database at once.
+// It is for a tenant whose files are about to be
+// removed (a rolled-back initialize): a later tenant with the same id must open a new
+// pool, never a handle to a deleted file. It takes the tenant mutex.
+func (m *Manager) EvictTenant(tenantID string) {
+	tenantMutex := m.tenantMutex(tenantID)
+	tenantMutex.Lock()
+	defer tenantMutex.Unlock()
+
+	m.globalMutex.Lock()
+	old, exists := m.contexts[tenantID]
+	delete(m.contexts, tenantID)
+	m.globalMutex.Unlock()
+
+	if exists && old.Database != nil && old.Database.Conn != nil {
+		closePool(old.Database, m.logger)
+	}
+	m.logger.Tenant().Info("Tenant evicted", "tenantId", tenantID)
 }
 
 // GetActiveTenantCount returns the number of active tenants

@@ -168,8 +168,9 @@ func registerTenantRoutes(
 	hooksAPI.GET("/youtube", youtubeHandlers.HandleWebSubVerify)
 	hooksAPI.POST("/youtube", middleware.RequireFeatureWebhook(tenant.FeatureYouTube, http.StatusNoContent), youtubeHandlers.HandleWebSubNotification)
 
-	api.GET("/setup/suitcase", multiTenantHandlers.HandleFetchSuitcase)
-	api.POST("/setup/complete", multiTenantHandlers.HandleSetupComplete)
+	// Hydration replaces the home page; before it ends the tenant has only its main admin.
+	api.GET("/setup/suitcase", authHandlers.AuthMiddleware(), authHandlers.AdminOnlyMiddleware(), multiTenantHandlers.HandleFetchSuitcase)
+	api.POST("/setup/complete", authHandlers.AuthMiddleware(), authHandlers.AdminOnlyMiddleware(), multiTenantHandlers.HandleSetupComplete)
 
 	api.GET("/shopify/products", authHandlers.AuthMiddleware(), requireStore, shopifyHandlers.HandleGetProducts)
 	api.POST("/shopify/checkout", requireStore, shopifyHandlers.HandleCreateCheckout)

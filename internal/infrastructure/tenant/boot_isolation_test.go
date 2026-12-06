@@ -143,6 +143,10 @@ func TestPreActivateAllTenantsIsolatesFailure(t *testing.T) {
 	writeGoodTenant(t, "ok")
 	writeTenantFile(t, "broken", "env.json", `{`)
 	writeGoodTenant(t, "down")
+	// Boot's migration step runs before pre-activation and gives "ok" its schema.
+	if err := m.migrateTenant("ok"); err != nil {
+		t.Fatal(err)
+	}
 	// "down" already failed its boot steps: pre-activation must not build it again.
 	m.markUnavailable("down", errors.New("schema failed"))
 
@@ -156,10 +160,10 @@ func TestPreActivateAllTenantsIsolatesFailure(t *testing.T) {
 	if isCached(m, "broken") || isCached(m, "down") {
 		t.Fatal("a failed tenant left a cached context")
 	}
-	// "ok" passed (it is not in the unavailable set above); pre-activation caches no
-	// context, since the status changes right after the build (A06-4).
+	// "ok" passed (it is not in the unavailable set above); pre-activation drops the
+	// migration's "reserved" context and caches none of its own (A06-4, A18-7).
 	if isCached(m, "ok") {
-		t.Fatal("pre-activation cached a context")
+		t.Fatal("a context was left cached after pre-activation")
 	}
 }
 

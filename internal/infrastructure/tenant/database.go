@@ -226,6 +226,23 @@ func retirePool(db *Database, logger *logging.ChanneledLogger) {
 	})
 }
 
+// closePool takes a database's pool out of the pool map, if it is still there, and
+// closes it at once. It is for a tenant whose files are being removed, where no request
+// may go on using the handle (EvictTenant).
+func closePool(db *Database, logger *logging.ChanneledLogger) {
+	poolMutex.Lock()
+	if current, exists := connectionPools[db.poolKey]; exists && current == db.Conn {
+		delete(connectionPools, db.poolKey)
+	}
+	poolMutex.Unlock()
+
+	if err := db.Conn.Close(); err != nil {
+		logger.Database().Error("Failed to close an evicted database pool", "poolKey", db.poolKey, "tenantID", db.TenantID, "error", err)
+		return
+	}
+	logger.Database().Info("Database pool evicted", "poolKey", db.poolKey, "tenantID", db.TenantID)
+}
+
 // pingNewTursoConnection pings a new Turso connection, and once more when the first
 // ping fails. A second ping that succeeds carries on with the connection.
 func pingNewTursoConnection(ctx context.Context, conn *sql.DB, tenantID string, logger *logging.ChanneledLogger) error {

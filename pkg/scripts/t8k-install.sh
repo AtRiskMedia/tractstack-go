@@ -425,6 +425,18 @@ EOF
     echo "ENABLE_MULTI_TENANT=false" | sudo -u t8k tee -a "${src_dir}/tractstack-go/.env" >/dev/null
   fi
 
+  # On a SaaS node, tractstack-saas sends PROVISIONING_SECRET when it sets up a tenant
+  # here, so dedicated and multi installs copy it from its .env (sudo drops the worker's
+  # environment). Self-host installs have no such file and keep the browser first run.
+  local saas_env="/home/t8k/src/tractstack-saas/.env"
+  if [[ "${INSTALL_TYPE}" == "dedicated" || "${INSTALL_TYPE}" == "multi" ]] && sudo test -f "${saas_env}"; then
+    local provisioning_secret
+    provisioning_secret=$(sudo grep -m1 '^PROVISIONING_SECRET=' "${saas_env}" | cut -d= -f2- || true)
+    if [[ -n "${provisioning_secret}" ]]; then
+      echo "PROVISIONING_SECRET=${provisioning_secret}" | sudo -u t8k tee -a "${src_dir}/tractstack-go/.env" >/dev/null
+    fi
+  fi
+
   echo -e "${BLUE}Building Go backend...${RESET}"
   sudo -i -u t8k bash -c "cd '${src_dir}/tractstack-go' && go build -tags sqlite_fts5 -o '${bin_dir}/tractstack-go' ./cmd/tractstack-go"
 
