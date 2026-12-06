@@ -192,11 +192,6 @@ func (r *PaneRepository) Update(tenantID string, pane *content.PaneNode, markdow
 			}
 		}
 	} else {
-		if existingMarkdownID.Valid {
-			if _, err := tx.Exec(`DELETE FROM markdowns WHERE id = ?`, existingMarkdownID.String); err != nil {
-				return fmt.Errorf("failed to delete unused markdown: %w", err)
-			}
-		}
 		pane.MarkdownID = nil
 	}
 
@@ -204,6 +199,13 @@ func (r *PaneRepository) Update(tenantID string, pane *content.PaneNode, markdow
 	query := `UPDATE panes SET title = ?, slug = ?, changed = ?, options_payload = ?, is_context_pane = ?, markdown_id = ? WHERE id = ?`
 	if _, err := tx.Exec(query, pane.Title, pane.Slug, pane.Changed, string(optionsJSON), pane.IsContextPane, pane.MarkdownID, pane.ID); err != nil {
 		return fmt.Errorf("failed to update pane: %w", err)
+	}
+
+	// The pane no longer points at its old markdown, so the row can go.
+	if markdownBody == "" && existingMarkdownID.Valid {
+		if _, err := tx.Exec(`DELETE FROM markdowns WHERE id = ?`, existingMarkdownID.String); err != nil {
+			return fmt.Errorf("failed to delete unused markdown: %w", err)
+		}
 	}
 
 	// Index content for FTS
@@ -229,45 +231,9 @@ func (r *PaneRepository) Update(tenantID string, pane *content.PaneNode, markdow
 	return nil
 }
 
-// Delete removes a pane, its file relationships, and its associated markdown record within a single transaction.
+// Delete removes a pane as DeleteMany does.
 func (r *PaneRepository) Delete(tenantID, id string) error {
-	tx, err := r.db.Begin()
-	if err != nil {
-		return fmt.Errorf("failed to begin transaction: %w", err)
-	}
-	defer func() {
-		if err := tx.Rollback(); err != nil && err != sql.ErrTxDone {
-			r.logger.Database().Error("failed to rollback transaction", "error", err)
-		}
-	}()
-
-	// Delete file relationships
-	if _, err := tx.Exec("DELETE FROM file_panes WHERE pane_id = ?", id); err != nil {
-		return fmt.Errorf("failed to delete file relationships: %w", err)
-	}
-
-	// Delete from markdowns table
-	if _, err := tx.Exec("DELETE FROM markdowns WHERE id = (SELECT markdown_id FROM panes WHERE id = ?)", id); err != nil {
-		return fmt.Errorf("failed to delete markdown content: %w", err)
-	}
-
-	// Delete from panes table
-	if _, err := tx.Exec("DELETE FROM panes WHERE id = ?", id); err != nil {
-		return fmt.Errorf("failed to delete pane: %w", err)
-	}
-
-	// Clean up FTS index
-	if err := r.ftsService.DeletePaneContent(tx, id); err != nil {
-		r.logger.System().Warn("Failed to delete pane FTS content", "error", err, "paneId", id)
-	}
-
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("failed to commit transaction: %w", err)
-	}
-
-	r.cache.InvalidatePane(tenantID, id)
-
-	return nil
+	return r.DeleteMany(tenantID, []string{id})
 }
 
 func (r *PaneRepository) loadAllIDsFromDB() ([]string, error) {
@@ -760,7 +726,9 @@ func (r *PaneRepository) FindPaneContextStatus(_ string, paneIDs []string) (map[
 	return statusMap, rows.Err()
 }
 
-// DeleteMany removes multiple panes and their associated relationships/markdown records within a single transaction.
+// DeleteMany removes panes within a single transaction, children first: the rows that
+// place them on pages, their file relationships and search rows, the panes, and then
+// the markdown the panes pointed at. A pane that is on a page leaves that page.
 func (r *PaneRepository) DeleteMany(tenantID string, ids []string) error {
 	if len(ids) == 0 {
 		return nil
@@ -784,29 +752,42 @@ func (r *PaneRepository) DeleteMany(tenantID string, ids []string) error {
 	}
 	inClause := strings.Join(placeholders, ",")
 
-	// Delete file relationships
-	query := fmt.Sprintf("DELETE FROM file_panes WHERE pane_id IN (%s)", inClause)
+	markdownIDs, err := paneMarkdownIDs(tx, inClause, args)
+	if err != nil {
+		return err
+	}
+
+	query := fmt.Sprintf("DELETE FROM storyfragment_panes WHERE pane_id IN (%s)", inClause)
+	if _, err := tx.Exec(query, args...); err != nil {
+		return fmt.Errorf("failed to delete page relationships: %w", err)
+	}
+
+	query = fmt.Sprintf("DELETE FROM file_panes WHERE pane_id IN (%s)", inClause)
 	if _, err := tx.Exec(query, args...); err != nil {
 		return fmt.Errorf("failed to delete file relationships: %w", err)
 	}
 
-	// Delete markdowns
-	// Note: SQLite doesn't support JOIN in DELETE, so we use subquery
-	query = fmt.Sprintf("DELETE FROM markdowns WHERE id IN (SELECT markdown_id FROM panes WHERE id IN (%s))", inClause)
-	if _, err := tx.Exec(query, args...); err != nil {
-		return fmt.Errorf("failed to delete markdowns: %w", err)
+	for _, id := range ids {
+		if err := r.ftsService.DeletePaneContent(tx, id); err != nil {
+			r.logger.System().Warn("Failed to delete pane FTS content", "error", err, "paneId", id)
+		}
 	}
 
-	// Delete panes
 	query = fmt.Sprintf("DELETE FROM panes WHERE id IN (%s)", inClause)
 	if _, err := tx.Exec(query, args...); err != nil {
 		return fmt.Errorf("failed to delete panes: %w", err)
 	}
 
-	// Cleanup FTS for each pane
-	for _, id := range ids {
-		if err := r.ftsService.DeletePaneContent(tx, id); err != nil {
-			r.logger.System().Warn("Failed to delete pane FTS content", "error", err, "paneId", id)
+	if len(markdownIDs) > 0 {
+		markdownPlaceholders := make([]string, len(markdownIDs))
+		markdownArgs := make([]any, len(markdownIDs))
+		for i, id := range markdownIDs {
+			markdownPlaceholders[i] = "?"
+			markdownArgs[i] = id
+		}
+		query = fmt.Sprintf("DELETE FROM markdowns WHERE id IN (%s)", strings.Join(markdownPlaceholders, ","))
+		if _, err := tx.Exec(query, markdownArgs...); err != nil {
+			return fmt.Errorf("failed to delete markdowns: %w", err)
 		}
 	}
 
@@ -819,4 +800,26 @@ func (r *PaneRepository) DeleteMany(tenantID string, ids []string) error {
 	}
 
 	return nil
+}
+
+// paneMarkdownIDs reads the markdown ids of the panes named by inClause.
+func paneMarkdownIDs(tx *sql.Tx, inClause string, args []any) ([]string, error) {
+	rows, err := tx.Query(fmt.Sprintf("SELECT markdown_id FROM panes WHERE id IN (%s) AND markdown_id IS NOT NULL", inClause), args...)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read markdown ids: %w", err)
+	}
+	defer rows.Close()
+
+	var markdownIDs []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("failed to scan markdown id: %w", err)
+		}
+		markdownIDs = append(markdownIDs, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("failed to read markdown ids: %w", err)
+	}
+	return markdownIDs, nil
 }

@@ -303,8 +303,8 @@ func (m *Manager) buildContext(tenantID string) (*Context, error) {
 }
 
 // migrateTenant runs one tenant's boot steps: build its context, create the schema,
-// seed the main admin row and prime the FTS index if it is empty. Only when every step
-// passes is the context stored. On any failure the tenant's cached context is evicted,
+// repair content rows that point at missing rows, seed the main admin row and prime the
+// FTS index if it is empty. Only when every step passes is the context stored. On any failure the tenant's cached context is evicted,
 // so a half-built one is never served (A05-5), and the error is returned.
 func (m *Manager) migrateTenant(tenantID string) error {
 	ctx, err := m.buildContext(tenantID)
@@ -318,6 +318,11 @@ func (m *Manager) migrateTenant(tenantID string) error {
 	if err := tableCreator.CreateSchema(ctx.Database.Conn); err != nil {
 		m.InvalidateTenantContext(tenantID)
 		return fmt.Errorf("schema: %w", err)
+	}
+
+	if err := database.RepairContentForeignKeys(ctx.Database.Conn, tenantID, m.logger); err != nil {
+		m.InvalidateTenantContext(tenantID)
+		return fmt.Errorf("foreign key repair: %w", err)
 	}
 
 	adminEmail := ""

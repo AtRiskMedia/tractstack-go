@@ -143,49 +143,55 @@ func (ds *DependencyScanner) ScanStoryFragmentDependencies(tenantID string) (map
 		ds.logger.Database().Error("Menu query failed", "error", err.Error())
 		return dependencies, nil // Continue with what we have
 	}
-	defer func() {
-		if err := menuRows.Close(); err != nil {
-			ds.logger.Database().Error("Failed to close menu rows", "error", err)
-		}
-	}()
-
-	menuDepCount := 0
+	// The menus are read in full and the query closed before any page lookup, so the
+	// scan never holds one pooled connection while it waits for another.
+	type menuTarget struct {
+		menuID string
+		slug   string
+	}
+	var targets []menuTarget
 	for menuRows.Next() {
 		var menuID, optionsPayload string
 		if err := menuRows.Scan(&menuID, &optionsPayload); err != nil {
 			continue
 		}
+		if optionsPayload == "" {
+			continue
+		}
+		var options []map[string]any
+		if err := json.Unmarshal([]byte(optionsPayload), &options); err != nil {
+			continue
+		}
+		for _, option := range options {
+			actionLisp, ok := option["actionLisp"].(string)
+			if !ok || actionLisp == "" {
+				continue
+			}
+			// Parse ActionLisp using full legacy logic
+			tokens, _, err := lisp.Lexer(actionLisp, false)
+			if err != nil {
+				continue
+			}
+			targetURL := lisp.PreParseAction(tokens, "", false, brandConfig)
+			if targetURL == "" {
+				continue
+			}
+			if slug := ds.extractSlugFromURL(targetURL, homeSlug); slug != "" {
+				targets = append(targets, menuTarget{menuID: menuID, slug: slug})
+			}
+		}
+	}
+	if err := menuRows.Close(); err != nil {
+		ds.logger.Database().Error("Failed to close menu rows", "error", err)
+	}
 
-		if optionsPayload != "" {
-			var options []map[string]any
-			if err := json.Unmarshal([]byte(optionsPayload), &options); err == nil {
-				for _, option := range options {
-					if actionLisp, ok := option["actionLisp"].(string); ok && actionLisp != "" {
-						// Parse ActionLisp using full legacy logic
-						tokens, _, err := lisp.Lexer(actionLisp, false)
-						if err != nil {
-							continue
-						}
-
-						targetURL := lisp.PreParseAction(tokens, "", false, brandConfig)
-						if targetURL == "" {
-							continue
-						}
-
-						// Extract slug from URL
-						slug := ds.extractSlugFromURL(targetURL, homeSlug)
-						if slug != "" {
-							// Find story fragment ID by slug
-							var sfID string
-							if err := ds.db.QueryRow("SELECT id FROM storyfragments WHERE slug = ?", slug).Scan(&sfID); err == nil {
-								if _, exists := dependencies[sfID]; exists {
-									dependencies[sfID] = append(dependencies[sfID], menuID)
-									menuDepCount++
-								}
-							}
-						}
-					}
-				}
+	menuDepCount := 0
+	for _, target := range targets {
+		var sfID string
+		if err := ds.db.QueryRow("SELECT id FROM storyfragments WHERE slug = ?", target.slug).Scan(&sfID); err == nil {
+			if _, exists := dependencies[sfID]; exists {
+				dependencies[sfID] = append(dependencies[sfID], target.menuID)
+				menuDepCount++
 			}
 		}
 	}

@@ -282,3 +282,14 @@ func TestMaxSessionsPerTenantDefault(t *testing.T) {
 		t.Errorf("MAX_SESSIONS_PER_TENANT=7: %d", MaxSessionsPerTenant)
 	}
 }
+
+// With the pool keys unset a tenant's pool is finite: 40 open, 10 idle.
+func TestDBPoolDefaults(t *testing.T) {
+	reloadAfter(t)
+	t.Setenv("DB_MAX_OPEN_CONNS", "")
+	t.Setenv("DB_MAX_IDLE_CONNS", "")
+	load()
+	if DBMaxOpenConns != 40 || DBMaxIdleConns != 10 {
+		t.Fatalf("pool defaults = %d open, %d idle; want 40 and 10", DBMaxOpenConns, DBMaxIdleConns)
+	}
+}

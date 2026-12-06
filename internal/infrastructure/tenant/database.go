@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/database"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/tursoretry"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/utilities"
@@ -129,7 +130,7 @@ func NewDatabase(cfg *Config, logger *logging.ChanneledLogger) (*Database, error
 			return nil, fmt.Errorf("failed to create database directory for tenant %s: %w", cfg.TenantID, err)
 		}
 
-		conn, err = sql.Open("sqlite3", cfg.SQLitePath)
+		conn, err = sql.Open("sqlite3", database.SQLiteDSN(cfg.SQLitePath))
 		if err != nil {
 			logger.Database().Error("SQLite fallback connection failed", "error", err.Error(), "tenantID", cfg.TenantID, "path", cfg.SQLitePath)
 			return nil, fmt.Errorf("sqlite connection failed for tenant %s: %w", cfg.TenantID, err)

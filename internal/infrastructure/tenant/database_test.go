@@ -240,3 +240,139 @@ func TestNewDatabaseConcurrentCreateSinglePool(t *testing.T) {
 		t.Fatalf("the pooled connection does not work: %v", err)
 	}
 }
+
+// newSQLiteTenant opens a tenant's local database through NewDatabase.
+func newSQLiteTenant(t *testing.T, tenantID string) *sql.DB {
+	t.Helper()
+	cfg := &Config{TenantID: tenantID, SQLitePath: filepath.Join(t.TempDir(), "db", "tractstack.db")}
+	t.Cleanup(func() { dropFromPool(t, cfg) })
+	db, err := NewDatabase(cfg, quietLogger(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if db.UseTurso {
+		t.Fatal("UseTurso is true for a local tenant")
+	}
+	return db.Conn
+}
+
+// Every pooled connection of a local database has foreign keys on, write-ahead logging
+// and the 5 s busy timeout.
+func TestSQLiteDSNSetsPragmasOnEveryConnection(t *testing.T) {
+	db := newSQLiteTenant(t, "sqlite-pragmas-test")
+	ctx := context.Background()
+
+	first, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Close()
+	second, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+
+	for name, conn := range map[string]*sql.Conn{"first": first, "second": second} {
+		var foreignKeys, busyTimeout int
+		var journalMode string
+		if err := conn.QueryRowContext(ctx, `PRAGMA foreign_keys`).Scan(&foreignKeys); err != nil {
+			t.Fatal(err)
+		}
+		if err := conn.QueryRowContext(ctx, `PRAGMA journal_mode`).Scan(&journalMode); err != nil {
+			t.Fatal(err)
+		}
+		if err := conn.QueryRowContext(ctx, `PRAGMA busy_timeout`).Scan(&busyTimeout); err != nil {
+			t.Fatal(err)
+		}
+		if foreignKeys != 1 || journalMode != "wal" || busyTimeout != 5000 {
+			t.Errorf("%s connection: foreign_keys=%d journal_mode=%s busy_timeout=%d; want 1, wal, 5000", name, foreignKeys, journalMode, busyTimeout)
+		}
+	}
+}
+
+// Transactions that read and then write do not fail when they run at once: each takes
+// the write lock at BEGIN and the others wait for it.
+func TestConcurrentReadThenWriteTransactions(t *testing.T) {
+	db := newSQLiteTenant(t, "sqlite-concurrent-tx-test")
+	if _, err := db.Exec(`CREATE TABLE counter (id INTEGER PRIMARY KEY, n INTEGER NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO counter (id, n) VALUES (1, 0)`); err != nil {
+		t.Fatal(err)
+	}
+
+	const workers, rounds = 8, 20
+	errs := make(chan error, workers*rounds)
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range rounds {
+				errs <- func() error {
+					tx, err := db.Begin()
+					if err != nil {
+						return err
+					}
+					defer tx.Rollback()
+					var n int
+					if err := tx.QueryRow(`SELECT n FROM counter WHERE id = 1`).Scan(&n); err != nil {
+						return err
+					}
+					if _, err := tx.Exec(`UPDATE counter SET n = ? WHERE id = 1`, n+1); err != nil {
+						return err
+					}
+					return tx.Commit()
+				}()
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+
+	failed := 0
+	for err := range errs {
+		if err != nil {
+			failed++
+			t.Log(err)
+		}
+	}
+	var n int
+	if err := db.QueryRow(`SELECT n FROM counter WHERE id = 1`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if failed != 0 || n != workers*rounds {
+		t.Fatalf("%d of %d transactions failed, counter = %d; want 0 and %d", failed, workers*rounds, n, workers*rounds)
+	}
+}
+
+// A read that is still open does not hold up a write on another connection.
+func TestWALOpenReadDoesNotBlockCommit(t *testing.T) {
+	db := newSQLiteTenant(t, "sqlite-wal-reader-test")
+	if _, err := db.Exec(`CREATE TABLE item (id INTEGER PRIMARY KEY, n INTEGER NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 100 {
+		if _, err := db.Exec(`INSERT INTO item (n) VALUES (?)`, i); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	rows, err := db.Query(`SELECT n FROM item`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		t.Fatal("no rows to hold open")
+	}
+
+	start := time.Now()
+	if _, err := db.Exec(`INSERT INTO item (n) VALUES (-1)`); err != nil {
+		t.Fatalf("insert while a read is open: %v", err)
+	}
+	if waited := time.Since(start); waited > time.Second {
+		t.Fatalf("insert waited %s behind an open read", waited)
+	}
+}

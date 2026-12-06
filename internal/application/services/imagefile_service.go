@@ -128,7 +128,7 @@ func (s *ImageFileService) Create(tenantCtx *tenant.Context, imageFile *content.
 	return nil
 }
 
-// Delete deletes an imagefile from the database and removes its associated physical files from disk.
+// Delete deletes an imagefile from the database and then removes its associated physical files from disk.
 func (s *ImageFileService) Delete(tenantCtx *tenant.Context, id string) error {
 	start := time.Now()
 	if id == "" {
@@ -148,14 +148,14 @@ func (s *ImageFileService) Delete(tenantCtx *tenant.Context, id string) error {
 		return nil
 	}
 
-	// Step 2: Delete the physical files from disk.
-	s.removeDiskFiles(tenantCtx.TenantID, id, imageFileToDelete.Src, imageFileToDelete.SrcSet)
-
-	// Step 3: Delete the database record.
+	// Step 2: Delete the database record. A row that cannot be deleted keeps its files.
 	err = imageFileRepo.Delete(tenantCtx.TenantID, id)
 	if err != nil {
 		return fmt.Errorf("failed to delete imagefile record %s: %w", id, err)
 	}
+
+	// Step 3: The row is gone, so the physical files can go.
+	s.removeDiskFiles(tenantCtx.TenantID, id, imageFileToDelete.Src, imageFileToDelete.SrcSet)
 
 	// Step 4: Invalidate caches.
 	tenantCtx.CacheManager.InvalidateFile(tenantCtx.TenantID, id)

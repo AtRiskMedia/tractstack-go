@@ -3,6 +3,7 @@
 package tenant
 
 import (
+	"database/sql"
 	"errors"
 	"net/http/httptest"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/database"
 	pkgconfig "github.com/AtRiskMedia/tractstack-go/pkg/config"
 	"github.com/gin-gonic/gin"
 )
@@ -243,5 +245,53 @@ func TestNewContextFromIDHonoursBackoff(t *testing.T) {
 	}
 	if len(m.UnavailableTenants()) != 0 {
 		t.Fatal("entry not cleared")
+	}
+}
+
+// A tenant's boot repairs content rows that point at a missing row before the tenant
+// is served.
+func TestMigrateTenantRepairsDanglingContent(t *testing.T) {
+	m, _ := newBootManager(t, false, map[string]string{"default": "active"})
+	writeGoodTenant(t, "default")
+
+	path := filepath.Join(pkgconfig.BackendPath, "db", "default", "tractstack.db")
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	loose, err := sql.Open("sqlite3", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := database.NewTableCreator().CreateSchema(loose); err != nil {
+		t.Fatal(err)
+	}
+	for _, statement := range []string{
+		`INSERT INTO tractstacks (id, title, slug) VALUES ('ts', 'T', 'ts')`,
+		`INSERT INTO storyfragments (id, title, slug, tractstack_id, menu_id) VALUES ('sf', 'Page', 'page', 'ts', 'gone-menu')`,
+		// Search rows, so the boot does not start a re-index (the test manager has no
+		// search service).
+		`INSERT INTO pane_content_fts (pane_id, content) VALUES ('p', 'text')`,
+		`INSERT INTO storyfragment_metadata_fts (storyfragment_id, content) VALUES ('sf', 'Page')`,
+	} {
+		if _, err := loose.Exec(statement); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := loose.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	m.RunStartupMigrations()
+
+	ctx, err := m.GetContext(requestFor("default"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cleared int
+	if err := ctx.Database.Conn.QueryRow(`SELECT COUNT(*) FROM storyfragments WHERE id = 'sf' AND menu_id IS NULL`).Scan(&cleared); err != nil {
+		t.Fatal(err)
+	}
+	if cleared != 1 {
+		t.Fatal("the page still points at the deleted menu after boot")
 	}
 }
