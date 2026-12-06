@@ -202,6 +202,10 @@ func (h *BookingHandlers) HandleReleaseHold(c *gin.Context) {
 	_ = c.ShouldBindJSON(&req)
 
 	if err := h.bookingService.ReleaseHold(tenantCtx, traceID, req.HoldSecret); err != nil {
+		if errors.Is(err, services.ErrHoldInCheckout) {
+			c.JSON(http.StatusConflict, gin.H{"error": "hold is in checkout"})
+			return
+		}
 		if errors.Is(err, services.ErrHoldSecretMismatch) {
 			c.JSON(http.StatusForbidden, gin.H{"error": "hold secret does not match"})
 			return

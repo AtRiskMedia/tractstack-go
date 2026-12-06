@@ -45,6 +45,32 @@ type ShopifyPaidOrderLine struct {
 	} `json:"price_set"`
 }
 
+// ShopifyRefund captures the fields used from Shopify's refunds/create webhook (the Refund
+// resource).
+type ShopifyRefund struct {
+	ID           int64                      `json:"id"`
+	OrderID      int64                      `json:"order_id"`
+	Transactions []ShopifyRefundTransaction `json:"transactions"`
+}
+
+// ShopifyRefundTransaction is one transaction of a refund; Amount is a decimal string.
+type ShopifyRefundTransaction struct {
+	Kind   string `json:"kind"`
+	Status string `json:"status"`
+	Amount string `json:"amount"`
+}
+
+// ShopifyCancelledOrder captures the fields used from Shopify's orders/cancelled webhook
+// (the Order resource).
+type ShopifyCancelledOrder struct {
+	ID              int64  `json:"id"`
+	FinancialStatus string `json:"financial_status"`
+}
+
+// ErrSaleNotRecorded means a refund or cancellation arrived for an order whose sale is
+// not recorded yet: its orders/paid may still be queued or retrying, so it is retried.
+var ErrSaleNotRecorded = errors.New("no sale recorded for the order yet")
+
 // SaleService orchestrates Shopify paid-order receipt persistence and listing.
 type SaleService struct {
 	resourceService *ResourceService
@@ -167,6 +193,79 @@ func (s *SaleService) ProcessOrdersPaid(tenantCtx *tenant.Context, order Shopify
 		return nil
 	case err != nil:
 		return fmt.Errorf("failed to confirm booking from paid order: %w", err)
+	}
+	return nil
+}
+
+// ProcessRefund records a refunds/create once, by refund id: the successful refund
+// transactions are added to the sale's refunded total, the sale becomes
+// PARTIALLY_REFUNDED or REFUNDED, and a full refund cancels the booking this order
+// confirmed. A refund for an order with no sale yet returns ErrSaleNotRecorded, so the
+// delivery is retried.
+func (s *SaleService) ProcessRefund(tenantCtx *tenant.Context, refund ShopifyRefund) error {
+	if refund.ID <= 0 || refund.OrderID <= 0 {
+		return fmt.Errorf("%w: refunds/create without a refund or order id", ErrWebhookPayload)
+	}
+	var amounts []string
+	for _, tx := range refund.Transactions {
+		if tx.Kind == "refund" && tx.Status == "success" {
+			amounts = append(amounts, tx.Amount)
+		}
+	}
+	orderID := strconv.FormatInt(refund.OrderID, 10)
+	sale, err := tenantCtx.SaleRepo().ApplyRefund(tenantCtx.TenantID, orderID, strconv.FormatInt(refund.ID, 10), amounts, time.Now().UTC())
+	if err != nil {
+		return fmt.Errorf("failed to record refund: %w", err)
+	}
+	if sale == nil {
+		return fmt.Errorf("%w: order %s", ErrSaleNotRecorded, orderID)
+	}
+	s.logger.System().Info("Shopify refund recorded", "tenantId", tenantCtx.TenantID, "shopifyOrderId", orderID, "status", sale.Status, "refunded", sale.RefundedAmount)
+	if sale.Status == saleEntity.SaleStatusRefunded {
+		return s.cancelOrderBooking(tenantCtx, sale)
+	}
+	return nil
+}
+
+// ProcessOrderCancelled marks the order's sale CANCELLED and cancels the booking this
+// order confirmed. An order with no sale yet is retried only when its financial status
+// says it was paid; an order that was never paid (voided, pending, authorized) has
+// nothing to record.
+func (s *SaleService) ProcessOrderCancelled(tenantCtx *tenant.Context, order ShopifyCancelledOrder) error {
+	if order.ID <= 0 {
+		return fmt.Errorf("%w: orders/cancelled without an order id", ErrWebhookPayload)
+	}
+	orderID := strconv.FormatInt(order.ID, 10)
+	found, err := tenantCtx.SaleRepo().MarkCancelled(tenantCtx.TenantID, orderID)
+	if err != nil {
+		return err
+	}
+	if !found {
+		switch order.FinancialStatus {
+		case "paid", "partially_refunded", "refunded":
+			return fmt.Errorf("%w: order %s", ErrSaleNotRecorded, orderID)
+		}
+		s.logger.System().Debug("Cancelled Shopify order was never paid; nothing to record", "tenantId", tenantCtx.TenantID, "shopifyOrderId", orderID, "financialStatus", order.FinancialStatus)
+		return nil
+	}
+	s.logger.System().Info("Shopify order cancelled", "tenantId", tenantCtx.TenantID, "shopifyOrderId", orderID)
+	sale, err := tenantCtx.SaleRepo().FindByShopifyOrderID(tenantCtx.TenantID, orderID)
+	if err != nil {
+		return err
+	}
+	if sale == nil {
+		return nil
+	}
+	return s.cancelOrderBooking(tenantCtx, sale)
+}
+
+// cancelOrderBooking cancels the sale's booking when this order confirmed it.
+func (s *SaleService) cancelOrderBooking(tenantCtx *tenant.Context, sale *saleEntity.Sale) error {
+	if sale.BookingID == nil || *sale.BookingID == "" {
+		return nil
+	}
+	if _, err := s.bookingService.CancelOrderBooking(tenantCtx, *sale.BookingID, sale.ShopifyOrderID); err != nil {
+		return fmt.Errorf("failed to cancel the order's booking: %w", err)
 	}
 	return nil
 }

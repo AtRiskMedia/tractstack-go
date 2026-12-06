@@ -159,3 +159,59 @@ func TestSaleMetricsEmpty(t *testing.T) {
 		t.Errorf("metrics = %+v", m)
 	}
 }
+
+// A partly refunded sale counts net of its refunds; refunded and cancelled sales do not
+// count.
+func TestSaleMetricsNetOfPartialRefunds(t *testing.T) {
+	repo, db := setupSaleRepo(t)
+	now := time.Now().UTC()
+	insertSale(t, db, "paid", "paid", "25.00", "PAID", `[{"currencyCode":"USD"}]`, now)
+	insertSale(t, db, "part", "part", "25.00", "PARTIALLY_REFUNDED", `[{"currencyCode":"USD"}]`, now)
+	insertSale(t, db, "full", "full", "25.00", "REFUNDED", `[{"currencyCode":"USD"}]`, now)
+	insertSale(t, db, "gone", "gone", "25.00", "CANCELLED", `[{"currencyCode":"USD"}]`, now)
+	for id, refunded := range map[string]string{"part": "10.00", "full": "25.00"} {
+		if _, err := db.Exec(`UPDATE sales SET refunded_amount = ? WHERE id = ?`, refunded, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m, err := repo.GetMetrics(testTenant, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.PaidOrderTotalAllTime != "40.00" || m.PaidOrdersAllTime != 2 {
+		t.Errorf("all time = %s over %d, want 40.00 over 2", m.PaidOrderTotalAllTime, m.PaidOrdersAllTime)
+	}
+}
+
+// ApplyRefund records each refund id once and sets the status from the recorded total.
+func TestSaleApplyRefund(t *testing.T) {
+	repo, db := setupSaleRepo(t)
+	insertSale(t, db, "9001", "9001", "1.250", "PAID", "[]", time.Now().UTC())
+	now := time.Now().UTC()
+	if sale, err := repo.ApplyRefund(testTenant, "404", "r0", []string{"1.00"}, now); err != nil || sale != nil {
+		t.Errorf("unknown order: %+v %v, want nil", sale, err)
+	}
+	steps := []struct {
+		refundID string
+		amounts  []string
+		status   saleEntity.SaleStatus
+		refunded string
+	}{
+		{"r1", []string{"0.250"}, saleEntity.SaleStatusPartiallyRefunded, "0.250"},
+		{"r1", []string{"0.250"}, saleEntity.SaleStatusPartiallyRefunded, "0.250"},
+		{"r2", nil, saleEntity.SaleStatusPartiallyRefunded, "0.250"},
+		{"r3", []string{"0.5", "0.5"}, saleEntity.SaleStatusRefunded, "1.250"},
+	}
+	for i, step := range steps {
+		sale, err := repo.ApplyRefund(testTenant, "9001", step.refundID, step.amounts, now)
+		if err != nil || sale == nil {
+			t.Fatalf("step %d: %v", i, err)
+		}
+		if sale.Status != step.status || sale.RefundedAmount != step.refunded {
+			t.Errorf("step %d: %s %s, want %s %s", i, sale.Status, sale.RefundedAmount, step.status, step.refunded)
+		}
+	}
+	if _, err := repo.ApplyRefund(testTenant, "9001", "bad", []string{"1,00"}, now); err == nil {
+		t.Error("an unreadable amount was accepted")
+	}
+}

@@ -419,7 +419,7 @@ func testEmailData() map[string]map[string]any {
 		"system/lead-codeword-reset":        {"FirstName": "Ada", "ResetURL": "https://example.com/storykeep/profile?reset=abc", "ExpiresMinutes": 60},
 		"bookings/booking-confirmed":        booking,
 		"bookings/booking-remote-confirmed": booking,
-		"bookings/booking-cancelled":        {"LeadName": "Ada", "ShopifyOrderID": "01JTRACE"},
+		"bookings/booking-cancelled":        booking,
 		"shopify/orphaned-payment":          {"TraceID": "01JTRACE", "ShopifyOrderID": "1001"},
 		"shopify/payment-review":            {"TraceID": "01JTRACE", "ShopifyOrderID": "1001", "Reason": "The booking was cancelled before this payment was processed, so it was not confirmed again."},
 		"shopify/webhook-failed":            {"Topic": "orders/paid", "WebhookID": "wh-1", "LastError": "database is locked"},

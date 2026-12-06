@@ -86,7 +86,7 @@ func finalStatusList() string {
 	return strings.Join(quoted, ",")
 }
 
-const saleColumns = `id, trace_id, lead_id, booking_id, shopify_order_id, total_amount, status, products, appointment_intent, created_at`
+const saleColumns = `id, trace_id, lead_id, booking_id, shopify_order_id, total_amount, refunded_amount, status, products, appointment_intent, created_at`
 
 // FindByBookingID returns the newest sale linked to the booking, for the confirmation
 // email's pickup lines; older and newer rows alike carry booking_id.
@@ -115,6 +115,7 @@ func (r *SQLSaleRepository) findOne(query string, arg string) (*saleEntity.Sale,
 		&bookingID,
 		&s.ShopifyOrderID,
 		&s.TotalAmount,
+		&s.RefundedAmount,
 		&status,
 		&productsJSON,
 		&appointmentIntent,
@@ -141,6 +142,105 @@ func (r *SQLSaleRepository) findOne(query string, arg string) (*saleEntity.Sale,
 	}
 
 	return &s, nil
+}
+
+// ApplyRefund records the refund once in sale_refunds, then recomputes the order's
+// refunded total and status from every refund recorded for it, in one transaction, so a
+// refund delivered twice is counted once.
+func (r *SQLSaleRepository) ApplyRefund(tenantID, orderID, refundID string, amounts []string, now time.Time) (*saleEntity.Sale, error) {
+	refund := zeroAmount()
+	for _, raw := range amounts {
+		amount, err := parseMinorAmount(raw)
+		if err != nil {
+			return nil, fmt.Errorf("refund %s: %w", refundID, err)
+		}
+		refund = refund.plus(amount)
+	}
+
+	tx, err := r.db.Begin()
+	if err != nil {
+		return nil, fmt.Errorf("failed to begin refund transaction: %w", err)
+	}
+	defer func() {
+		if rbErr := tx.Rollback(); rbErr != nil && rbErr != sql.ErrTxDone {
+			r.logger.System().Warn("Failed to rollback transaction", "error", rbErr)
+		}
+	}()
+
+	var totalRaw, status string
+	err = tx.QueryRow(`SELECT total_amount, status FROM sales WHERE shopify_order_id = ?`, orderID).Scan(&totalRaw, &status)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to read sale for refund: %w", err)
+	}
+	if _, err := tx.Exec(`INSERT INTO sale_refunds (refund_id, shopify_order_id, amount, created_at) VALUES (?, ?, ?, ?) ON CONFLICT(refund_id) DO NOTHING`,
+		refundID, orderID, refund.format(refund.scale), now.UTC()); err != nil {
+		return nil, fmt.Errorf("failed to record refund: %w", err)
+	}
+
+	rows, err := tx.Query(`SELECT amount FROM sale_refunds WHERE shopify_order_id = ?`, orderID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read refunds: %w", err)
+	}
+	refunded := zeroAmount()
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			_ = rows.Close()
+			return nil, fmt.Errorf("failed to scan refund: %w", err)
+		}
+		amount, err := parseMinorAmount(raw)
+		if err != nil {
+			_ = rows.Close()
+			return nil, fmt.Errorf("stored refund of order %s: %w", orderID, err)
+		}
+		refunded = refunded.plus(amount)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, fmt.Errorf("failed to read refunds: %w", err)
+	}
+
+	total, err := parseMinorAmount(totalRaw)
+	if err != nil {
+		return nil, fmt.Errorf("sale total of order %s: %w", orderID, err)
+	}
+	newStatus := refundStatus(saleEntity.SaleStatus(status), refunded, total)
+	if _, err := tx.Exec(`UPDATE sales SET refunded_amount = ?, status = ? WHERE shopify_order_id = ?`,
+		refunded.format(max(refunded.scale, total.scale)), string(newStatus), orderID); err != nil {
+		return nil, fmt.Errorf("failed to update refunded sale: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("failed to commit refund: %w", err)
+	}
+	return r.FindByShopifyOrderID(tenantID, orderID)
+}
+
+// refundStatus is the sale status once refunded of total is refunded: a cancelled sale
+// stays cancelled, nothing refunded changes nothing, all of it is REFUNDED, part of it is
+// PARTIALLY_REFUNDED.
+func refundStatus(current saleEntity.SaleStatus, refunded, total minorAmount) saleEntity.SaleStatus {
+	if current == saleEntity.SaleStatusCancelled || refunded.isZero() {
+		return current
+	}
+	if refunded.cmp(total) >= 0 {
+		return saleEntity.SaleStatusRefunded
+	}
+	return saleEntity.SaleStatusPartiallyRefunded
+}
+
+// MarkCancelled sets the order's sale to CANCELLED.
+func (r *SQLSaleRepository) MarkCancelled(tenantID, orderID string) (bool, error) {
+	res, err := r.db.Exec(`UPDATE sales SET status = ? WHERE shopify_order_id = ?`, string(saleEntity.SaleStatusCancelled), orderID)
+	if err != nil {
+		return false, fmt.Errorf("failed to cancel sale: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("failed to get rows affected: %w", err)
+	}
+	return n > 0, nil
 }
 
 // FindAllPaginatedWithBooking lists sales with sale-level lead and nested booking data.
@@ -206,13 +306,13 @@ func (r *SQLSaleRepository) GetMetrics(tenantID string, now time.Time) (*saleEnt
 
 	countQuery := `
 		SELECT
-			COALESCE(SUM(CASE WHEN status = 'PAID' AND created_at >= ? THEN 1 ELSE 0 END), 0) AS paid_orders_month,
-			COALESCE(SUM(CASE WHEN status = 'PAID' AND created_at >= ? THEN 1 ELSE 0 END), 0) AS paid_orders_year,
-			COALESCE(SUM(CASE WHEN status = 'PAID' THEN 1 ELSE 0 END), 0) AS paid_orders_all_time,
-			COALESCE(COUNT(DISTINCT CASE WHEN status = 'PAID' AND lead_id IS NOT NULL AND lead_id != '' THEN lead_id END), 0) AS unique_paying_customers,
-			COALESCE(SUM(CASE WHEN status = 'PAID' AND created_at >= ? AND booking_id IS NOT NULL THEN 1 ELSE 0 END), 0) AS appointment_orders_month,
-			COALESCE(SUM(CASE WHEN status = 'PAID' AND created_at >= ? AND booking_id IS NULL AND appointment_intent = 0 THEN 1 ELSE 0 END), 0) AS product_only_orders_month,
-			COALESCE(SUM(CASE WHEN status = 'PAID' AND created_at >= ? AND booking_id IS NULL AND appointment_intent = 1 THEN 1 ELSE 0 END), 0) AS orphan_orders_month
+			COALESCE(SUM(CASE WHEN status IN ('PAID', 'PARTIALLY_REFUNDED') AND created_at >= ? THEN 1 ELSE 0 END), 0) AS paid_orders_month,
+			COALESCE(SUM(CASE WHEN status IN ('PAID', 'PARTIALLY_REFUNDED') AND created_at >= ? THEN 1 ELSE 0 END), 0) AS paid_orders_year,
+			COALESCE(SUM(CASE WHEN status IN ('PAID', 'PARTIALLY_REFUNDED') THEN 1 ELSE 0 END), 0) AS paid_orders_all_time,
+			COALESCE(COUNT(DISTINCT CASE WHEN status IN ('PAID', 'PARTIALLY_REFUNDED') AND lead_id IS NOT NULL AND lead_id != '' THEN lead_id END), 0) AS unique_paying_customers,
+			COALESCE(SUM(CASE WHEN status IN ('PAID', 'PARTIALLY_REFUNDED') AND created_at >= ? AND booking_id IS NOT NULL THEN 1 ELSE 0 END), 0) AS appointment_orders_month,
+			COALESCE(SUM(CASE WHEN status IN ('PAID', 'PARTIALLY_REFUNDED') AND created_at >= ? AND booking_id IS NULL AND appointment_intent = 0 THEN 1 ELSE 0 END), 0) AS product_only_orders_month,
+			COALESCE(SUM(CASE WHEN status IN ('PAID', 'PARTIALLY_REFUNDED') AND created_at >= ? AND booking_id IS NULL AND appointment_intent = 1 THEN 1 ELSE 0 END), 0) AS orphan_orders_month
 		FROM sales`
 
 	if err := r.db.QueryRow(countQuery, monthStart, yearStart, monthStart, monthStart, monthStart).Scan(
@@ -228,9 +328,9 @@ func (r *SQLSaleRepository) GetMetrics(tenantID string, now time.Time) (*saleEnt
 	}
 
 	rows, err := r.db.Query(`
-		SELECT id, total_amount, products, created_at
+		SELECT id, total_amount, refunded_amount, status, products, created_at
 		FROM sales
-		WHERE status = 'PAID'`)
+		WHERE status IN ('PAID', 'PARTIALLY_REFUNDED')`)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query sales totals for metrics: %w", err)
 	}
@@ -245,13 +345,17 @@ func (r *SQLSaleRepository) GetMetrics(tenantID string, now time.Time) (*saleEnt
 	byCurrency := map[string]*currencySums{}
 	var noCurrency []saleSums
 	for rows.Next() {
-		var id, totalAmount, productsJSON string
+		var id, totalAmount, refundedAmount, status, productsJSON string
 		var createdAt time.Time
-		if err := rows.Scan(&id, &totalAmount, &productsJSON, &createdAt); err != nil {
+		if err := rows.Scan(&id, &totalAmount, &refundedAmount, &status, &productsJSON, &createdAt); err != nil {
 			return nil, fmt.Errorf("failed to scan sale metrics row: %w", err)
 		}
+		// A partly refunded sale counts net of its refunds.
+		if status != string(saleEntity.SaleStatusPartiallyRefunded) {
+			refundedAmount = "0"
+		}
 
-		row, currency, err := saleRowSums(totalAmount, productsJSON, createdAt, monthStart, yearStart)
+		row, currency, err := saleRowSums(totalAmount, refundedAmount, productsJSON, createdAt, monthStart, yearStart)
 		if err != nil {
 			r.logger.System().Warn("Skipped a sale the metrics cannot read", "tenantId", tenantID, "saleId", id, "error", err)
 			continue

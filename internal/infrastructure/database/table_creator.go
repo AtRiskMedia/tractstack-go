@@ -115,6 +115,7 @@ var tables = []string{
 	// The SHA-256 of each pending hold's secret, which release and free confirm require.
 	`CREATE TABLE IF NOT EXISTS booking_holds (booking_id TEXT PRIMARY KEY, secret_hash TEXT NOT NULL, created_at TIMESTAMP NOT NULL)`,
 	`CREATE TABLE IF NOT EXISTS sales (id TEXT PRIMARY KEY, lead_id TEXT, booking_id TEXT, shopify_order_id TEXT NOT NULL UNIQUE, total_amount TEXT NOT NULL, status TEXT NOT NULL, products TEXT NOT NULL, appointment_intent INTEGER NOT NULL DEFAULT 0, created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, trace_id TEXT, refunded_amount TEXT NOT NULL DEFAULT '0')`,
+	`CREATE TABLE IF NOT EXISTS sale_refunds (refund_id TEXT PRIMARY KEY, shopify_order_id TEXT NOT NULL, amount TEXT NOT NULL, created_at TIMESTAMP NOT NULL)`,
 	`CREATE VIRTUAL TABLE IF NOT EXISTS pane_content_fts USING fts5(pane_id UNINDEXED, content, tokenize = 'porter unicode61')`,
 	`CREATE VIRTUAL TABLE IF NOT EXISTS storyfragment_metadata_fts USING fts5(storyfragment_id UNINDEXED, content, tokenize = 'porter unicode61')`,
 	`CREATE VIRTUAL TABLE IF NOT EXISTS resource_body_fts USING fts5(resource_id UNINDEXED, content, tokenize = 'porter unicode61')`,
@@ -290,6 +291,7 @@ var indexes = []string{
 	`CREATE INDEX IF NOT EXISTS idx_bookings_status ON bookings(status)`,
 	`CREATE INDEX IF NOT EXISTS idx_sales_created_at ON sales(created_at DESC)`,
 	`CREATE INDEX IF NOT EXISTS idx_sales_trace_id ON sales(trace_id)`,
+	`CREATE INDEX IF NOT EXISTS idx_sale_refunds_order ON sale_refunds(shopify_order_id)`,
 	`CREATE UNIQUE INDEX IF NOT EXISTS idx_admins_one_main ON admins(is_main) WHERE is_main = 1`,
 	`CREATE INDEX IF NOT EXISTS idx_admin_tokens_admin ON admin_tokens(admin_id)`,
 	`CREATE INDEX IF NOT EXISTS idx_admin_tokens_expires ON admin_tokens(expires_at)`,

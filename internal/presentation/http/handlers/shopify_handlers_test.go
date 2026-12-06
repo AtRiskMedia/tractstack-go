@@ -63,7 +63,7 @@ func newShopifyTestSite(t *testing.T) *shopifyTestSite {
 	}
 	worker := services.NewShopifyWebhookWorker(nil, nil, nil, nil, nil, logger)
 	shopifyService := services.NewShopifyService(logger, nil, nil)
-	h := NewShopifyHandlers(shopifyService, nil, worker, logger)
+	h := NewShopifyHandlers(shopifyService, nil, nil, worker, logger)
 	router := gin.New()
 	router.Use(func(c *gin.Context) { c.Set("tenant", tenantCtx); c.Next() })
 	router.POST("/api/v1/hooks/shopify", h.HandleWebhook)

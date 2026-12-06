@@ -2,6 +2,7 @@ package services
 
 import (
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -13,6 +14,8 @@ import (
 
 // testSalesDDL is the sales table for tests that build their schema by hand (the full
 // schema needs FTS5); TestShopifyTablesCreated checks it matches table_creator.go.
+const testSaleRefundsDDL = `CREATE TABLE IF NOT EXISTS sale_refunds (refund_id TEXT PRIMARY KEY, shopify_order_id TEXT NOT NULL, amount TEXT NOT NULL, created_at TIMESTAMP NOT NULL)`
+
 const testSalesDDL = `CREATE TABLE IF NOT EXISTS sales (id TEXT PRIMARY KEY, lead_id TEXT, booking_id TEXT, shopify_order_id TEXT NOT NULL UNIQUE, total_amount TEXT NOT NULL, status TEXT NOT NULL, products TEXT NOT NULL, appointment_intent INTEGER NOT NULL DEFAULT 0, created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, trace_id TEXT, refunded_amount TEXT NOT NULL DEFAULT '0')`
 
 // saleTest is a booking test tenant with the sales table, an admin email and a sale
@@ -28,8 +31,10 @@ type saleTest struct {
 func setupSaleTest(t *testing.T) *saleTest {
 	t.Helper()
 	service, tenantCtx, google, mail := setupBookingServiceTest(t)
-	if _, err := tenantCtx.Database.Conn.Exec(testSalesDDL); err != nil {
-		t.Fatal(err)
+	for _, ddl := range []string{testSalesDDL, testSaleRefundsDDL} {
+		if _, err := tenantCtx.Database.Conn.Exec(ddl); err != nil {
+			t.Fatal(err)
+		}
 	}
 	tenantCtx.Config.BrandConfig.AdminEmail = "owner@example.com"
 	return &saleTest{
@@ -424,4 +429,235 @@ func TestVariantMatches(t *testing.T) {
 			t.Errorf("variantMatches(%q) = %v, want %v", c.id, got, c.want)
 		}
 	}
+}
+
+// confirmedSale is a booking B1 of the T8K session service, confirmed and paid by order
+// 9001 (25.00), with the confirmation email and calendar event done.
+func confirmedSale(t *testing.T) *saleTest {
+	t.Helper()
+	s := setupSaleTest(t)
+	s.product(t, "product-session", "gid://shopify/Product/10", nil, "gid://shopify/ProductVariant/100")
+	s.service(t, "service-session", "gid://shopify/Product/10")
+	s.booking(t, "B1", booking.StatusPending, "service-session")
+	s.process(t, paidOrder(9001, "B1", 100))
+	waitForGoogleSync(t, s.tenantCtx, "B1", booking.GoogleSyncSynced)
+	queuedMail(t, s.mail, 1)
+	return s
+}
+
+func refundOf(refundID, orderID int64, amounts ...string) ShopifyRefund {
+	refund := ShopifyRefund{ID: refundID, OrderID: orderID}
+	for _, a := range amounts {
+		refund.Transactions = append(refund.Transactions, ShopifyRefundTransaction{Kind: "refund", Status: "success", Amount: a})
+	}
+	return refund
+}
+
+// A refund reaching the order total marks the sale REFUNDED and cancels its booking: the
+// lead's cancellation email names the order, not the trace id, and the event is deleted.
+func TestRefundFullMarksRefundedAndCancelsBooking(t *testing.T) {
+	s := confirmedSale(t)
+	refund := refundOf(7001, 9001, "15.00", "10.00")
+	refund.Transactions = append(refund.Transactions, ShopifyRefundTransaction{Kind: "refund", Status: "failure", Amount: "99.00"})
+	if err := s.sales.ProcessRefund(s.tenantCtx, refund); err != nil {
+		t.Fatal(err)
+	}
+	if sale := s.sale(t, "9001"); sale.Status != saleEntity.SaleStatusRefunded || sale.RefundedAmount != "25.00" {
+		t.Errorf("sale = %s %s, want REFUNDED 25.00", sale.Status, sale.RefundedAmount)
+	}
+	if got := s.bookingStatus(t, "B1"); got != booking.StatusCancelled {
+		t.Errorf("booking = %s, want CANCELLED", got)
+	}
+	mail := queuedMail(t, s.mail, 1)
+	if len(mail) != 1 || mail[0].TemplateName != "booking-cancelled" || mail[0].Data["ShopifyOrderID"] != "9001" {
+		t.Errorf("mail = %+v, want one cancellation naming order 9001", mail)
+	}
+	waitForGoogleSync(t, s.tenantCtx, "B1", booking.GoogleSyncDeleteSynced)
+}
+
+// A partial refund keeps the booking.
+func TestRefundPartialKeepsBooking(t *testing.T) {
+	s := confirmedSale(t)
+	if err := s.sales.ProcessRefund(s.tenantCtx, refundOf(7001, 9001, "10.00")); err != nil {
+		t.Fatal(err)
+	}
+	if sale := s.sale(t, "9001"); sale.Status != saleEntity.SaleStatusPartiallyRefunded || sale.RefundedAmount != "10.00" {
+		t.Errorf("sale = %s %s, want PARTIALLY_REFUNDED 10.00", sale.Status, sale.RefundedAmount)
+	}
+	if got := s.bookingStatus(t, "B1"); got != booking.StatusConfirmed {
+		t.Errorf("booking = %s, want CONFIRMED", got)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if mail := queuedMail(t, s.mail, 0); len(mail) != 0 {
+		t.Errorf("mail = %v", mailTemplates(mail))
+	}
+}
+
+// The same refund delivered three times (two subscriptions, a retry) counts once, and
+// two different partial refunds add up to a full refund.
+func TestRefundTwiceCountsOnce(t *testing.T) {
+	s := confirmedSale(t)
+	for range 3 {
+		if err := s.sales.ProcessRefund(s.tenantCtx, refundOf(7001, 9001, "10.00")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if sale := s.sale(t, "9001"); sale.Status != saleEntity.SaleStatusPartiallyRefunded || sale.RefundedAmount != "10.00" {
+		t.Errorf("after one refund three times: %s %s, want PARTIALLY_REFUNDED 10.00", sale.Status, sale.RefundedAmount)
+	}
+	if got := s.bookingStatus(t, "B1"); got != booking.StatusConfirmed {
+		t.Errorf("booking = %s, want CONFIRMED", got)
+	}
+	if err := s.sales.ProcessRefund(s.tenantCtx, refundOf(7002, 9001, "15.00")); err != nil {
+		t.Fatal(err)
+	}
+	if sale := s.sale(t, "9001"); sale.Status != saleEntity.SaleStatusRefunded || sale.RefundedAmount != "25.00" {
+		t.Errorf("after the second refund: %s %s, want REFUNDED 25.00", sale.Status, sale.RefundedAmount)
+	}
+	waitForGoogleSync(t, s.tenantCtx, "B1", booking.GoogleSyncDeleteSynced)
+}
+
+// A refund with no successful refund transaction (a restock only) changes no status.
+func TestRefundOfNothingKeepsStatus(t *testing.T) {
+	s := confirmedSale(t)
+	refund := refundOf(7001, 9001)
+	refund.Transactions = []ShopifyRefundTransaction{{Kind: "refund", Status: "failure", Amount: "25.00"}}
+	if err := s.sales.ProcessRefund(s.tenantCtx, refund); err != nil {
+		t.Fatal(err)
+	}
+	if sale := s.sale(t, "9001"); sale.Status != saleEntity.SaleStatusPaid {
+		t.Errorf("sale = %s, want PAID", sale.Status)
+	}
+}
+
+// A refund that arrives before its order's payment is retried; the payment, processed
+// after a full refund, leaves the sale REFUNDED and the booking cancelled.
+func TestRefundBeforePaidRetries(t *testing.T) {
+	s := setupSaleTest(t)
+	if err := s.sales.ProcessRefund(s.tenantCtx, refundOf(7001, 9001, "25.00")); !errors.Is(err, ErrSaleNotRecorded) {
+		t.Errorf("refund before paid: %v, want ErrSaleNotRecorded", err)
+	}
+	if errors.Is(ErrSaleNotRecorded, ErrWebhookPayload) {
+		t.Error("ErrSaleNotRecorded must be retried, not failed at once")
+	}
+}
+
+func TestOrdersPaidAfterRefundKeepsRefunded(t *testing.T) {
+	s := confirmedSale(t)
+	if err := s.sales.ProcessRefund(s.tenantCtx, refundOf(7001, 9001, "25.00")); err != nil {
+		t.Fatal(err)
+	}
+	queuedMail(t, s.mail, 1)
+	waitForGoogleSync(t, s.tenantCtx, "B1", booking.GoogleSyncDeleteSynced)
+
+	s.process(t, paidOrder(9001, "B1", 100))
+	if sale := s.sale(t, "9001"); sale.Status != saleEntity.SaleStatusRefunded {
+		t.Errorf("sale = %s, want REFUNDED", sale.Status)
+	}
+	if got := s.bookingStatus(t, "B1"); got != booking.StatusCancelled {
+		t.Errorf("booking = %s, want CANCELLED", got)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if mail := queuedMail(t, s.mail, 0); len(mail) != 0 {
+		t.Errorf("mail = %v", mailTemplates(mail))
+	}
+}
+
+// An order cancellation marks the sale CANCELLED and cancels the booking, once.
+func TestOrdersCancelledCancelsBooking(t *testing.T) {
+	s := confirmedSale(t)
+	for range 2 {
+		if err := s.sales.ProcessOrderCancelled(s.tenantCtx, ShopifyCancelledOrder{ID: 9001, FinancialStatus: "refunded"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if sale := s.sale(t, "9001"); sale.Status != saleEntity.SaleStatusCancelled {
+		t.Errorf("sale = %s, want CANCELLED", sale.Status)
+	}
+	if got := s.bookingStatus(t, "B1"); got != booking.StatusCancelled {
+		t.Errorf("booking = %s, want CANCELLED", got)
+	}
+	waitForGoogleSync(t, s.tenantCtx, "B1", booking.GoogleSyncDeleteSynced)
+	time.Sleep(50 * time.Millisecond)
+	if mail := queuedMail(t, s.mail, 1); len(mail) != 1 || mail[0].TemplateName != "booking-cancelled" {
+		t.Errorf("mail = %v, want one cancellation", mailTemplates(mail))
+	}
+	// A refund after the cancellation is recorded, and the sale stays CANCELLED.
+	if err := s.sales.ProcessRefund(s.tenantCtx, refundOf(7001, 9001, "25.00")); err != nil {
+		t.Fatal(err)
+	}
+	if sale := s.sale(t, "9001"); sale.Status != saleEntity.SaleStatusCancelled || sale.RefundedAmount != "25.00" {
+		t.Errorf("sale = %s %s, want CANCELLED with 25.00 refunded", sale.Status, sale.RefundedAmount)
+	}
+}
+
+// A cancelled order that was never paid has nothing to record; one that was paid but has
+// no sale yet is retried.
+func TestOrdersCancelledWithoutSale(t *testing.T) {
+	s := setupSaleTest(t)
+	for _, status := range []string{"voided", "pending", "authorized", ""} {
+		if err := s.sales.ProcessOrderCancelled(s.tenantCtx, ShopifyCancelledOrder{ID: 9009, FinancialStatus: status}); err != nil {
+			t.Errorf("%q: %v, want done", status, err)
+		}
+	}
+	for _, status := range []string{"paid", "partially_refunded", "refunded"} {
+		if err := s.sales.ProcessOrderCancelled(s.tenantCtx, ShopifyCancelledOrder{ID: 9009, FinancialStatus: status}); !errors.Is(err, ErrSaleNotRecorded) {
+			t.Errorf("%q: %v, want a retry", status, err)
+		}
+	}
+}
+
+// A refund of a second order that reused a trace id does not cancel the booking the
+// first order confirmed.
+func TestRefundOfOtherOrderKeepsBooking(t *testing.T) {
+	s := confirmedSale(t)
+	s.process(t, paidOrder(9002, "B1", 100))
+	queuedMail(t, s.mail, 1) // payment-review for 9002
+	if err := s.sales.ProcessRefund(s.tenantCtx, refundOf(7002, 9002, "25.00")); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.bookingStatus(t, "B1"); got != booking.StatusConfirmed {
+		t.Errorf("booking = %s, want CONFIRMED by 9001", got)
+	}
+}
+
+// The admin's cancellation email names the booking's order, or none for a free booking;
+// never the trace id.
+func TestCancelBookingEmailOrderID(t *testing.T) {
+	s := confirmedSale(t)
+	if err := s.bookings.CancelBooking(s.tenantCtx, "B1"); err != nil {
+		t.Fatal(err)
+	}
+	s.service(t, "service-free", "")
+	s.booking(t, "B2", booking.StatusConfirmed, "service-free")
+	if err := s.bookings.CancelBooking(s.tenantCtx, "B2"); err != nil {
+		t.Fatal(err)
+	}
+	mail := queuedMail(t, s.mail, 2)
+	if len(mail) != 2 || mail[0].Data["ShopifyOrderID"] != "9001" || mail[1].Data["ShopifyOrderID"] != "" {
+		t.Errorf("mail = %+v, want order 9001 then none", mail)
+	}
+	for _, m := range mail {
+		if _, ok := m.Data["BookingForDisplayString"].(string); !ok {
+			t.Errorf("mail %+v has no booking time", m.Data)
+		}
+	}
+	waitForGoogleSync(t, s.tenantCtx, "B1", booking.GoogleSyncDeleteSynced)
+	waitForGoogleSync(t, s.tenantCtx, "B2", booking.GoogleSyncDeleteSynced, booking.GoogleSyncFailed)
+}
+
+// A paid order confirms a hold that went to Shopify checkout.
+func TestOrdersPaidConfirmsInCheckoutHold(t *testing.T) {
+	s := setupSaleTest(t)
+	s.product(t, "product-session", "gid://shopify/Product/10", nil, "gid://shopify/ProductVariant/100")
+	s.service(t, "service-session", "gid://shopify/Product/10")
+	s.booking(t, "B1", booking.StatusPending, "service-session")
+	if moved, err := s.bookings.MoveHoldToCheckout(s.tenantCtx, "B1"); err != nil || !moved {
+		t.Fatal(moved, err)
+	}
+	s.process(t, paidOrder(9001, "B1", 100))
+	if got := s.bookingStatus(t, "B1"); got != booking.StatusConfirmed {
+		t.Errorf("booking = %s, want CONFIRMED", got)
+	}
+	waitForGoogleSync(t, s.tenantCtx, "B1", booking.GoogleSyncSynced)
 }

@@ -307,6 +307,16 @@ func TestShopifyTablesCreated(t *testing.T) {
 	if hand := joinNames(columns("sales")); hand != full {
 		t.Errorf("testSalesDDL columns %s, schema %s", hand, full)
 	}
+	fullRefunds := joinNames(columns("sale_refunds"))
+	if _, err := conn.Exec(`DROP TABLE sale_refunds`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Exec(testSaleRefundsDDL); err != nil {
+		t.Fatal(err)
+	}
+	if hand := joinNames(columns("sale_refunds")); hand != fullRefunds || fullRefunds == "" {
+		t.Errorf("testSaleRefundsDDL columns %s, schema %s", hand, fullRefunds)
+	}
 }
 
 func joinNames(names []string) string {

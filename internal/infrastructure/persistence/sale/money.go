@@ -64,6 +64,18 @@ func (a minorAmount) plus(b minorAmount) minorAmount {
 	return minorAmount{value: new(big.Int).Add(a.rescaled(scale), b.rescaled(scale)), scale: scale}
 }
 
+func (a minorAmount) minus(b minorAmount) minorAmount {
+	scale := max(a.scale, b.scale)
+	return minorAmount{value: new(big.Int).Sub(a.rescaled(scale), b.rescaled(scale)), scale: scale}
+}
+
+func (a minorAmount) cmp(b minorAmount) int {
+	scale := max(a.scale, b.scale)
+	return a.rescaled(scale).Cmp(b.rescaled(scale))
+}
+
+func (a minorAmount) isZero() bool { return a.value == nil || a.value.Sign() == 0 }
+
 func (a minorAmount) times(n int) minorAmount {
 	return minorAmount{value: new(big.Int).Mul(a.rescaled(a.scale), big.NewInt(int64(n))), scale: a.scale}
 }
@@ -101,13 +113,18 @@ type saleSums struct {
 	localPickup bool
 }
 
-// saleRowSums reads one sale row: its total, its local pickup line total and its
-// currency (the first line that names one; empty when none does).
-func saleRowSums(totalAmount, productsJSON string, createdAt, monthStart, yearStart time.Time) (saleSums, string, error) {
-	total, err := parseMinorAmount(totalAmount)
+// saleRowSums reads one sale row: its total net of refundedAmount, its local pickup
+// line total and its currency (the first line that names one; empty when none does).
+func saleRowSums(totalAmount, refundedAmount, productsJSON string, createdAt, monthStart, yearStart time.Time) (saleSums, string, error) {
+	gross, err := parseMinorAmount(totalAmount)
 	if err != nil {
 		return saleSums{}, "", fmt.Errorf("total: %w", err)
 	}
+	refunded, err := parseMinorAmount(refundedAmount)
+	if err != nil {
+		return saleSums{}, "", fmt.Errorf("refunded: %w", err)
+	}
+	total := gross.minus(refunded)
 	var products []saleEntity.SaleProductLine
 	if err := json.Unmarshal([]byte(productsJSON), &products); err != nil {
 		return saleSums{}, "", fmt.Errorf("products: %w", err)

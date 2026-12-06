@@ -5,6 +5,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/AtRiskMedia/tractstack-go/internal/domain/entities/booking"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/utilities"
@@ -106,16 +107,19 @@ func (w *BookingReconciliationWorker) performCleanup(tenantID string) {
 	w.sendLostRemoteConfirmations(tenantCtx)
 }
 
-// deleteExpiredHolds deletes pending bookings older than the hold timeout.
+// deleteExpiredHolds deletes pending bookings older than the hold timeout and bookings in
+// checkout older than CheckoutHoldTimeout.
 func (w *BookingReconciliationWorker) deleteExpiredHolds(tenantCtx *tenant.Context) {
 	defer utilities.Recover("booking hold cleanup "+tenantCtx.TenantID, w.logger.System(), nil)
 	tenantID := tenantCtx.TenantID
 
-	// Calculate the expiration boundary based on the configured system-wide timeout
-	expirationTime := time.Now().UTC().Add(-config.BookingHoldTimeout)
+	// A pending hold expires after the configured hold timeout; a hold handed to
+	// Shopify checkout after CheckoutHoldTimeout.
+	now := time.Now().UTC()
+	expirationTime := now.Add(-config.BookingHoldTimeout)
 	repo := tenantCtx.BookingRepo()
 
-	deleted, err := repo.DeleteExpiredPending(tenantID, expirationTime)
+	deleted, err := repo.DeleteExpiredPending(tenantID, expirationTime, now.Add(-booking.CheckoutHoldTimeout))
 	if err != nil {
 		w.logger.System().Error("Failed to delete expired pending bookings", "tenantId", tenantID, "error", err)
 		return

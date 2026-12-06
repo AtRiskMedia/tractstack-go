@@ -42,8 +42,9 @@ var shopifyWebhookBackoff = []time.Duration{time.Minute, 5 * time.Minute, 30 * t
 var ErrWebhookPayload = errors.New("unreadable shopify webhook payload")
 
 // ShopifyWebhookWorker processes the Shopify deliveries HandleWebhook records in each
-// tenant's shopify_webhooks table: payments, product updates and deletions. Rows survive
-// a restart, failures are retried with backoff, and each row is claimed by one worker.
+// tenant's shopify_webhooks table: payments, refunds, cancellations, product updates and
+// deletions. Rows survive a restart, failures are retried with backoff, and each row is
+// claimed by one worker.
 type ShopifyWebhookWorker struct {
 	tenantManager   *tenant.Manager
 	saleService     *SaleService
@@ -263,6 +264,20 @@ func (w *ShopifyWebhookWorker) dispatch(tenantCtx *tenant.Context, delivery *sho
 			return fmt.Errorf("%w: %v", ErrWebhookPayload, err)
 		}
 		return w.saleService.ProcessOrdersPaid(tenantCtx, order)
+
+	case "refunds/create":
+		var refund ShopifyRefund
+		if err := json.Unmarshal(body, &refund); err != nil {
+			return fmt.Errorf("%w: %v", ErrWebhookPayload, err)
+		}
+		return w.saleService.ProcessRefund(tenantCtx, refund)
+
+	case "orders/cancelled":
+		var order ShopifyCancelledOrder
+		if err := json.Unmarshal(body, &order); err != nil {
+			return fmt.Errorf("%w: %v", ErrWebhookPayload, err)
+		}
+		return w.saleService.ProcessOrderCancelled(tenantCtx, order)
 
 	case "products/update", "products/delete":
 		gid, err := w.shopifyService.ParseWebhook(body)

@@ -11,12 +11,15 @@ import (
 type SaleStatus string
 
 const (
-	SaleStatusPaid SaleStatus = "PAID"
+	SaleStatusPaid              SaleStatus = "PAID"
+	SaleStatusPartiallyRefunded SaleStatus = "PARTIALLY_REFUNDED"
+	SaleStatusRefunded          SaleStatus = "REFUNDED"
+	SaleStatusCancelled         SaleStatus = "CANCELLED"
 )
 
 // FinalSaleStatuses are the statuses a redelivered orders/paid never overwrites: an
 // order that was refunded or cancelled stays so.
-var FinalSaleStatuses = []SaleStatus{"REFUNDED", "PARTIALLY_REFUNDED", "CANCELLED"}
+var FinalSaleStatuses = []SaleStatus{SaleStatusRefunded, SaleStatusPartiallyRefunded, SaleStatusCancelled}
 
 // SaleProductLine captures the immutable line-item details received from Shopify.
 type SaleProductLine struct {
@@ -40,6 +43,7 @@ type Sale struct {
 	BookingID         *string           `json:"bookingId"`
 	ShopifyOrderID    string            `json:"shopifyOrderId"`
 	TotalAmount       string            `json:"totalAmount"`
+	RefundedAmount    string            `json:"refundedAmount"`
 	Status            SaleStatus        `json:"status"`
 	Products          []SaleProductLine `json:"products"`
 	AppointmentIntent bool              `json:"appointmentIntent"`

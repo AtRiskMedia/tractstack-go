@@ -116,7 +116,7 @@ func registerTenantRoutes(
 	aaiHandlers := handlers.NewAAIHandlers(container.AAIService, container.Logger)
 	tailwindHandlers := handlers.NewTailwindHandlers(container.TailwindService, container.Logger)
 	searchHandlers := handlers.NewSearchHandlers(container.SearchService, container.Logger)
-	shopifyHandlers := handlers.NewShopifyHandlers(container.ShopifyService, container.SaleService, container.ShopifyWebhookWorker, container.Logger)
+	shopifyHandlers := handlers.NewShopifyHandlers(container.ShopifyService, container.SaleService, container.BookingService, container.ShopifyWebhookWorker, container.Logger)
 	bunnyHandlers := handlers.NewBunnyHandlers(container.BunnyService, container.VideoPipelineService, container.Logger)
 	transcriptHandlers := handlers.NewTranscriptHandlers(container.TranscriptService, container.Logger)
 	bookingHandlers := handlers.NewBookingHandlers(container.BookingService, container.Logger)

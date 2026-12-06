@@ -116,7 +116,7 @@ func TestDeleteExpiredPendingRemovesHoldRows(t *testing.T) {
 	}
 	storeTestBooking(t, tenantCtx, "fresh", booking.StatusPending, booking.AppointmentModeInPerson, bookingTestSlot().Add(time.Hour))
 
-	deleted, err := tenantCtx.BookingRepo().DeleteExpiredPending(tenantCtx.TenantID, time.Now().UTC().Add(-time.Hour))
+	deleted, err := tenantCtx.BookingRepo().DeleteExpiredPending(tenantCtx.TenantID, time.Now().UTC().Add(-time.Hour), time.Now().UTC().Add(-booking.CheckoutHoldTimeout))
 	if err != nil || deleted != 1 {
 		t.Fatalf("deleted %d (%v), want 1", deleted, err)
 	}

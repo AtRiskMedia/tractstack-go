@@ -4,28 +4,40 @@ package handlers
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/application/services"
+	"github.com/AtRiskMedia/tractstack-go/internal/domain/entities/booking"
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/entities/shopifywebhook"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/security"
 	"github.com/AtRiskMedia/tractstack-go/internal/presentation/http/middleware"
 	"github.com/gin-gonic/gin"
 )
 
-// CreateCheckoutRequest handles cart lines, attributes, and user identity.
+// CreateCheckoutRequest handles cart lines, attributes, and user identity. TraceID and
+// HoldSecret name and prove the booking hold a cart with bookable items pays for.
 type CreateCheckoutRequest struct {
 	Lines      []services.CartLineInput  `json:"lines"`
 	Attributes []services.AttributeInput `json:"attributes"`
 	Email      string                    `json:"email"`
+	TraceID    string                    `json:"traceId"`
+	HoldSecret string                    `json:"holdSecret"`
 }
+
+// serverCartAttributes are the cart attributes only the server writes: the booking the
+// order pays for and the buyer's lead, each from verified proof.
+var serverCartAttributes = map[string]bool{"bookingId": true, "Trace ID": true, "leadId": true}
 
 // ShopifyHandlers provides endpoints for Shopify integration.
 type ShopifyHandlers struct {
 	shopifyService *services.ShopifyService
 	saleService    *services.SaleService
+	bookingService *services.BookingService
 	webhookWorker  *services.ShopifyWebhookWorker
 	logger         *logging.ChanneledLogger
 }
@@ -34,12 +46,14 @@ type ShopifyHandlers struct {
 func NewShopifyHandlers(
 	shopifyService *services.ShopifyService,
 	saleService *services.SaleService,
+	bookingService *services.BookingService,
 	webhookWorker *services.ShopifyWebhookWorker,
 	logger *logging.ChanneledLogger,
 ) *ShopifyHandlers {
 	return &ShopifyHandlers{
 		shopifyService: shopifyService,
 		saleService:    saleService,
+		bookingService: bookingService,
 		webhookWorker:  webhookWorker,
 		logger:         logger,
 	}
@@ -167,13 +181,60 @@ func (h *ShopifyHandlers) HandleCreateCheckout(c *gin.Context) {
 		return
 	}
 
-	checkoutURL, err := h.shopifyService.CreateCart(tenantCtx, req.Lines, req.Attributes, req.Email)
+	// The buyer's own bookingId, Trace ID and leadId attributes are dropped; the server
+	// writes them from the proven hold and the lead's profile token.
+	attributes := make([]services.AttributeInput, 0, len(req.Attributes)+2)
+	for _, attr := range req.Attributes {
+		if !serverCartAttributes[attr.Key] {
+			attributes = append(attributes, attr)
+		}
+	}
+
+	if req.TraceID != "" {
+		if !booking.ValidTraceID(req.TraceID) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid traceId"})
+			return
+		}
+		if err := h.bookingService.CheckCheckoutHold(tenantCtx, req.TraceID, req.HoldSecret, time.Now().UTC()); err != nil {
+			switch {
+			case errors.Is(err, services.ErrHoldSecretMismatch):
+				c.JSON(http.StatusForbidden, gin.H{"error": "This booking could not be checked out. Please choose a time again."})
+			case errors.Is(err, services.ErrBookingNotFound), errors.Is(err, services.ErrHoldExpired), errors.Is(err, services.ErrBookingNotPending):
+				c.JSON(http.StatusConflict, gin.H{"error": "This time is no longer held. Please choose a time again."})
+			default:
+				h.logger.System().Error("Failed to check the checkout hold", "error", err, "traceId", req.TraceID, "tenantId", tenantCtx.TenantID)
+				c.JSON(http.StatusInternalServerError, gin.H{"error": "checkout unavailable"})
+			}
+			return
+		}
+		attributes = append(attributes, services.AttributeInput{Key: "bookingId", Value: req.TraceID})
+	}
+
+	// A missing or expired token leaves the lead off; the buyer can still pay.
+	if bearer := c.GetHeader("Authorization"); strings.HasPrefix(bearer, "Bearer ") {
+		if leadID, err := security.LeadIDFromProfileToken(strings.TrimSpace(strings.TrimPrefix(bearer, "Bearer ")), tenantCtx.Config.JWTSecret); err == nil && leadID != "" {
+			attributes = append(attributes, services.AttributeInput{Key: "leadId", Value: leadID})
+		}
+	}
+
+	checkoutURL, err := h.shopifyService.CreateCart(tenantCtx, req.Lines, attributes, req.Email)
 	if err != nil {
 		// The detail (Shopify's own error body) stays in the log; the buyer gets a
 		// generic answer.
 		h.logger.System().Warn("Failed to create shopify checkout", "error", err, "tenantId", tenantCtx.TenantID)
 		c.JSON(http.StatusBadGateway, gin.H{"error": "checkout unavailable"})
 		return
+	}
+
+	if req.TraceID != "" {
+		// The hold now belongs to the checkout: the buyer cannot release it, and it is
+		// kept until the payment confirms it or CheckoutHoldTimeout passes.
+		moved, err := h.bookingService.MoveHoldToCheckout(tenantCtx, req.TraceID)
+		if err != nil {
+			h.logger.System().Error("Failed to move the hold to checkout", "error", err, "traceId", req.TraceID, "tenantId", tenantCtx.TenantID)
+		} else if moved {
+			h.logger.System().Info("Booking hold moved to checkout", "traceId", req.TraceID, "tenantId", tenantCtx.TenantID)
+		}
 	}
 
 	// The checkout URL carries the cart key, so it is not logged.

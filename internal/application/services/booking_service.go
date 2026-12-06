@@ -33,6 +33,12 @@ var (
 	// ErrBookingNotConfirmable means a paid order cannot confirm its booking: the booking
 	// is cancelled, or confirmed by another order.
 	ErrBookingNotConfirmable = errors.New("booking cannot be confirmed by this order")
+	// ErrHoldInCheckout means the hold was handed to Shopify checkout: the buyer can no
+	// longer release it; the paid order confirms it, or the expiry sweep removes it.
+	ErrHoldInCheckout = errors.New("booking hold is in checkout")
+	// ErrHoldExpired means a pending hold is past its hold timeout and can no longer go
+	// to checkout.
+	ErrHoldExpired = errors.New("booking hold has expired")
 	// ErrBookingNotPending means the booking is no longer a hold: confirmed or cancelled.
 	ErrBookingNotPending = errors.New("booking is not pending")
 	// ErrPaymentRequired means the booking can be confirmed only by a paid order.
@@ -501,8 +507,8 @@ func (s *BookingService) ConfirmFreeBooking(tenantCtx *tenant.Context, traceID, 
 	return s.confirmPending(tenantCtx, b, nil, resources)
 }
 
-// ConfirmPaidBooking confirms a hold paid by the Shopify order shopifyOrderID
-// (orders/paid). A booking already confirmed by the same order is left as it is (a
+// ConfirmPaidBooking confirms a hold, pending or in checkout, paid by the Shopify order
+// shopifyOrderID (orders/paid). A booking already confirmed by the same order is left as it is (a
 // redelivered webhook) and gives nil; one cancelled, or confirmed by another order,
 // gives ErrBookingNotConfirmable, which the paid path records and reports to the admin
 // rather than retrying.
@@ -521,7 +527,7 @@ func (s *BookingService) ConfirmPaidBooking(tenantCtx *tenant.Context, traceID s
 	if b.Status == booking.StatusConfirmed && b.ShopifyOrderID != nil && *b.ShopifyOrderID == shopifyOrderID {
 		return nil
 	}
-	if b.Status != booking.StatusPending {
+	if b.Status != booking.StatusPending && b.Status != booking.StatusInCheckout {
 		return ErrBookingNotConfirmable
 	}
 
@@ -583,9 +589,47 @@ func (s *BookingService) confirmPending(tenantCtx *tenant.Context, b *booking.Bo
 	return nil
 }
 
+// CheckCheckoutHold proves the caller may send the hold traceID to Shopify checkout: it
+// exists (ErrBookingNotFound), is PENDING and within its hold timeout (ErrHoldExpired) or
+// already IN_CHECKOUT, is in no other state (ErrBookingNotPending), and the caller holds
+// its secret (ErrHoldSecretMismatch).
+func (s *BookingService) CheckCheckoutHold(tenantCtx *tenant.Context, traceID, holdSecret string, now time.Time) error {
+	mu := s.getTenantLock(tenantCtx.TenantID)
+	mu.Lock()
+	defer mu.Unlock()
+
+	b, err := tenantCtx.BookingRepo().FindByID(tenantCtx.TenantID, traceID)
+	if err != nil {
+		return fmt.Errorf("failed to retrieve booking for checkout: %w", err)
+	}
+	if b == nil {
+		return ErrBookingNotFound
+	}
+	switch b.Status {
+	case booking.StatusPending:
+		if !now.Before(b.CreatedAt.Add(config.BookingHoldTimeout)) {
+			return ErrHoldExpired
+		}
+	case booking.StatusInCheckout:
+	default:
+		return ErrBookingNotPending
+	}
+	return checkHoldSecret(tenantCtx, traceID, holdSecret)
+}
+
+// MoveHoldToCheckout marks the hold as handed to Shopify checkout, once its cart exists.
+// It reports false when the hold was no longer pending (already in checkout, or gone).
+func (s *BookingService) MoveHoldToCheckout(tenantCtx *tenant.Context, traceID string) (bool, error) {
+	mu := s.getTenantLock(tenantCtx.TenantID)
+	mu.Lock()
+	defer mu.Unlock()
+	return tenantCtx.BookingRepo().MoveToCheckout(tenantCtx.TenantID, traceID)
+}
+
 // ReleaseHold drops a pending booking for the caller that holds its secret
-// (ErrHoldSecretMismatch otherwise). A hold that is already gone, or no longer pending,
-// is not an error.
+// (ErrHoldSecretMismatch otherwise). A hold in Shopify checkout is not released
+// (ErrHoldInCheckout). A hold that is already gone, or otherwise no longer pending, is
+// not an error.
 func (s *BookingService) ReleaseHold(tenantCtx *tenant.Context, traceID, holdSecret string) error {
 	mu := s.getTenantLock(tenantCtx.TenantID)
 	mu.Lock()
@@ -595,6 +639,9 @@ func (s *BookingService) ReleaseHold(tenantCtx *tenant.Context, traceID, holdSec
 	b, err := repo.FindByID(tenantCtx.TenantID, traceID)
 	if err != nil {
 		return fmt.Errorf("failed to retrieve booking for release: %w", err)
+	}
+	if b != nil && b.Status == booking.StatusInCheckout {
+		return ErrHoldInCheckout
 	}
 	if b == nil || b.Status != booking.StatusPending {
 		return nil
@@ -630,41 +677,73 @@ func (s *BookingService) GetMetrics(tenantCtx *tenant.Context) (*booking.Booking
 	return metrics, nil
 }
 
-// CancelBooking manually transitions a booking to the CANCELLED state.
-// It acquires a tenant-level lock to prevent race conditions with incoming webhooks.
+// CancelBooking cancels a booking from the admin dashboard. It takes the tenant lock, so
+// it cannot interleave with a webhook's confirm.
 func (s *BookingService) CancelBooking(tenantCtx *tenant.Context, traceID string) error {
 	mu := s.getTenantLock(tenantCtx.TenantID)
 	mu.Lock()
 	defer mu.Unlock()
 
-	repo := tenantCtx.BookingRepo()
-
-	b, err := repo.FindByID(tenantCtx.TenantID, traceID)
+	b, err := tenantCtx.BookingRepo().FindByID(tenantCtx.TenantID, traceID)
 	if err != nil {
 		return fmt.Errorf("failed to retrieve booking for cancellation: %w", err)
 	}
 	if b == nil {
 		return fmt.Errorf("booking not found for trace ID: %s", traceID)
 	}
+	if err := s.cancel(tenantCtx, b); err != nil {
+		return err
+	}
+	s.logger.System().Info("Booking manually cancelled", "traceId", traceID, "tenantId", tenantCtx.TenantID)
+	return nil
+}
 
-	if err := repo.UpdateStatus(tenantCtx.TenantID, traceID, booking.StatusCancelled, nil); err != nil {
+// CancelOrderBooking cancels the booking traceID because its Shopify order shopifyOrderID
+// was cancelled or fully refunded. Only a booking that this order confirmed is touched,
+// and one already cancelled is left as it is (no second email or calendar delete), so a
+// redelivery changes nothing. It reports whether it cancelled the booking.
+func (s *BookingService) CancelOrderBooking(tenantCtx *tenant.Context, traceID, shopifyOrderID string) (bool, error) {
+	mu := s.getTenantLock(tenantCtx.TenantID)
+	mu.Lock()
+	defer mu.Unlock()
+
+	b, err := tenantCtx.BookingRepo().FindByID(tenantCtx.TenantID, traceID)
+	if err != nil {
+		return false, fmt.Errorf("failed to retrieve booking for cancellation: %w", err)
+	}
+	if b == nil || b.Status == booking.StatusCancelled || b.ShopifyOrderID == nil || *b.ShopifyOrderID != shopifyOrderID {
+		return false, nil
+	}
+	if err := s.cancel(tenantCtx, b); err != nil {
+		return false, err
+	}
+	s.logger.System().Info("Booking cancelled by its Shopify order", "traceId", traceID, "shopifyOrderId", shopifyOrderID, "tenantId", tenantCtx.TenantID)
+	return true, nil
+}
+
+// cancel sets b CANCELLED, queues the lead's cancellation email and deletes the calendar
+// event. The caller holds the tenant lock. The email names the booking's time and its
+// Shopify order, or no order for a free booking.
+func (s *BookingService) cancel(tenantCtx *tenant.Context, b *booking.Booking) error {
+	traceID := b.ID
+	if err := tenantCtx.BookingRepo().UpdateStatus(tenantCtx.TenantID, traceID, booking.StatusCancelled, nil); err != nil {
 		return fmt.Errorf("failed to cancel booking: %w", err)
 	}
-
-	s.logger.System().Info("Booking manually cancelled", "traceId", traceID, "tenantId", tenantCtx.TenantID)
 
 	if s.emailWorker != nil {
 		lead, _ := tenantCtx.LeadRepo().FindByID(b.LeadID)
 		if lead != nil {
-			orderID := traceID
+			data := buildBookingTemplateData(tenantCtx, b, lead.FirstName, b.ShopifyOrderID)
+			// Always present, empty for a free booking, so a template that names it
+			// (an older override) still compiles.
+			if _, ok := data["ShopifyOrderID"]; !ok {
+				data["ShopifyOrderID"] = ""
+			}
 			if err := s.emailWorker.Enqueue(tenantCtx, EmailJob{
 				To:           []string{lead.Email},
 				Category:     "bookings",
 				TemplateName: "booking-cancelled",
-				Data: map[string]any{
-					"LeadName":       lead.FirstName,
-					"ShopifyOrderID": orderID,
-				},
+				Data:         data,
 			}); err != nil {
 				s.logger.System().Error("Failed to queue booking cancellation email", "tenantId", tenantCtx.TenantID, "traceId", traceID, "error", err)
 			}
@@ -674,7 +753,6 @@ func (s *BookingService) CancelBooking(tenantCtx *tenant.Context, traceID string
 	utilities.Go("google calendar delete "+traceID, s.logger.System(), func() {
 		s.syncCancelledBookingToGoogle(tenantCtx, traceID)
 	})
-
 	return nil
 }
 

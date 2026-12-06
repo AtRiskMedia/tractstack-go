@@ -266,9 +266,9 @@ func (r *SQLBookingRepository) FindHoldSecretHash(tenantID, bookingID string) (s
 	return hash, true, nil
 }
 
-// ConfirmPending moves a booking from PENDING to CONFIRMED, saving the Shopify order id
-// when one is given, and removes its hold secret. It returns false when the booking was
-// not PENDING.
+// ConfirmPending moves a booking from PENDING (or, for a paid order, IN_CHECKOUT) to
+// CONFIRMED, saving the Shopify order id when one is given, and removes its hold secret.
+// It returns false when the booking was in neither state.
 func (r *SQLBookingRepository) ConfirmPending(tenantID, id string, shopifyOrderID *string) (bool, error) {
 	var shopifyOrderIDNull sql.NullString
 	if shopifyOrderID != nil {
@@ -281,8 +281,9 @@ func (r *SQLBookingRepository) ConfirmPending(tenantID, id string, shopifyOrderI
 	defer r.rollback(tx)
 
 	res, err := tx.Exec(
-		`UPDATE bookings SET status = ?, shopify_order_id = COALESCE(?, shopify_order_id) WHERE id = ? AND status = ?`,
+		`UPDATE bookings SET status = ?, shopify_order_id = COALESCE(?, shopify_order_id) WHERE id = ? AND (status = ? OR (? AND status = ?))`,
 		string(booking.StatusConfirmed), shopifyOrderIDNull, id, string(booking.StatusPending),
+		shopifyOrderID != nil, string(booking.StatusInCheckout),
 	)
 	if err != nil {
 		return false, fmt.Errorf("failed to confirm booking: %w", err)
@@ -301,6 +302,21 @@ func (r *SQLBookingRepository) ConfirmPending(tenantID, id string, shopifyOrderI
 		return false, fmt.Errorf("failed to commit confirm: %w", err)
 	}
 	return true, nil
+}
+
+// MoveToCheckout hands a PENDING hold to Shopify checkout. Its hold secret stays: a
+// repeated checkout for the same hold still proves ownership with it.
+func (r *SQLBookingRepository) MoveToCheckout(tenantID, id string) (bool, error) {
+	res, err := r.db.Exec(`UPDATE bookings SET status = ? WHERE id = ? AND status = ?`,
+		string(booking.StatusInCheckout), id, string(booking.StatusPending))
+	if err != nil {
+		return false, fmt.Errorf("failed to move booking to checkout: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("failed to read moved booking count: %w", err)
+	}
+	return n == 1, nil
 }
 
 func (r *SQLBookingRepository) rollback(tx *sql.Tx) {
@@ -471,7 +487,7 @@ func (r *SQLBookingRepository) FindUnsentRemoteConfirmations(tenantID string, no
 	return ids, nil
 }
 
-func (r *SQLBookingRepository) DeleteExpiredPending(tenantID string, expirationTime time.Time) (int, error) {
+func (r *SQLBookingRepository) DeleteExpiredPending(tenantID string, pendingBefore, checkoutBefore time.Time) (int, error) {
 	tx, err := r.db.Begin()
 	if err != nil {
 		return 0, fmt.Errorf("failed to begin transaction for deletion: %w", err)
@@ -484,9 +500,9 @@ func (r *SQLBookingRepository) DeleteExpiredPending(tenantID string, expirationT
 
 	query := `
 		DELETE FROM bookings
-		WHERE status = ? AND created_at <= ?`
+		WHERE (status = ? AND created_at <= ?) OR (status = ? AND created_at <= ?)`
 
-	res, err := tx.Exec(query, string(booking.StatusPending), expirationTime)
+	res, err := tx.Exec(query, string(booking.StatusPending), pendingBefore, string(booking.StatusInCheckout), checkoutBefore)
 	if err != nil {
 		return 0, fmt.Errorf("failed to delete expired pending bookings: %w", err)
 	}
@@ -496,10 +512,10 @@ func (r *SQLBookingRepository) DeleteExpiredPending(tenantID string, expirationT
 		return 0, fmt.Errorf("failed to get rows affected: %w", err)
 	}
 
-	// A hold secret lives only as long as its pending booking.
+	// A hold secret lives only as long as its hold, pending or in checkout.
 	if _, err := tx.Exec(
-		`DELETE FROM booking_holds WHERE booking_id NOT IN (SELECT id FROM bookings WHERE status = ?)`,
-		string(booking.StatusPending),
+		`DELETE FROM booking_holds WHERE booking_id NOT IN (SELECT id FROM bookings WHERE status IN (?, ?))`,
+		string(booking.StatusPending), string(booking.StatusInCheckout),
 	); err != nil {
 		return 0, fmt.Errorf("failed to delete expired hold secrets: %w", err)
 	}
@@ -676,7 +692,7 @@ func (r *SQLBookingRepository) GetMetrics(tenantID string, now time.Time) (*book
 			COALESCE(SUM(CASE WHEN status = 'CONFIRMED' AND start_time >= ? THEN 1 ELSE 0 END), 0) as annual_confirmed,
 			COALESCE(SUM(CASE WHEN status = 'CONFIRMED' AND start_time >= ? THEN 1 ELSE 0 END), 0) as weekly_confirmed,
 			COALESCE(COUNT(DISTINCT CASE WHEN status = 'CONFIRMED' THEN lead_id END), 0) as lead_conversion_anchor,
-			COALESCE(SUM(CASE WHEN status = 'PENDING' AND created_at >= ? THEN 1 ELSE 0 END), 0) as pending_24h,
+			COALESCE(SUM(CASE WHEN status IN ('PENDING', 'IN_CHECKOUT') AND created_at >= ? THEN 1 ELSE 0 END), 0) as pending_24h,
 			COALESCE(SUM(CASE WHEN status = 'CONFIRMED' AND created_at >= ? THEN 1 ELSE 0 END), 0) as confirmed_24h
 		FROM bookings`
 
