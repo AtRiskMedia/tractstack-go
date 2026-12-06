@@ -39,8 +39,10 @@ type TranscriptMomentRepository interface {
 	// Create stores a new moment at the end of its transcript's order and sets
 	// its ID and Position. An empty label becomes "Moment <position>".
 	Create(tenantID string, moment *transcript.Moment) error
-	// Update rewrites a moment's label, bounds, times and spans.
-	Update(tenantID string, moment *transcript.Moment) error
+	// Update rewrites a moment's label, bounds, times and spans and raises its
+	// version by one, only while the row is still at expectedVersion. It
+	// returns false when it is not, and then nothing is written.
+	Update(tenantID string, moment *transcript.Moment, expectedVersion int) (bool, error)
 	FindByID(tenantID, id string) (*transcript.Moment, error)
 	// ListByTranscriptID returns a transcript's moments in position order.
 	ListByTranscriptID(tenantID, transcriptID string) ([]transcript.Moment, error)

@@ -241,13 +241,153 @@ func TestMomentsValidateNormalizeAndResolve(t *testing.T) {
 
 	// Narrowing the bounds past a selection is refused; widening is fine.
 	narrowed := MomentInput{StartWord: 3, EndWord: 8, Spans: []transcript.Span{{Type: "anecdote", StartWord: 2, EndWord: 5}}}
-	if _, err := service.UpdateMoment(tenantCtx, created.ID, narrowed); requestStatus(err) != 400 || !strings.Contains(err.Error(), "outside") {
+	if _, _, err := service.UpdateMoment(tenantCtx, created.ID, narrowed, created.Version); requestStatus(err) != 400 || !strings.Contains(err.Error(), "outside") {
 		t.Fatalf("expected the narrowed moment to be refused, got %v", err)
 	}
 	widened := MomentInput{Label: "Healed", StartWord: 1, EndWord: 8, Spans: []transcript.Span{{Type: "anecdote", StartWord: 2, EndWord: 5}}}
-	updated, err := service.UpdateMoment(tenantCtx, created.ID, widened)
-	if err != nil || updated.Label != "Healed" || updated.StartMs != 1000 || len(updated.Spans) != 1 {
-		t.Fatalf("widened moment: %+v, %v", updated, err)
+	updated, conflict, err := service.UpdateMoment(tenantCtx, created.ID, widened, created.Version)
+	if err != nil || conflict != nil || updated.Label != "Healed" || updated.StartMs != 1000 || len(updated.Spans) != 1 {
+		t.Fatalf("widened moment: %+v, %+v, %v", updated, conflict, err)
+	}
+}
+
+func TestUpdateMomentVersionConflict(t *testing.T) {
+	service, tenantCtx, id := setupTranscriptService(t)
+
+	created, err := service.CreateMoment(tenantCtx, id, MomentInput{StartWord: 2, EndWord: 8})
+	if err != nil || created.Version != 1 {
+		t.Fatalf("created moment: %+v, %v", created, err)
+	}
+	first := MomentInput{StartWord: 2, EndWord: 8, Spans: []transcript.Span{{Type: "quote", StartWord: 7, EndWord: 8}}}
+	updated, conflict, err := service.UpdateMoment(tenantCtx, created.ID, first, 1)
+	if err != nil || conflict != nil || updated.Version != 2 || len(updated.Spans) != 1 {
+		t.Fatalf("first update: %+v, %+v, %v", updated, conflict, err)
+	}
+
+	// A second writer that still holds version 1 is refused with the stored moment.
+	stale := MomentInput{Label: "Stale", StartWord: 2, EndWord: 8, Spans: []transcript.Span{{Type: "headline", StartWord: 2, EndWord: 2}}}
+	updated, conflict, err = service.UpdateMoment(tenantCtx, created.ID, stale, 1)
+	if err != nil || updated != nil || conflict == nil {
+		t.Fatalf("stale update: %+v, %+v, %v", updated, conflict, err)
+	}
+	if conflict.Version != 2 || conflict.Label != "Moment 1" || len(conflict.Spans) != 1 || conflict.Spans[0].Type != "quote" {
+		t.Fatalf("conflict moment: %+v", conflict)
+	}
+	stored, err := service.ResolveMoment(tenantCtx, created.ID, nil, nil)
+	if err != nil || stored.Version != 2 || stored.Label != "Moment 1" || len(stored.Spans) != 1 || stored.Spans[0].Type != "quote" {
+		t.Fatalf("stored moment after the stale update: %+v, %v", stored, err)
+	}
+}
+
+func TestUpdateMomentStaleVersionBeforeValidation(t *testing.T) {
+	service, tenantCtx, id := setupTranscriptService(t)
+
+	a, err := service.CreateMoment(tenantCtx, id, MomentInput{StartWord: 0, EndWord: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := service.CreateMoment(tenantCtx, id, MomentInput{StartWord: 6, EndWord: 9})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A is updated once, and B's start moves down to word 4.
+	if _, _, err := service.UpdateMoment(tenantCtx, a.ID, MomentInput{Label: "A", StartWord: 0, EndWord: 2}, 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := service.UpdateMoment(tenantCtx, b.ID, MomentInput{StartWord: 4, EndWord: 9}, 1); err != nil {
+		t.Fatal(err)
+	}
+
+	// A stale update of A whose stop now overlaps B is a conflict, not a 400.
+	overlapping := MomentInput{StartWord: 0, EndWord: 5}
+	updated, conflict, err := service.UpdateMoment(tenantCtx, a.ID, overlapping, 1)
+	if err != nil || updated != nil || conflict == nil || conflict.Version != 2 || conflict.EndWord != 2 {
+		t.Fatalf("stale overlapping update: %+v, %+v, %v", updated, conflict, err)
+	}
+	// With the current version the same input is refused for the overlap.
+	if _, _, err := service.UpdateMoment(tenantCtx, a.ID, overlapping, 2); requestStatus(err) != 400 || !strings.Contains(err.Error(), "overlap") {
+		t.Fatalf("expected the overlap to be refused, got %v", err)
+	}
+}
+
+func TestUpdateMomentRejectsMissingVersion(t *testing.T) {
+	service, tenantCtx, id := setupTranscriptService(t)
+
+	created, err := service.CreateMoment(tenantCtx, id, MomentInput{StartWord: 0, EndWord: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, version := range []int{0, -1} {
+		if _, _, err := service.UpdateMoment(tenantCtx, created.ID, MomentInput{Label: "X", StartWord: 0, EndWord: 2}, version); requestStatus(err) != 400 {
+			t.Fatalf("version %d: expected a 400, got %v", version, err)
+		}
+	}
+	stored, err := service.ResolveMoment(tenantCtx, created.ID, nil, nil)
+	if err != nil || stored.Version != 1 || stored.Label != "Moment 1" {
+		t.Fatalf("stored moment: %+v, %v", stored, err)
+	}
+	if _, _, err := service.UpdateMoment(tenantCtx, "nope", MomentInput{StartWord: 0, EndWord: 2}, 1); requestStatus(err) != 404 {
+		t.Fatalf("expected a 404 for an unknown moment, got %v", err)
+	}
+}
+
+func TestListResolvedCarriesVersion(t *testing.T) {
+	service, tenantCtx, id := setupTranscriptService(t)
+
+	created, err := service.CreateMoment(tenantCtx, id, MomentInput{StartWord: 0, EndWord: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	versions := func() (int, int) {
+		t.Helper()
+		listed, err := service.ListResolved(tenantCtx, id, nil, nil)
+		if err != nil || len(listed) != 1 {
+			t.Fatalf("list: %+v, %v", listed, err)
+		}
+		one, err := service.ResolveMoment(tenantCtx, created.ID, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return listed[0].Version, one.Version
+	}
+	if listed, one := versions(); listed != 1 || one != 1 {
+		t.Fatalf("new moment versions: %d, %d", listed, one)
+	}
+	if _, _, err := service.UpdateMoment(tenantCtx, created.ID, MomentInput{Label: "Renamed", StartWord: 0, EndWord: 2}, 1); err != nil {
+		t.Fatal(err)
+	}
+	if listed, one := versions(); listed != 2 || one != 2 {
+		t.Fatalf("versions after one update: %d, %d", listed, one)
+	}
+}
+
+func TestReorderKeepsMomentVersions(t *testing.T) {
+	service, tenantCtx, id := setupTranscriptService(t)
+
+	first, err := service.CreateMoment(tenantCtx, id, MomentInput{StartWord: 0, EndWord: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := service.CreateMoment(tenantCtx, id, MomentInput{StartWord: 2, EndWord: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := service.UpdateMoment(tenantCtx, second.ID, MomentInput{Label: "Second", StartWord: 2, EndWord: 3}, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.ReorderMoments(tenantCtx, id, []string{second.ID, first.ID}); err != nil {
+		t.Fatal(err)
+	}
+	listed, err := service.ListResolved(tenantCtx, id, nil, nil)
+	if err != nil || len(listed) != 2 {
+		t.Fatalf("list: %+v, %v", listed, err)
+	}
+	if listed[0].ID != second.ID || listed[0].Version != 2 || listed[1].ID != first.ID || listed[1].Version != 1 {
+		t.Fatalf("versions after a reorder: %+v", listed)
+	}
+	// A moment reordered since it was read is still updated with its version.
+	if _, conflict, err := service.UpdateMoment(tenantCtx, first.ID, MomentInput{Label: "First", StartWord: 0, EndWord: 1}, 1); err != nil || conflict != nil {
+		t.Fatalf("update after a reorder: %+v, %v", conflict, err)
 	}
 }
 

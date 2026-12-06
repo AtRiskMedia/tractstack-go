@@ -99,6 +99,7 @@ type ResolvedMoment struct {
 	StartWord        int            `json:"startWord"`
 	EndWord          int            `json:"endWord"`
 	Position         int            `json:"position"`
+	Version          int            `json:"version"`
 	MissingSpanTypes []string       `json:"missingSpanTypes"`
 	Spans            []ResolvedSpan `json:"spans"`
 	Text             string         `json:"text"`
@@ -516,6 +517,7 @@ func resolveMoment(words *transcriptWords, edits *appliedEdits, ends map[int]boo
 		StartWord:        moment.StartWord,
 		EndWord:          moment.EndWord,
 		Position:         moment.Position,
+		Version:          moment.Version,
 		MissingSpanTypes: []string{},
 		Spans:            []ResolvedSpan{},
 		Text:             correctedText(words, edits, ends, TranscriptTextPrompt, moment.StartWord, moment.EndWord),
@@ -708,31 +710,56 @@ func (s *TranscriptService) CreateMoment(tenantCtx *tenant.Context, transcriptID
 	return s.resolveStored(tenantCtx, stored, moment, nil, nil)
 }
 
-// UpdateMoment rewrites a moment's label, bounds and selections and returns it
-// resolved. An empty label keeps the current one.
-func (s *TranscriptService) UpdateMoment(tenantCtx *tenant.Context, momentID string, input MomentInput) (*ResolvedMoment, error) {
+// UpdateMoment rewrites a moment's label, bounds and selections when version
+// is still the stored one, and returns it resolved. An empty label keeps the
+// current one. When version is stale nothing is written, and the current
+// moment comes back as the conflict (the second value). The version is checked
+// before the input: a stale input that no longer fits the transcript's moments
+// is a conflict, not a refused request, so the caller can build it again.
+func (s *TranscriptService) UpdateMoment(tenantCtx *tenant.Context, momentID string, input MomentInput, version int) (*ResolvedMoment, *ResolvedMoment, error) {
+	if version < 1 {
+		return nil, nil, transcriptBadRequest("version must be one or more")
+	}
 	moment, err := tenantCtx.TranscriptMomentRepo().FindByID(tenantCtx.TenantID, momentID)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if moment == nil {
-		return nil, transcriptNotFound("moment")
+		return nil, nil, transcriptNotFound("moment")
 	}
 	stored, err := s.requireTranscript(tenantCtx, moment.TranscriptID)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
+	}
+	if moment.Version != version {
+		current, err := s.resolveStored(tenantCtx, stored, moment, nil, nil)
+		return nil, current, err
 	}
 
 	if label := strings.TrimSpace(input.Label); label != "" {
 		moment.Label = label
 	}
 	if err := s.applyMomentInput(tenantCtx, stored, moment, input); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	if err := tenantCtx.TranscriptMomentRepo().Update(tenantCtx.TenantID, moment); err != nil {
-		return nil, err
+	saved, err := tenantCtx.TranscriptMomentRepo().Update(tenantCtx.TenantID, moment, version)
+	if err != nil {
+		return nil, nil, err
 	}
-	return s.resolveStored(tenantCtx, stored, moment, nil, nil)
+	if !saved {
+		// Another update landed between the check and the write.
+		current, err := tenantCtx.TranscriptMomentRepo().FindByID(tenantCtx.TenantID, momentID)
+		if err != nil {
+			return nil, nil, err
+		}
+		if current == nil {
+			return nil, nil, transcriptNotFound("moment")
+		}
+		resolved, err := s.resolveStored(tenantCtx, stored, current, nil, nil)
+		return nil, resolved, err
+	}
+	resolved, err := s.resolveStored(tenantCtx, stored, moment, nil, nil)
+	return resolved, nil, err
 }
 
 // DeleteMoment removes a moment with its selections.

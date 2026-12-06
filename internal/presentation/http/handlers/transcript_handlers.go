@@ -29,12 +29,14 @@ type TranscriptEditsRequest struct {
 	Version int                  `json:"version"`
 }
 
-// TranscriptMomentRequest is the body that creates or updates a moment.
+// TranscriptMomentRequest is the body that creates or updates a moment. An
+// update must carry the version the moment had when it was read.
 type TranscriptMomentRequest struct {
 	Label     string            `json:"label"`
 	StartWord *int              `json:"startWord"`
 	EndWord   *int              `json:"endWord"`
 	Spans     []transcript.Span `json:"spans"`
+	Version   *int              `json:"version"`
 }
 
 // TranscriptMomentOrderRequest is the body of PUT /api/v1/transcripts/:id/moments/order.
@@ -295,24 +297,24 @@ func (h *TranscriptHandlers) HandleListTranscriptMoments(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"moments": moments})
 }
 
-// bindMomentInput reads a moment body. It answers 400 itself and returns false
-// when the body can't be used.
-func bindMomentInput(c *gin.Context) (services.MomentInput, bool) {
+// bindMomentInput reads a moment body, and its version when it has one. It
+// answers 400 itself and returns false when the body can't be used.
+func bindMomentInput(c *gin.Context) (services.MomentInput, *int, bool) {
 	var req TranscriptMomentRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
-		return services.MomentInput{}, false
+		return services.MomentInput{}, nil, false
 	}
 	if req.StartWord == nil || req.EndWord == nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "startWord and endWord are required"})
-		return services.MomentInput{}, false
+		return services.MomentInput{}, nil, false
 	}
 	return services.MomentInput{
 		Label:     req.Label,
 		StartWord: *req.StartWord,
 		EndWord:   *req.EndWord,
 		Spans:     req.Spans,
-	}, true
+	}, req.Version, true
 }
 
 // HandleCreateTranscriptMoment handles POST /api/v1/transcripts/:id/moments.
@@ -323,7 +325,7 @@ func (h *TranscriptHandlers) HandleCreateTranscriptMoment(c *gin.Context) {
 		return
 	}
 
-	input, ok := bindMomentInput(c)
+	input, _, ok := bindMomentInput(c)
 	if !ok {
 		return
 	}
@@ -359,7 +361,8 @@ func (h *TranscriptHandlers) HandleReorderTranscriptMoments(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"success": true})
 }
 
-// HandleUpdateTranscriptMoment handles PUT /api/v1/transcript-moments/:mid.
+// HandleUpdateTranscriptMoment handles PUT /api/v1/transcript-moments/:mid. A
+// stale version is answered 409 with the current moment, and nothing is written.
 func (h *TranscriptHandlers) HandleUpdateTranscriptMoment(c *gin.Context) {
 	tenantCtx, exists := middleware.GetTenantContext(c)
 	if !exists {
@@ -367,14 +370,22 @@ func (h *TranscriptHandlers) HandleUpdateTranscriptMoment(c *gin.Context) {
 		return
 	}
 
-	input, ok := bindMomentInput(c)
+	input, version, ok := bindMomentInput(c)
 	if !ok {
 		return
 	}
+	if version == nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "version is required: reload the transcript"})
+		return
+	}
 
-	moment, err := h.transcriptService.UpdateMoment(tenantCtx, c.Param("mid"), input)
+	moment, conflict, err := h.transcriptService.UpdateMoment(tenantCtx, c.Param("mid"), input, *version)
 	if err != nil {
 		h.respondTranscriptError(c, "Failed to update moment", err, tenantCtx.TenantID)
+		return
+	}
+	if conflict != nil {
+		c.JSON(http.StatusConflict, gin.H{"error": "version_conflict", "data": conflict})
 		return
 	}
 

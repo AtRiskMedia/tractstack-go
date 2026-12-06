@@ -11,7 +11,7 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/security"
 )
 
-const momentColumns = `id, transcript_id, resource_id, label, start_word, end_word, start_ms, end_ms, spans, position, created_at, updated_at`
+const momentColumns = `id, transcript_id, resource_id, label, start_word, end_word, start_ms, end_ms, spans, position, created_at, updated_at, version`
 
 // SQLTranscriptMomentRepository implements the transcript moment repository interface using SQLite.
 type SQLTranscriptMomentRepository struct {
@@ -48,6 +48,7 @@ func scanMoment(row momentScanner) (*entity.Moment, error) {
 		&moment.Position,
 		&moment.CreatedAt,
 		&moment.UpdatedAt,
+		&moment.Version,
 	); err != nil {
 		return nil, err
 	}
@@ -107,7 +108,7 @@ func (r *SQLTranscriptMomentRepository) Create(tenantID string, moment *entity.M
 	id := security.GenerateULID()
 	now := time.Now().UTC()
 	if _, err := tx.Exec(
-		`INSERT INTO transcript_moments (`+momentColumns+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		`INSERT INTO transcript_moments (`+momentColumns+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		id,
 		moment.TranscriptID,
 		moment.ResourceID,
@@ -120,6 +121,7 @@ func (r *SQLTranscriptMomentRepository) Create(tenantID string, moment *entity.M
 		position,
 		now,
 		now,
+		1,
 	); err != nil {
 		return fmt.Errorf("failed to insert moment: %w", err)
 	}
@@ -133,21 +135,24 @@ func (r *SQLTranscriptMomentRepository) Create(tenantID string, moment *entity.M
 	moment.Position = position
 	moment.CreatedAt = now
 	moment.UpdatedAt = now
+	moment.Version = 1
 	return nil
 }
 
-// Update rewrites a moment's label, bounds, times and spans.
-func (r *SQLTranscriptMomentRepository) Update(tenantID string, moment *entity.Moment) error {
+// Update rewrites a moment's label, bounds, times and spans and raises its
+// version by one, only while the row is still at expectedVersion. It returns
+// false when it is not, and then nothing is written.
+func (r *SQLTranscriptMomentRepository) Update(tenantID string, moment *entity.Moment, expectedVersion int) (bool, error) {
 	spansJSON, err := encodeSpans(moment.Spans)
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	now := time.Now().UTC()
-	if _, err := r.db.Exec(
+	result, err := r.db.Exec(
 		`UPDATE transcript_moments
-		SET label = ?, start_word = ?, end_word = ?, start_ms = ?, end_ms = ?, spans = ?, updated_at = ?
-		WHERE id = ?`,
+		SET label = ?, start_word = ?, end_word = ?, start_ms = ?, end_ms = ?, spans = ?, updated_at = ?, version = version + 1
+		WHERE id = ? AND version = ?`,
 		moment.Label,
 		moment.StartWord,
 		moment.EndWord,
@@ -156,11 +161,21 @@ func (r *SQLTranscriptMomentRepository) Update(tenantID string, moment *entity.M
 		spansJSON,
 		now,
 		moment.ID,
-	); err != nil {
-		return fmt.Errorf("failed to update moment: %w", err)
+		expectedVersion,
+	)
+	if err != nil {
+		return false, fmt.Errorf("failed to update moment: %w", err)
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("failed to read the moment update result: %w", err)
+	}
+	if affected == 0 {
+		return false, nil
 	}
 	moment.UpdatedAt = now
-	return nil
+	moment.Version = expectedVersion + 1
+	return true, nil
 }
 
 // FindByID retrieves a moment by its id, or nil when the id is unknown.

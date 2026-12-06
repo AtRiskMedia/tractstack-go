@@ -246,7 +246,8 @@ var tables = []string{
 		spans TEXT NOT NULL,
 		position INTEGER NOT NULL,
 		created_at TIMESTAMP NOT NULL,
-		updated_at TIMESTAMP NOT NULL
+		updated_at TIMESTAMP NOT NULL,
+		version INTEGER NOT NULL DEFAULT 1
 	)`,
 }
 
