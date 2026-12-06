@@ -25,7 +25,7 @@ const managedManifestComment = `// Static, hand-maintained per-install manifest 
 func GenerateHookScaffold(id, kind string) string {
 	kindLine := "// Import Astro components from '@/custom/…' and render them below."
 	if kind == "astro+jsx" {
-		kindLine = `// Import a React island from '@/custom/…' and render it with client:load or client:only="react".`
+		kindLine = "// Import a React island from '@/custom/…' and render it with client:visible (client:load if it must run before it is seen). It must render on the server."
 	}
 	var b strings.Builder
 	b.WriteString("---\n")
