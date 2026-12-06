@@ -20,7 +20,13 @@ import (
 
 // ConfirmBookingRequest defines the payload for manually confirming a free booking hold.
 type ConfirmBookingRequest struct {
-	TraceID string `json:"traceId" binding:"required"`
+	TraceID    string `json:"traceId" binding:"required"`
+	HoldSecret string `json:"holdSecret"`
+}
+
+// ReleaseHoldRequest is the body of DELETE /bookings/hold/:traceId: the hold's secret.
+type ReleaseHoldRequest struct {
+	HoldSecret string `json:"holdSecret"`
 }
 
 // HoldSlotRequest defines the payload for creating a temporary booking hold. The end of
@@ -170,10 +176,11 @@ func (h *BookingHandlers) HandleHoldSlot(c *gin.Context) {
 
 	h.logger.System().Info("Booking hold created", "traceId", req.TraceID, "tenantId", tenantCtx.TenantID)
 	c.JSON(http.StatusCreated, gin.H{
-		"success":   true,
-		"status":    "PENDING",
-		"startTime": held.StartTime,
-		"endTime":   held.EndTime,
+		"success":    true,
+		"status":     "PENDING",
+		"holdSecret": held.HoldSecret,
+		"startTime":  held.StartTime,
+		"endTime":    held.EndTime,
 	})
 }
 
@@ -191,7 +198,15 @@ func (h *BookingHandlers) HandleReleaseHold(c *gin.Context) {
 		return
 	}
 
-	if err := h.bookingService.ReleaseHold(tenantCtx, traceID); err != nil {
+	// A missing body is a missing secret, refused like a wrong one.
+	var req ReleaseHoldRequest
+	_ = c.ShouldBindJSON(&req)
+
+	if err := h.bookingService.ReleaseHold(tenantCtx, traceID, req.HoldSecret); err != nil {
+		if errors.Is(err, services.ErrHoldSecretMismatch) {
+			c.JSON(http.StatusForbidden, gin.H{"error": "hold secret does not match"})
+			return
+		}
 		h.logger.System().Error("Failed to release hold", "error", err, "traceId", traceID)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to release hold"})
 		return
@@ -217,12 +232,14 @@ func (h *BookingHandlers) HandleConfirmBooking(c *gin.Context) {
 
 	// This route confirms only bookings that need no payment; a paid one is confirmed
 	// by its Shopify order.
-	if err := h.bookingService.ConfirmFreeBooking(tenantCtx, req.TraceID); err != nil {
+	if err := h.bookingService.ConfirmFreeBooking(tenantCtx, req.TraceID, req.HoldSecret); err != nil {
 		switch {
 		case errors.Is(err, services.ErrBookingNotFound):
 			c.JSON(http.StatusNotFound, gin.H{"error": "This booking has expired. Please choose a time again."})
 		case errors.Is(err, services.ErrBookingNotPending):
 			c.JSON(http.StatusConflict, gin.H{"error": "This booking is already confirmed or cancelled."})
+		case errors.Is(err, services.ErrHoldSecretMismatch):
+			c.JSON(http.StatusForbidden, gin.H{"error": "This booking could not be confirmed. Please choose a time again."})
 		case errors.Is(err, services.ErrPaymentRequired):
 			c.JSON(http.StatusForbidden, gin.H{"error": "This booking needs payment."})
 		default:

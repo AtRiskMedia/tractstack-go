@@ -166,11 +166,11 @@ func TestHoldInsertGuardRefusesOverlap(t *testing.T) {
 	insertTestBooking(t, tenantCtx, "cancelled", "[]", booking.StatusCancelled, booking.AppointmentModeInPerson, day.Add(12*time.Hour), day.Add(12*time.Hour+30*time.Minute))
 
 	store := func(id string, start time.Time, blockUntil time.Time) bool {
-		stored, err := tenantCtx.BookingRepo().StoreIfFree(tenantCtx.TenantID, &booking.Booking{
+		stored, err := tenantCtx.BookingRepo().StoreHold(tenantCtx.TenantID, &booking.Booking{
 			ID: id, ResourceIDs: []string{"svc-30"}, LeadID: bookingTestLead,
 			StartTime: start, EndTime: start.Add(30 * time.Minute),
 			Status: booking.StatusPending, AppointmentMode: booking.AppointmentModeInPerson, CreatedAt: time.Now().UTC(),
-		}, blockUntil)
+		}, blockUntil, hashHoldSecret(id))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -200,7 +200,7 @@ func TestConfirmRefusesProductBoundService(t *testing.T) {
 	insertBunnyTestResource(t, tenantCtx, "prod-bound", "prod-bound", "product", map[string]any{"gid": "gid://shopify/Product/2", "serviceBound": "service-bound"})
 	storeTestServiceBooking(t, tenantCtx, "bound", map[string]any{"bookingLengthMinutes": 30})
 
-	if err := service.ConfirmFreeBooking(tenantCtx, "bound"); !errors.Is(err, ErrPaymentRequired) {
+	if err := service.ConfirmFreeBooking(tenantCtx, "bound", bookingTestSecret); !errors.Is(err, ErrPaymentRequired) {
 		t.Errorf("bound service: %v, want payment required", err)
 	}
 	if b, _ := tenantCtx.BookingRepo().FindByID(tenantCtx.TenantID, "bound"); b == nil || b.Status != booking.StatusPending {
@@ -213,7 +213,7 @@ func TestConfirmCancelledReturnsConflict(t *testing.T) {
 	service, tenantCtx, google, _ := setupBookingServiceTest(t)
 	storeTestBooking(t, tenantCtx, "cancelled", booking.StatusCancelled, booking.AppointmentModeInPerson, bookingTestSlot())
 
-	if err := service.ConfirmFreeBooking(tenantCtx, "cancelled"); !errors.Is(err, ErrBookingNotPending) {
+	if err := service.ConfirmFreeBooking(tenantCtx, "cancelled", bookingTestSecret); !errors.Is(err, ErrBookingNotPending) {
 		t.Errorf("free: %v, want not pending", err)
 	}
 	if err := service.ConfirmBooking(tenantCtx, "cancelled", "1001"); !errors.Is(err, ErrBookingNotPending) {
@@ -232,14 +232,14 @@ func TestConfirmTwiceReturnsConflict(t *testing.T) {
 	service, tenantCtx, _, mail := setupBookingServiceTest(t)
 	storeTestBooking(t, tenantCtx, "twice", booking.StatusPending, booking.AppointmentModeInPerson, bookingTestSlot())
 
-	if err := service.ConfirmFreeBooking(tenantCtx, "twice"); err != nil {
+	if err := service.ConfirmFreeBooking(tenantCtx, "twice", bookingTestSecret); err != nil {
 		t.Fatal(err)
 	}
 	waitForGoogleSync(t, tenantCtx, "twice", booking.GoogleSyncSynced)
-	if err := service.ConfirmFreeBooking(tenantCtx, "twice"); !errors.Is(err, ErrBookingNotPending) {
+	if err := service.ConfirmFreeBooking(tenantCtx, "twice", bookingTestSecret); !errors.Is(err, ErrBookingNotPending) {
 		t.Errorf("second confirm: %v, want not pending", err)
 	}
-	if err := service.ConfirmFreeBooking(tenantCtx, "missing"); !errors.Is(err, ErrBookingNotFound) {
+	if err := service.ConfirmFreeBooking(tenantCtx, "missing", bookingTestSecret); !errors.Is(err, ErrBookingNotFound) {
 		t.Errorf("unknown booking: %v, want not found", err)
 	}
 	queuedMail(t, mail, 1)
@@ -311,7 +311,7 @@ func TestProcessOrdersPaidCancelledBookingReturnsNil(t *testing.T) {
 func TestGoogleSyncCreatesOnce(t *testing.T) {
 	service, tenantCtx, google, _ := setupBookingServiceTest(t)
 	storeTestBooking(t, tenantCtx, "once", booking.StatusPending, booking.AppointmentModeInPerson, bookingTestSlot())
-	if err := service.ConfirmFreeBooking(tenantCtx, "once"); err != nil {
+	if err := service.ConfirmFreeBooking(tenantCtx, "once", bookingTestSecret); err != nil {
 		t.Fatal(err)
 	}
 	waitForGoogleSync(t, tenantCtx, "once", booking.GoogleSyncSynced)
@@ -340,7 +340,7 @@ func TestGoogleSyncConflictFetchesExisting(t *testing.T) {
 	service, tenantCtx, google, _ := setupBookingServiceTest(t)
 	google.conflict = true
 	storeTestBooking(t, tenantCtx, "conflict", booking.StatusPending, booking.AppointmentModeRemote, bookingTestSlot())
-	if err := service.ConfirmFreeBooking(tenantCtx, "conflict"); err != nil {
+	if err := service.ConfirmFreeBooking(tenantCtx, "conflict", bookingTestSecret); err != nil {
 		t.Fatal(err)
 	}
 	b := waitForGoogleSync(t, tenantCtx, "conflict", booking.GoogleSyncSynced)

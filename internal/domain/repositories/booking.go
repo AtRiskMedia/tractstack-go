@@ -13,10 +13,13 @@ type BookingRepository interface {
 	FindOverlapping(tenantID string, start, end time.Time) ([]*booking.Booking, error)
 	FindAllPaginated(tenantID string, limit, offset int, status string) ([]*booking.Booking, int, error)
 	GetMetrics(tenantID string, now time.Time) (*booking.BookingMetrics, error)
-	// StoreIfFree inserts b unless a booking that is not cancelled overlaps b's start
-	// up to blockUntil; it returns false when one does.
-	StoreIfFree(tenantID string, b *booking.Booking, blockUntil time.Time) (bool, error)
-	// ConfirmPending moves a PENDING booking to CONFIRMED; false when it was not PENDING.
+	// StoreHold inserts the hold b with its secret's hash unless a booking that is not
+	// cancelled overlaps b's start up to blockUntil; it returns false when one does.
+	StoreHold(tenantID string, b *booking.Booking, blockUntil time.Time, secretHash string) (bool, error)
+	// FindHoldSecretHash returns a hold's secret hash; false when it has none.
+	FindHoldSecretHash(tenantID, bookingID string) (string, bool, error)
+	// ConfirmPending moves a PENDING booking to CONFIRMED and removes its hold secret;
+	// false when it was not PENDING.
 	ConfirmPending(tenantID, id string, shopifyOrderID *string) (bool, error)
 	UpdateStatus(tenantID, id string, status booking.BookingStatus, shopifyOrderID *string) error
 	// ClaimGoogleCreate claims a confirmed booking's calendar event creation; false when
@@ -34,5 +37,6 @@ type BookingRepository interface {
 	// can still be running for them: the sync has finished (or failed), or the booking
 	// was created before syncLostBefore.
 	FindUnsentRemoteConfirmations(tenantID string, now, syncLostBefore time.Time) ([]string, error)
+	// DeletePendingByTraceID removes a PENDING booking and its hold secret.
 	DeletePendingByTraceID(tenantID string, traceID string) error
 }

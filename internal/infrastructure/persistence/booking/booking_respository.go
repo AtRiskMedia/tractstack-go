@@ -181,11 +181,12 @@ func (r *SQLBookingRepository) FindOverlapping(tenantID string, start, end time.
 	return bookings, nil
 }
 
-// StoreIfFree inserts a new booking only if no booking that is not cancelled overlaps
-// its start up to blockUntil (its end plus the buffer gap). It returns false when one
-// does. The check and the insert are one statement, so two processes writing the same
-// database cannot both take the slot.
-func (r *SQLBookingRepository) StoreIfFree(tenantID string, b *booking.Booking, blockUntil time.Time) (bool, error) {
+// StoreHold inserts a new hold, with the hash of its secret in booking_holds, only if no
+// booking that is not cancelled overlaps its start up to blockUntil (its end plus the
+// buffer gap). It returns false when one does. The check and the booking insert are one
+// statement, so two processes writing the same database cannot both take the slot; the
+// two inserts are one transaction.
+func (r *SQLBookingRepository) StoreHold(tenantID string, b *booking.Booking, blockUntil time.Time, secretHash string) (bool, error) {
 	query := `
 		INSERT INTO bookings (id, resource_ids, lead_id, start_time, end_time, status, shopify_order_id, appointment_mode, google_event_id, google_meet_url, google_sync_status, google_last_error, confirmation_email_sent, link_added_email_sent, created_at)
 		SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
@@ -203,7 +204,13 @@ func (r *SQLBookingRepository) StoreIfFree(tenantID string, b *booking.Booking, 
 		return false, fmt.Errorf("failed to serialize resource ids: %w", err)
 	}
 
-	res, err := r.db.Exec(query,
+	tx, err := r.db.Begin()
+	if err != nil {
+		return false, fmt.Errorf("failed to begin transaction for hold: %w", err)
+	}
+	defer r.rollback(tx)
+
+	res, err := tx.Exec(query,
 		b.ID,
 		string(resourceIDsBytes),
 		b.LeadID,
@@ -230,17 +237,50 @@ func (r *SQLBookingRepository) StoreIfFree(tenantID string, b *booking.Booking, 
 	if err != nil {
 		return false, fmt.Errorf("failed to read inserted booking count: %w", err)
 	}
-	return affected == 1, nil
+	if affected != 1 {
+		return false, nil
+	}
+	if _, err := tx.Exec(
+		`INSERT INTO booking_holds (booking_id, secret_hash, created_at) VALUES (?, ?, ?)`,
+		b.ID, secretHash, b.CreatedAt,
+	); err != nil {
+		return false, fmt.Errorf("failed to store hold secret: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("failed to commit hold: %w", err)
+	}
+	return true, nil
+}
+
+// FindHoldSecretHash returns the stored secret hash of a hold, and false when the hold
+// has none (it is gone, confirmed, or was made before holds had secrets).
+func (r *SQLBookingRepository) FindHoldSecretHash(tenantID, bookingID string) (string, bool, error) {
+	var hash string
+	err := r.db.QueryRow(`SELECT secret_hash FROM booking_holds WHERE booking_id = ?`, bookingID).Scan(&hash)
+	if err == sql.ErrNoRows {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("failed to read hold secret: %w", err)
+	}
+	return hash, true, nil
 }
 
 // ConfirmPending moves a booking from PENDING to CONFIRMED, saving the Shopify order id
-// when one is given. It returns false when the booking was not PENDING.
+// when one is given, and removes its hold secret. It returns false when the booking was
+// not PENDING.
 func (r *SQLBookingRepository) ConfirmPending(tenantID, id string, shopifyOrderID *string) (bool, error) {
 	var shopifyOrderIDNull sql.NullString
 	if shopifyOrderID != nil {
 		shopifyOrderIDNull = sql.NullString{String: *shopifyOrderID, Valid: true}
 	}
-	res, err := r.db.Exec(
+	tx, err := r.db.Begin()
+	if err != nil {
+		return false, fmt.Errorf("failed to begin transaction for confirm: %w", err)
+	}
+	defer r.rollback(tx)
+
+	res, err := tx.Exec(
 		`UPDATE bookings SET status = ?, shopify_order_id = COALESCE(?, shopify_order_id) WHERE id = ? AND status = ?`,
 		string(booking.StatusConfirmed), shopifyOrderIDNull, id, string(booking.StatusPending),
 	)
@@ -251,7 +291,22 @@ func (r *SQLBookingRepository) ConfirmPending(tenantID, id string, shopifyOrderI
 	if err != nil {
 		return false, fmt.Errorf("failed to read confirmed booking count: %w", err)
 	}
-	return affected == 1, nil
+	if affected != 1 {
+		return false, nil
+	}
+	if _, err := tx.Exec(`DELETE FROM booking_holds WHERE booking_id = ?`, id); err != nil {
+		return false, fmt.Errorf("failed to remove hold secret: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("failed to commit confirm: %w", err)
+	}
+	return true, nil
+}
+
+func (r *SQLBookingRepository) rollback(tx *sql.Tx) {
+	if err := tx.Rollback(); err != nil && err != sql.ErrTxDone {
+		r.logger.System().Warn("Failed to rollback transaction", "error", err)
+	}
 }
 
 // UpdateStatus transitions a booking's state (e.g., from PENDING to CONFIRMED) and optionally saves the Shopify Order ID.
@@ -441,6 +496,14 @@ func (r *SQLBookingRepository) DeleteExpiredPending(tenantID string, expirationT
 		return 0, fmt.Errorf("failed to get rows affected: %w", err)
 	}
 
+	// A hold secret lives only as long as its pending booking.
+	if _, err := tx.Exec(
+		`DELETE FROM booking_holds WHERE booking_id NOT IN (SELECT id FROM bookings WHERE status = ?)`,
+		string(booking.StatusPending),
+	); err != nil {
+		return 0, fmt.Errorf("failed to delete expired hold secrets: %w", err)
+	}
+
 	if err := tx.Commit(); err != nil {
 		return 0, fmt.Errorf("failed to commit expired pending deletion: %w", err)
 	}
@@ -448,27 +511,32 @@ func (r *SQLBookingRepository) DeleteExpiredPending(tenantID string, expirationT
 	return int(rowsAffected), nil
 }
 
-// DeletePendingByTraceID proactively removes a hold if it is still pending
+// DeletePendingByTraceID proactively removes a hold if it is still pending, with its
+// hold secret, in one transaction.
 func (r *SQLBookingRepository) DeletePendingByTraceID(tenantID string, traceID string) error {
-	const query = `
-		DELETE FROM bookings
-		WHERE id = ? AND status = 'PENDING'
-	`
-	r.logger.Database().Debug("Executing proactive hold release", "traceId", traceID)
+	tx, err := r.db.Begin()
+	if err != nil {
+		return fmt.Errorf("failed to begin transaction for hold release: %w", err)
+	}
+	defer r.rollback(tx)
 
-	res, err := r.db.Exec(query, traceID)
+	res, err := tx.Exec(`DELETE FROM bookings WHERE id = ? AND status = ?`, traceID, string(booking.StatusPending))
 	if err != nil {
 		r.logger.Database().Error("Failed to release hold", "error", err, "traceId", traceID)
 		return err
 	}
-
 	rowsAffected, _ := res.RowsAffected()
 	if rowsAffected == 0 {
 		r.logger.Database().Debug("No pending hold found to release", "traceId", traceID)
-	} else {
-		r.logger.Database().Info("Proactive hold release successful", "traceId", traceID)
+		return nil
 	}
-
+	if _, err := tx.Exec(`DELETE FROM booking_holds WHERE booking_id = ?`, traceID); err != nil {
+		return fmt.Errorf("failed to remove hold secret: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("failed to commit hold release: %w", err)
+	}
+	r.logger.Database().Info("Proactive hold release successful", "traceId", traceID)
 	return nil
 }
 

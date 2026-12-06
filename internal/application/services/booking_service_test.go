@@ -21,6 +21,8 @@ import (
 const (
 	bookingTestLead    = "lead-1"
 	bookingTestMeetURL = "https://meet.google.com/abc-defg-hij"
+	// bookingTestSecret is the hold secret of every pending fixture booking.
+	bookingTestSecret = "test-hold-secret"
 )
 
 // bookingTestGoogle stands in for the Google Calendar API. It records every request and
@@ -105,6 +107,7 @@ func setupBookingServiceTest(t *testing.T) (*BookingService, *tenant.Context, *b
 	for _, ddl := range []string{
 		`CREATE TABLE IF NOT EXISTS leads (id TEXT PRIMARY KEY, first_name TEXT NOT NULL, email TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL, contact_persona TEXT NOT NULL, short_bio TEXT, encrypted_email TEXT, created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, changed TIMESTAMP)`,
 		`CREATE TABLE IF NOT EXISTS bookings (id TEXT PRIMARY KEY, resource_ids TEXT NOT NULL, lead_id TEXT REFERENCES leads(id), start_time TIMESTAMP NOT NULL, end_time TIMESTAMP NOT NULL, status TEXT NOT NULL, shopify_order_id TEXT, appointment_mode TEXT NOT NULL DEFAULT 'IN_PERSON', google_event_id TEXT, google_meet_url TEXT, google_sync_status TEXT NOT NULL DEFAULT 'NOT_SYNCED', google_last_error TEXT, confirmation_email_sent INTEGER NOT NULL DEFAULT 0, link_added_email_sent INTEGER NOT NULL DEFAULT 0, created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP)`,
+		`CREATE TABLE IF NOT EXISTS booking_holds (booking_id TEXT PRIMARY KEY, secret_hash TEXT NOT NULL, created_at TIMESTAMP NOT NULL)`,
 		testEmailOutboxDDL,
 		// A stored lead always has its changed time set.
 		`INSERT INTO leads (id, first_name, email, password_hash, contact_persona, changed) VALUES ('` + bookingTestLead + `', 'Ada', 'ada@example.com', 'x', 'major', CURRENT_TIMESTAMP)`,
@@ -142,7 +145,8 @@ func storeTestBooking(t *testing.T, tenantCtx *tenant.Context, id string, status
 }
 
 // insertTestBooking writes a booking row directly, bypassing the hold rules and the
-// guarded insert, as a fixture or as a booking another process wrote.
+// guarded insert, as a fixture or as a booking another process wrote. A pending one
+// gets bookingTestSecret as its hold secret.
 func insertTestBooking(t *testing.T, tenantCtx *tenant.Context, id, resourceIDsJSON string, status booking.BookingStatus, mode booking.AppointmentMode, start, end time.Time) {
 	t.Helper()
 	_, err := tenantCtx.Database.Conn.Exec(
@@ -151,6 +155,14 @@ func insertTestBooking(t *testing.T, tenantCtx *tenant.Context, id, resourceIDsJ
 	)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if status == booking.StatusPending {
+		if _, err := tenantCtx.Database.Conn.Exec(
+			`INSERT INTO booking_holds (booking_id, secret_hash, created_at) VALUES (?, ?, ?)`,
+			id, hashHoldSecret(bookingTestSecret), time.Now().UTC(),
+		); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
@@ -264,7 +276,7 @@ func TestConfirmInPersonBooking(t *testing.T) {
 	service, tenantCtx, google, mail := setupBookingServiceTest(t)
 	storeTestBooking(t, tenantCtx, "trace-1", booking.StatusPending, booking.AppointmentModeInPerson, bookingTestSlot())
 
-	if err := service.ConfirmFreeBooking(tenantCtx, "trace-1"); err != nil {
+	if err := service.ConfirmFreeBooking(tenantCtx, "trace-1", bookingTestSecret); err != nil {
 		t.Fatal(err)
 	}
 	jobs := queuedMail(t, mail, 1)
@@ -300,18 +312,18 @@ func TestConfirmRefusesGidService(t *testing.T) {
 	service, tenantCtx, _, _ := setupBookingServiceTest(t)
 
 	storeTestServiceBooking(t, tenantCtx, "free-empty", map[string]any{"gid": "", "bookingLengthMinutes": 30})
-	if err := service.ConfirmFreeBooking(tenantCtx, "free-empty"); err != nil {
+	if err := service.ConfirmFreeBooking(tenantCtx, "free-empty", bookingTestSecret); err != nil {
 		t.Errorf("a service with an empty gid: %v", err)
 	}
 	waitForGoogleSync(t, tenantCtx, "free-empty", booking.GoogleSyncSynced)
 	storeTestServiceBooking(t, tenantCtx, "free-none", map[string]any{"bookingLengthMinutes": 30})
-	if err := service.ConfirmFreeBooking(tenantCtx, "free-none"); err != nil {
+	if err := service.ConfirmFreeBooking(tenantCtx, "free-none", bookingTestSecret); err != nil {
 		t.Errorf("a service with no gid: %v", err)
 	}
 	waitForGoogleSync(t, tenantCtx, "free-none", booking.GoogleSyncSynced)
 
 	storeTestServiceBooking(t, tenantCtx, "paid", map[string]any{"gid": "gid://shopify/Product/1", "bookingLengthMinutes": 30})
-	err := service.ConfirmFreeBooking(tenantCtx, "paid")
+	err := service.ConfirmFreeBooking(tenantCtx, "paid", bookingTestSecret)
 	if !errors.Is(err, ErrPaymentRequired) {
 		t.Errorf("a service with a Shopify gid: err = %v, want a refusal", err)
 	}
@@ -326,7 +338,7 @@ func TestConfirmRemoteBookingWaitsForTheMeetLink(t *testing.T) {
 	service, tenantCtx, google, mail := setupBookingServiceTest(t)
 	storeTestBooking(t, tenantCtx, "trace-2", booking.StatusPending, booking.AppointmentModeRemote, bookingTestSlot())
 
-	if err := service.ConfirmFreeBooking(tenantCtx, "trace-2"); err != nil {
+	if err := service.ConfirmFreeBooking(tenantCtx, "trace-2", bookingTestSecret); err != nil {
 		t.Fatal(err)
 	}
 	b := waitForGoogleSync(t, tenantCtx, "trace-2", booking.GoogleSyncSynced)
@@ -354,7 +366,7 @@ func TestConfirmRemoteBookingWhenGoogleFails(t *testing.T) {
 	storeTestBooking(t, tenantCtx, "trace-3", booking.StatusPending, booking.AppointmentModeRemote, bookingTestSlot())
 	google.fail = http.StatusInternalServerError
 
-	if err := service.ConfirmFreeBooking(tenantCtx, "trace-3"); err != nil {
+	if err := service.ConfirmFreeBooking(tenantCtx, "trace-3", bookingTestSecret); err != nil {
 		t.Fatal(err)
 	}
 	b := waitForGoogleSync(t, tenantCtx, "trace-3", booking.GoogleSyncFailed)
@@ -375,7 +387,7 @@ func TestConfirmRemoteBookingWhenGoogleFails(t *testing.T) {
 func TestCancelBookingDeletesTheCalendarEvent(t *testing.T) {
 	service, tenantCtx, google, mail := setupBookingServiceTest(t)
 	storeTestBooking(t, tenantCtx, "trace-4", booking.StatusPending, booking.AppointmentModeInPerson, bookingTestSlot())
-	if err := service.ConfirmFreeBooking(tenantCtx, "trace-4"); err != nil {
+	if err := service.ConfirmFreeBooking(tenantCtx, "trace-4", bookingTestSecret); err != nil {
 		t.Fatal(err)
 	}
 	waitForGoogleSync(t, tenantCtx, "trace-4", booking.GoogleSyncSynced)

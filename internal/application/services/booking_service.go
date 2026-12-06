@@ -3,6 +3,11 @@ package services
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"math"
@@ -29,6 +34,8 @@ var (
 	ErrBookingNotPending = errors.New("booking is not pending")
 	// ErrPaymentRequired means the booking can be confirmed only by a paid order.
 	ErrPaymentRequired = errors.New("booking requires payment")
+	// ErrHoldSecretMismatch means the hold secret is missing or not the hold's.
+	ErrHoldSecretMismatch = errors.New("hold secret does not match")
 	// ErrSlotUnavailable means the time, with the buffer gap after it, is taken.
 	ErrSlotUnavailable = errors.New("time slot is not available")
 )
@@ -43,10 +50,41 @@ func (e *BookingInputError) Error() string { return e.Message }
 
 func bookingInputError(message string) error { return &BookingInputError{Message: message} }
 
-// HoldResult is the slot a hold took, with the end the server computed.
+// HoldResult is the slot a hold took, with the end the server computed, and the hold's
+// secret: returned once, it is what release and free confirm require.
 type HoldResult struct {
-	StartTime time.Time
-	EndTime   time.Time
+	StartTime  time.Time
+	EndTime    time.Time
+	HoldSecret string
+}
+
+// newHoldSecret returns a random hold secret (32 bytes, base64url) and the hash stored
+// for it.
+func newHoldSecret() (string, string, error) {
+	raw := make([]byte, 32)
+	if _, err := rand.Read(raw); err != nil {
+		return "", "", fmt.Errorf("failed to create hold secret: %w", err)
+	}
+	secret := base64.RawURLEncoding.EncodeToString(raw)
+	return secret, hashHoldSecret(secret), nil
+}
+
+func hashHoldSecret(secret string) string {
+	sum := sha256.Sum256([]byte(secret))
+	return hex.EncodeToString(sum[:])
+}
+
+// checkHoldSecret compares secret with the hold's stored hash in constant time. A hold
+// with no stored secret (made before holds had secrets) matches nothing.
+func checkHoldSecret(tenantCtx *tenant.Context, traceID, secret string) error {
+	stored, found, err := tenantCtx.BookingRepo().FindHoldSecretHash(tenantCtx.TenantID, traceID)
+	if err != nil {
+		return err
+	}
+	if !found || secret == "" || subtle.ConstantTimeCompare([]byte(stored), []byte(hashHoldSecret(secret))) != 1 {
+		return ErrHoldSecretMismatch
+	}
+	return nil
 }
 
 const remoteConfirmationEmailMaxWait = 60 * time.Second
@@ -279,8 +317,12 @@ func (s *BookingService) HoldSlot(ctx context.Context, tenantCtx *tenant.Context
 		CreatedAt:             time.Now().UTC(),
 	}
 
+	secret, secretHash, err := newHoldSecret()
+	if err != nil {
+		return nil, err
+	}
 	// The guarded insert also covers another process writing the same database.
-	stored, err := repo.StoreIfFree(tenantCtx.TenantID, newBooking, blockUntil)
+	stored, err := repo.StoreHold(tenantCtx.TenantID, newBooking, blockUntil, secretHash)
 	if err != nil {
 		return nil, fmt.Errorf("failed to store booking hold: %w", err)
 	}
@@ -293,7 +335,7 @@ func (s *BookingService) HoldSlot(ctx context.Context, tenantCtx *tenant.Context
 		"tenantId", tenantCtx.TenantID,
 		"durationMinutes", snappedMinutes)
 
-	return &HoldResult{StartTime: start, EndTime: end}, nil
+	return &HoldResult{StartTime: start, EndTime: end, HoldSecret: secret}, nil
 }
 
 // holdResources loads the hold's resources: the list must not be empty, every id must
@@ -420,8 +462,9 @@ func parseBoolPayload(value interface{}) bool {
 
 // ConfirmFreeBooking confirms a hold that needs no payment, for POST /bookings/confirm.
 // The booking must exist (ErrBookingNotFound) and be PENDING (ErrBookingNotPending),
-// and its services must be free (ErrPaymentRequired).
-func (s *BookingService) ConfirmFreeBooking(tenantCtx *tenant.Context, traceID string) error {
+// the caller must hold its secret (ErrHoldSecretMismatch), and its services must be
+// free (ErrPaymentRequired).
+func (s *BookingService) ConfirmFreeBooking(tenantCtx *tenant.Context, traceID, holdSecret string) error {
 	mu := s.getTenantLock(tenantCtx.TenantID)
 	mu.Lock()
 	defer mu.Unlock()
@@ -435,6 +478,9 @@ func (s *BookingService) ConfirmFreeBooking(tenantCtx *tenant.Context, traceID s
 	}
 	if b.Status != booking.StatusPending {
 		return ErrBookingNotPending
+	}
+	if err := checkHoldSecret(tenantCtx, traceID, holdSecret); err != nil {
+		return err
 	}
 
 	resources, err := s.resourceService.GetByIDs(tenantCtx, b.ResourceIDs)
@@ -526,9 +572,25 @@ func (s *BookingService) confirmPending(tenantCtx *tenant.Context, b *booking.Bo
 	return nil
 }
 
-// ReleaseHold drops a pending booking proactively
-func (s *BookingService) ReleaseHold(tenantCtx *tenant.Context, traceID string) error {
+// ReleaseHold drops a pending booking for the caller that holds its secret
+// (ErrHoldSecretMismatch otherwise). A hold that is already gone, or no longer pending,
+// is not an error.
+func (s *BookingService) ReleaseHold(tenantCtx *tenant.Context, traceID, holdSecret string) error {
+	mu := s.getTenantLock(tenantCtx.TenantID)
+	mu.Lock()
+	defer mu.Unlock()
+
 	repo := tenantCtx.BookingRepo()
+	b, err := repo.FindByID(tenantCtx.TenantID, traceID)
+	if err != nil {
+		return fmt.Errorf("failed to retrieve booking for release: %w", err)
+	}
+	if b == nil || b.Status != booking.StatusPending {
+		return nil
+	}
+	if err := checkHoldSecret(tenantCtx, traceID, holdSecret); err != nil {
+		return err
+	}
 	return repo.DeletePendingByTraceID(tenantCtx.TenantID, traceID)
 }
 
