@@ -72,16 +72,19 @@ func (s *ShopifyService) VerifySignature(tenantCtx *tenant.Context, body []byte,
 	return hmac.Equal([]byte(signature), []byte(expectedSignature))
 }
 
-// ParseWebhook extracts the Shopify Global ID (GID) from a raw webhook payload.
+// ParseWebhook extracts the Shopify Global ID (GID) from a raw webhook payload. Numbers
+// are read as written: Shopify ids may pass 2^53, so never through float64.
 func (s *ShopifyService) ParseWebhook(body []byte) (string, error) {
 	var rawData map[string]any
-	if err := json.Unmarshal(body, &rawData); err != nil {
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	decoder.UseNumber()
+	if err := decoder.Decode(&rawData); err != nil {
 		return "", fmt.Errorf("failed to unmarshal webhook body: %w", err)
 	}
 
 	var idStr string
-	if v, ok := rawData["id"].(float64); ok {
-		idStr = fmt.Sprintf("%.0f", v)
+	if v, ok := rawData["id"].(json.Number); ok {
+		idStr = v.String()
 	} else if v, ok := rawData["id"].(string); ok {
 		idStr = v
 	}

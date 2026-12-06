@@ -1,0 +1,44 @@
+{
+  "subject": "System Alert: Payment Needs Review (Order #{{.ShopifyOrderID}})",
+  "blocks": [
+    {
+      "type": "text",
+      "content": "A paid Shopify order did not confirm its booking.",
+      "align": "left",
+      "color": "#991B1B",
+      "isBold": true
+    },
+    {
+      "type": "divider",
+      "color": "#E5E7EB"
+    },
+    {
+      "type": "text",
+      "content": "Shopify Order ID: {{.ShopifyOrderID}}",
+      "align": "left",
+      "color": "#111827",
+      "isBold": false
+    },
+    {
+      "type": "text",
+      "content": "Trace ID: {{.TraceID}}",
+      "align": "left",
+      "color": "#111827",
+      "isBold": false
+    },
+    {
+      "type": "text",
+      "content": "{{.Reason}}",
+      "align": "left",
+      "color": "#111827",
+      "isBold": false
+    },
+    {
+      "type": "text",
+      "content": "Action Required: The sale is recorded. Please check the order in the Shopify admin and the booking in StoryKeep, then refund or rebook the customer.",
+      "align": "left",
+      "color": "#374151",
+      "isBold": false
+    }
+  ]
+}

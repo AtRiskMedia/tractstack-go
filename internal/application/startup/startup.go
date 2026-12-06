@@ -149,6 +149,9 @@ func Initialize() error {
 	if appContainer.ShopifyReconciliationWorker != nil {
 		workers.Go(func() { appContainer.ShopifyReconciliationWorker.Start(ctx) })
 	}
+	if appContainer.ShopifyWebhookWorker != nil {
+		workers.Go(func() { appContainer.ShopifyWebhookWorker.Start(ctx) })
+	}
 	if appContainer.BookingReconciliationWorker != nil {
 		workers.Go(func() { appContainer.BookingReconciliationWorker.Start(ctx) })
 	}

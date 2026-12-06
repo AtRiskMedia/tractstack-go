@@ -30,6 +30,9 @@ import (
 var (
 	// ErrBookingNotFound means no booking has the trace id.
 	ErrBookingNotFound = errors.New("booking not found for trace ID")
+	// ErrBookingNotConfirmable means a paid order cannot confirm its booking: the booking
+	// is cancelled, or confirmed by another order.
+	ErrBookingNotConfirmable = errors.New("booking cannot be confirmed by this order")
 	// ErrBookingNotPending means the booking is no longer a hold: confirmed or cancelled.
 	ErrBookingNotPending = errors.New("booking is not pending")
 	// ErrPaymentRequired means the booking can be confirmed only by a paid order.
@@ -498,10 +501,12 @@ func (s *BookingService) ConfirmFreeBooking(tenantCtx *tenant.Context, traceID, 
 	return s.confirmPending(tenantCtx, b, nil, resources)
 }
 
-// ConfirmBooking confirms a hold paid by the Shopify order shopifyOrderID (orders/paid).
-// A booking already confirmed by the same order is left as it is (a redelivered
-// webhook); one cancelled, or confirmed by another order, gives ErrBookingNotPending.
-func (s *BookingService) ConfirmBooking(tenantCtx *tenant.Context, traceID string, shopifyOrderID string) error {
+// ConfirmPaidBooking confirms a hold paid by the Shopify order shopifyOrderID
+// (orders/paid). A booking already confirmed by the same order is left as it is (a
+// redelivered webhook) and gives nil; one cancelled, or confirmed by another order,
+// gives ErrBookingNotConfirmable, which the paid path records and reports to the admin
+// rather than retrying.
+func (s *BookingService) ConfirmPaidBooking(tenantCtx *tenant.Context, traceID string, shopifyOrderID string) error {
 	mu := s.getTenantLock(tenantCtx.TenantID)
 	mu.Lock()
 	defer mu.Unlock()
@@ -517,10 +522,16 @@ func (s *BookingService) ConfirmBooking(tenantCtx *tenant.Context, traceID strin
 		return nil
 	}
 	if b.Status != booking.StatusPending {
-		return ErrBookingNotPending
+		return ErrBookingNotConfirmable
 	}
 
-	return s.confirmPending(tenantCtx, b, &shopifyOrderID, nil)
+	if err := s.confirmPending(tenantCtx, b, &shopifyOrderID, nil); err != nil {
+		if errors.Is(err, ErrBookingNotPending) {
+			return ErrBookingNotConfirmable
+		}
+		return err
+	}
+	return nil
 }
 
 // confirmPending moves the PENDING booking b to CONFIRMED, then starts the calendar
@@ -955,7 +966,7 @@ func (s *BookingService) buildBookingEmailData(
 		data["ServicesDisplay"] = display
 	}
 
-	sale, err := tenantCtx.SaleRepo().FindByID(tenantCtx.TenantID, b.ID)
+	sale, err := tenantCtx.SaleRepo().FindByBookingID(tenantCtx.TenantID, b.ID)
 	if err != nil {
 		s.logger.System().Warn("Failed to load sale for booking email",
 			"tenantId", tenantCtx.TenantID, "traceId", b.ID, "error", err)

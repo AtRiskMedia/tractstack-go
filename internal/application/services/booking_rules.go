@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/entities/content"
+	saleEntity "github.com/AtRiskMedia/tractstack-go/internal/domain/entities/sale"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/types"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 )
@@ -153,4 +154,65 @@ func (s *BookingService) bookingNeedsPayment(tenantCtx *tenant.Context, resource
 		}
 	}
 	return false, nil
+}
+
+// bookingPaidBy reports whether a paid order's lines cover the booked resources, the
+// paid rule bookingNeedsPayment applies, line by line: a resource with a Shopify gid (a
+// service or a product) is covered by a line mapped to a product with the same gid; a
+// service a product names in serviceBound is covered by a line mapped to that product;
+// any other resource is free. A booked id that no longer exists is not covered.
+// Quantities are not compared: a shared fee is one line for several services.
+func (s *BookingService) bookingPaidBy(tenantCtx *tenant.Context, resourceIDs []string, products []*content.ResourceNode, lines []saleEntity.SaleProductLine) (bool, error) {
+	if len(resourceIDs) == 0 {
+		return true, nil
+	}
+	resources, err := s.resourceService.GetByIDs(tenantCtx, resourceIDs)
+	if err != nil {
+		return false, fmt.Errorf("failed to load booked resources for the paid check: %w", err)
+	}
+	byID := resourceNodesByID(resources)
+
+	paidGIDs := map[string]bool{}
+	paidProducts := map[string]bool{}
+	for _, line := range lines {
+		if line.ResourceID == "" {
+			continue
+		}
+		paidProducts[line.ResourceID] = true
+		if line.GID != "" {
+			paidGIDs[line.GID] = true
+		}
+	}
+
+	for _, id := range resourceIDs {
+		res := byID[id]
+		if res == nil {
+			return false, nil
+		}
+		if gid, _ := res.OptionsPayload["gid"].(string); gid != "" {
+			if !paidGIDs[gid] {
+				return false, nil
+			}
+			continue
+		}
+		if !isBookingService(res) {
+			continue
+		}
+		bound, covered := false, false
+		for _, product := range products {
+			if product == nil {
+				continue
+			}
+			if name, _ := product.OptionsPayload["serviceBound"].(string); strings.TrimSpace(name) == res.Slug && name != "" {
+				bound = true
+				if paidProducts[product.ID] {
+					covered = true
+				}
+			}
+		}
+		if bound && !covered {
+			return false, nil
+		}
+	}
+	return true, nil
 }

@@ -76,6 +76,7 @@ type Container struct {
 	SysOpService                *services.SysOpService
 	ShopifyService              *services.ShopifyService
 	ShopifyReconciliationWorker *services.ShopifyReconciliationWorker
+	ShopifyWebhookWorker        *services.ShopifyWebhookWorker
 	BunnyService                *services.BunnyService
 	AssemblyAITranscriptService *services.AssemblyAITranscriptService
 	VideoPipelineService        *services.VideoPipelineService
@@ -218,6 +219,7 @@ func NewContainer(tenantManager *tenant.Manager, cacheManager *manager.Manager) 
 	searchService := services.NewSearchService(logger, paneService, storyFragmentService, resourceService, contentMapService)
 	bookingService := services.NewBookingService(logger, resourceService, emailWorker, googleCalendarService)
 	saleService := services.NewSaleService(resourceService, bookingService, emailWorker, logger)
+	shopifyWebhookWorker := services.NewShopifyWebhookWorker(tenantManager, saleService, shopifyService, resourceService, emailWorker, logger)
 	bookingReconciliationWorker := services.NewBookingReconciliationWorker(tenantManager, bookingService, logger)
 
 	// Create WarmingService, now injecting all its required content service dependencies.
@@ -324,6 +326,7 @@ func NewContainer(tenantManager *tenant.Manager, cacheManager *manager.Manager) 
 		SysOpBroadcaster:            sysOpBroadcaster,
 		ShopifyService:              shopifyService,
 		ShopifyReconciliationWorker: shopifyReconciliationWorker,
+		ShopifyWebhookWorker:        shopifyWebhookWorker,
 		BunnyService:                bunnyService,
 		AssemblyAITranscriptService: assemblyAITranscriptService,
 		VideoPipelineService:        videoPipelineService,

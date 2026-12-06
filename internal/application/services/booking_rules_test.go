@@ -216,8 +216,8 @@ func TestConfirmCancelledReturnsConflict(t *testing.T) {
 	if err := service.ConfirmFreeBooking(tenantCtx, "cancelled", bookingTestSecret); !errors.Is(err, ErrBookingNotPending) {
 		t.Errorf("free: %v, want not pending", err)
 	}
-	if err := service.ConfirmBooking(tenantCtx, "cancelled", "1001"); !errors.Is(err, ErrBookingNotPending) {
-		t.Errorf("paid: %v, want not pending", err)
+	if err := service.ConfirmPaidBooking(tenantCtx, "cancelled", "1001"); !errors.Is(err, ErrBookingNotConfirmable) {
+		t.Errorf("paid: %v, want not confirmable", err)
 	}
 	if b, _ := tenantCtx.BookingRepo().FindByID(tenantCtx.TenantID, "cancelled"); b == nil || b.Status != booking.StatusCancelled {
 		t.Errorf("booking = %+v, want it still cancelled", b)
@@ -251,17 +251,17 @@ func TestConfirmPaidSameOrderIsNoop(t *testing.T) {
 	service, tenantCtx, google, mail := setupBookingServiceTest(t)
 	storeTestBooking(t, tenantCtx, "paid", booking.StatusPending, booking.AppointmentModeInPerson, bookingTestSlot())
 
-	if err := service.ConfirmBooking(tenantCtx, "paid", "1001"); err != nil {
+	if err := service.ConfirmPaidBooking(tenantCtx, "paid", "1001"); err != nil {
 		t.Fatal(err)
 	}
 	waitForGoogleSync(t, tenantCtx, "paid", booking.GoogleSyncSynced)
 	queuedMail(t, mail, 1)
 
-	if err := service.ConfirmBooking(tenantCtx, "paid", "1001"); err != nil {
+	if err := service.ConfirmPaidBooking(tenantCtx, "paid", "1001"); err != nil {
 		t.Errorf("redelivery: %v, want nil", err)
 	}
-	if err := service.ConfirmBooking(tenantCtx, "paid", "1002"); !errors.Is(err, ErrBookingNotPending) {
-		t.Errorf("another order: %v, want not pending", err)
+	if err := service.ConfirmPaidBooking(tenantCtx, "paid", "1002"); !errors.Is(err, ErrBookingNotConfirmable) {
+		t.Errorf("another order: %v, want not confirmable", err)
 	}
 	time.Sleep(50 * time.Millisecond)
 	if more := queuedMail(t, mail, 0); len(more) != 0 {
@@ -275,34 +275,6 @@ func TestConfirmPaidSameOrderIsNoop(t *testing.T) {
 	}
 	if creates != 1 {
 		t.Errorf("%d events created, want 1", creates)
-	}
-}
-
-// orders/paid for a cancelled booking records the sale, mails the admin and returns nil,
-// so Shopify does not retry.
-func TestProcessOrdersPaidCancelledBookingReturnsNil(t *testing.T) {
-	service, tenantCtx, _, mail := setupBookingServiceTest(t)
-	if _, err := tenantCtx.Database.Conn.Exec(`CREATE TABLE IF NOT EXISTS sales (id TEXT PRIMARY KEY, lead_id TEXT, booking_id TEXT, shopify_order_id TEXT NOT NULL UNIQUE, total_amount TEXT NOT NULL, status TEXT NOT NULL, products TEXT NOT NULL, appointment_intent INTEGER NOT NULL DEFAULT 0, created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP)`); err != nil {
-		t.Fatal(err)
-	}
-	tenantCtx.Config.BrandConfig.AdminEmail = "owner@example.com"
-	storeTestBooking(t, tenantCtx, "gone", booking.StatusCancelled, booking.AppointmentModeInPerson, bookingTestSlot())
-
-	sales := NewSaleService(service.resourceService, service, service.emailWorker, tenantCtx.Logger)
-	err := sales.ProcessOrdersPaid(tenantCtx, ShopifyPaidOrder{
-		ID:             2001,
-		TotalPrice:     "10.00",
-		NoteAttributes: []ShopifyNoteAttribute{{Name: "bookingId", Value: "gone"}},
-	})
-	if err != nil {
-		t.Fatalf("ProcessOrdersPaid: %v, want nil", err)
-	}
-	jobs := queuedMail(t, mail, 1)
-	if len(jobs) != 1 || jobs[0].TemplateName != "orphaned-payment" || jobs[0].To[0] != "owner@example.com" {
-		t.Errorf("mail = %+v", jobs)
-	}
-	if b, _ := tenantCtx.BookingRepo().FindByID(tenantCtx.TenantID, "gone"); b == nil || b.Status != booking.StatusCancelled {
-		t.Errorf("booking = %+v, want it still cancelled", b)
 	}
 }
 

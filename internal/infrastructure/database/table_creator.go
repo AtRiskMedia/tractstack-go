@@ -114,7 +114,7 @@ var tables = []string{
 	`CREATE TABLE IF NOT EXISTS bookings (id TEXT PRIMARY KEY, resource_ids TEXT NOT NULL, lead_id TEXT REFERENCES leads(id), start_time TIMESTAMP NOT NULL, end_time TIMESTAMP NOT NULL, status TEXT NOT NULL, shopify_order_id TEXT, appointment_mode TEXT NOT NULL DEFAULT 'IN_PERSON', google_event_id TEXT, google_meet_url TEXT, google_sync_status TEXT NOT NULL DEFAULT 'NOT_SYNCED', google_last_error TEXT, confirmation_email_sent INTEGER NOT NULL DEFAULT 0, link_added_email_sent INTEGER NOT NULL DEFAULT 0, created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP)`,
 	// The SHA-256 of each pending hold's secret, which release and free confirm require.
 	`CREATE TABLE IF NOT EXISTS booking_holds (booking_id TEXT PRIMARY KEY, secret_hash TEXT NOT NULL, created_at TIMESTAMP NOT NULL)`,
-	`CREATE TABLE IF NOT EXISTS sales (id TEXT PRIMARY KEY, lead_id TEXT, booking_id TEXT, shopify_order_id TEXT NOT NULL UNIQUE, total_amount TEXT NOT NULL, status TEXT NOT NULL, products TEXT NOT NULL, appointment_intent INTEGER NOT NULL DEFAULT 0, created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP)`,
+	`CREATE TABLE IF NOT EXISTS sales (id TEXT PRIMARY KEY, lead_id TEXT, booking_id TEXT, shopify_order_id TEXT NOT NULL UNIQUE, total_amount TEXT NOT NULL, status TEXT NOT NULL, products TEXT NOT NULL, appointment_intent INTEGER NOT NULL DEFAULT 0, created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, trace_id TEXT, refunded_amount TEXT NOT NULL DEFAULT '0')`,
 	`CREATE VIRTUAL TABLE IF NOT EXISTS pane_content_fts USING fts5(pane_id UNINDEXED, content, tokenize = 'porter unicode61')`,
 	`CREATE VIRTUAL TABLE IF NOT EXISTS storyfragment_metadata_fts USING fts5(storyfragment_id UNINDEXED, content, tokenize = 'porter unicode61')`,
 	`CREATE VIRTUAL TABLE IF NOT EXISTS resource_body_fts USING fts5(resource_id UNINDEXED, content, tokenize = 'porter unicode61')`,
@@ -180,6 +180,22 @@ var tables = []string{
 		sent_at TIMESTAMP,
 		last_error TEXT,
 		created_at TIMESTAMP NOT NULL,
+		updated_at TIMESTAMP NOT NULL
+	)`,
+	`CREATE TABLE IF NOT EXISTS shopify_webhooks (
+		webhook_id TEXT PRIMARY KEY,
+		topic TEXT NOT NULL,
+		event_id TEXT,
+		shop_domain TEXT,
+		triggered_at TEXT,
+		body TEXT NOT NULL,
+		status TEXT NOT NULL,
+		attempts INTEGER NOT NULL DEFAULT 0,
+		next_run_at TIMESTAMP NOT NULL,
+		claimed_at TIMESTAMP,
+		processed_at TIMESTAMP,
+		last_error TEXT,
+		received_at TIMESTAMP NOT NULL,
 		updated_at TIMESTAMP NOT NULL
 	)`,
 	`CREATE TABLE IF NOT EXISTS bunny_webhook_events (
@@ -273,6 +289,7 @@ var indexes = []string{
 	`CREATE INDEX IF NOT EXISTS idx_bookings_time ON bookings(start_time, end_time)`,
 	`CREATE INDEX IF NOT EXISTS idx_bookings_status ON bookings(status)`,
 	`CREATE INDEX IF NOT EXISTS idx_sales_created_at ON sales(created_at DESC)`,
+	`CREATE INDEX IF NOT EXISTS idx_sales_trace_id ON sales(trace_id)`,
 	`CREATE UNIQUE INDEX IF NOT EXISTS idx_admins_one_main ON admins(is_main) WHERE is_main = 1`,
 	`CREATE INDEX IF NOT EXISTS idx_admin_tokens_admin ON admin_tokens(admin_id)`,
 	`CREATE INDEX IF NOT EXISTS idx_admin_tokens_expires ON admin_tokens(expires_at)`,
@@ -281,5 +298,6 @@ var indexes = []string{
 	`CREATE INDEX IF NOT EXISTS idx_vpj_due ON video_pipeline_jobs(stage, next_run_at)`,
 	`CREATE INDEX IF NOT EXISTS idx_vpj_aai ON video_pipeline_jobs(aai_transcript_id)`,
 	`CREATE INDEX IF NOT EXISTS idx_email_outbox_due ON email_outbox(status, next_run_at)`,
+	`CREATE INDEX IF NOT EXISTS idx_shopify_webhooks_due ON shopify_webhooks(status, next_run_at)`,
 	`CREATE INDEX IF NOT EXISTS idx_transcript_moments_t ON transcript_moments(transcript_id, position)`,
 }

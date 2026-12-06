@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/AtRiskMedia/tractstack-go/internal/domain/entities/booking"
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/entities/content"
 	saleEntity "github.com/AtRiskMedia/tractstack-go/internal/domain/entities/sale"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
@@ -16,9 +17,11 @@ import (
 )
 
 // ShopifyPaidOrder captures the fields used from Shopify's orders/paid REST webhook.
+// Ids are decoded into int64: Shopify ids pass 2^53, so never through float64.
 type ShopifyPaidOrder struct {
 	ID             int64                  `json:"id"`
 	TotalPrice     string                 `json:"total_price"`
+	Currency       string                 `json:"currency"`
 	NoteAttributes []ShopifyNoteAttribute `json:"note_attributes"`
 	LineItems      []ShopifyPaidOrderLine `json:"line_items"`
 }
@@ -60,8 +63,15 @@ func NewSaleService(resourceService *ResourceService, bookingService *BookingSer
 	}
 }
 
-// ProcessOrdersPaid persists the paid order receipt, confirms associated bookings, and reports true orphan payments.
+// ProcessOrdersPaid records the paid order as a sale and confirms the booking its trace
+// id attribute names, when the order's lines cover that booking. Every order is
+// recorded, also one with no trace id, an unknown trace id or untracked lines; what
+// cannot confirm a booking is reported to the admin, once per order. A nil error means
+// the delivery is done; an error means it should be retried.
 func (s *SaleService) ProcessOrdersPaid(tenantCtx *tenant.Context, order ShopifyPaidOrder) error {
+	if order.ID <= 0 {
+		return fmt.Errorf("%w: orders/paid without an order id", ErrWebhookPayload)
+	}
 	attrs := make(map[string]string, len(order.NoteAttributes))
 	for _, attr := range order.NoteAttributes {
 		attrs[attr.Name] = attr.Value
@@ -71,18 +81,25 @@ func (s *SaleService) ProcessOrdersPaid(tenantCtx *tenant.Context, order Shopify
 	if traceID == "" {
 		traceID = strings.TrimSpace(attrs["Trace ID"])
 	}
-	if traceID == "" {
-		return fmt.Errorf("orders/paid missing bookingId trace attribute")
-	}
-
 	hasAppointmentIntent := attrs["Appointment Date"] != "" ||
 		attrs["Appointment Time"] != "" ||
 		attrs["Appointment Mode"] != ""
+	orderID := strconv.FormatInt(order.ID, 10)
 
-	repo := tenantCtx.BookingRepo()
-	b, err := repo.FindByID(tenantCtx.TenantID, traceID)
+	// A sale already stored means this order was handled before: a redelivery, or the
+	// same event through a second subscription. The admin is told only the first time.
+	existing, err := tenantCtx.SaleRepo().FindByShopifyOrderID(tenantCtx.TenantID, orderID)
 	if err != nil {
-		return fmt.Errorf("failed to retrieve booking for paid order: %w", err)
+		return fmt.Errorf("failed to look up the sale of the paid order: %w", err)
+	}
+	firstTime := existing == nil
+
+	var b *booking.Booking
+	if traceID != "" {
+		b, err = tenantCtx.BookingRepo().FindByID(tenantCtx.TenantID, traceID)
+		if err != nil {
+			return fmt.Errorf("failed to retrieve booking for paid order: %w", err)
+		}
 	}
 
 	leadID := strings.TrimSpace(attrs["leadId"])
@@ -90,52 +107,79 @@ func (s *SaleService) ProcessOrdersPaid(tenantCtx *tenant.Context, order Shopify
 		leadID = b.LeadID
 	}
 
-	products, err := s.buildSaleProductLines(tenantCtx, order.LineItems)
+	products, err := s.resourceService.GetByCategory(tenantCtx, "product")
 	if err != nil {
-		return err
+		return fmt.Errorf("failed to load products for the paid order: %w", err)
 	}
+	lines := s.buildSaleProductLines(tenantCtx, products, order)
 
 	var bookingID *string
 	if b != nil {
 		bookingID = &traceID
 	}
-
-	orderID := strconv.FormatInt(order.ID, 10)
 	sale := &saleEntity.Sale{
-		ID:                traceID,
+		ID:                orderID,
+		TraceID:           traceID,
 		LeadID:            leadID,
 		BookingID:         bookingID,
 		ShopifyOrderID:    orderID,
 		TotalAmount:       order.TotalPrice,
 		Status:            saleEntity.SaleStatusPaid,
-		Products:          products,
+		Products:          lines,
 		AppointmentIntent: hasAppointmentIntent,
 	}
-
 	if err := tenantCtx.SaleRepo().UpsertByShopifyOrderID(tenantCtx.TenantID, sale); err != nil {
 		return fmt.Errorf("failed to upsert paid sale: %w", err)
 	}
 
-	if b != nil {
-		err := s.bookingService.ConfirmBooking(tenantCtx, traceID, orderID)
-		if errors.Is(err, ErrBookingNotPending) {
-			// Cancelled, or confirmed by another order: the payment has no booking to
-			// confirm. Answering an error would only make Shopify retry it.
-			s.logger.System().Warn("Paid order for a booking that is no longer pending", "tenantId", tenantCtx.TenantID, "traceId", traceID, "shopifyOrderId", orderID)
+	if b == nil {
+		if hasAppointmentIntent && firstTime {
 			s.enqueueOrphanedPaymentEmail(tenantCtx, traceID, orderID)
-			return nil
-		}
-		if err != nil {
-			return fmt.Errorf("failed to confirm booking from paid order: %w", err)
 		}
 		return nil
 	}
 
-	if hasAppointmentIntent {
-		s.enqueueOrphanedPaymentEmail(tenantCtx, traceID, orderID)
+	covered, err := s.bookingService.bookingPaidBy(tenantCtx, b.ResourceIDs, products, lines)
+	if err != nil {
+		return err
+	}
+	if !covered {
+		s.logger.System().Warn("Paid order does not cover its booking; the booking was not confirmed", "tenantId", tenantCtx.TenantID, "traceId", traceID, "shopifyOrderId", orderID)
+		if firstTime {
+			s.enqueuePaymentReviewEmail(tenantCtx, traceID, orderID, "The order's items do not cover the booked services, so the booking was not confirmed. The hold will expire unless you confirm or rebook the customer.")
+		}
+		return nil
 	}
 
+	err = s.bookingService.ConfirmPaidBooking(tenantCtx, traceID, orderID)
+	switch {
+	case errors.Is(err, ErrBookingNotConfirmable):
+		s.logger.System().Warn("Paid order for a booking it cannot confirm", "tenantId", tenantCtx.TenantID, "traceId", traceID, "shopifyOrderId", orderID, "bookingStatus", b.Status)
+		if firstTime {
+			s.enqueuePaymentReviewEmail(tenantCtx, traceID, orderID, notConfirmableReason(b))
+		}
+		return nil
+	case errors.Is(err, ErrBookingNotFound):
+		// The hold was removed after it was read: the same as an expired hold.
+		if firstTime {
+			s.enqueueOrphanedPaymentEmail(tenantCtx, traceID, orderID)
+		}
+		return nil
+	case err != nil:
+		return fmt.Errorf("failed to confirm booking from paid order: %w", err)
+	}
 	return nil
+}
+
+// notConfirmableReason says why a paid order left its booking as it was.
+func notConfirmableReason(b *booking.Booking) string {
+	if b.Status == booking.StatusConfirmed && b.ShopifyOrderID != nil {
+		return fmt.Sprintf("The booking is already confirmed by order %s, so this payment did not confirm it.", *b.ShopifyOrderID)
+	}
+	if b.Status == booking.StatusCancelled {
+		return "The booking was cancelled before this payment was processed, so it was not confirmed again."
+	}
+	return "The booking is no longer waiting for payment, so this payment did not confirm it."
 }
 
 // List returns the paginated sales list with computed dashboard tags.
@@ -165,58 +209,55 @@ func (s *SaleService) GetMetrics(tenantCtx *tenant.Context) (*saleEntity.SaleMet
 	return metrics, nil
 }
 
-func (s *SaleService) buildSaleProductLines(tenantCtx *tenant.Context, lines []ShopifyPaidOrderLine) ([]saleEntity.SaleProductLine, error) {
-	products := make([]saleEntity.SaleProductLine, 0, len(lines))
-	for _, line := range lines {
-		productLine, err := s.variantToProductResource(tenantCtx, line)
-		if err != nil {
-			return nil, err
-		}
-		products = append(products, productLine)
+// buildSaleProductLines maps each paid line to the imported product that has its variant.
+// The products are read once per order by the caller. A product whose shopifyData cannot
+// be read is skipped with one Warn; a line no product has is kept with an empty
+// resourceId, so the sale is recorded either way.
+func (s *SaleService) buildSaleProductLines(tenantCtx *tenant.Context, products []*content.ResourceNode, order ShopifyPaidOrder) []saleEntity.SaleProductLine {
+	type parsedProduct struct {
+		node *content.ResourceNode
+		data map[string]any
 	}
-	return products, nil
-}
-
-func (s *SaleService) variantToProductResource(tenantCtx *tenant.Context, line ShopifyPaidOrderLine) (saleEntity.SaleProductLine, error) {
-	paidVariantGID := fmt.Sprintf("gid://shopify/ProductVariant/%d", line.VariantID)
-	numericID := strconv.FormatInt(line.VariantID, 10)
-
-	products, err := s.resourceService.GetByCategory(tenantCtx, "product")
-	if err != nil {
-		return saleEntity.SaleProductLine{}, err
-	}
-
+	parsed := make([]parsedProduct, 0, len(products))
 	for _, product := range products {
 		if product == nil {
 			continue
 		}
-		parsed, err := parseShopifyData(product)
+		data, err := parseShopifyData(product)
 		if err != nil {
-			return saleEntity.SaleProductLine{}, err
-		}
-		if !shopifyDataHasVariant(parsed, paidVariantGID, numericID) {
+			s.logger.System().Warn("Skipped a product whose Shopify data cannot be read", "tenantId", tenantCtx.TenantID, "resourceId", product.ID, "error", err)
 			continue
 		}
-
-		gid, _ := product.OptionsPayload["gid"].(string)
-		currencyCode := strings.TrimSpace(line.PriceSet.ShopMoney.CurrencyCode)
-		if currencyCode == "" {
-			currencyCode = "USD"
-		}
-
-		return saleEntity.SaleProductLine{
-			ResourceID:    product.ID,
-			GID:           gid,
-			VariantID:     paidVariantGID,
-			Quantity:      line.Quantity,
-			Title:         line.Title,
-			Price:         line.Price,
-			CurrencyCode:  currencyCode,
-			IsLocalPickup: isPickupVariant(parsed, paidVariantGID),
-		}, nil
+		parsed = append(parsed, parsedProduct{node: product, data: data})
 	}
 
-	return saleEntity.SaleProductLine{}, fmt.Errorf("failed to map Shopify variant %s to a product resource", paidVariantGID)
+	lines := make([]saleEntity.SaleProductLine, 0, len(order.LineItems))
+	for _, item := range order.LineItems {
+		variantGID := fmt.Sprintf("gid://shopify/ProductVariant/%d", item.VariantID)
+		currencyCode := strings.TrimSpace(item.PriceSet.ShopMoney.CurrencyCode)
+		if currencyCode == "" {
+			currencyCode = strings.TrimSpace(order.Currency)
+		}
+		line := saleEntity.SaleProductLine{
+			VariantID:    variantGID,
+			Quantity:     item.Quantity,
+			Title:        item.Title,
+			Price:        item.Price,
+			CurrencyCode: currencyCode,
+		}
+		numericID := strconv.FormatInt(item.VariantID, 10)
+		for _, product := range parsed {
+			if !shopifyDataHasVariant(product.data, variantGID, numericID) {
+				continue
+			}
+			line.ResourceID = product.node.ID
+			line.GID, _ = product.node.OptionsPayload["gid"].(string)
+			line.IsLocalPickup = isPickupVariant(product.data, variantGID, numericID)
+			break
+		}
+		lines = append(lines, line)
+	}
+	return lines
 }
 
 func parseShopifyData(product *content.ResourceNode) (map[string]any, error) {
@@ -231,20 +272,33 @@ func parseShopifyData(product *content.ResourceNode) (map[string]any, error) {
 	return parsed, nil
 }
 
+// variantMatches reports whether a stored variant id is the paid variant: the same GID,
+// or a last path segment equal to the numeric id. A suffix is not enough (variant 123 is
+// not …/9123).
+func variantMatches(id, variantGID, numericID string) bool {
+	if id == variantGID {
+		return true
+	}
+	if i := strings.LastIndex(id, "/"); i >= 0 {
+		return id[i+1:] == numericID
+	}
+	return id == numericID
+}
+
 func shopifyDataHasVariant(parsed map[string]any, variantGID, numericID string) bool {
 	for _, variant := range toMapSlice(parsed["variants"]) {
 		id, _ := variant["id"].(string)
-		if id == variantGID || strings.HasSuffix(id, numericID) {
+		if variantMatches(id, variantGID, numericID) {
 			return true
 		}
 	}
 	return false
 }
 
-func isPickupVariant(parsed map[string]any, paidVariantGID string) bool {
+func isPickupVariant(parsed map[string]any, variantGID, numericID string) bool {
 	for _, variant := range toMapSlice(parsed["variants"]) {
 		id, _ := variant["id"].(string)
-		if id != paidVariantGID {
+		if !variantMatches(id, variantGID, numericID) {
 			continue
 		}
 		for _, option := range toMapSlice(variant["selectedOptions"]) {
@@ -279,20 +333,36 @@ func buildSaleTags(item *saleEntity.SaleListItem) []string {
 	return tags
 }
 
-func (s *SaleService) enqueueOrphanedPaymentEmail(tenantCtx *tenant.Context, traceID, orderID string) {
-	s.logger.System().Error("ORPHANED PAYMENT: User paid for an expired booking hold", "traceId", traceID, "shopifyOrderId", orderID)
+// enqueuePaymentReviewEmail tells the admin a paid order did not confirm its booking,
+// and why.
+func (s *SaleService) enqueuePaymentReviewEmail(tenantCtx *tenant.Context, traceID, orderID, reason string) {
+	s.enqueueAdminEmail(tenantCtx, "payment-review", map[string]any{
+		"TraceID":        traceID,
+		"ShopifyOrderID": orderID,
+		"Reason":         reason,
+	})
+}
+
+// enqueueAdminEmail queues a shopify-category email to the tenant's admin, when there is
+// one, and logs a failure to queue it.
+func (s *SaleService) enqueueAdminEmail(tenantCtx *tenant.Context, templateName string, data map[string]any) {
 	if s.emailWorker == nil || tenantCtx.Config.BrandConfig == nil || tenantCtx.Config.BrandConfig.AdminEmail == "" {
 		return
 	}
 	if err := s.emailWorker.Enqueue(tenantCtx, EmailJob{
 		To:           []string{tenantCtx.Config.BrandConfig.AdminEmail},
 		Category:     "shopify",
-		TemplateName: "orphaned-payment",
-		Data: map[string]any{
-			"TraceID":        traceID,
-			"ShopifyOrderID": orderID,
-		},
+		TemplateName: templateName,
+		Data:         data,
 	}); err != nil {
-		s.logger.System().Error("Failed to queue orphaned payment email", "tenantId", tenantCtx.TenantID, "traceId", traceID, "error", err)
+		s.logger.System().Error("Failed to queue admin email", "tenantId", tenantCtx.TenantID, "template", templateName, "error", err)
 	}
+}
+
+func (s *SaleService) enqueueOrphanedPaymentEmail(tenantCtx *tenant.Context, traceID, orderID string) {
+	s.logger.System().Error("ORPHANED PAYMENT: User paid for an expired booking hold", "traceId", traceID, "shopifyOrderId", orderID)
+	s.enqueueAdminEmail(tenantCtx, "orphaned-payment", map[string]any{
+		"TraceID":        traceID,
+		"ShopifyOrderID": orderID,
+	})
 }

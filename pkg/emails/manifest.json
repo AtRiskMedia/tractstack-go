@@ -21,6 +21,16 @@
       "adminTitle": "Orphaned Payment"
     },
     {
+      "category": "shopify",
+      "name": "payment-review",
+      "adminTitle": "Payment Needs Review"
+    },
+    {
+      "category": "shopify",
+      "name": "webhook-failed",
+      "adminTitle": "Shopify Webhook Failed"
+    },
+    {
       "category": "system",
       "name": "admin-password-reset",
       "adminTitle": "Admin Password Reset"

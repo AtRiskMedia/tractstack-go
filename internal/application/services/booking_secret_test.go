@@ -97,7 +97,7 @@ func TestConfirmFreeRequiresSecret(t *testing.T) {
 func TestConfirmPaidRemovesHoldRow(t *testing.T) {
 	service, tenantCtx, _, _ := setupBookingServiceTest(t)
 	storeTestBooking(t, tenantCtx, "paid", booking.StatusPending, booking.AppointmentModeInPerson, bookingTestSlot())
-	if err := service.ConfirmBooking(tenantCtx, "paid", "3001"); err != nil {
+	if err := service.ConfirmPaidBooking(tenantCtx, "paid", "3001"); err != nil {
 		t.Fatal(err)
 	}
 	waitForGoogleSync(t, tenantCtx, "paid", booking.GoogleSyncSynced)

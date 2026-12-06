@@ -398,7 +398,7 @@ func TestEmailOutboxResetsInterruptedSend(t *testing.T) {
 	}
 }
 
-// testEmailData is what the six callers put in their jobs, by template (booking data as
+// testEmailData is what the callers put in their jobs, by template (booking data as
 // buildBookingTemplateData and buildBookingEmailData build it).
 func testEmailData() map[string]map[string]any {
 	booking := map[string]any{
@@ -421,6 +421,8 @@ func testEmailData() map[string]map[string]any {
 		"bookings/booking-remote-confirmed": booking,
 		"bookings/booking-cancelled":        {"LeadName": "Ada", "ShopifyOrderID": "01JTRACE"},
 		"shopify/orphaned-payment":          {"TraceID": "01JTRACE", "ShopifyOrderID": "1001"},
+		"shopify/payment-review":            {"TraceID": "01JTRACE", "ShopifyOrderID": "1001", "Reason": "The booking was cancelled before this payment was processed, so it was not confirmed again."},
+		"shopify/webhook-failed":            {"Topic": "orders/paid", "WebhookID": "wh-1", "LastError": "database is locked"},
 	}
 }
 
