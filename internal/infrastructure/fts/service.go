@@ -4,9 +4,13 @@ package fts
 
 import (
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/entities/rendering"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
@@ -73,286 +77,208 @@ var (
 	markdownRegex = regexp.MustCompile("(?m)`{3,}.*?`{3,}|`[^`]+`|" + // Code blocks and inline code
 		"#{1,6} |" + // Headers
 		"\\*\\*|__|\\*|_|~~|" + // Bold, italic, strikethrough
-		"\\[[^\\]]+\\]\\([^\\)]+\\)|" + // Links
-		"!\\[[^\\]]+\\]\\([^\\)]+\\)|" + // Images
+		"!\\[[^\\]]*\\]\\([^\\)]+\\)|" + // Images
 		"^\\s*[-*+] |^\\s*[0-9]+\\. ") // List items
 
-	// emojiRegex removes emojis and Unicode symbols that don't add search value
-	emojiRegex = regexp.MustCompile(`[\x{1F600}-\x{1F64F}]|[\x{1F300}-\x{1F5FF}]|[\x{1F680}-\x{1F6FF}]|[\x{1F1E0}-\x{1F1FF}]|[\x{2600}-\x{26FF}]|[\x{2700}-\x{27BF}]|[\x{1F900}-\x{1F9FF}]|[\x{1FA70}-\x{1FAFF}]`)
-
-	// punctuationRegex removes most punctuation but preserves apostrophes
-	punctuationRegex = regexp.MustCompile(`[^\w\s'-]`)
-
-	// standaloneNumberRegex removes standalone numbers but keeps numbers within words
-	standaloneNumberRegex = regexp.MustCompile(`\b\d+\b`)
+	// linkRegex finds a markdown link, whose text stays. It runs after markdownRegex, which
+	// removes images
+	linkRegex = regexp.MustCompile(`\[([^\]]+)\]\([^\)]+\)`)
 
 	// htmlTagRegex removes any HTML tags that might be present
 	htmlTagRegex = regexp.MustCompile(`<[^>]*>`)
 
 	// urlRegex removes URLs
 	urlRegex = regexp.MustCompile(`https?://[^\s]+`)
-
-	// specialCharsRegex removes remaining special characters that add noise
-	specialCharsRegex = regexp.MustCompile(`[^\w\s]`)
-
-	// whitespaceRegex normalizes whitespace
-	whitespaceRegex = regexp.MustCompile(`\s+`)
-
-	// numericOnlyRegex checks if a word is purely numeric
-	numericOnlyRegex = regexp.MustCompile(`^\d+$`)
 )
 
-// Configuration constants for sanitization behavior
+// Limits of a word the index holds.
 const (
-	minWordLength     = 3    // Minimum word length to include in index
-	maxWordLength     = 50   // Maximum word length to prevent indexing of malformed content
-	removeStopWords   = true // Whether to filter out stop words
-	removeEmojis      = true // Whether to remove emojis and symbols
-	removePunctuation = true // Whether to remove punctuation
-	removeNumbers     = true // Whether to remove standalone numbers
-	removeHTML        = true // Whether to remove HTML tags
-	removeURLs        = true // Whether to remove URLs
+	minWordBytes   = 3  // 3 Latin letters; one or two letters of a script with longer encodings
+	maxWordLetters = 50 // longer runs are malformed content
 )
 
-// sanitizeMarkdown strips markdown and prepares text for FTS indexing with comprehensive cleaning.
-func (s *Service) sanitizeMarkdown(input string) string {
-	if input == "" {
+// splitWords lower-cases text and cuts it into runs of letters, marks and digits.
+func splitWords(text string) []string {
+	return strings.FieldsFunc(strings.ToLower(text), func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsMark(r) && !unicode.IsNumber(r)
+	})
+}
+
+// indexable reports whether the index holds word. Queries ask it too: a word the index
+// never holds must not be required of a match.
+func indexable(word string) bool {
+	if len(word) < minWordBytes || utf8.RuneCountInString(word) > maxWordLetters || stopWords[word] {
+		return false
+	}
+	first, _ := utf8.DecodeRuneInString(word)
+	return strings.TrimFunc(word, unicode.IsNumber) != "" && strings.Trim(word, string(first)) != ""
+}
+
+// SearchText returns the words of content that the index holds, or "" when there is none.
+func SearchText(content string) string {
+	text := urlRegex.ReplaceAllString(content, " ")
+	text = htmlTagRegex.ReplaceAllString(text, " ")
+	text = markdownRegex.ReplaceAllString(text, " ")
+	text = linkRegex.ReplaceAllString(text, " $1 ")
+	return strings.Join(slices.DeleteFunc(splitWords(text), func(word string) bool { return !indexable(word) }), " ")
+}
+
+// maxQueryLetters bounds the text a search reads. The cost of an FTS5 query grows with the
+// square of its words, and a request can carry a megabyte of them.
+const maxQueryLetters = 100
+
+// LimitQuery cuts what a visitor typed to its first maxQueryLetters characters.
+func LimitQuery(input string) string {
+	if letters := []rune(input); len(letters) > maxQueryLetters {
+		return string(letters[:maxQueryLetters])
+	}
+	return input
+}
+
+// BuildMatchQuery turns what a visitor typed into an FTS5 query that cannot fail to parse:
+// every word quoted, all of them required, the last one a prefix because it may still be
+// being typed. Words the index never holds are left out. When only such words were typed
+// the last one is kept as a prefix ("the" may become "theme"). "" means nothing to search.
+func BuildMatchQuery(input string) string {
+	words := splitWords(LimitQuery(input))
+	if len(words) == 0 {
 		return ""
 	}
-
-	text := input
-
-	// Step 1: Remove URLs (do this early to avoid breaking other patterns)
-	if removeURLs {
-		text = urlRegex.ReplaceAllString(text, " ")
-	}
-
-	// Step 2: Remove HTML tags (in case any slipped through)
-	if removeHTML {
-		text = htmlTagRegex.ReplaceAllString(text, " ")
-	}
-
-	// Step 3: Remove markdown formatting
-	text = markdownRegex.ReplaceAllString(text, " ")
-
-	// Step 4: Remove emojis and Unicode symbols
-	if removeEmojis {
-		text = emojiRegex.ReplaceAllString(text, " ")
-	}
-
-	// Step 5: Remove punctuation (keeping apostrophes and hyphens)
-	if removePunctuation {
-		text = punctuationRegex.ReplaceAllString(text, " ")
-	}
-
-	// Step 6: Remove standalone numbers
-	if removeNumbers {
-		text = standaloneNumberRegex.ReplaceAllString(text, " ")
-	}
-
-	// Step 7: Remove any remaining special characters
-	text = specialCharsRegex.ReplaceAllString(text, " ")
-
-	// Step 8: Normalize whitespace and convert to lowercase
-	text = strings.ToLower(text)
-	text = whitespaceRegex.ReplaceAllString(text, " ")
-	text = strings.TrimSpace(text)
-
-	// Step 9: Split into words and filter
-	words := strings.Fields(text)
-	var filteredWords []string
-
+	last := words[len(words)-1]
+	var terms []string
 	for _, word := range words {
-		// Skip empty words
-		if word == "" {
-			continue
+		if indexable(word) {
+			terms = append(terms, `"`+word+`"`)
 		}
-
-		// Skip words that are too short or too long
-		if len(word) < minWordLength || len(word) > maxWordLength {
-			continue
-		}
-
-		// Skip stop words
-		if removeStopWords && stopWords[word] {
-			continue
-		}
-
-		// Skip words that are purely numeric after cleaning
-		if numericOnlyRegex.MatchString(word) {
-			continue
-		}
-
-		// Skip words with only repeated characters (e.g., "aaa", "---")
-		if isRepeatedChars(word) {
-			continue
-		}
-
-		filteredWords = append(filteredWords, word)
 	}
-
-	// Step 10: Join back with single spaces
-	result := strings.Join(filteredWords, " ")
-
-	// Log the sanitization for debugging if the result is significantly different
-	if s.logger != nil && len(result) < len(input)/2 {
-		s.logger.Database().Debug("Significant content reduction during FTS sanitization",
-			"originalLength", len(input),
-			"sanitizedLength", len(result),
-			"wordsFiltered", len(words)-len(filteredWords),
-		)
+	switch {
+	case indexable(last):
+		terms[len(terms)-1] += "*"
+	case len(terms) == 0 && len(last) >= minWordBytes:
+		terms = []string{`"` + last + `"*`}
 	}
-
-	return result
+	return strings.Join(terms, " ")
 }
 
-// isRepeatedChars checks if a word consists of only repeated characters
-func isRepeatedChars(word string) bool {
-	if len(word) < 3 {
-		return false
+// PaneText returns the text a visitor reads in a pane: the text of its HTML for a creative
+// pane, else its markdown.
+func PaneText(optionsPayload map[string]any, markdownBody string) string {
+	stored, ok := optionsPayload["htmlAst"]
+	if !ok {
+		return markdownBody
 	}
-
-	firstChar := word[0]
-	for i := 1; i < len(word); i++ {
-		if word[i] != firstChar {
-			return false
-		}
+	var ast rendering.HTMLAST
+	data, _ := json.Marshal(stored)
+	if err := json.Unmarshal(data, &ast); err != nil {
+		return markdownBody
 	}
-	return true
-}
-
-// IndexPaneContent sanitizes and indexes the body of a markdown pane.
-func (s *Service) IndexPaneContent(tx *sql.Tx, paneID, content string) error {
-	sanitizedContent := s.sanitizeMarkdown(content)
-	if sanitizedContent == "" {
-		// If there's no content after sanitization, ensure any old index entry is gone.
-		return s.DeletePaneContent(tx, paneID)
-	}
-
-	query := `INSERT INTO pane_content_fts (rowid, pane_id, content) VALUES ((SELECT rowid FROM pane_content_fts WHERE pane_id = ?), ?, ?)`
-	_, err := tx.Exec(query, paneID, paneID, sanitizedContent)
-	if err != nil {
-		// This is an upsert pattern for FTS5. The first failure means the row doesn't exist, so we try an insert.
-		query = `INSERT INTO pane_content_fts (pane_id, content) VALUES (?, ?)`
-		if _, err := tx.Exec(query, paneID, sanitizedContent); err != nil {
-			s.logger.Database().Error("Failed to insert into pane_content_fts", "error", err, "paneId", paneID)
-			return fmt.Errorf("failed to insert pane FTS content for pane %s: %w", paneID, err)
-		}
-	}
-	return nil
-}
-
-// IndexHTMLAST extracts text from the AST and indexes it using the standard pane indexer.
-func (s *Service) IndexHTMLAST(tx *sql.Tx, paneID string, ast *rendering.HTMLAST) error {
-	if ast == nil {
-		return s.DeletePaneContent(tx, paneID)
-	}
-
 	var sb strings.Builder
 	for _, node := range ast.Tree {
-		s.extractTextFromHTMLAST(&sb, node)
+		extractText(&sb, node)
 	}
-
-	// Pass the raw text to IndexPaneContent, which handles sanitization and DB upsert
-	return s.IndexPaneContent(tx, paneID, sb.String())
+	return sb.String()
 }
 
-// extractTextFromHTMLAST walks the AST and extracts text nodes, adding spacing for blocks.
-func (s *Service) extractTextFromHTMLAST(sb *strings.Builder, node rendering.HTMLASTNode) {
-	if node.Tag == "text" {
+func extractText(sb *strings.Builder, node rendering.HTMLASTNode) {
+	switch node.Tag {
+	case "text":
 		sb.WriteString(node.Text)
 		sb.WriteString(" ")
-		return
-	}
-
-	// Add space before block elements to ensure word separation (e.g. </div><div>)
-	if isBlockElement(node.Tag) {
-		sb.WriteString(" ")
-	}
-
-	for _, child := range node.Children {
-		s.extractTextFromHTMLAST(sb, child)
-	}
-
-	// Add space after block elements
-	if isBlockElement(node.Tag) {
-		sb.WriteString(" ")
-	}
-}
-
-func isBlockElement(tag string) bool {
-	switch tag {
-	case "div", "p", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "li", "section", "article", "blockquote", "main", "aside", "header", "footer", "nav":
-		return true
+	case "style", "script":
 	default:
-		return false
+		for _, child := range node.Children {
+			extractText(sb, child)
+		}
 	}
 }
 
-// IndexStoryFragmentMetadata sanitizes and indexes the title and description of a story fragment.
-func (s *Service) IndexStoryFragmentMetadata(tx *sql.Tx, sfID, title, description string) error {
-	combinedContent := s.sanitizeMarkdown(title + " " + description)
-	if combinedContent == "" {
-		return s.DeleteStoryFragmentMetadata(tx, sfID)
-	}
-
-	query := `INSERT INTO storyfragment_metadata_fts (rowid, storyfragment_id, content) VALUES ((SELECT rowid FROM storyfragment_metadata_fts WHERE storyfragment_id = ?), ?, ?)`
-	_, err := tx.Exec(query, sfID, sfID, combinedContent)
-	if err != nil {
-		query = `INSERT INTO storyfragment_metadata_fts (storyfragment_id, content) VALUES (?, ?)`
-		if _, err := tx.Exec(query, sfID, combinedContent); err != nil {
-			s.logger.Database().Error("Failed to insert into storyfragment_metadata_fts", "error", err, "storyFragmentId", sfID)
-			return fmt.Errorf("failed to insert storyfragment FTS metadata for storyfragment %s: %w", sfID, err)
+// ResourceBodyText returns the body of a resource, stored as a string or a list of strings.
+func ResourceBodyText(optionsPayload map[string]any) string {
+	switch body := optionsPayload["body"].(type) {
+	case string:
+		return body
+	case []any:
+		var parts []string
+		for _, part := range body {
+			if text, ok := part.(string); ok {
+				parts = append(parts, text)
+			}
 		}
+		return strings.Join(parts, " ")
+	}
+	return ""
+}
+
+// searchTable is one FTS5 table: the id of an item and its words.
+type searchTable struct{ name, idColumn string }
+
+var (
+	paneTable     = searchTable{"pane_content_fts", "pane_id"}
+	pageTable     = searchTable{"storyfragment_metadata_fts", "storyfragment_id"}
+	resourceTable = searchTable{"resource_body_fts", "resource_id"}
+)
+
+// item is a piece of content to index.
+type item struct{ id, content string }
+
+// insertBatch is how many rows one INSERT writes. On Turso every statement is a round trip
+// and a transaction must end within 5 seconds.
+const insertBatch = 100
+
+// insert writes one row per item that has a word to index, and returns how many it wrote.
+func (t searchTable) insert(tx *sql.Tx, items ...item) (int, error) {
+	var args []any
+	for _, i := range items {
+		if text := SearchText(i.content); text != "" {
+			args = append(args, i.id, text)
+		}
+	}
+	for batch := range slices.Chunk(args, 2*insertBatch) {
+		query := `INSERT INTO ` + t.name + ` (` + t.idColumn + `, content) VALUES (?, ?)` + strings.Repeat(`, (?, ?)`, len(batch)/2-1)
+		if _, err := tx.Exec(query, batch...); err != nil {
+			return 0, fmt.Errorf("failed to insert into %s: %w", t.name, err)
+		}
+	}
+	return len(args) / 2, nil
+}
+
+// replaceRow makes content the only row of id, or removes the row when no word of content
+// is indexed. FTS5 has no unique ids, so the old row is deleted first.
+func (s *Service) replaceRow(tx *sql.Tx, table searchTable, id, content string) error {
+	_, err := tx.Exec(`DELETE FROM `+table.name+` WHERE `+table.idColumn+` = ?`, id)
+	if err == nil {
+		_, err = table.insert(tx, item{id, content})
+	}
+	if err != nil {
+		s.logger.Database().Error("Failed to replace a search row", "error", err, "table", table.name, "id", id)
+		return fmt.Errorf("failed to replace the %s row of %s: %w", table.name, id, err)
 	}
 	return nil
 }
 
-// IndexResourceBody sanitizes and indexes the body content of a resource from its options payload.
-func (s *Service) IndexResourceBody(tx *sql.Tx, resourceID, bodyContent string) error {
-	sanitizedContent := s.sanitizeMarkdown(bodyContent)
-	if sanitizedContent == "" {
-		return s.deleteResourceBodyIndex(tx, resourceID)
-	}
-
-	query := `INSERT INTO resource_body_fts (rowid, resource_id, content) VALUES ((SELECT rowid FROM resource_body_fts WHERE resource_id = ?), ?, ?)`
-	_, err := tx.Exec(query, resourceID, resourceID, sanitizedContent)
-	if err != nil {
-		query = `INSERT INTO resource_body_fts (resource_id, content) VALUES (?, ?)`
-		if _, err := tx.Exec(query, resourceID, sanitizedContent); err != nil {
-			s.logger.Database().Error("Failed to insert into resource_body_fts", "error", err, "resourceId", resourceID)
-			return fmt.Errorf("failed to insert resource FTS body for resource %s: %w", resourceID, err)
-		}
-	}
-	return nil
+// IndexPaneContent makes content the search row of a pane.
+func (s *Service) IndexPaneContent(tx *sql.Tx, paneID, content string) error {
+	return s.replaceRow(tx, paneTable, paneID, content)
 }
 
-// DeletePaneContent removes a pane's content from the FTS index.
+// DeletePaneContent removes a pane's search row.
 func (s *Service) DeletePaneContent(tx *sql.Tx, paneID string) error {
-	query := `DELETE FROM pane_content_fts WHERE pane_id = ?`
-	if _, err := tx.Exec(query, paneID); err != nil {
-		s.logger.Database().Error("Failed to delete from pane_content_fts", "error", err, "paneId", paneID)
-		return fmt.Errorf("failed to delete pane FTS content for pane %s: %w", paneID, err)
-	}
-	return nil
+	return s.replaceRow(tx, paneTable, paneID, "")
 }
 
-// DeleteStoryFragmentMetadata removes a story fragment's metadata from the FTS index.
-func (s *Service) DeleteStoryFragmentMetadata(tx *sql.Tx, sfID string) error {
-	query := `DELETE FROM storyfragment_metadata_fts WHERE storyfragment_id = ?`
-	if _, err := tx.Exec(query, sfID); err != nil {
-		s.logger.Database().Error("Failed to delete from storyfragment_metadata_fts", "error", err, "storyFragmentId", sfID)
-		return fmt.Errorf("failed to delete storyfragment FTS metadata for storyfragment %s: %w", sfID, err)
-	}
-	return nil
+// IndexStoryFragmentMetadata makes the title and description the search row of a page.
+func (s *Service) IndexStoryFragmentMetadata(tx *sql.Tx, sfID, title, description string) error {
+	return s.replaceRow(tx, pageTable, sfID, pageText(title, description))
 }
 
-// deleteResourceBodyIndex removes a resource's body content from the FTS index.
-func (s *Service) deleteResourceBodyIndex(tx *sql.Tx, resourceID string) error {
-	query := `DELETE FROM resource_body_fts WHERE resource_id = ?`
-	if _, err := tx.Exec(query, resourceID); err != nil {
-		s.logger.Database().Error("Failed to delete from resource_body_fts", "error", err, "resourceId", resourceID)
-		return fmt.Errorf("failed to delete resource FTS body for resource %s: %w", resourceID, err)
-	}
-	return nil
+func pageText(title, description string) string { return title + " " + description }
+
+// IndexResourceBody makes the body the search row of a resource.
+func (s *Service) IndexResourceBody(tx *sql.Tx, resourceID, bodyContent string) error {
+	return s.replaceRow(tx, resourceTable, resourceID, bodyContent)
+}
+
+// DeleteResourceBody removes a resource's search row.
+func (s *Service) DeleteResourceBody(tx *sql.Tx, resourceID string) error {
+	return s.replaceRow(tx, resourceTable, resourceID, "")
 }

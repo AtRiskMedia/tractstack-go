@@ -22,6 +22,102 @@ func NewConverter() *Converter {
 	return &Converter{}
 }
 
+// PaneMarkdown returns the markdown of a pane from its stored options. It is empty for a
+// pane without text nodes, such as a creative pane.
+func (c *Converter) PaneMarkdown(paneID string, optionsPayload map[string]any) (string, error) {
+	nodes, _ := optionsPayload["nodes"].([]any)
+
+	nodeMap := make(map[string]map[string]any)
+	childMap := make(map[string][]string)
+
+	for _, nodeInterface := range nodes {
+		node, ok := nodeInterface.(map[string]any)
+		if !ok {
+			continue
+		}
+		id, idOk := node["id"].(string)
+		if !idOk {
+			continue
+		}
+		nodeMap[id] = node
+		if parentID, parentIDOk := node["parentId"].(string); parentIDOk {
+			childMap[parentID] = append(childMap[parentID], id)
+		}
+	}
+
+	gatherDescendants := func(startNodeID string) []any {
+		var result []any
+		var queue []string
+		queue = append(queue, startNodeID)
+		visited := make(map[string]bool)
+
+		for len(queue) > 0 {
+			currentID := queue[0]
+			queue = queue[1:]
+
+			if visited[currentID] {
+				continue
+			}
+			visited[currentID] = true
+
+			if startNode, ok := nodeMap[currentID]; ok {
+				result = append(result, startNode)
+			}
+
+			if children, ok := childMap[currentID]; ok {
+				queue = append(queue, children...)
+			}
+		}
+		return result
+	}
+
+	var rootContentNodeIDs []string
+	for _, nodeInterface := range nodes {
+		node, _ := nodeInterface.(map[string]any)
+		id, _ := node["id"].(string)
+		parentID, _ := node["parentId"].(string)
+		if parentID == paneID {
+			nodeType, _ := node["nodeType"].(string)
+			if nodeType == "Markdown" || nodeType == "GridLayoutNode" {
+				rootContentNodeIDs = append(rootContentNodeIDs, id)
+			}
+		}
+	}
+
+	var markdownStrings []string
+	for _, rootID := range rootContentNodeIDs {
+		rootNode := nodeMap[rootID]
+		nodeType, _ := rootNode["nodeType"].(string)
+
+		if nodeType == "Markdown" {
+			nodesForConversion := gatherDescendants(rootID)
+			markdownBody, err := c.ConvertNodesToMarkdown(nodesForConversion)
+			if err != nil {
+				return "", err
+			}
+			markdownStrings = append(markdownStrings, markdownBody)
+		} else if nodeType == "GridLayoutNode" {
+			columnIDs := childMap[rootID]
+			for _, columnID := range columnIDs {
+				columnNode, exists := nodeMap[columnID]
+				if !exists {
+					continue
+				}
+				if colNodeType, _ := columnNode["nodeType"].(string); colNodeType == "Markdown" {
+					nodesForConversion := gatherDescendants(columnID)
+					markdownBody, err := c.ConvertNodesToMarkdown(nodesForConversion)
+					if err != nil {
+						return "", err
+					}
+					markdownStrings = append(markdownStrings, markdownBody)
+				}
+			}
+		}
+	}
+
+	return strings.Join(markdownStrings, "\n\n"), nil
+}
+
 // ConvertNodesToMarkdown generates a markdown string from a slice of nodes
 // by first building a tree and then traversing it.
 func (c *Converter) ConvertNodesToMarkdown(nodesData []any) (string, error) {
@@ -114,6 +210,10 @@ func (c *Converter) convertNode(node *Node) string {
 		return c.processHeader(node, "###")
 	case "h4":
 		return c.processHeader(node, "####")
+	case "h5":
+		return c.processHeader(node, "#####")
+	case "h6":
+		return c.processHeader(node, "######")
 	case "p":
 		return c.processParagraph(node)
 	case "ul":
@@ -143,6 +243,9 @@ func (c *Converter) processInline(node *Node) string {
 		return fmt.Sprintf("**%s**", text)
 	case "em":
 		return fmt.Sprintf("*%s*", text)
+	case "a", "button":
+		// Two links side by side read as two words.
+		return " " + text + " "
 	case "code":
 		return fmt.Sprintf("`%s`", text)
 	default:
@@ -167,14 +270,14 @@ func (c *Converter) processList(node *Node, prefix string) string {
 		if liNode.TagName == "li" {
 			var itemContentBuilder strings.Builder
 			for _, contentNode := range liNode.Children {
-				itemContentBuilder.WriteString(strings.TrimSpace(c.convertNode(contentNode)))
+				itemContentBuilder.WriteString(c.convertNode(contentNode))
 			}
 
 			if prefix == "1." {
-				listBuilder.WriteString(fmt.Sprintf("%d. %s\n", itemCount, itemContentBuilder.String()))
+				listBuilder.WriteString(fmt.Sprintf("%d. %s\n", itemCount, strings.TrimSpace(itemContentBuilder.String())))
 				itemCount++
 			} else {
-				listBuilder.WriteString(fmt.Sprintf("%s %s\n", prefix, itemContentBuilder.String()))
+				listBuilder.WriteString(fmt.Sprintf("%s %s\n", prefix, strings.TrimSpace(itemContentBuilder.String())))
 			}
 		}
 	}

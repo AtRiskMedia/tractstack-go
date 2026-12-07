@@ -14,7 +14,6 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/database"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/fts"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 	"github.com/gin-gonic/gin"
 )
 
@@ -303,9 +302,9 @@ func (m *Manager) buildContext(tenantID string) (*Context, error) {
 }
 
 // migrateTenant runs one tenant's boot steps: build its context, create the schema,
-// repair content rows that point at missing rows, seed the main admin row and prime the
-// FTS index if it is empty. Only when every step passes is the context stored. On any failure the tenant's cached context is evicted,
-// so a half-built one is never served (A05-5), and the error is returned.
+// repair content rows that point at missing rows and seed the main admin row. Only when
+// every step passes is the context stored. On any failure the tenant's cached context is
+// evicted, so a half-built one is never served (A05-5), and the error is returned.
 func (m *Manager) migrateTenant(tenantID string) error {
 	ctx, err := m.buildContext(tenantID)
 	if err != nil {
@@ -313,7 +312,7 @@ func (m *Manager) migrateTenant(tenantID string) error {
 		return fmt.Errorf("context: %w", err)
 	}
 
-	// 1. Run schema migrations to ensure all tables and indexes exist (idempotent)
+	// Run schema migrations to ensure all tables and indexes exist (idempotent)
 	tableCreator := database.NewTableCreator()
 	if err := tableCreator.CreateSchema(ctx.Database.Conn); err != nil {
 		m.InvalidateTenantContext(tenantID)
@@ -332,48 +331,6 @@ func (m *Manager) migrateTenant(tenantID string) error {
 	if err := database.EnsureMainAdmin(ctx.Database.Conn, adminEmail); err != nil {
 		m.InvalidateTenantContext(tenantID)
 		return fmt.Errorf("main admin: %w", err)
-	}
-
-	// 2. Check if FTS tables are populated
-	var paneCount, sfCount int
-
-	err = ctx.Database.Conn.QueryRow("SELECT count(*) FROM pane_content_fts").Scan(&paneCount)
-	if err != nil {
-		m.logger.System().Debug("Could not query pane_content_fts table, assuming re-index is needed", "error", err, "tenantId", tenantID)
-		paneCount = 0
-	}
-
-	err = ctx.Database.Conn.QueryRow("SELECT count(*) FROM storyfragment_metadata_fts").Scan(&sfCount)
-	if err != nil {
-		m.logger.System().Debug("Could not query storyfragment_metadata_fts table, assuming re-index is needed", "error", err, "tenantId", tenantID)
-		sfCount = 0
-	}
-
-	needsReindex := false
-	if paneCount == 0 || sfCount == 0 {
-		needsReindex = true
-	}
-
-	// Only check resource_body_fts if COLLECTION_ROUTES is configured
-	if len(config.CollectionRoutes) > 0 {
-		var resourceCount int
-		err = ctx.Database.Conn.QueryRow("SELECT count(*) FROM resource_body_fts").Scan(&resourceCount)
-		if err != nil {
-			m.logger.System().Debug("Could not query resource_body_fts table, assuming re-index is needed", "error", err, "tenantId", tenantID)
-			resourceCount = 0
-		}
-		if resourceCount == 0 {
-			needsReindex = true
-		}
-	}
-
-	// 3. If any FTS tables are empty, trigger a one-time re-index
-	if needsReindex {
-		log.Printf("    %s▒▓ Priming FTS Index for: %s%s", "\033[35;1m", tenantID, "\033[0m")
-		if err := database.ReindexFTSTables(ctx.Database.Conn, m.ftsService, m.logger); err != nil {
-			// Log as a warning but don't prevent startup for FTS failure
-			m.logger.System().Warn("FTS re-indexing failed for tenant", "error", err, "tenantId", tenantID)
-		}
 	}
 
 	m.storeContext(ctx)

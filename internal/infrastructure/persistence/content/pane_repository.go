@@ -143,12 +143,9 @@ func (r *PaneRepository) Store(tenantID string, pane *content.PaneNode, markdown
 		return fmt.Errorf("failed to insert pane: %w", err)
 	}
 
-	// Index content for FTS
-	if pane.MarkdownID != nil && markdownBody != "" {
-		if err := r.ftsService.IndexPaneContent(tx, pane.ID, markdownBody); err != nil {
-			// Log as a warning but do not fail the transaction
-			r.logger.System().Warn("Failed to index new pane content", "error", err, "paneId", pane.ID)
-		}
+	// A failed search row does not fail the save.
+	if err := r.ftsService.IndexPaneContent(tx, pane.ID, fts.PaneText(pane.OptionsPayload, markdownBody)); err != nil {
+		r.logger.System().Warn("Failed to index new pane content", "error", err, "paneId", pane.ID)
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -209,17 +206,9 @@ func (r *PaneRepository) Update(tenantID string, pane *content.PaneNode, markdow
 		}
 	}
 
-	// Index content for FTS
-	if pane.MarkdownID != nil && markdownBody != "" {
-		if err := r.ftsService.IndexPaneContent(tx, pane.ID, markdownBody); err != nil {
-			// Log as a warning but do not fail the transaction
-			r.logger.System().Warn("Failed to index updated pane content", "error", err, "paneId", pane.ID)
-		}
-	} else {
-		// Ensure content is removed from index if markdown is removed
-		if err := r.ftsService.DeletePaneContent(tx, pane.ID); err != nil {
-			r.logger.System().Warn("Failed to delete pane content from index", "error", err, "paneId", pane.ID)
-		}
+	// A failed search row does not fail the save.
+	if err := r.ftsService.IndexPaneContent(tx, pane.ID, fts.PaneText(pane.OptionsPayload, markdownBody)); err != nil {
+		r.logger.System().Warn("Failed to index updated pane content", "error", err, "paneId", pane.ID)
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -680,11 +669,15 @@ func (r *PaneRepository) FindPaneIDsByMarkdownIDs(tenantID string, markdownIDs [
 	return paneIDs, nil
 }
 
-// SearchContent performs a prefix search on the pane_content_fts table.
+// SearchContent finds panes by their text. A pane a visitor cannot open, one that is on no
+// page and is not a context pane, is left out.
 func (r *PaneRepository) SearchContent(_, term string) ([]repositories.FTSResult, error) {
-	query := `SELECT pane_id, rank, snippet(pane_content_fts, 1, '>>>', '<<<', '...', 1) FROM pane_content_fts WHERE content MATCH ? ORDER BY rank LIMIT 10`
-	searchTerm := term + "*"
-	rows, err := r.db.Query(query, searchTerm)
+	match := fts.BuildMatchQuery(term)
+	if match == "" {
+		return nil, nil
+	}
+	query := `SELECT pane_id, rank, snippet(pane_content_fts, 1, '>>>', '<<<', '...', 1) FROM pane_content_fts WHERE content MATCH ? AND pane_id IN (SELECT id FROM panes WHERE is_context_pane = 1 UNION SELECT pane_id FROM storyfragment_panes) ORDER BY rank LIMIT 10`
+	rows, err := r.db.Query(query, match)
 	if err != nil {
 		return nil, fmt.Errorf("failed to search pane content: %w", err)
 	}

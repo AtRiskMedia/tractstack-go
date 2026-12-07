@@ -268,10 +268,6 @@ func TestMigrateTenantRepairsDanglingContent(t *testing.T) {
 	for _, statement := range []string{
 		`INSERT INTO tractstacks (id, title, slug) VALUES ('ts', 'T', 'ts')`,
 		`INSERT INTO storyfragments (id, title, slug, tractstack_id, menu_id) VALUES ('sf', 'Page', 'page', 'ts', 'gone-menu')`,
-		// Search rows, so the boot does not start a re-index (the test manager has no
-		// search service).
-		`INSERT INTO pane_content_fts (pane_id, content) VALUES ('p', 'text')`,
-		`INSERT INTO storyfragment_metadata_fts (storyfragment_id, content) VALUES ('sf', 'Page')`,
 	} {
 		if _, err := loose.Exec(statement); err != nil {
 			t.Fatal(err)

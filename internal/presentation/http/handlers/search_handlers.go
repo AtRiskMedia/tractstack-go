@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/application/services"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/fts"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
 	"github.com/AtRiskMedia/tractstack-go/internal/presentation/http/middleware"
 	"github.com/gin-gonic/gin"
@@ -76,7 +77,7 @@ func (h *SearchHandlers) HandleDiscovery(c *gin.Context) {
 
 	suggestions, err := h.searchService.GetDiscoverSuggestions(tenantCtx, query)
 	if err != nil {
-		h.logger.System().Error("Failed to get discovery suggestions", "error", err, "tenantId", tenantCtx.TenantID, "query", query)
+		h.logger.System().Error("Failed to get discovery suggestions", "error", err, "tenantId", tenantCtx.TenantID, "query", fts.LimitQuery(query))
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to retrieve search suggestions"})
 		return
 	}
@@ -102,7 +103,7 @@ func (h *SearchHandlers) HandleRetrieval(c *gin.Context) {
 
 	results, err := h.searchService.RetrieveFullResults(tenantCtx, term, isTopic)
 	if err != nil {
-		h.logger.System().Error("Failed to retrieve full search results", "error", err, "tenantId", tenantCtx.TenantID, "term", term, "isTopic", isTopic)
+		h.logger.System().Error("Failed to retrieve full search results", "error", err, "tenantId", tenantCtx.TenantID, "term", fts.LimitQuery(term), "isTopic", isTopic)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to retrieve search results"})
 		return
 	}

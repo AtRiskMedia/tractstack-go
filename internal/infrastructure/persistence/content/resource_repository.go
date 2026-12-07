@@ -160,42 +160,9 @@ func (r *ResourceRepository) Store(tenantID string, resource *content.ResourceNo
 		return fmt.Errorf("failed to update file relationships for resource store: %w", err)
 	}
 
-	// FTS Indexing (errors are logged and ignored) - only if category is in COLLECTION_ROUTES
-	shouldIndex := false
-	if len(config.CollectionRoutes) == 0 {
-		// If no collection routes configured, index all resources
-		shouldIndex = true
-	} else if resource.CategorySlug != nil {
-		// Check if this resource's category is in the collection routes
-		for _, route := range config.CollectionRoutes {
-			if *resource.CategorySlug == route {
-				shouldIndex = true
-				break
-			}
-		}
-	}
-
-	if shouldIndex {
-		// Extract body content and index it - handle both string and array formats
-		var bodyText string
-		if body, ok := resource.OptionsPayload["body"].(string); ok && body != "" {
-			bodyText = body
-		} else if bodyArray, ok := resource.OptionsPayload["body"].([]any); ok && len(bodyArray) > 0 {
-			// Convert array of strings to single string
-			var bodyParts []string
-			for _, part := range bodyArray {
-				if partStr, ok := part.(string); ok {
-					bodyParts = append(bodyParts, partStr)
-				}
-			}
-			bodyText = strings.Join(bodyParts, " ")
-		}
-
-		if bodyText != "" {
-			if err := r.ftsService.IndexResourceBody(tx, resource.ID, bodyText); err != nil {
-				r.logger.System().Warn("Failed to index new resource body", "error", err, "resourceId", resource.ID)
-			}
-		}
+	// A failed search row does not fail the save.
+	if err := r.ftsService.IndexResourceBody(tx, resource.ID, fts.ResourceBodyText(resource.OptionsPayload)); err != nil {
+		r.logger.System().Warn("Failed to index new resource body", "error", err, "resourceId", resource.ID)
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -232,16 +199,9 @@ func (r *ResourceRepository) Update(tenantID string, resource *content.ResourceN
 		return fmt.Errorf("failed to update file relationships for resource update: %w", err)
 	}
 
-	// FTS Indexing (errors are logged and ignored)
-	if body, ok := resource.OptionsPayload["body"].(string); ok && body != "" {
-		if err := r.ftsService.IndexResourceBody(tx, resource.ID, body); err != nil {
-			r.logger.System().Warn("Failed to index updated resource body", "error", err, "resourceId", resource.ID)
-		}
-	} else {
-		// If body is removed, delete from index
-		if err := r.ftsService.IndexResourceBody(tx, resource.ID, ""); err != nil {
-			r.logger.System().Warn("Failed to clear resource body index", "error", err, "resourceId", resource.ID)
-		}
+	// A failed search row does not fail the save.
+	if err := r.ftsService.IndexResourceBody(tx, resource.ID, fts.ResourceBodyText(resource.OptionsPayload)); err != nil {
+		r.logger.System().Warn("Failed to index updated resource body", "error", err, "resourceId", resource.ID)
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -270,6 +230,10 @@ func (r *ResourceRepository) Delete(tenantID, id string) error {
 	relQuery := `DELETE FROM file_resources WHERE resource_id = ?`
 	if _, err := tx.Exec(relQuery, id); err != nil {
 		return fmt.Errorf("failed to delete resource file relationships: %w", err)
+	}
+
+	if err := r.ftsService.DeleteResourceBody(tx, id); err != nil {
+		r.logger.System().Warn("Failed to delete resource search row", "error", err, "resourceId", id)
 	}
 
 	// Then, delete the resource itself
@@ -673,11 +637,19 @@ func (r *ResourceRepository) FindByFilters(tenantID string, queryIDs []string, c
 	return finalResources, nil
 }
 
-// SearchBodies performs a prefix search on the resource_body_fts table.
+// SearchBodies finds resources by their body, in the COLLECTION_ROUTES categories only: no
+// other resource has a page to open.
 func (r *ResourceRepository) SearchBodies(_, term string) ([]repositories.FTSResult, error) {
-	query := `SELECT resource_id, rank, snippet(resource_body_fts, 1, '>>>', '<<<', '...', 1) FROM resource_body_fts WHERE content MATCH ? ORDER BY rank LIMIT 10`
-	searchTerm := term + "*"
-	rows, err := r.db.Query(query, searchTerm)
+	match := fts.BuildMatchQuery(term)
+	if match == "" || len(config.CollectionRoutes) == 0 {
+		return nil, nil
+	}
+	args := []any{match}
+	for _, route := range config.CollectionRoutes {
+		args = append(args, route)
+	}
+	query := `SELECT resource_id, rank, snippet(resource_body_fts, 1, '>>>', '<<<', '...', 1) FROM resource_body_fts WHERE content MATCH ? AND resource_id IN (SELECT id FROM resources WHERE category_slug IN (?` + strings.Repeat(",?", len(config.CollectionRoutes)-1) + `)) ORDER BY rank LIMIT 10`
+	rows, err := r.db.Query(query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to search resource bodies: %w", err)
 	}

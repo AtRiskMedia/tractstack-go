@@ -808,9 +808,12 @@ func (r *StoryFragmentRepository) FindIDsByPaneID(paneID string) ([]string, erro
 
 // SearchMetadata performs a prefix search on the storyfragment_metadata_fts table.
 func (r *StoryFragmentRepository) SearchMetadata(_, term string) ([]repositories.FTSResult, error) {
+	match := fts.BuildMatchQuery(term)
+	if match == "" {
+		return nil, nil
+	}
 	query := `SELECT storyfragment_id, rank, snippet(storyfragment_metadata_fts, 1, '>>>', '<<<', '...', 1) FROM storyfragment_metadata_fts WHERE content MATCH ? ORDER BY rank LIMIT 10`
-	searchTerm := term + "*"
-	rows, err := r.db.Query(query, searchTerm)
+	rows, err := r.db.Query(query, match)
 	if err != nil {
 		return nil, fmt.Errorf("failed to search storyfragment metadata: %w", err)
 	}
