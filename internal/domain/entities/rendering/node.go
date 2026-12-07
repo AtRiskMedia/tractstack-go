@@ -17,6 +17,7 @@ type BackgroundImageData struct {
 	Type      string `json:"type"`
 	Position  string `json:"position"`
 	Size      string `json:"size"`
+	ObjectFit string `json:"objectFit"`
 }
 
 // NodeRenderData represents the complete data needed to render a node

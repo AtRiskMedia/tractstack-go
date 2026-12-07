@@ -222,7 +222,9 @@ func parseNodeFromMap(nodeMap map[string]any) (*rendering.NodeRenderData, error)
 					SvgFill:    getStringValue(breakMobile, "svgFill"),
 				}
 			}
-			// Note: hiddenViewport flags are parsed globally above now
+			visualBreakNode.HiddenViewportMobile = nodeData.HiddenViewportMobile
+			visualBreakNode.HiddenViewportTablet = nodeData.HiddenViewportTablet
+			visualBreakNode.HiddenViewportDesktop = nodeData.HiddenViewportDesktop
 			nodeData.VisualBreakData = visualBreakNode
 		} else {
 			bgImageData := &rendering.BackgroundImageData{}
@@ -237,6 +239,10 @@ func parseNodeFromMap(nodeMap map[string]any) (*rendering.NodeRenderData, error)
 
 			if size, ok := nodeMap["size"].(string); ok {
 				bgImageData.Size = size
+			}
+
+			if objectFit, ok := nodeMap["objectFit"].(string); ok {
+				bgImageData.ObjectFit = objectFit
 			}
 
 			nodeData.BgImageData = bgImageData

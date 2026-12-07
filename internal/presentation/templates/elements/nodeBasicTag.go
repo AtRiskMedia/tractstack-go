@@ -26,7 +26,6 @@ var (
 		"article": {},
 		"header":  {},
 		"footer":  {},
-		"h1":      {},
 		"h2":      {},
 		"h3":      {},
 		"h4":      {},
@@ -67,7 +66,10 @@ func (nbtr *NodeBasicTagRenderer) Render(nodeID string) string {
 	// Default to "div" if the tag is not in the list. This prevents HTML injection.
 	safeTag := "div" // Default fallback
 	if nodeData.TagName != nil {
-		if _, ok := allowedTags[*nodeData.TagName]; ok {
+		if *nodeData.TagName == "h1" {
+			// The page title is the page's one h1: a stored h1 in a pane renders as h2.
+			safeTag = "h2"
+		} else if _, ok := allowedTags[*nodeData.TagName]; ok {
 			safeTag = *nodeData.TagName
 		}
 	}

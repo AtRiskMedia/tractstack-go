@@ -423,6 +423,31 @@ func (s *StoryFragmentService) EnrichWithMetadata(tenantCtx *tenant.Context, sto
 	return nil
 }
 
+// impressionFromNode reads one stored pane node as an impression for the visitor. A
+// node counts only when it is an impression and its id and four fields are non-empty
+// strings, so a missing or non-string field never reaches the visitor as null.
+func impressionFromNode(paneID string, node map[string]any) (map[string]any, bool) {
+	if nodeType, _ := node["nodeType"].(string); nodeType != "Impression" {
+		return nil, false
+	}
+	if tagName, _ := node["tagName"].(string); tagName != "impression" {
+		return nil, false
+	}
+	impression := map[string]any{
+		"nodeType": "Impression",
+		"tagName":  "impression",
+		"parentId": paneID,
+	}
+	for _, field := range []string{"id", "title", "body", "buttonText", "actionsLisp"} {
+		value, _ := node[field].(string)
+		if value == "" {
+			return nil, false
+		}
+		impression[field] = value
+	}
+	return impression, true
+}
+
 // GetImpressionsByPaneIDs retrieves interaction metrics for a specific set of panes.
 func (s *StoryFragmentService) GetImpressionsByPaneIDs(tenantCtx *tenant.Context, paneIDs []string) ([]map[string]any, error) {
 	start := time.Now()
@@ -466,73 +491,18 @@ func (s *StoryFragmentService) GetImpressionsByPaneIDs(tenantCtx *tenant.Context
 
 				// Iterate through nodes looking for impressions
 				for j, nodeInterface := range nodesArray {
-					if nodeMap, ok := nodeInterface.(map[string]any); ok {
-						nodeType, hasNodeType := nodeMap["nodeType"]
-						tagName, hasTagName := nodeMap["tagName"]
-
-						s.logger.Content().Debug("Processing node",
-							"paneID", pane.ID,
-							"nodeIndex", j,
-							"hasNodeType", hasNodeType,
-							"nodeType", nodeType,
-							"hasTagName", hasTagName,
-							"tagName", tagName)
-
-						// Check if this node is an impression
-						if nodeType, exists := nodeMap["nodeType"]; exists {
-							if nodeTypeStr, ok := nodeType.(string); ok && nodeTypeStr == "Impression" {
-								if tagName, exists := nodeMap["tagName"]; exists {
-									if tagNameStr, ok := tagName.(string); ok && tagNameStr == "impression" {
-
-										s.logger.Content().Debug("FOUND IMPRESSION NODE!",
-											"paneID", pane.ID,
-											"nodeID", nodeMap["id"],
-											"title", nodeMap["title"],
-											"body", nodeMap["body"],
-											"buttonText", nodeMap["buttonText"],
-											"actionsLisp", nodeMap["actionsLisp"])
-
-										// Create impression object with all required fields
-										impression := map[string]any{
-											"id":          nodeMap["id"],
-											"nodeType":    "Impression",
-											"tagName":     "impression",
-											"parentId":    pane.ID,
-											"title":       nodeMap["title"],
-											"body":        nodeMap["body"],
-											"buttonText":  nodeMap["buttonText"],
-											"actionsLisp": nodeMap["actionsLisp"],
-										}
-
-										// Only add if required fields are present
-										if impression["id"] != "" && impression["title"] != "" &&
-											impression["body"] != "" && impression["buttonText"] != "" &&
-											impression["actionsLisp"] != "" {
-											s.logger.Content().Debug("Adding impression to results", "impressionID", impression["id"])
-											impressions = append(impressions, impression)
-										} else {
-											s.logger.Content().Debug("Skipping incomplete impression",
-												"impressionID", impression["id"],
-												"hasTitle", impression["title"] != "",
-												"hasBody", impression["body"] != "",
-												"hasButtonText", impression["buttonText"] != "",
-												"hasActionsLisp", impression["actionsLisp"] != "")
-										}
-									} else {
-										s.logger.Content().Debug("Node has Impression type but wrong tagName", "paneID", pane.ID, "tagName", tagName)
-									}
-								} else {
-									s.logger.Content().Debug("Node has Impression type but no tagName", "paneID", pane.ID)
-								}
-							} else {
-								s.logger.Content().Debug("Node type not Impression", "paneID", pane.ID, "nodeType", nodeType)
-							}
-						} else {
-							s.logger.Content().Debug("Node has no nodeType field", "paneID", pane.ID)
-						}
-					} else {
+					nodeMap, ok := nodeInterface.(map[string]any)
+					if !ok {
 						s.logger.Content().Debug("Node is not a map", "paneID", pane.ID, "nodeIndex", j, "nodeType", fmt.Sprintf("%T", nodeInterface))
+						continue
 					}
+					impression, ok := impressionFromNode(pane.ID, nodeMap)
+					if !ok {
+						s.logger.Content().Debug("Node is not a complete impression", "paneID", pane.ID, "nodeIndex", j, "nodeType", nodeMap["nodeType"], "tagName", nodeMap["tagName"])
+						continue
+					}
+					s.logger.Content().Debug("Adding impression to results", "paneID", pane.ID, "impressionID", impression["id"])
+					impressions = append(impressions, impression)
 				}
 			} else {
 				s.logger.Content().Debug("Nodes is not an array", "paneID", pane.ID, "nodesType", fmt.Sprintf("%T", nodes))
