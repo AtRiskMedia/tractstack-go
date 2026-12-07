@@ -2,6 +2,7 @@
 package handlers
 
 import (
+	"crypto/subtle"
 	"net/http"
 	"strings"
 	"time"
@@ -189,6 +190,20 @@ func (h *AuthHandlers) AdminOnlyMiddleware() gin.HandlerFunc {
 	}
 }
 
+// sandboxSecretAllowed reports whether an Authorization header carries the sandbox
+// proxy's shared secret. The secret is one per server, so a multi-tenant server never
+// accepts it: it would open every tenant's AI key. An unset secret matches nothing.
+func sandboxSecretAllowed(header, secret string, multiTenant bool) bool {
+	if multiTenant || secret == "" {
+		return false
+	}
+	token, isBearer := strings.CutPrefix(header, "Bearer ")
+	if !isBearer {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(token), []byte(secret)) == 1
+}
+
 // AaiAuthMiddleware provides specific authentication for the aai endpoint.
 // It allows access for EITHER a standard admin/editor user OR a request
 // from the sandbox proxy authenticated with a shared secret.
@@ -216,14 +231,9 @@ func (h *AuthHandlers) AaiAuthMiddleware() gin.HandlerFunc {
 
 		// Path 2: Check for the sandbox proxy's shared secret in the Authorization header.
 		// This authenticates the server-to-server request from the Astro BFF.
-		authHeader := c.GetHeader("Authorization")
-		if len(authHeader) > 7 && strings.HasPrefix(authHeader, "Bearer ") {
-			token := authHeader[7:]
-			// The secret must be configured on the server and must match the token.
-			if config.SandboxSecret != "" && token == config.SandboxSecret {
-				c.Next()
-				return
-			}
+		if sandboxSecretAllowed(c.GetHeader("Authorization"), config.SandboxSecret, config.EnableMultiTenant) {
+			c.Next()
+			return
 		}
 
 		// If neither authentication path succeeded, deny access.

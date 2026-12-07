@@ -69,6 +69,28 @@ func TestPreviewRoutesAcceptSandboxSecret(t *testing.T) {
 	}
 }
 
+// TestSandboxSecretRefusedMultiTenant: the secret is one per server, so on a
+// multi-tenant server it opens no tenant's AI or preview route.
+func TestSandboxSecretRefusedMultiTenant(t *testing.T) {
+	previous := config.SandboxSecret
+	config.SandboxSecret = "sandbox-test-secret"
+	t.Cleanup(func() { config.SandboxSecret = previous })
+
+	site := newSysOpTestSite(t, true, "alpha")
+	for _, route := range append([]string{"POST /api/v1/aai/aai"}, previewRoutes...) {
+		method, path, _ := strings.Cut(route, " ")
+		request := httptest.NewRequest(method, path, strings.NewReader("{}"))
+		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("X-Tenant-ID", "alpha")
+		request.Header.Set("Authorization", "Bearer sandbox-test-secret")
+		recorder := httptest.NewRecorder()
+		site.router.ServeHTTP(recorder, request)
+		if recorder.Code != http.StatusUnauthorized {
+			t.Errorf("%s with the sandbox secret on a multi-tenant server: status %d, want 401", route, recorder.Code)
+		}
+	}
+}
+
 func TestPaneRoutesStayPublic(t *testing.T) {
 	site := newRoutesTestSite(t, allConnectedEnv())
 	for _, route := range []string{
