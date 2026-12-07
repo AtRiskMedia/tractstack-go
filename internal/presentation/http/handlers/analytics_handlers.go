@@ -94,7 +94,7 @@ func (h *AnalyticsHandlers) HandleEpinetSankey(c *gin.Context) {
 		return
 	}
 
-	filters := h.parseSankeyFilters(c, tenantCtx.TenantID, startHour, endHour)
+	filters := h.parseSankeyFilters(c, tenantCtx, epinetID, startHour, endHour)
 
 	epinet, availableFilters, err := h.epinetAnalyticsService.ComputeEpinetSankey(tenantCtx, epinetID, filters)
 	if err != nil {
@@ -120,23 +120,27 @@ func (h *AnalyticsHandlers) HandleEpinetSankey(c *gin.Context) {
 		"hourlyNodeActivity": hourlyNodeActivity,
 		"availableFilters":   availableFilters,
 	}
-	setUserCounts(body, userCounts)
+	setVisitors(tenantCtx, body, userCounts, hourlyNodeActivity)
 	respondAnalytics(c, body, refreshing)
 }
 
 // parseSankeyFilters reads the journey filters both journey handlers take:
-// visitorType (default "all"), userId (one visitor) and appliedFilters (a JSON list
-// of belief filters; a value that does not parse is logged and ignored).
-func (h *AnalyticsHandlers) parseSankeyFilters(c *gin.Context, tenantID string, startHour, endHour int) services.SankeyFilters {
+// visitorType (default "all"), userId (one visitor, named by the alias the answers
+// show; it is mapped back to the visitor among the epinet's visitors of the range)
+// and appliedFilters (a JSON list of belief filters; a value that does not parse is
+// logged and ignored).
+func (h *AnalyticsHandlers) parseSankeyFilters(c *gin.Context, tenantCtx *tenant.Context, epinetID string, startHour, endHour int) services.SankeyFilters {
 	filters := services.SankeyFilters{
-		VisitorType:    c.DefaultQuery("visitorType", "all"),
-		SelectedUserID: c.Query("userId"),
-		StartHour:      startHour,
-		EndHour:        endHour,
+		VisitorType: c.DefaultQuery("visitorType", "all"),
+		StartHour:   startHour,
+		EndHour:     endHour,
+	}
+	if alias := c.Query("userId"); alias != "" {
+		filters.SelectedUserID = h.analyticsService.ResolveVisitorAlias(tenantCtx, epinetID, alias, startHour, endHour)
 	}
 	if appliedFiltersJSON := c.Query("appliedFilters"); appliedFiltersJSON != "" {
 		if err := json.Unmarshal([]byte(appliedFiltersJSON), &filters.AppliedFilters); err != nil {
-			h.logger.Analytics().Warn("Failed to parse appliedFilters JSON", "error", err, "tenantId", tenantID)
+			h.logger.Analytics().Warn("Failed to parse appliedFilters JSON", "error", err, "tenantId", tenantCtx.TenantID)
 			filters.AppliedFilters = nil
 		}
 	}
@@ -167,14 +171,17 @@ func primaryEpinetID(epinets []*content.EpinetNode) string {
 // maxUserCounts caps the userCounts list (20 pages of the user picker).
 const maxUserCounts = 1000
 
-// setUserCounts puts the visitor counts (already sorted, highest first) in the
-// body, keeping the first maxUserCounts and setting userCountsTruncated when it cut.
-func setUserCounts(body gin.H, userCounts []services.UserCount) {
+// setVisitors puts the two visitor lists in the body with every fingerprint id
+// replaced by the visitor's alias: the user list (already sorted, highest first),
+// of which it keeps the first maxUserCounts, setting userCountsTruncated when it cut,
+// and the visitors of the hourly activity.
+func setVisitors(tenantCtx *tenant.Context, body gin.H, userCounts []services.UserCount, hourlyNodeActivity *services.HourlyActivity) {
 	if len(userCounts) > maxUserCounts {
 		userCounts = userCounts[:maxUserCounts]
 		body["userCountsTruncated"] = true
 	}
-	body["userCounts"] = userCounts
+	body["userCounts"] = services.AliasUserCounts(tenantCtx, userCounts)
+	services.AliasActivity(tenantCtx, hourlyNodeActivity)
 }
 
 // respondAnalytics answers 200 with the body, adding a top-level "refreshing": true
@@ -329,93 +336,6 @@ func (h *AnalyticsHandlers) HandleDashboardAnalytics(c *gin.Context) {
 	respondAnalytics(c, gin.H{"dashboard": dashboard}, refreshing)
 }
 
-// HandleStoryfragmentAnalytics handles GET /api/v1/analytics/storyfragments
-func (h *AnalyticsHandlers) HandleStoryfragmentAnalytics(c *gin.Context) {
-	tenantCtx, exists := middleware.GetTenantContext(c)
-	if !exists {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
-		return
-	}
-
-	start := time.Now()
-	h.logger.Analytics().Debug("Received storyfragment analytics request", "method", c.Request.Method, "path", c.Request.URL.Path)
-
-	startHour, endHour, err := parseTimeRange(c)
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-		return
-	}
-	_, epinetIDs, err := h.getEpinets(tenantCtx)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to get epinet IDs"})
-		return
-	}
-	if len(epinetIDs) == 0 {
-		c.JSON(http.StatusOK, gin.H{"storyfragments": []services.StoryfragmentAnalytics{}})
-		return
-	}
-
-	ready, refreshing := h.rangeReady(c, tenantCtx, epinetIDs, startHour, endHour, gin.H{"storyfragments": gin.H{"status": "loading"}})
-	if !ready {
-		return
-	}
-
-	storyfragments, err := h.contentAnalyticsService.GetStoryfragmentAnalytics(tenantCtx, epinetIDs, startHour, endHour)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-		return
-	}
-
-	h.logger.Analytics().Info("Storyfragment analytics request completed", "epinetCount", len(epinetIDs), "startHour", startHour, "endHour", endHour, "duration", time.Since(start))
-	h.logger.Perf().Info("Performance for HandleStoryfragmentAnalytics request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
-
-	respondAnalytics(c, gin.H{"storyfragments": storyfragments}, refreshing)
-}
-
-// HandleLeadMetrics handles GET /api/v1/analytics/leads
-func (h *AnalyticsHandlers) HandleLeadMetrics(c *gin.Context) {
-	tenantCtx, exists := middleware.GetTenantContext(c)
-	if !exists {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
-		return
-	}
-
-	start := time.Now()
-	h.logger.Analytics().Debug("Received lead analytics request", "method", c.Request.Method, "path", c.Request.URL.Path)
-
-	startHour, endHour, err := parseTimeRange(c)
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-		return
-	}
-	_, epinetIDs, err := h.getEpinets(tenantCtx)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to get epinet IDs"})
-		return
-	}
-
-	// Lead counts come from the database; with no epinets there is nothing to warm.
-	refreshing := false
-	if len(epinetIDs) > 0 {
-		ready, stale := h.rangeReady(c, tenantCtx, epinetIDs, startHour, endHour, gin.H{"leads": gin.H{"status": "loading"}})
-		if !ready {
-			return
-		}
-		refreshing = stale
-	}
-
-	leadMetrics, err := h.leadAnalyticsService.ComputeLeadMetrics(tenantCtx, startHour, endHour)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-		return
-	}
-
-	h.logger.Analytics().Info("Lead analytics request completed", "startHour", startHour, "endHour", endHour, "duration", time.Since(start))
-	h.logger.Perf().Info("Performance for HandleLeadMetrics request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
-
-	respondAnalytics(c, gin.H{"leads": leadMetrics}, refreshing)
-}
-
 // HandleAllAnalytics provides a composite analytics response.
 func (h *AnalyticsHandlers) HandleAllAnalytics(c *gin.Context) {
 	tenantCtx, exists := middleware.GetTenantContext(c)
@@ -442,7 +362,7 @@ func (h *AnalyticsHandlers) HandleAllAnalytics(c *gin.Context) {
 		return
 	}
 	epinetID := primaryEpinetID(epinets)
-	filters := h.parseSankeyFilters(c, tenantCtx.TenantID, startHour, endHour)
+	filters := h.parseSankeyFilters(c, tenantCtx, epinetID, startHour, endHour)
 
 	ready, refreshing := h.rangeReady(c, tenantCtx, epinetIDs, startHour, endHour, gin.H{
 		"dashboard":          gin.H{"status": "loading"},
@@ -484,7 +404,7 @@ func (h *AnalyticsHandlers) HandleAllAnalytics(c *gin.Context) {
 			errChan <- fmt.Errorf("panic in analytics lead metrics: %v", v)
 		})
 		var err error
-		leadMetrics, err = h.leadAnalyticsService.ComputeLeadMetrics(tenantCtx, startHour, endHour)
+		leadMetrics, err = h.leadAnalyticsService.ComputeLeadMetrics(tenantCtx)
 		if err != nil {
 			errChan <- fmt.Errorf("lead metrics error: %w", err)
 		}
@@ -545,7 +465,7 @@ func (h *AnalyticsHandlers) HandleAllAnalytics(c *gin.Context) {
 		"hourlyNodeActivity": hourlyNodeActivity,
 		"availableFilters":   availableFilters,
 	}
-	setUserCounts(body, userCounts)
+	setVisitors(tenantCtx, body, userCounts, hourlyNodeActivity)
 	respondAnalytics(c, body, refreshing)
 }
 
@@ -558,7 +478,7 @@ func (h *AnalyticsHandlers) respondAllAnalyticsWithoutEpinets(c *gin.Context, te
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	leadMetrics, err := h.leadAnalyticsService.ComputeLeadMetrics(tenantCtx, startHour, endHour)
+	leadMetrics, err := h.leadAnalyticsService.ComputeLeadMetrics(tenantCtx)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return

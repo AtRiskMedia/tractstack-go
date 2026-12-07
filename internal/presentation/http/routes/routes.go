@@ -438,8 +438,6 @@ func registerTenantRoutes(
 		analytics.GET("/dashboard", analyticsHandlers.HandleDashboardAnalytics)
 		analytics.GET("/content-summary", analyticsHandlers.HandleContentSummary)
 		analytics.GET("/epinet/:id", analyticsHandlers.HandleEpinetSankey)
-		analytics.GET("/storyfragments", analyticsHandlers.HandleStoryfragmentAnalytics)
-		analytics.GET("/leads", analyticsHandlers.HandleLeadMetrics)
 		analytics.GET("/all", analyticsHandlers.HandleAllAnalytics)
 	}
 

@@ -5,15 +5,22 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/application/services"
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/entities/content"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/manager"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/types"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/security"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/utilities"
 	"github.com/gin-gonic/gin"
 )
 
 // Both journey handlers read their filters through parseSankeyFilters: the visitor
-// is named by userId, the name both UI callers send.
+// is named by userId, the name both UI callers send, holding the alias the answers
+// show; it is mapped back to the visitor among the epinet's visitors of the range.
 func TestParseSankeyFiltersReadsUserID(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	loggerConfig := logging.DefaultLoggerConfig()
@@ -23,14 +30,25 @@ func TestParseSankeyFiltersReadsUserID(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := &AnalyticsHandlers{logger: logger}
+	cm := manager.NewManager(logger)
+	cm.InitializeTenant("tenant")
+	tenantCtx := &tenant.Context{TenantID: "tenant", Config: &tenant.Config{TenantID: "tenant", JWTSecret: "secret"}, CacheManager: cm, Logger: logger}
+	cm.SetHourlyEpinetBin("tenant", "ep", utilities.GetHourKeysForCustomRange(0, 0)[0], &types.HourlyEpinetBin{
+		Data: &types.HourlyEpinetData{Steps: map[string]*types.HourlyEpinetStepData{
+			"commitmentAction_StoryFragment_PAGEVIEWED_sf": {Visitors: map[string]struct{}{"visitor-1": {}, "visitor-2": {}}},
+		}},
+		ComputedAt: time.Now().UTC(),
+	})
+	alias := security.VisitorAlias("tenant", "visitor-1", "secret")
+
+	h := &AnalyticsHandlers{logger: logger, analyticsService: services.NewAnalyticsService(nil, logger)}
 	parse := func(query string) services.SankeyFilters {
 		c, _ := gin.CreateTestContext(httptest.NewRecorder())
 		c.Request = httptest.NewRequest(http.MethodGet, "/analytics/all?"+query, nil)
-		return h.parseSankeyFilters(c, "tenant", 24, 0)
+		return h.parseSankeyFilters(c, tenantCtx, "ep", 24, 0)
 	}
 
-	got := parse(`userId=visitor-1&visitorType=known&appliedFilters=%5B%7B%22beliefSlug%22%3A%22buyerType%22%2C%22value%22%3A%22Very%20Likely%22%7D%5D`)
+	got := parse("userId=" + alias + `&visitorType=known&appliedFilters=%5B%7B%22beliefSlug%22%3A%22buyerType%22%2C%22value%22%3A%22Very%20Likely%22%7D%5D`)
 	want := services.SankeyFilters{
 		VisitorType:    "known",
 		SelectedUserID: "visitor-1",
@@ -47,6 +65,13 @@ func TestParseSankeyFiltersReadsUserID(t *testing.T) {
 	}
 	if got := parse("appliedFilters=not-json"); got.AppliedFilters != nil {
 		t.Errorf("unparseable appliedFilters: %+v; want none", got.AppliedFilters)
+	}
+	// The old parameter name is not read; a raw fingerprint id selects nobody.
+	if got := parse("selectedUserId=" + alias); got.SelectedUserID != "" {
+		t.Errorf("selectedUserId was read: %+v", got)
+	}
+	if got := parse("userId=visitor-1"); got.SelectedUserID == "" || got.SelectedUserID == "visitor-1" {
+		t.Errorf("a raw fingerprint id as userId selected %q; want nobody", got.SelectedUserID)
 	}
 }
 

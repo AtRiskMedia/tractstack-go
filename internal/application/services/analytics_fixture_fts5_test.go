@@ -4,10 +4,13 @@ package services
 
 import (
 	"database/sql"
+	"encoding/csv"
 	"fmt"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 
@@ -15,6 +18,7 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/manager"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/types"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/database"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/security"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/utilities"
 	_ "github.com/mattn/go-sqlite3"
@@ -433,3 +437,107 @@ func (noSessionsBroadcaster) BroadcastToSpecificSession(string, string, string, 
 }
 func (noSessionsBroadcaster) HasViewingSessions(string, string) bool { return false }
 func (noSessionsBroadcaster) GetActiveSessionCount(string) int       { return 0 }
+
+// The fixture's leads: the total, and an export with one row per lead (V4's lead has
+// two visits) whose formula-like first name is written as text.
+func TestAnalyticsFixtureLeads(t *testing.T) {
+	f := newPlan30Fixture(t)
+	svc := NewLeadAnalyticsService(f.tenantCtx.Logger)
+	metrics, err := svc.ComputeLeadMetrics(f.tenantCtx)
+	if err != nil || metrics.TotalLeads != 2 {
+		t.Fatalf("lead metrics %+v, %v; want 2 leads", metrics, err)
+	}
+
+	data, err := svc.GenerateLeadsCSV(f.tenantCtx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	records, err := csv.NewReader(strings.NewReader(string(data))).ReadAll()
+	if err != nil {
+		t.Fatalf("the CSV does not parse: %v\n%s", err, data)
+	}
+	if len(records) != 3 {
+		t.Fatalf("%d records; want a header and 2 leads:\n%s", len(records), data)
+	}
+	if records[1][0] != "L4" || records[2][0] != "L0" {
+		t.Errorf("lead order %s, %s; want L4 (newest) then L0", records[1][0], records[2][0])
+	}
+	if records[2][1] != `'=HYPERLINK("x"), "y"` {
+		t.Errorf("L0's first name %q; want the formula as text", records[2][1])
+	}
+}
+
+// Visitor aliases: stable per visitor and tenant, 16 hex characters, never the id,
+// and an alias resolves back to its visitor among the range's visitors only.
+func TestVisitorAliases(t *testing.T) {
+	f := newPlan30Fixture(t)
+	f.tenantCtx.Config.JWTSecret = "fixture-secret"
+	analytics := NewAnalyticsService(noSessionsBroadcaster{}, f.tenantCtx.Logger)
+	analytics.now = f.clock
+
+	counts, err := analytics.GetFilteredVisitorCounts(f.tenantCtx, "E1", "all", 24, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aliased := AliasUserCounts(f.tenantCtx, counts)
+	seen := map[string]bool{}
+	for i, userCount := range aliased {
+		if !regexp.MustCompile(`^[0-9a-f]{16}$`).MatchString(userCount.ID) {
+			t.Errorf("alias %q is not 16 hex characters", userCount.ID)
+		}
+		if seen[userCount.ID] {
+			t.Errorf("alias %q names two visitors", userCount.ID)
+		}
+		seen[userCount.ID] = true
+		if userCount.Count != counts[i].Count || userCount.IsKnown != counts[i].IsKnown {
+			t.Errorf("alias %d changed the count or known flag: %+v from %+v", i, userCount, counts[i])
+		}
+		if got := analytics.ResolveVisitorAlias(f.tenantCtx, "E1", userCount.ID, 24, 0); got != counts[i].ID {
+			t.Errorf("alias of %s resolves to %q", counts[i].ID, got)
+		}
+	}
+	if counts[0].ID != "V1" {
+		t.Fatalf("the unaliased list was changed in place: %+v", counts)
+	}
+
+	// A raw fingerprint id, an unknown alias, and an alias of a visitor outside the
+	// range select nobody.
+	for _, userID := range []string{"V1", "0000000000000000"} {
+		if got := analytics.ResolveVisitorAlias(f.tenantCtx, "E1", userID, 24, 0); got != noSuchVisitor {
+			t.Errorf("userId %q resolves to %q; want nobody", userID, got)
+		}
+	}
+	v3 := visitorAlias(f.tenantCtx, "V3")
+	if got := analytics.ResolveVisitorAlias(f.tenantCtx, "E1", v3, 24, 2); got != noSuchVisitor {
+		t.Errorf("V3 was only active in the last two hours, but its alias resolves to %q in hours 24 to 2 back", got)
+	}
+	links, _, _ := f.sankey("E1", SankeyFilters{VisitorType: "all", SelectedUserID: noSuchVisitor})
+	if len(links) != 0 {
+		t.Errorf("a journey for nobody has links: %v", links)
+	}
+
+	// Another secret or tenant gives other aliases.
+	first := visitorAlias(f.tenantCtx, "V1")
+	f.tenantCtx.Config.JWTSecret = "another-secret"
+	if visitorAlias(f.tenantCtx, "V1") == first {
+		t.Error("the alias does not depend on the tenant's secret")
+	}
+	if security.VisitorAlias("tenant-a", "V1", "s") == security.VisitorAlias("tenant-b", "V1", "s") {
+		t.Error("the alias does not depend on the tenant")
+	}
+
+	// The hourly activity keeps its indexes and names visitors by alias.
+	content := NewContentAnalyticsService(f.tenantCtx.Logger)
+	content.now = f.clock
+	activity, err := content.GetHourlyNodeActivity(f.tenantCtx, "E1", 24, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := append([]string(nil), activity.Visitors...)
+	AliasActivity(f.tenantCtx, activity)
+	for i, alias := range activity.Visitors {
+		if alias != visitorAlias(f.tenantCtx, raw[i]) || alias == raw[i] {
+			t.Errorf("activity visitor %d: %q for %q", i, alias, raw[i])
+		}
+	}
+}

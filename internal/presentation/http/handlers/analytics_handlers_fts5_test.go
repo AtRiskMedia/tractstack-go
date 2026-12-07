@@ -78,8 +78,6 @@ func newAnalyticsTestRouter(t *testing.T, tenantID string, epinetIDs ...string) 
 	setTenant := func(c *gin.Context) { c.Set("tenant", tenantCtx) }
 	router.GET("/analytics/epinet/:id", setTenant, h.HandleEpinetSankey)
 	router.GET("/analytics/dashboard", setTenant, h.HandleDashboardAnalytics)
-	router.GET("/analytics/storyfragments", setTenant, h.HandleStoryfragmentAnalytics)
-	router.GET("/analytics/leads", setTenant, h.HandleLeadMetrics)
 	router.GET("/analytics/all", setTenant, h.HandleAllAnalytics)
 	router.GET("/analytics/content-summary", setTenant, h.HandleContentSummary)
 	return router, warming, tenantCtx
@@ -152,8 +150,6 @@ func TestAllAnalyticsNoEpinets(t *testing.T) {
 
 	for path, key := range map[string]string{
 		"/analytics/dashboard":       "dashboard",
-		"/analytics/storyfragments":  "storyfragments",
-		"/analytics/leads":           "leads",
 		"/analytics/content-summary": "hotContent",
 	} {
 		code, body := getJSON(t, router, path)

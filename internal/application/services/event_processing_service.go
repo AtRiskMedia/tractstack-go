@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/analytics"
@@ -94,8 +95,7 @@ func (s *EventProcessingService) ProcessEventsWithSSE(
 
 			eventRepo := tenantCtx.EventRepo()
 			if err := eventRepo.StoreActionEvent(actionEvent); err != nil {
-				s.logger.Database().Error("Failed to store Pane action event",
-					"error", err.Error(), "tenantId", tenantCtx.TenantID, "paneId", event.ID)
+				s.logEventDropped(tenantCtx.TenantID, event.Verb, event.Type, event.ID, err)
 			}
 
 		case "Impression":
@@ -124,8 +124,7 @@ func (s *EventProcessingService) ProcessEventsWithSSE(
 
 			eventRepo := tenantCtx.EventRepo()
 			if err := eventRepo.StoreActionEvent(actionEvent); err != nil {
-				s.logger.Database().Error("Failed to store Impression action event",
-					"error", err.Error(), "tenantId", tenantCtx.TenantID, "impressionId", event.ID)
+				s.logEventDropped(tenantCtx.TenantID, event.Verb, event.Type, event.ID, err)
 			}
 
 		case "StoryFragment":
@@ -156,8 +155,7 @@ func (s *EventProcessingService) ProcessEventsWithSSE(
 
 				eventRepo := tenantCtx.EventRepo()
 				if err := eventRepo.StoreActionEvent(actionEvent); err != nil {
-					s.logger.Database().Error("Failed to store StoryFragment action event",
-						"error", err.Error(), "tenantId", tenantCtx.TenantID, "storyFragmentId", event.ID)
+					s.logEventDropped(tenantCtx.TenantID, event.Verb, event.Type, event.ID, err)
 				}
 			}
 		}
@@ -314,12 +312,31 @@ func (s *EventProcessingService) processBelief(tenantCtx *tenant.Context, sessio
 		UpdatedAt:     time.Now().UTC(),
 	}
 
-	// This call is already non-blocking (it just logs its own errors).
 	if err := eventRepo.StoreBeliefEvent(beliefEventForStorage); err != nil {
-		s.logger.Database().Error("Failed to store belief event for analytics",
-			"error", err.Error(), "tenantId", tenantCtx.TenantID, "beliefId", beliefID, "verb", event.Verb)
+		s.logEventDropped(tenantCtx.TenantID, event.Verb, "Belief", beliefID, err)
 	}
 
 	// Return success.
 	return true, nil
+}
+
+// logEventDropped records a visitor event that could not be stored and is lost to
+// analytics. The insert is not tried again: with the 5 s busy timeout a busy error
+// already means 5 s of write contention on the visitor's own request, and a retry
+// would double that wait. The line carries the tenant, the verb and the object, and
+// says whether the database was busy or failed another way.
+func (s *EventProcessingService) logEventDropped(tenantID, verb, objectType, objectID string, err error) {
+	s.logger.Database().Warn("Visitor event not stored; it is lost to analytics",
+		"tenantId", tenantID, "verb", verb, "objectType", objectType, "objectId", objectID,
+		"cause", eventStoreFailureCause(err), "error", err.Error())
+}
+
+// eventStoreFailureCause classes a failed event insert: "busy" when the database
+// was locked or busy for the whole busy timeout, "other" for anything else.
+func eventStoreFailureCause(err error) string {
+	text := strings.ToLower(err.Error())
+	if strings.Contains(text, "database is locked") || strings.Contains(text, "database table is locked") || strings.Contains(text, "sqlite_busy") || strings.Contains(text, "busy") {
+		return "busy"
+	}
+	return "other"
 }

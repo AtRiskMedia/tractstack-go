@@ -1,26 +1,22 @@
 package services
 
 import (
+	"bytes"
+	"encoding/csv"
 	"fmt"
 	"strings"
 	"time"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/utilities"
 )
 
-// LeadMetrics contains aggregated metrics regarding leads.
+// LeadMetrics is the lead figure of the analytics dashboard.
 type LeadMetrics struct {
-	TotalLeads       int            `json:"totalLeads"`
-	NewLeads         int            `json:"newLeads"`
-	ConversionRate   float64        `json:"conversionRate"`
-	LeadSources      map[string]int `json:"leadSources"`
-	ConversionFunnel map[string]int `json:"conversionFunnel"`
-	Attribution      map[string]any `json:"attribution"`
+	TotalLeads int `json:"totalLeads"`
 }
 
-// LeadAnalyticsService handles analysis of lead generation and behavior.
+// LeadAnalyticsService counts and lists a tenant's leads.
 type LeadAnalyticsService struct {
 	logger *logging.ChanneledLogger
 }
@@ -32,292 +28,92 @@ func NewLeadAnalyticsService(logger *logging.ChanneledLogger) *LeadAnalyticsServ
 	}
 }
 
-// ComputeLeadMetrics calculates lead-related metrics for a given time range.
-func (s *LeadAnalyticsService) ComputeLeadMetrics(tenantCtx *tenant.Context, startHour, endHour int) (*LeadMetrics, error) {
+// ComputeLeadMetrics counts the tenant's leads. A count that cannot be read is an
+// error, never a zero.
+func (s *LeadAnalyticsService) ComputeLeadMetrics(tenantCtx *tenant.Context) (*LeadMetrics, error) {
 	start := time.Now()
-	hourKeys := utilities.GetHourKeysForCustomRange(startHour, endHour)
 
-	totalVisitors := s.getTotalVisitors(tenantCtx, hourKeys)
-	totalLeads := s.getTotalLeads(tenantCtx)
-	newLeads := s.getNewLeads(tenantCtx, hourKeys)
-
-	var conversionRate float64
-	if totalVisitors > 0 {
-		conversionRate = float64(totalLeads) / float64(totalVisitors) * 100
+	var totalLeads int
+	if err := tenantCtx.Database.Conn.QueryRow(`SELECT COUNT(*) FROM leads`).Scan(&totalLeads); err != nil {
+		return nil, fmt.Errorf("failed to count leads: %w", err)
 	}
 
-	leadSources := s.getLeadSources(tenantCtx)
-	conversionFunnel := s.getConversionFunnel(tenantCtx, hourKeys)
-	attribution := s.getAttribution(tenantCtx)
-
-	s.logger.Analytics().Info("Successfully computed lead metrics", "tenantId", tenantCtx.TenantID, "startHour", startHour, "endHour", endHour, "totalLeads", totalLeads, "newLeads", newLeads, "conversionRate", conversionRate, "duration", time.Since(start))
+	s.logger.Analytics().Info("Successfully computed lead metrics", "tenantId", tenantCtx.TenantID, "totalLeads", totalLeads, "duration", time.Since(start))
 	s.logger.Perf().Info("Performance for ComputeLeadMetrics", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
 
-	return &LeadMetrics{
-		TotalLeads:       totalLeads,
-		NewLeads:         newLeads,
-		ConversionRate:   conversionRate,
-		LeadSources:      leadSources,
-		ConversionFunnel: conversionFunnel,
-		Attribution:      attribution,
-	}, nil
+	return &LeadMetrics{TotalLeads: totalLeads}, nil
 }
 
-func (s *LeadAnalyticsService) getTotalVisitors(tenantCtx *tenant.Context, hourKeys []string) int {
-	uniqueVisitors := make(map[string]bool)
-
-	epinetRepo := tenantCtx.EpinetRepo()
-	epinets, err := epinetRepo.FindAll(tenantCtx.TenantID)
-	if err != nil {
-		return 0
-	}
-
-	for _, epinet := range epinets {
-		if epinet == nil {
-			continue
-		}
-		bins, _ := tenantCtx.CacheManager.GetHourlyEpinetRange(tenantCtx.TenantID, epinet.ID, hourKeys)
-		for _, bin := range bins {
-			for _, stepData := range bin.Data.Steps {
-				for visitorID := range stepData.Visitors {
-					uniqueVisitors[visitorID] = true
-				}
-			}
-		}
-	}
-
-	return len(uniqueVisitors)
-}
-
-func (s *LeadAnalyticsService) getTotalLeads(tenantCtx *tenant.Context) int {
-	query := `SELECT COUNT(*) FROM leads`
-
-	var count int
-	err := tenantCtx.Database.Conn.QueryRow(query).Scan(&count)
-	if err != nil {
-		return 0
-	}
-
-	return count
-}
-
-func (s *LeadAnalyticsService) getNewLeads(tenantCtx *tenant.Context, hourKeys []string) int {
-	if len(hourKeys) == 0 {
-		return 0
-	}
-
-	oldestHourKey := hourKeys[len(hourKeys)-1]
-	oldestTime, err := time.Parse("2006-01-02-15", oldestHourKey)
-	if err != nil {
-		return 0
-	}
-
-	query := `SELECT COUNT(*) FROM leads WHERE created_at >= ?`
-
-	var count int
-	err = tenantCtx.Database.Conn.QueryRow(query, oldestTime.Format("2006-01-02 15:04:05")).Scan(&count)
-	if err != nil {
-		return 0
-	}
-
-	return count
-}
-
-func (s *LeadAnalyticsService) getLeadSources(tenantCtx *tenant.Context) map[string]int {
-	leadSources := make(map[string]int)
-
-	query := `
-		SELECT COALESCE(v.campaign_id, 'direct') as source, COUNT(*) as count
-		FROM fingerprints f
-		LEFT JOIN visits v ON f.id = v.fingerprint_id
-		WHERE f.lead_id IS NOT NULL
-		GROUP BY COALESCE(v.campaign_id, 'direct')
-	`
-
-	rows, err := tenantCtx.Database.Conn.Query(query)
-	if err != nil {
-		return leadSources
-	}
-	defer func() {
-		if err := rows.Close(); err != nil {
-			// Log the error appropriately
-			s.logger.Database().Error("Failed to close rows", "error", err)
-		}
-	}()
-
-	for rows.Next() {
-		var source string
-		var count int
-		if err := rows.Scan(&source, &count); err != nil {
-			continue
-		}
-		leadSources[source] = count
-	}
-
-	return leadSources
-}
-
-func (s *LeadAnalyticsService) getConversionFunnel(tenantCtx *tenant.Context, hourKeys []string) map[string]int {
-	funnel := map[string]int{
-		"visitors":  s.getTotalVisitors(tenantCtx, hourKeys),
-		"engaged":   s.getEngagedVisitors(tenantCtx, hourKeys),
-		"leads":     s.getTotalLeads(tenantCtx),
-		"activated": s.getActivatedLeads(tenantCtx),
-	}
-
-	return funnel
-}
-
-func (s *LeadAnalyticsService) getEngagedVisitors(tenantCtx *tenant.Context, hourKeys []string) int {
-	engagedVisitors := make(map[string]bool)
-
-	epinetRepo := tenantCtx.EpinetRepo()
-	epinets, err := epinetRepo.FindAll(tenantCtx.TenantID)
-	if err != nil {
-		return 0
-	}
-
-	for _, epinet := range epinets {
-		if epinet == nil {
-			continue
-		}
-		bins, _ := tenantCtx.CacheManager.GetHourlyEpinetRange(tenantCtx.TenantID, epinet.ID, hourKeys)
-		for _, bin := range bins {
-			visitorEventCount := make(map[string]int)
-			for _, stepData := range bin.Data.Steps {
-				for visitorID := range stepData.Visitors {
-					visitorEventCount[visitorID]++
-				}
-			}
-
-			for visitorID, eventCount := range visitorEventCount {
-				if eventCount >= 3 {
-					engagedVisitors[visitorID] = true
-				}
-			}
-		}
-	}
-
-	return len(engagedVisitors)
-}
-
-func (s *LeadAnalyticsService) getActivatedLeads(tenantCtx *tenant.Context) int {
-	query := `
-		SELECT COUNT(DISTINCT f.id)
-		FROM fingerprints f
-		JOIN leads l ON f.lead_id = l.id
-		WHERE f.lead_id IS NOT NULL
-		AND l.first_name != ''
-		AND l.email != ''
-	`
-
-	var count int
-	err := tenantCtx.Database.Conn.QueryRow(query).Scan(&count)
-	if err != nil {
-		return 0
-	}
-
-	return count
-}
-
-func (s *LeadAnalyticsService) getAttribution(tenantCtx *tenant.Context) map[string]any {
-	attribution := make(map[string]any)
-
-	attribution["direct"] = 0
-	attribution["campaign"] = 0
-	attribution["referral"] = 0
-
-	query := `
-		SELECT 
-			CASE 
-				WHEN v.campaign_id IS NOT NULL THEN 'campaign'
-				ELSE 'direct'
-			END as attribution_type,
-			COUNT(*) as count
-		FROM fingerprints f
-		LEFT JOIN visits v ON f.id = v.fingerprint_id
-		WHERE f.lead_id IS NOT NULL
-		GROUP BY attribution_type
-	`
-
-	rows, err := tenantCtx.Database.Conn.Query(query)
-	if err != nil {
-		return attribution
-	}
-	defer func() {
-		if err := rows.Close(); err != nil {
-			// Log the error appropriately
-			s.logger.Database().Error("Failed to close rows", "error", err)
-		}
-	}()
-
-	for rows.Next() {
-		var attributionType string
-		var count int
-		if err := rows.Scan(&attributionType, &count); err != nil {
-			continue
-		}
-		attribution[attributionType] = count
-	}
-
-	return attribution
-}
-
-// LeadRow is one row of the leads export: a lead and the source of one of its visits.
+// LeadRow is one lead of the leads export.
 type LeadRow struct {
 	ID        string `json:"id"`
 	FirstName string `json:"firstName"`
 	Email     string `json:"email"`
 	CreatedAt string `json:"createdAt"`
-	Source    string `json:"source"`
 }
 
-// ListLeads returns the rows of the leads export, newest lead first. The CSV download
-// and the on-screen list both show exactly these rows.
+// ListLeads returns the leads export: one row per lead, newest first. The CSV
+// download and the on-screen list both show exactly these rows. A row that cannot be
+// read is an error; the list is never cut short silently.
 func (s *LeadAnalyticsService) ListLeads(tenantCtx *tenant.Context) ([]LeadRow, error) {
-	query := `
-		SELECT l.id, l.first_name, l.email, l.created_at,
-		       COALESCE(v.campaign_id, 'direct') as source
-		FROM leads l
-		LEFT JOIN fingerprints f ON l.id = f.lead_id
-		LEFT JOIN visits v ON f.id = v.fingerprint_id
-		ORDER BY l.created_at DESC
-	`
-
-	rows, err := tenantCtx.Database.Conn.Query(query)
+	rows, err := tenantCtx.Database.Conn.Query(`
+		SELECT id, first_name, email, created_at
+		FROM leads
+		ORDER BY created_at DESC, id
+	`)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("failed to list leads: %w", err)
 	}
-	defer func() {
-		if err := rows.Close(); err != nil {
-			// Log the error appropriately
-			s.logger.Database().Error("Failed to close rows", "error", err)
-		}
-	}()
+	defer func() { _ = rows.Close() }()
 
 	leads := []LeadRow{}
 	for rows.Next() {
 		var lead LeadRow
-		if err := rows.Scan(&lead.ID, &lead.FirstName, &lead.Email, &lead.CreatedAt, &lead.Source); err != nil {
-			continue
+		if err := rows.Scan(&lead.ID, &lead.FirstName, &lead.Email, &lead.CreatedAt); err != nil {
+			return nil, fmt.Errorf("failed to read a lead: %w", err)
 		}
 		leads = append(leads, lead)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("failed to list leads: %w", err)
 	}
 	return leads, nil
 }
 
-// GenerateLeadsCSV exports lead data in CSV format.
+// GenerateLeadsCSV writes the leads export as CSV: a header and one record per lead,
+// quoted by encoding/csv. A field that a spreadsheet would run as a formula is
+// written as text (see csvText).
 func (s *LeadAnalyticsService) GenerateLeadsCSV(tenantCtx *tenant.Context) ([]byte, error) {
 	leads, err := s.ListLeads(tenantCtx)
 	if err != nil {
 		return nil, err
 	}
 
-	var csvContent strings.Builder
-	csvContent.WriteString("ID,First Name,Email,Created At,Source\n")
-	for _, lead := range leads {
-		csvContent.WriteString(fmt.Sprintf("%s,%s,%s,%s,%s\n", lead.ID, lead.FirstName, lead.Email, lead.CreatedAt, lead.Source))
+	var buffer bytes.Buffer
+	writer := csv.NewWriter(&buffer)
+	if err := writer.Write([]string{"ID", "First Name", "Email", "Created At"}); err != nil {
+		return nil, err
 	}
+	for _, lead := range leads {
+		record := []string{csvText(lead.ID), csvText(lead.FirstName), csvText(lead.Email), csvText(lead.CreatedAt)}
+		if err := writer.Write(record); err != nil {
+			return nil, err
+		}
+	}
+	writer.Flush()
+	if err := writer.Error(); err != nil {
+		return nil, err
+	}
+	return buffer.Bytes(), nil
+}
 
-	return []byte(csvContent.String()), nil
+// csvText keeps a spreadsheet from running a field as a formula: a field that starts
+// with =, +, -, @, a tab or a carriage return gets a leading apostrophe, which
+// spreadsheets read as "this cell is text". A lead's first name comes from a public
+// form, so it can hold anything.
+func csvText(field string) string {
+	if field != "" && strings.ContainsRune("=+-@\t\r", rune(field[0])) {
+		return "'" + field
+	}
+	return field
 }

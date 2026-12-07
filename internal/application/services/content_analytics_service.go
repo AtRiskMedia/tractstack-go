@@ -2,7 +2,6 @@ package services
 
 import (
 	"sort"
-	"strings"
 	"time"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
@@ -28,13 +27,6 @@ type HourNodeActivity struct {
 // NewHourlyActivity returns an empty HourlyActivity (no visitors, no hours).
 func NewHourlyActivity() *HourlyActivity {
 	return &HourlyActivity{Visitors: []string{}, Hours: map[string]map[string]*HourNodeActivity{}}
-}
-
-// StoryfragmentAnalytics contains analytics data for a specific story fragment.
-type StoryfragmentAnalytics struct {
-	ID          string `json:"id"`
-	Title       string `json:"title"`
-	EventCounts int    `json:"eventCounts"`
 }
 
 // ContentAnalyticsService handles analysis of content usage and engagement.
@@ -126,72 +118,4 @@ func (s *ContentAnalyticsService) GetHourlyNodeActivity(tenantCtx *tenant.Contex
 	s.logger.Perf().Info("Performance for GetHourlyNodeActivity", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
 
 	return activity, nil
-}
-
-// GetStoryfragmentAnalytics retrieves analytics for specific story fragments within a time range.
-func (s *ContentAnalyticsService) GetStoryfragmentAnalytics(tenantCtx *tenant.Context, epinetIDs []string, startHour, endHour int) ([]StoryfragmentAnalytics, error) {
-	start := time.Now()
-	hourKeys := utilities.GetHourKeysForCustomRange(startHour, endHour)
-
-	storyFragmentCounts := make(map[string]int)
-	storyFragmentTitles := make(map[string]string)
-
-	storyFragmentRepo := tenantCtx.StoryFragmentRepo()
-	storyFragments, err := storyFragmentRepo.FindAll(tenantCtx.TenantID)
-	if err != nil {
-		return nil, err
-	}
-	for _, sf := range storyFragments {
-		if sf != nil {
-			storyFragmentTitles[sf.ID] = sf.Title
-		}
-	}
-
-	for _, epinetID := range epinetIDs {
-		bins, _ := tenantCtx.CacheManager.GetHourlyEpinetRange(tenantCtx.TenantID, epinetID, hourKeys)
-		for _, bin := range bins {
-			for stepID, stepData := range bin.Data.Steps {
-				if s.isStoryFragmentStep(stepID) {
-					contentID := s.extractContentIDFromNodeID(stepID)
-					if contentID != "" && storyFragmentTitles[contentID] != "" {
-						storyFragmentCounts[contentID] += len(stepData.Visitors)
-					}
-				}
-			}
-		}
-	}
-
-	var result []StoryfragmentAnalytics
-	for sfID, count := range storyFragmentCounts {
-		result = append(result, StoryfragmentAnalytics{
-			ID:          sfID,
-			Title:       storyFragmentTitles[sfID],
-			EventCounts: count,
-		})
-	}
-
-	for i := 0; i < len(result)-1; i++ {
-		for j := i + 1; j < len(result); j++ {
-			if result[i].EventCounts < result[j].EventCounts {
-				result[i], result[j] = result[j], result[i]
-			}
-		}
-	}
-
-	s.logger.Analytics().Info("Successfully computed storyfragment analytics", "tenantId", tenantCtx.TenantID, "epinetCount", len(epinetIDs), "storyfragmentCount", len(result), "duration", time.Since(start))
-	s.logger.Perf().Info("Performance for GetStoryfragmentAnalytics", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
-
-	return result, nil
-}
-
-func (s *ContentAnalyticsService) extractContentIDFromNodeID(nodeID string) string {
-	parts := strings.Split(nodeID, "-")
-	if len(parts) >= 1 {
-		return parts[len(parts)-1]
-	}
-	return ""
-}
-
-func (s *ContentAnalyticsService) isStoryFragmentStep(stepID string) bool {
-	return strings.Contains(stepID, "storyfragment")
 }

@@ -5,10 +5,14 @@ package handlers
 import (
 	"fmt"
 	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/types"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/security"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/utilities"
 )
@@ -52,8 +56,6 @@ func TestRangeHandlersServeStaleWithRefreshing(t *testing.T) {
 	for path, key := range map[string]string{
 		"/analytics/all":             "dashboard",
 		"/analytics/dashboard":       "dashboard",
-		"/analytics/storyfragments":  "storyfragments",
-		"/analytics/leads":           "leads",
 		"/analytics/content-summary": "hotContent",
 		"/analytics/epinet/ep1":      "epinet",
 	} {
@@ -156,16 +158,89 @@ func TestAllAnalyticsAnswersForThePromotedEpinet(t *testing.T) {
 	if len(counts) != 1 {
 		t.Fatalf("userCounts %v; want the promoted epinet's one visitor", body["userCounts"])
 	}
-	if first, _ := counts[0].(map[string]any); first["id"] != "promoted-00000" || first["count"] != float64(1) {
-		t.Errorf("userCounts[0] %v; want promoted-00000 with 1 active hour", counts[0])
+	promotedVisitor := security.VisitorAlias(tenantCtx.TenantID, "promoted-00000", tenantCtx.Config.JWTSecret)
+	if first, _ := counts[0].(map[string]any); first["id"] != promotedVisitor || first["count"] != float64(1) {
+		t.Errorf("userCounts[0] %v; want the promoted epinet's visitor with 1 active hour", counts[0])
 	}
 	activity, _ := body["hourlyNodeActivity"].(map[string]any)
-	if visitors, _ := activity["visitors"].([]any); len(visitors) != 1 || visitors[0] != "promoted-00000" {
+	if visitors, _ := activity["visitors"].([]any); len(visitors) != 1 || visitors[0] != promotedVisitor {
 		t.Errorf("hourlyNodeActivity visitors %v; want the promoted epinet's", activity["visitors"])
 	}
 	// The dashboard totals still cover every epinet.
 	dashboard, _ := body["dashboard"].(map[string]any)
 	if stats, _ := dashboard["stats"].(map[string]any); stats["daily"] != float64(3) {
 		t.Errorf("dashboard stats %v; want 3 visitors across both epinets", dashboard["stats"])
+	}
+}
+
+// No answer of the two journey routes carries a fingerprint id: the user list and
+// the hourly activity name visitors by alias, and an alias sent back as userId
+// selects that visitor's journey, on /analytics/all and /analytics/epinet/:id alike.
+func TestResponsesUseVisitorAliases(t *testing.T) {
+	router, _, tenantCtx := newAnalyticsTestRouter(t, "alias-tenant", "ep1")
+	tenantCtx.Config.JWTSecret = "alias-secret"
+	if _, err := tenantCtx.Database.Conn.Exec(`UPDATE epinets SET options_payload = '{"steps":[{"gateType":"commitmentAction","objectType":"StoryFragment","values":["ENTERED"]},{"gateType":"commitmentAction","objectType":"StoryFragment","values":["PAGEVIEWED"]}]}' WHERE id = 'ep1'`); err != nil {
+		t.Fatal(err)
+	}
+	visitors := []string{"01HFINGERPRINTAAAAAAAAAAAAA", "01HFINGERPRINTBBBBBBBBBBBBB"}
+	set := func(ids ...string) map[string]struct{} {
+		s := map[string]struct{}{}
+		for _, id := range ids {
+			s[id] = struct{}{}
+		}
+		return s
+	}
+	seedRange(tenantCtx, "ep1", 168, map[string]*types.HourlyEpinetStepData{
+		"commitmentAction_StoryFragment_ENTERED_home":       {Visitors: set(visitors...), Name: "ENTERED - Home", StepIndex: 1},
+		"commitmentAction_StoryFragment_PAGEVIEWED_home":    {Visitors: set(visitors[0]), Name: "PAGEVIEWED - Home", StepIndex: 2},
+		"commitmentAction_StoryFragment_PAGEVIEWED_pricing": {Visitors: set(visitors[1]), Name: "PAGEVIEWED - Pricing", StepIndex: 2},
+	}, time.Now().UTC())
+	alias := security.VisitorAlias("alias-tenant", visitors[0], "alias-secret")
+
+	for _, path := range []string{"/analytics/all", "/analytics/epinet/ep1"} {
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
+		raw := w.Body.String()
+		if w.Code != http.StatusOK {
+			t.Fatalf("%s: %d %s", path, w.Code, raw)
+		}
+		for _, id := range visitors {
+			if strings.Contains(raw, id) {
+				t.Errorf("%s: the answer carries the fingerprint id %s", path, id)
+			}
+		}
+		_, body := getJSON(t, router, path)
+		counts, _ := body["userCounts"].([]any)
+		activity, _ := body["hourlyNodeActivity"].(map[string]any)
+		activityVisitors, _ := activity["visitors"].([]any)
+		if len(counts) != 2 || len(activityVisitors) != 2 {
+			t.Fatalf("%s: %d user counts, %d activity visitors; want 2 and 2", path, len(counts), len(activityVisitors))
+		}
+		listed := map[any]bool{}
+		for _, entry := range counts {
+			listed[entry.(map[string]any)["id"]] = true
+		}
+		if !listed[alias] || !slices.Contains(activityVisitors, any(alias)) {
+			t.Errorf("%s: the visitor's alias %s is missing from %v or %v", path, alias, counts, activityVisitors)
+		}
+
+		// The alias selects the one visitor's journey; the raw id selects nobody.
+		_, filtered := getJSON(t, router, path+"?userId="+alias)
+		epinet, _ := filtered["epinet"].(map[string]any)
+		links, _ := epinet["links"].([]any)
+		nodes, _ := epinet["nodes"].([]any)
+		if len(links) != 1 || len(nodes) != 2 {
+			t.Errorf("%s?userId=<alias>: %d links, %d nodes; want the one visitor's ENTERED to PAGEVIEWED - Home", path, len(links), len(nodes))
+		}
+		for _, node := range nodes {
+			if node.(map[string]any)["name"] == "PAGEVIEWED - Pricing" {
+				t.Errorf("%s?userId=<alias>: the other visitor's page is in the journey", path)
+			}
+		}
+		_, byRawID := getJSON(t, router, path+"?userId="+visitors[0])
+		epinet, _ = byRawID["epinet"].(map[string]any)
+		if links, _ := epinet["links"].([]any); len(links) != 0 {
+			t.Errorf("%s?userId=<fingerprint id>: %d links; want none", path, len(links))
+		}
 	}
 }
