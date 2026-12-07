@@ -123,18 +123,14 @@ type HTMLChunkCache interface {
 type AnalyticsCache interface {
 	GetHourlyEpinetBin(tenantID, epinetID, hourKey string) (*types.HourlyEpinetBin, bool)
 	SetHourlyEpinetBin(tenantID, epinetID, hourKey string, bin *types.HourlyEpinetBin)
-	GetHourlyContentBin(tenantID, contentID, hourKey string) (*types.HourlyContentBin, bool)
-	SetHourlyContentBin(tenantID, contentID, hourKey string, bin *types.HourlyContentBin)
-	GetHourlySiteBin(tenantID, hourKey string) (*types.HourlySiteBin, bool)
-	SetHourlySiteBin(tenantID, hourKey string, bin *types.HourlySiteBin)
 	GetLeadMetricsWithETag(tenantID, cacheKey string) (*types.LeadMetricsData, string, bool)
 	SetLeadMetricsWithETag(tenantID, cacheKey string, data *types.LeadMetricsData, etag string)
 	GetDashboardDataWithETag(tenantID, cacheKey string) (*types.DashboardData, string, bool)
 	SetDashboardDataWithETag(tenantID, cacheKey string, data *types.DashboardData, etag string)
 	GetHourlyEpinetRange(tenantID, epinetID string, hourKeys []string) (map[string]*types.HourlyEpinetBin, []string)
 	PurgeExpiredBins(tenantID string, olderThan string)
+	DeleteEpinetBins(tenantID, epinetID string)
 	InvalidateAnalyticsCache(tenantID string)
-	UpdateLastFullHour(tenantID, hourKey string)
 }
 
 // Cache is the main interface that combines all cache operations
@@ -152,8 +148,6 @@ type Cache interface {
 type ReadOnlyAnalyticsCache interface {
 	GetHourlyEpinetBin(tenantID, epinetID, hourKey string) (*types.HourlyEpinetBin, bool)
 	GetHourlyEpinetRange(tenantID, epinetID string, hourKeys []string) (map[string]*types.HourlyEpinetBin, []string)
-	GetHourlyContentBin(tenantID, contentID, hourKey string) (*types.HourlyContentBin, bool)
-	GetHourlySiteBin(tenantID, hourKey string) (*types.HourlySiteBin, bool)
 	GetLeadMetrics(tenantID string) (*types.LeadMetricsCache, bool)
 	GetDashboardData(tenantID string) (*types.DashboardCache, bool)
 }
@@ -161,13 +155,10 @@ type ReadOnlyAnalyticsCache interface {
 // WriteOnlyAnalyticsCache prevents cache warmer from reading during computation
 type WriteOnlyAnalyticsCache interface {
 	SetHourlyEpinetBin(tenantID, epinetID, hourKey string, bin *types.HourlyEpinetBin)
-	SetHourlyContentBin(tenantID, contentID, hourKey string, bin *types.HourlyContentBin)
-	SetHourlySiteBin(tenantID, hourKey string, bin *types.HourlySiteBin)
 	SetLeadMetrics(tenantID string, metrics *types.LeadMetricsCache)
 	SetDashboardData(tenantID string, data *types.DashboardCache)
 	PurgeExpiredBins(tenantID string, olderThan string)
 	InvalidateAnalyticsCache(tenantID string)
-	UpdateLastFullHour(tenantID, hourKey string)
 }
 
 // CacheTTL represents a time-to-live duration for cache entries.

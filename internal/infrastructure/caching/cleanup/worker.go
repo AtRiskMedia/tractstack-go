@@ -282,11 +282,10 @@ func (w *Worker) cleanupTenant(tenantID string) int {
 		// A tenant nobody has asked for analytics for a day loses all its bins; the
 		// next request warms them again.
 		if time.Since(analyticsCache.LastRequest) > analyticsIdleEviction {
-			evicted := len(analyticsCache.EpinetBins) + len(analyticsCache.ContentBins) + len(analyticsCache.SiteBins)
+			evicted := len(analyticsCache.EpinetBins)
 			if evicted > 0 {
 				analyticsCache.EpinetBins = make(map[string]*types.HourlyEpinetBin)
-				analyticsCache.ContentBins = make(map[string]*types.HourlyContentBin)
-				analyticsCache.SiteBins = make(map[string]*types.HourlySiteBin)
+				analyticsCache.KnownVisitors = nil
 				totalCleaned += evicted
 				if w.logger != nil {
 					w.logger.Cache().Info("Evicted analytics bins of an idle tenant", "tenantId", tenantID, "bins", evicted, "lastRequest", analyticsCache.LastRequest)
@@ -311,20 +310,6 @@ func (w *Worker) cleanupTenant(tenantID string) int {
 
 			if time.Since(bin.ComputedAt) > ttl {
 				delete(analyticsCache.EpinetBins, binKey)
-				totalCleaned++
-			}
-		}
-
-		for binKey, bin := range analyticsCache.ContentBins {
-			if time.Since(bin.ComputedAt) > w.config.AnalyticsCacheTTL {
-				delete(analyticsCache.ContentBins, binKey)
-				totalCleaned++
-			}
-		}
-
-		for binKey, bin := range analyticsCache.SiteBins {
-			if time.Since(bin.ComputedAt) > w.config.AnalyticsCacheTTL {
-				delete(analyticsCache.SiteBins, binKey)
 				totalCleaned++
 			}
 		}

@@ -115,7 +115,7 @@ func (cmb *ContentMapBuilder) BuildContentMap(tenantID string) ([]*content.MapIt
 			NULL as is_context,
 			NULL as category_slug,
 			NULL as scale,
-			NULL as promoted,
+			json_extract(options_payload, '$.promoted') as promoted,
 			NULL as social_image_path
 		FROM epinets
 		

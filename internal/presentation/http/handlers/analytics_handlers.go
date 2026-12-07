@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/application/services"
+	"github.com/AtRiskMedia/tractstack-go/internal/domain/entities/content"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/adapters"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/types"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
@@ -74,7 +75,7 @@ func (h *AnalyticsHandlers) HandleEpinetSankey(c *gin.Context) {
 		return
 	}
 
-	epinetIDs, err := h.getEpinetIDs(tenantCtx)
+	_, epinetIDs, err := h.getEpinets(tenantCtx)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to get epinet IDs"})
 		return
@@ -93,37 +94,23 @@ func (h *AnalyticsHandlers) HandleEpinetSankey(c *gin.Context) {
 		return
 	}
 
-	visitorType := c.DefaultQuery("visitorType", "all")
-	selectedUserID := c.Query("selectedUserId")
-	var selectedUserIDPtr *string
-	if selectedUserID != "" {
-		selectedUserIDPtr = &selectedUserID
-	}
-
-	var appliedFilters []services.AppliedFilter
-	appliedFiltersJSON := c.Query("appliedFilters")
-	if appliedFiltersJSON != "" {
-		if err := json.Unmarshal([]byte(appliedFiltersJSON), &appliedFilters); err != nil {
-			h.logger.Analytics().Warn("Failed to parse appliedFilters JSON", "error", err, "tenantId", tenantCtx.TenantID)
-		}
-	}
-
-	filters := &services.SankeyFilters{
-		VisitorType:    visitorType,
-		SelectedUserID: selectedUserIDPtr,
-		StartHour:      &startHour,
-		EndHour:        &endHour,
-		AppliedFilters: appliedFilters,
-	}
+	filters := h.parseSankeyFilters(c, tenantCtx.TenantID, startHour, endHour)
 
 	epinet, availableFilters, err := h.epinetAnalyticsService.ComputeEpinetSankey(tenantCtx, epinetID, filters)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-
-	userCounts, _ := h.analyticsService.GetFilteredVisitorCounts(tenantCtx, epinetID, visitorType, &startHour, &endHour)
-	hourlyNodeActivity, _ := h.contentAnalyticsService.GetHourlyNodeActivity(tenantCtx, epinetID, &startHour, &endHour)
+	userCounts, err := h.analyticsService.GetFilteredVisitorCounts(tenantCtx, epinetID, filters.VisitorType, startHour, endHour)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	hourlyNodeActivity, err := h.contentAnalyticsService.GetHourlyNodeActivity(tenantCtx, epinetID, startHour, endHour)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
 
 	h.logger.Analytics().Info("Epinet analytics request completed", "epinetId", epinetID, "startHour", startHour, "endHour", endHour, "duration", time.Since(start))
 	h.logger.Perf().Info("Performance for HandleEpinetSankey request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
@@ -135,6 +122,46 @@ func (h *AnalyticsHandlers) HandleEpinetSankey(c *gin.Context) {
 	}
 	setUserCounts(body, userCounts)
 	respondAnalytics(c, body, refreshing)
+}
+
+// parseSankeyFilters reads the journey filters both journey handlers take:
+// visitorType (default "all"), userId (one visitor) and appliedFilters (a JSON list
+// of belief filters; a value that does not parse is logged and ignored).
+func (h *AnalyticsHandlers) parseSankeyFilters(c *gin.Context, tenantID string, startHour, endHour int) services.SankeyFilters {
+	filters := services.SankeyFilters{
+		VisitorType:    c.DefaultQuery("visitorType", "all"),
+		SelectedUserID: c.Query("userId"),
+		StartHour:      startHour,
+		EndHour:        endHour,
+	}
+	if appliedFiltersJSON := c.Query("appliedFilters"); appliedFiltersJSON != "" {
+		if err := json.Unmarshal([]byte(appliedFiltersJSON), &filters.AppliedFilters); err != nil {
+			h.logger.Analytics().Warn("Failed to parse appliedFilters JSON", "error", err, "tenantId", tenantID)
+			filters.AppliedFilters = nil
+		}
+	}
+	return filters
+}
+
+// primaryEpinetID picks the one epinet whose journey, user list and hourly activity
+// /analytics/all answers with: the promoted epinet (the lowest id if several are
+// promoted), else the lowest id. The public widget picks by the same rule.
+func primaryEpinetID(epinets []*content.EpinetNode) string {
+	primary := ""
+	promoted := false
+	for _, epinet := range epinets {
+		if epinet == nil {
+			continue
+		}
+		switch {
+		case primary == "",
+			epinet.Promoted && !promoted,
+			epinet.Promoted == promoted && epinet.ID < primary:
+			primary = epinet.ID
+			promoted = epinet.Promoted
+		}
+	}
+	return primary
 }
 
 // maxUserCounts caps the userCounts list (20 pages of the user picker).
@@ -195,11 +222,12 @@ func parseTimeRange(c *gin.Context) (int, int, error) {
 	return startHour, endHour, nil
 }
 
-func (h *AnalyticsHandlers) getEpinetIDs(tenantCtx *tenant.Context) ([]string, error) {
+// getEpinets returns the tenant's epinets and their ids.
+func (h *AnalyticsHandlers) getEpinets(tenantCtx *tenant.Context) ([]*content.EpinetNode, []string, error) {
 	epinetRepo := tenantCtx.EpinetRepo()
 	epinets, err := epinetRepo.FindAll(tenantCtx.TenantID)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var ids []string
 	for _, e := range epinets {
@@ -207,7 +235,7 @@ func (h *AnalyticsHandlers) getEpinetIDs(tenantCtx *tenant.Context) ([]string, e
 			ids = append(ids, e.ID)
 		}
 	}
-	return ids, nil
+	return epinets, ids, nil
 }
 
 // rangeReady records the analytics request (for the idle eviction) and reports
@@ -273,7 +301,7 @@ func (h *AnalyticsHandlers) HandleDashboardAnalytics(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	epinetIDs, err := h.getEpinetIDs(tenantCtx)
+	_, epinetIDs, err := h.getEpinets(tenantCtx)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to get epinet IDs for analytics"})
 		return
@@ -317,7 +345,7 @@ func (h *AnalyticsHandlers) HandleStoryfragmentAnalytics(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	epinetIDs, err := h.getEpinetIDs(tenantCtx)
+	_, epinetIDs, err := h.getEpinets(tenantCtx)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to get epinet IDs"})
 		return
@@ -360,7 +388,7 @@ func (h *AnalyticsHandlers) HandleLeadMetrics(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	epinetIDs, err := h.getEpinetIDs(tenantCtx)
+	_, epinetIDs, err := h.getEpinets(tenantCtx)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to get epinet IDs"})
 		return
@@ -404,7 +432,7 @@ func (h *AnalyticsHandlers) HandleAllAnalytics(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	epinetIDs, err := h.getEpinetIDs(tenantCtx)
+	epinets, epinetIDs, err := h.getEpinets(tenantCtx)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to get epinet IDs"})
 		return
@@ -413,7 +441,8 @@ func (h *AnalyticsHandlers) HandleAllAnalytics(c *gin.Context) {
 		h.respondAllAnalyticsWithoutEpinets(c, tenantCtx, startHour, endHour)
 		return
 	}
-	epinetID := epinetIDs[0]
+	epinetID := primaryEpinetID(epinets)
+	filters := h.parseSankeyFilters(c, tenantCtx.TenantID, startHour, endHour)
 
 	ready, refreshing := h.rangeReady(c, tenantCtx, epinetIDs, startHour, endHour, gin.H{
 		"dashboard":          gin.H{"status": "loading"},
@@ -467,22 +496,6 @@ func (h *AnalyticsHandlers) HandleAllAnalytics(c *gin.Context) {
 			errChan <- fmt.Errorf("panic in analytics epinet sankey: %v", v)
 		})
 		var err error
-		visitorType := c.DefaultQuery("visitorType", "all")
-		selectedUserID := c.Query("userId")
-		var selectedUserIDPtr *string
-		if selectedUserID != "" {
-			selectedUserIDPtr = &selectedUserID
-		}
-
-		var appliedFilters []services.AppliedFilter
-		appliedFiltersJSON := c.Query("appliedFilters")
-		if appliedFiltersJSON != "" {
-			if err := json.Unmarshal([]byte(appliedFiltersJSON), &appliedFilters); err != nil {
-				h.logger.Analytics().Warn("Failed to parse appliedFilters JSON in HandleAllAnalytics", "error", err, "tenantId", tenantCtx.TenantID)
-			}
-		}
-
-		filters := &services.SankeyFilters{VisitorType: visitorType, SelectedUserID: selectedUserIDPtr, StartHour: &startHour, EndHour: &endHour, AppliedFilters: appliedFilters}
 		epinet, availableFilters, err = h.epinetAnalyticsService.ComputeEpinetSankey(tenantCtx, epinetID, filters)
 		if err != nil {
 			errChan <- fmt.Errorf("epinet sankey error: %w", err)
@@ -495,8 +508,7 @@ func (h *AnalyticsHandlers) HandleAllAnalytics(c *gin.Context) {
 			errChan <- fmt.Errorf("panic in analytics user counts: %v", v)
 		})
 		var err error
-		visitorType := c.DefaultQuery("visitorType", "all")
-		userCounts, err = h.analyticsService.GetFilteredVisitorCounts(tenantCtx, epinetID, visitorType, &startHour, &endHour)
+		userCounts, err = h.analyticsService.GetFilteredVisitorCounts(tenantCtx, epinetID, filters.VisitorType, startHour, endHour)
 		if err != nil {
 			errChan <- fmt.Errorf("user counts error: %w", err)
 		}
@@ -508,7 +520,7 @@ func (h *AnalyticsHandlers) HandleAllAnalytics(c *gin.Context) {
 			errChan <- fmt.Errorf("panic in analytics hourly activity: %v", v)
 		})
 		var err error
-		hourlyNodeActivity, err = h.contentAnalyticsService.GetHourlyNodeActivity(tenantCtx, epinetID, &startHour, &endHour)
+		hourlyNodeActivity, err = h.contentAnalyticsService.GetHourlyNodeActivity(tenantCtx, epinetID, startHour, endHour)
 		if err != nil {
 			errChan <- fmt.Errorf("hourly activity error: %w", err)
 		}
@@ -577,7 +589,7 @@ func (h *AnalyticsHandlers) HandleContentSummary(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	epinetIDs, err := h.getEpinetIDs(tenantCtx)
+	_, epinetIDs, err := h.getEpinets(tenantCtx)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to get epinet IDs"})
 		return

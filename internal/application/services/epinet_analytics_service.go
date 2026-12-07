@@ -1,10 +1,8 @@
 package services
 
 import (
-	"fmt"
 	"slices"
 	"sort"
-	"strings"
 	"time"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/types"
@@ -13,13 +11,16 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/utilities"
 )
 
-// SankeyNode represents an individual entity or state in a Sankey diagram.
+// SankeyNode is one node of the journey. Visitors is the number of distinct visitors
+// at the node, after the request's filters.
 type SankeyNode struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	Visitors int    `json:"visitors"`
 }
 
-// SankeyLink represents the flow between two SankeyNodes with a specific value.
+// SankeyLink is the flow between two nodes of adjacent steps: Value is the number of
+// visitors who are at both.
 type SankeyLink struct {
 	Source int `json:"source"`
 	Target int `json:"target"`
@@ -34,27 +35,24 @@ type SankeyDiagram struct {
 	Links []SankeyLink `json:"links"`
 }
 
-// ContentItem represents a specific piece of content within the analytics context.
-type ContentItem struct {
-	Title string `json:"title"`
-	Slug  string `json:"slug"`
+// FilterValue is one choice of a belief filter: Value is what the client sends back
+// (the stored matched value), Label is what it shows.
+type FilterValue struct {
+	Value string `json:"value"`
+	Label string `json:"label"`
 }
 
-type potentialLink struct {
-	from  string
-	to    string
-	value int
-}
-
-// AvailableFilter represents a filtering option that can be applied to analytics queries.
+// AvailableFilter lists the values of one belief step that have visitors in the range.
 type AvailableFilter struct {
-	BeliefSlug string   `json:"beliefSlug"`
-	Values     []string `json:"values"`
+	BeliefSlug string        `json:"beliefSlug"`
+	Values     []FilterValue `json:"values"`
 }
 
 // EpinetAnalyticsService handles complex flow analysis and visualization data for Epinets.
 type EpinetAnalyticsService struct {
 	logger *logging.ChanneledLogger
+	// now replaces time.Now in tests; nil means time.Now.
+	now func() time.Time
 }
 
 // NewEpinetAnalyticsService creates a new instance of EpinetAnalyticsService.
@@ -64,393 +62,292 @@ func NewEpinetAnalyticsService(logger *logging.ChanneledLogger) *EpinetAnalytics
 	}
 }
 
-// ComputeEpinetSankey generates a Sankey diagram structure based on Epinet flow data and filters.
-func (s *EpinetAnalyticsService) ComputeEpinetSankey(tenantCtx *tenant.Context, epinetID string, filters *SankeyFilters) (*SankeyDiagram, []AvailableFilter, error) {
-	start := time.Now()
-	var hourKeys []string
-	if filters != nil && filters.StartHour != nil && filters.EndHour != nil {
-		hourKeys = utilities.GetHourKeysForCustomRange(*filters.StartHour, *filters.EndHour)
-	} else {
-		hourKeys = s.getHourKeysForTimeRange(168)
-	}
+type visitorSet map[string]struct{}
 
-	contentItems, err := s.getContentItems(tenantCtx)
-	if err != nil {
-		return nil, nil, err
-	}
+// journeyNode is a node of one step with its visitors.
+type journeyNode struct {
+	id       string
+	name     string
+	step     int
+	visitors visitorSet
+}
+
+// ComputeEpinetSankey builds the journey of an epinet over the range. A visitor is at
+// a node when they have a matched event for it anywhere in the range; a link between
+// two nodes of adjacent steps counts the visitors who are at both, in any order. The
+// visitor-type, single-visitor and belief filters select the visitors first; the two
+// synthetic nodes are then worked out from the selected visitors.
+func (s *EpinetAnalyticsService) ComputeEpinetSankey(tenantCtx *tenant.Context, epinetID string, filters SankeyFilters) (*SankeyDiagram, []AvailableFilter, error) {
+	start := time.Now()
+	now := timeNow(s.now)
+	hourKeys := utilities.GetHourKeysForCustomRangeAt(now, filters.StartHour, filters.EndHour)
 
 	epinetConfig, err := s.getEpinetConfig(tenantCtx, epinetID)
 	if err != nil {
 		s.logger.Analytics().Error("Failed to get epinet config", "epinetId", epinetID, "error", err)
 		return nil, nil, err
 	}
+	empty := &SankeyDiagram{ID: epinetID, Title: "User Journey Flow", Nodes: []SankeyNode{}, Links: []SankeyLink{}}
+	if epinetConfig == nil {
+		return empty, []AvailableFilter{}, nil
+	}
 
-	stepUserSets := make(map[int]map[string]map[string]bool)
-	nodeNames := make(map[string]string)
-	// firstStepData holds, per node id, the step data of the oldest bin that has the
-	// node; the visitor-type filter on the first step reads it.
-	firstStepData := make(map[string]*types.HourlyEpinetStepData)
-
+	// Every stored node of the range, with the union of its visitors over the hours.
+	stored := make(map[string]*journeyNode)
 	bins, _ := tenantCtx.CacheManager.GetHourlyEpinetRange(tenantCtx.TenantID, epinetID, hourKeys)
-	for _, hourKey := range hourKeys {
-		bin, exists := bins[hourKey]
-		if !exists {
+	for _, bin := range bins {
+		for nodeID, stepData := range bin.Data.Steps {
+			node := stored[nodeID]
+			if node == nil {
+				node = &journeyNode{id: nodeID, name: stepData.Name, step: stepData.StepIndex, visitors: make(visitorSet)}
+				stored[nodeID] = node
+			}
+			for visitorID := range stepData.Visitors {
+				node.visitors[visitorID] = struct{}{}
+			}
+		}
+	}
+	if len(stored) == 0 {
+		return empty, []AvailableFilter{}, nil
+	}
+	allNodes := withSyntheticNodes(epinetConfig, stored)
+
+	include, err := s.visitorFilter(tenantCtx, now, epinetConfig, allNodes, filters)
+	if err != nil {
+		return nil, nil, err
+	}
+	selected := make(map[string]*journeyNode)
+	for nodeID, node := range stored {
+		visitors := make(visitorSet)
+		for visitorID := range node.visitors {
+			if include(visitorID) {
+				visitors[visitorID] = struct{}{}
+			}
+		}
+		if len(visitors) > 0 {
+			selected[nodeID] = &journeyNode{id: node.id, name: node.name, step: node.step, visitors: visitors}
+		}
+	}
+	nodes := withSyntheticNodes(epinetConfig, selected)
+
+	steps := stepsOf(nodes)
+	diagram := &SankeyDiagram{ID: epinetID, Title: "User Journey Flow", Nodes: []SankeyNode{}, Links: []SankeyLink{}}
+	nodeIndex := make(map[*journeyNode]int)
+	indexOf := func(node *journeyNode) int {
+		if i, ok := nodeIndex[node]; ok {
+			return i
+		}
+		i := len(diagram.Nodes)
+		nodeIndex[node] = i
+		diagram.Nodes = append(diagram.Nodes, SankeyNode{ID: node.id, Name: node.name, Visitors: len(node.visitors)})
+		return i
+	}
+	for i := 0; i+1 < len(steps); i++ {
+		for _, source := range nodesOfStep(nodes, steps[i]) {
+			for _, target := range nodesOfStep(nodes, steps[i+1]) {
+				if both := countBoth(source.visitors, target.visitors); both > 0 {
+					diagram.Links = append(diagram.Links, SankeyLink{Source: indexOf(source), Target: indexOf(target), Value: both})
+				}
+			}
+		}
+	}
+
+	availableFilters := availableBeliefFilters(epinetConfig, allNodes)
+
+	s.logger.Analytics().Info("Successfully computed epinet sankey", "tenantId", tenantCtx.TenantID, "epinetId", epinetID, "nodeCount", len(diagram.Nodes), "linkCount", len(diagram.Links), "duration", time.Since(start))
+
+	return diagram, availableFilters, nil
+}
+
+// visitorFilter returns the test a visitor must pass to be in the journey: the
+// visitor type (from the known set), the selected visitor, and every applied belief
+// filter. A belief filter keeps the visitors of the node it names, by exact node id;
+// the Anonymous Traffic value keeps the visitors of that step's synthetic node. A
+// filter that names no node with visitors keeps nobody.
+func (s *EpinetAnalyticsService) visitorFilter(tenantCtx *tenant.Context, now time.Time, epinetConfig *types.EpinetConfig, allNodes []*journeyNode, filters SankeyFilters) (func(string) bool, error) {
+	var known map[string]struct{}
+	if filters.VisitorType == "known" || filters.VisitorType == "anonymous" {
+		var err error
+		known, err = knownVisitors(tenantCtx, now)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	var allowed []visitorSet
+	for _, filter := range filters.AppliedFilters {
+		var step *types.EpinetStep
+		for i := range epinetConfig.Steps {
+			if epinetConfig.Steps[i].BeliefSlug == filter.BeliefSlug && filter.BeliefSlug != "" {
+				step = &epinetConfig.Steps[i]
+				break
+			}
+		}
+		matched := make(visitorSet)
+		if step != nil {
+			wantID := stepNodeID(*step, filter.BeliefSlug, filter.Value)
+			if filter.Value == anonymousTrafficValue {
+				wantID = anonymousTrafficNodeID
+			}
+			for _, node := range allNodes {
+				if node.step == step.StepIndex && node.id == wantID {
+					matched = node.visitors
+				}
+			}
+		}
+		allowed = append(allowed, matched)
+	}
+
+	return func(visitorID string) bool {
+		if filters.SelectedUserID != "" && visitorID != filters.SelectedUserID {
+			return false
+		}
+		if known != nil {
+			if _, isKnown := known[visitorID]; !visitorTypeIncludes(filters.VisitorType, isKnown) {
+				return false
+			}
+		}
+		for _, set := range allowed {
+			if _, ok := set[visitorID]; !ok {
+				return false
+			}
+		}
+		return true
+	}, nil
+}
+
+// withSyntheticNodes returns the stored nodes plus the synthetic node of each
+// ENTERED, belief or identifyAs step that has a later step with visitors: the
+// visitors of the next step with visitors who are at no node of this one. For a step
+// that accepts ENTERED they are "Previously Entered" (they entered before the range);
+// for a belief or identifyAs step they are "Anonymous Traffic" (they gave no answer
+// in the range). The step itself may have no stored node at all. The result is
+// ordered by step, then node id.
+func withSyntheticNodes(epinetConfig *types.EpinetConfig, stored map[string]*journeyNode) []*journeyNode {
+	nodes := make([]*journeyNode, 0, len(stored)+2)
+	for _, node := range stored {
+		nodes = append(nodes, node)
+	}
+	storedSteps := stepsOf(nodes)
+	visitorsOf := func(step int) visitorSet {
+		visitors := make(visitorSet)
+		for _, node := range stored {
+			if node.step == step {
+				for visitorID := range node.visitors {
+					visitors[visitorID] = struct{}{}
+				}
+			}
+		}
+		return visitors
+	}
+
+	for _, def := range epinetConfig.Steps {
+		var id, name string
+		switch {
+		case def.GateType == "commitmentAction" && slices.Contains(def.Values, "ENTERED"):
+			id, name = previouslyEnteredNodeID, "Previously Entered"
+		case def.GateType == "identifyAs" || def.GateType == "belief":
+			id, name = anonymousTrafficNodeID, anonymousTrafficValue
+		default:
 			continue
 		}
-		for nodeID, stepData := range bin.Data.Steps {
-			if _, seen := firstStepData[nodeID]; !seen {
-				firstStepData[nodeID] = stepData
-			}
-			mangledID := strings.ReplaceAll(nodeID, "_", "-")
-			stepIndex := stepData.StepIndex
-
-			if stepUserSets[stepIndex] == nil {
-				stepUserSets[stepIndex] = make(map[string]map[string]bool)
-			}
-			if stepUserSets[stepIndex][mangledID] == nil {
-				stepUserSets[stepIndex][mangledID] = make(map[string]bool)
-			}
-
-			nodeNames[mangledID] = stepData.Name
-
-			for visitorID := range stepData.Visitors {
-				stepUserSets[stepIndex][mangledID][visitorID] = true
+		next := -1
+		for _, step := range storedSteps {
+			if step > def.StepIndex {
+				next = step
+				break
 			}
 		}
-	}
-
-	allowedVisitors := make(map[string]bool)
-	isFiltered := false
-	if filters != nil && len(filters.AppliedFilters) > 0 {
-		isFiltered = true
-		var initialized bool
-		stepOrder := make([]int, 0, len(stepUserSets))
-		for stepIndex := range stepUserSets {
-			stepOrder = append(stepOrder, stepIndex)
+		if next == -1 {
+			continue
 		}
-		sort.Ints(stepOrder)
-
-		getUsersInStep := func(stepIndex int) map[string]bool {
-			users := make(map[string]bool)
-			if nodes, ok := stepUserSets[stepIndex]; ok {
-				for _, visitors := range nodes {
-					for visitorID := range visitors {
-						users[visitorID] = true
-					}
-				}
-			}
-			return users
-		}
-
-		for _, filter := range filters.AppliedFilters {
-			if filter.Value == "Anonymous Traffic" && filter.BeliefSlug != "" {
-				filterStepIndex := -1
-				for _, step := range epinetConfig.Steps {
-					if step.BeliefSlug == filter.BeliefSlug {
-						filterStepIndex = step.StepIndex
-						break
-					}
-				}
-				if filterStepIndex == -1 {
-					continue
-				}
-
-				usersWithBeliefValue := make(map[string]bool)
-				if nodesInStep, ok := stepUserSets[filterStepIndex]; ok {
-					for nodeID, visitors := range nodesInStep {
-						if nodeID == "identifyAs-Anonymous-Traffic" {
-							continue
-						}
-						for visitorID := range visitors {
-							usersWithBeliefValue[visitorID] = true
-						}
-					}
-				}
-
-				nextStepIndex := -1
-				for i, stepIdx := range stepOrder {
-					if stepIdx == filterStepIndex && i+1 < len(stepOrder) {
-						nextStepIndex = stepOrder[i+1]
-						break
-					}
-				}
-				if nextStepIndex == -1 {
-					continue
-				}
-				usersInNextStep := getUsersInStep(nextStepIndex)
-
-				visitorsForThisFilter := make(map[string]bool)
-				for visitorID := range usersInNextStep {
-					if !usersWithBeliefValue[visitorID] {
-						visitorsForThisFilter[visitorID] = true
-					}
-				}
-
-				if !initialized {
-					allowedVisitors = visitorsForThisFilter
-					initialized = true
-				} else {
-					allowedVisitors = s.intersectVisitors(allowedVisitors, visitorsForThisFilter)
-				}
-				continue
-			}
-
-			var targetNodeID string
-			safeValue := strings.ReplaceAll(filter.Value, " ", "-")
-			expectedNodeIDPart := fmt.Sprintf("%s-%s", filter.BeliefSlug, safeValue)
-
-			for _, nodes := range stepUserSets {
-				for nodeID := range nodes {
-					if strings.Contains(nodeID, expectedNodeIDPart) {
-						targetNodeID = nodeID
-						break
-					}
-				}
-				if targetNodeID != "" {
-					break
-				}
-			}
-
-			if targetNodeID != "" {
-				var visitorsForThisFilter map[string]bool
-				for _, nodes := range stepUserSets {
-					if visitors, ok := nodes[targetNodeID]; ok {
-						visitorsForThisFilter = visitors
-						break
-					}
-				}
-
-				if !initialized {
-					allowedVisitors = make(map[string]bool)
-					for visitorID := range visitorsForThisFilter {
-						allowedVisitors[visitorID] = true
-					}
-					initialized = true
-				} else {
-					allowedVisitors = s.intersectVisitors(allowedVisitors, visitorsForThisFilter)
-				}
+		here := visitorsOf(def.StepIndex)
+		missing := make(visitorSet)
+		for visitorID := range visitorsOf(next) {
+			if _, ok := here[visitorID]; !ok {
+				missing[visitorID] = struct{}{}
 			}
 		}
-	}
-
-	stepOrder := make([]int, 0, len(stepUserSets))
-	for stepIndex := range stepUserSets {
-		stepOrder = append(stepOrder, stepIndex)
-	}
-	sort.Ints(stepOrder)
-	if len(stepOrder) == 0 {
-		return &SankeyDiagram{
-			ID: epinetID, Title: "User Journey Flow", Nodes: []SankeyNode{}, Links: []SankeyLink{},
-		}, []AvailableFilter{}, nil
-	}
-
-	getUsersInStep := func(stepIndex int) map[string]bool {
-		users := make(map[string]bool)
-		if nodes, ok := stepUserSets[stepIndex]; ok {
-			for _, visitors := range nodes {
-				for visitorID := range visitors {
-					users[visitorID] = true
-				}
-			}
-		}
-		return users
-	}
-
-	if epinetConfig != nil {
-		for i := 0; i < len(stepOrder)-1; i++ {
-			currentStepIndex := stepOrder[i]
-			nextStepIndex := stepOrder[i+1]
-
-			var currentStepDef *types.EpinetStep
-			for j := range epinetConfig.Steps {
-				if epinetConfig.Steps[j].StepIndex == currentStepIndex {
-					currentStepDef = &epinetConfig.Steps[j]
-					break
-				}
-			}
-
-			if currentStepDef == nil {
-				continue
-			}
-
-			usersInCurrentStep := getUsersInStep(currentStepIndex)
-			usersInNextStep := getUsersInStep(nextStepIndex)
-
-			if currentStepDef.GateType == "commitmentAction" && slices.Contains(currentStepDef.Values, "ENTERED") {
-				previouslyEntered := make(map[string]bool)
-				for visitorID := range usersInNextStep {
-					if !usersInCurrentStep[visitorID] {
-						previouslyEntered[visitorID] = true
-					}
-				}
-
-				if len(previouslyEntered) > 0 {
-					nodeID := "commitmentAction-Previously-Entered"
-					if stepUserSets[currentStepIndex] == nil {
-						stepUserSets[currentStepIndex] = make(map[string]map[string]bool)
-					}
-					stepUserSets[currentStepIndex][nodeID] = previouslyEntered
-					nodeNames[nodeID] = "Previously Entered"
-				}
-			}
-
-			if currentStepDef.GateType == "identifyAs" || currentStepDef.GateType == "belief" {
-				anonymous := make(map[string]bool)
-				for visitorID := range usersInNextStep {
-					if !usersInCurrentStep[visitorID] {
-						anonymous[visitorID] = true
-					}
-				}
-
-				if len(anonymous) > 0 {
-					nodeID := "identifyAs-Anonymous-Traffic"
-					if stepUserSets[currentStepIndex] == nil {
-						stepUserSets[currentStepIndex] = make(map[string]map[string]bool)
-					}
-					stepUserSets[currentStepIndex][nodeID] = anonymous
-					nodeNames[nodeID] = "Anonymous Traffic"
-				}
-			}
+		if len(missing) > 0 {
+			nodes = append(nodes, &journeyNode{id: id, name: name, step: def.StepIndex, visitors: missing})
 		}
 	}
+	sort.Slice(nodes, func(i, j int) bool {
+		if nodes[i].step != nodes[j].step {
+			return nodes[i].step < nodes[j].step
+		}
+		return nodes[i].id < nodes[j].id
+	})
+	return nodes
+}
 
-	visitorsWhoReachedStep := make(map[int]map[string]bool)
-	firstStepIndex := stepOrder[0]
-	visitorsWhoReachedStep[firstStepIndex] = make(map[string]bool)
-	if nodes, ok := stepUserSets[firstStepIndex]; ok {
-		for nodeID, nodeVisitors := range nodes {
-			for visitorID := range nodeVisitors {
-				if isFiltered && !allowedVisitors[visitorID] {
-					continue
-				}
-
-				stepDataForVisitorCheck := firstStepData[strings.ReplaceAll(nodeID, "-", "_")]
-
-				if stepDataForVisitorCheck != nil && !s.shouldIncludeVisitor(visitorID, filters, stepDataForVisitorCheck) {
-					continue
-				}
-				visitorsWhoReachedStep[firstStepIndex][visitorID] = true
-			}
+// stepsOf returns the step indexes that have a node, ascending.
+func stepsOf(nodes []*journeyNode) []int {
+	seen := make(map[int]bool)
+	var steps []int
+	for _, node := range nodes {
+		if !seen[node.step] {
+			seen[node.step] = true
+			steps = append(steps, node.step)
 		}
 	}
+	sort.Ints(steps)
+	return steps
+}
 
-	potentialLinks := make([]potentialLink, 0)
-	for i := 0; i < len(stepOrder)-1; i++ {
-		sourceStepIndex := stepOrder[i]
-		targetStepIndex := stepOrder[i+1]
-
-		validPathVisitors := visitorsWhoReachedStep[sourceStepIndex]
-		if len(validPathVisitors) == 0 {
-			break
-		}
-
-		visitorsWhoReachedStep[targetStepIndex] = make(map[string]bool)
-
-		for sourceNode, sourceNodeVisitors := range stepUserSets[sourceStepIndex] {
-			qualifiedVisitorsAtSource := s.intersectVisitors(sourceNodeVisitors, validPathVisitors)
-			if len(qualifiedVisitorsAtSource) == 0 {
-				continue
-			}
-
-			for targetNode, targetNodeVisitors := range stepUserSets[targetStepIndex] {
-				intersection := s.intersectVisitors(qualifiedVisitorsAtSource, targetNodeVisitors)
-
-				if len(intersection) > 0 {
-					potentialLinks = append(potentialLinks, potentialLink{
-						from:  sourceNode,
-						to:    targetNode,
-						value: len(intersection),
-					})
-					for visitorID := range intersection {
-						visitorsWhoReachedStep[targetStepIndex][visitorID] = true
-					}
-				}
-			}
+func nodesOfStep(nodes []*journeyNode, step int) []*journeyNode {
+	var ofStep []*journeyNode
+	for _, node := range nodes {
+		if node.step == step {
+			ofStep = append(ofStep, node)
 		}
 	}
+	return ofStep
+}
 
-	nodeSet := make(map[string]bool)
-	for _, plink := range potentialLinks {
-		nodeSet[plink.from] = true
-		nodeSet[plink.to] = true
+// countBoth returns how many visitors are in both sets.
+func countBoth(a, b visitorSet) int {
+	if len(b) < len(a) {
+		a, b = b, a
 	}
-
-	var finalNodes []SankeyNode
-	finalNodeIndexMap := make(map[string]int)
-
-	for nodeID := range nodeSet {
-		var title string
-		if name, ok := nodeNames[nodeID]; ok {
-			title = name
-		} else {
-			contentID := s.extractContentIDFromNodeID(nodeID)
-			if item, exists := contentItems[contentID]; exists {
-				title = item.Title
-			} else {
-				title = "[deleted content]"
-			}
-		}
-
-		finalNodeIndexMap[nodeID] = len(finalNodes)
-		finalNodes = append(finalNodes, SankeyNode{ID: nodeID, Name: title})
-	}
-
-	var finalLinks []SankeyLink
-	for _, plink := range potentialLinks {
-		sourceIndex, sourceExists := finalNodeIndexMap[plink.from]
-		targetIndex, targetExists := finalNodeIndexMap[plink.to]
-		if sourceExists && targetExists {
-			finalLinks = append(finalLinks, SankeyLink{Source: sourceIndex, Target: targetIndex, Value: plink.value})
+	n := 0
+	for visitorID := range a {
+		if _, ok := b[visitorID]; ok {
+			n++
 		}
 	}
+	return n
+}
 
+// availableBeliefFilters lists, per belief or identifyAs step that names a belief,
+// the values that have visitors in the range, taken from the stored node ids with no
+// rewriting, plus Anonymous Traffic when the step has that node. Values are sorted.
+func availableBeliefFilters(epinetConfig *types.EpinetConfig, allNodes []*journeyNode) []AvailableFilter {
 	availableFilters := []AvailableFilter{}
-	if epinetConfig != nil {
-		for _, step := range epinetConfig.Steps {
-			if (step.GateType == "identifyAs" || step.GateType == "belief") && step.BeliefSlug != "" {
-				valuesWithData := make(map[string]bool)
-				if nodes, ok := stepUserSets[step.StepIndex]; ok {
-					for nodeID := range nodes {
-						var value string
-						if nodeID == "identifyAs-Anonymous-Traffic" {
-							value = "Anonymous Traffic"
-						} else {
-							prefix := fmt.Sprintf("%s-%s-", step.GateType, step.BeliefSlug)
-							if strings.HasPrefix(nodeID, prefix) {
-								value = strings.TrimPrefix(nodeID, prefix)
-								value = strings.ReplaceAll(value, "-", " ")
-							}
-						}
-
-						if value != "" {
-							valuesWithData[value] = true
-						}
-					}
-				}
-
-				if len(valuesWithData) > 0 {
-					var values []string
-					for value := range valuesWithData {
-						values = append(values, value)
-					}
-					sort.Strings(values)
-					availableFilters = append(availableFilters, AvailableFilter{
-						BeliefSlug: step.BeliefSlug,
-						Values:     values,
-					})
-				}
+	for _, step := range epinetConfig.Steps {
+		if (step.GateType != "identifyAs" && step.GateType != "belief") || step.BeliefSlug == "" {
+			continue
+		}
+		var values []FilterValue
+		for _, node := range allNodes {
+			if node.step != step.StepIndex {
+				continue
+			}
+			if node.id == anonymousTrafficNodeID {
+				values = append(values, FilterValue{Value: anonymousTrafficValue, Label: anonymousTrafficValue})
+				continue
+			}
+			if parsed, ok := parseNodeID(node.id); ok && parsed.Gate == step.GateType && parsed.BeliefSlug == step.BeliefSlug {
+				values = append(values, FilterValue{Value: parsed.filterValue(), Label: parsed.filterLabel()})
 			}
 		}
+		if len(values) == 0 {
+			continue
+		}
+		sort.Slice(values, func(i, j int) bool { return values[i].Value < values[j].Value })
+		availableFilters = append(availableFilters, AvailableFilter{BeliefSlug: step.BeliefSlug, Values: values})
 	}
-
-	s.logger.Analytics().Info("Successfully computed epinet sankey", "tenantId", tenantCtx.TenantID, "epinetId", epinetID, "nodeCount", len(finalNodes), "linkCount", len(finalLinks), "duration", time.Since(start))
-
-	return &SankeyDiagram{
-		ID:    epinetID,
-		Title: "User Journey Flow",
-		Nodes: finalNodes,
-		Links: finalLinks,
-	}, availableFilters, nil
+	return availableFilters
 }
 
 func (s *EpinetAnalyticsService) getEpinetConfig(tenantCtx *tenant.Context, epinetID string) (*types.EpinetConfig, error) {
@@ -489,94 +386,4 @@ func (s *EpinetAnalyticsService) getEpinetConfig(tenantCtx *tenant.Context, epin
 	}
 
 	return nil, nil
-}
-
-func (s *EpinetAnalyticsService) intersectVisitors(set1, set2 map[string]bool) map[string]bool {
-	intersection := make(map[string]bool)
-	if len(set1) < len(set2) {
-		for visitor := range set1 {
-			if set2[visitor] {
-				intersection[visitor] = true
-			}
-		}
-	} else {
-		for visitor := range set2 {
-			if set1[visitor] {
-				intersection[visitor] = true
-			}
-		}
-	}
-	return intersection
-}
-
-func (s *EpinetAnalyticsService) shouldIncludeVisitor(visitorID string, filters *SankeyFilters, stepData *types.HourlyEpinetStepData) bool {
-	if filters == nil {
-		return true
-	}
-
-	if filters.SelectedUserID != nil && *filters.SelectedUserID != visitorID {
-		return false
-	}
-
-	isKnown := false
-	if stepData != nil {
-		isKnown = stepData.Visitors[visitorID]
-	}
-
-	switch filters.VisitorType {
-	case "known":
-		return isKnown
-	case "anonymous":
-		return !isKnown
-	default:
-		return true
-	}
-}
-
-func (s *EpinetAnalyticsService) getContentItems(tenantCtx *tenant.Context) (map[string]ContentItem, error) {
-	contentItems := make(map[string]ContentItem)
-
-	storyFragmentRepo := tenantCtx.StoryFragmentRepo()
-	storyFragments, err := storyFragmentRepo.FindAll(tenantCtx.TenantID)
-	if err != nil {
-		return nil, err
-	}
-	for _, sf := range storyFragments {
-		if sf != nil {
-			contentItems[sf.ID] = ContentItem{Title: sf.Title, Slug: sf.Slug}
-		}
-	}
-
-	paneRepo := tenantCtx.PaneRepo()
-	panes, err := paneRepo.FindAll(tenantCtx.TenantID)
-	if err != nil {
-		return nil, err
-	}
-	for _, pane := range panes {
-		if pane != nil {
-			contentItems[pane.ID] = ContentItem{Title: pane.Title, Slug: pane.Slug}
-		}
-	}
-
-	return contentItems, nil
-}
-
-func (s *EpinetAnalyticsService) extractContentIDFromNodeID(nodeID string) string {
-	parts := strings.Split(nodeID, "-")
-	if len(parts) >= 1 {
-		return parts[len(parts)-1]
-	}
-	return ""
-}
-
-func (s *EpinetAnalyticsService) getHourKeysForTimeRange(hoursBack int) []string {
-	hourKeys := make([]string, hoursBack)
-	now := time.Now().UTC()
-
-	for i := range hoursBack {
-		hourTime := now.Add(-time.Duration(i) * time.Hour)
-		hourKeys[i] = hourTime.Format("2006-01-02-15")
-	}
-
-	return hourKeys
 }

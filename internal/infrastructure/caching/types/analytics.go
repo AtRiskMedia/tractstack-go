@@ -11,7 +11,6 @@ import (
 type HourlyEpinetBin struct {
 	Data       *HourlyEpinetData `json:"data"`
 	ComputedAt time.Time         `json:"computedAt"`
-	TTL        time.Duration     `json:"ttl"`
 }
 
 // HourlyEpinetData contains the core epinet analytics data
@@ -22,48 +21,15 @@ type HourlyEpinetData struct {
 
 // HourlyEpinetStepData contains visitor data for a specific epinet step
 type HourlyEpinetStepData struct {
-	// Visitors holds every visitor who reached the step in the hour; the value is
-	// true when the visitor was known (had a lead) when the bin was computed.
-	Visitors  map[string]bool `json:"visitors"`
-	Name      string          `json:"name"`
-	StepIndex int             `json:"stepIndex"`
+	// Visitors is the set of visitors with a matched event for the node in the hour.
+	Visitors  map[string]struct{} `json:"visitors"`
+	Name      string              `json:"name"`
+	StepIndex int                 `json:"stepIndex"`
 }
 
 // HourlyEpinetTransitionData contains visitor transition data between steps
 type HourlyEpinetTransitionData struct {
 	Visitors map[string]bool `json:"visitors"` // Set of visitor IDs
-}
-
-// HourlyContentBin contains analytics data for content in a specific hour
-type HourlyContentBin struct {
-	Data       *HourlyContentData `json:"data"`
-	ComputedAt time.Time          `json:"computedAt"`
-	TTL        time.Duration      `json:"ttl"`
-}
-
-// HourlyContentData contains the core content analytics data
-type HourlyContentData struct {
-	UniqueVisitors    map[string]bool `json:"uniqueVisitors"`    // Set of visitor IDs
-	KnownVisitors     map[string]bool `json:"knownVisitors"`     // Set of known visitor IDs
-	AnonymousVisitors map[string]bool `json:"anonymousVisitors"` // Set of anonymous visitor IDs
-	Actions           int             `json:"actions"`
-	EventCounts       map[string]int  `json:"eventCounts"`
-}
-
-// HourlySiteBin contains site-wide analytics data for a specific hour
-type HourlySiteBin struct {
-	Data       *HourlySiteData `json:"data"`
-	ComputedAt time.Time       `json:"computedAt"`
-	TTL        time.Duration   `json:"ttl"`
-}
-
-// HourlySiteData contains the core site analytics data.
-type HourlySiteData struct {
-	UniqueVisitors    map[string]bool `json:"uniqueVisitors"`    // Set of visitor IDs
-	KnownVisitors     map[string]bool `json:"knownVisitors"`     // Set of known visitor IDs
-	AnonymousVisitors map[string]bool `json:"anonymousVisitors"` // Set of anonymous visitor IDs
-	PageViews         int             `json:"pageViews"`
-	Sessions          int             `json:"sessions"`
 }
 
 // LeadMetricsCache contains computed lead metrics

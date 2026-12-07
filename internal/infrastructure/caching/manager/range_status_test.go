@@ -90,3 +90,67 @@ func TestRangeCacheStatusRecentGapAction(t *testing.T) {
 		t.Errorf("expired current hour: %+v; want refresh_current for %s", status, hourKeys[newest])
 	}
 }
+
+// A closed hour's bin that was computed while the hour was still running (or within
+// the grace minute after it) misses the hour's last events: it is listed for the
+// recent-hours refresh, once. A bin computed after that is final.
+func TestRangeCacheStatusRefreshesClosedHour(t *testing.T) {
+	m := newRangeStatusManager(t)
+	hourKeys := utilities.GetHourKeysForCustomRange(48, 0)
+	storeFreshBins(m, "epinet", hourKeys)
+	if got := m.GetRangeCacheStatus(rangeStatusTenant, []string{"epinet"}, 48, 0); got.Action != "proceed" {
+		t.Fatalf("fresh bins: %+v; want proceed", got)
+	}
+
+	currentHour := time.Now().UTC().Truncate(time.Hour)
+	store := func(hour time.Time, computedAt time.Time) {
+		m.SetHourlyEpinetBin(rangeStatusTenant, "epinet", utilities.FormatHourKey(hour), &types.HourlyEpinetBin{
+			Data:       &types.HourlyEpinetData{Steps: map[string]*types.HourlyEpinetStepData{}},
+			ComputedAt: computedAt,
+		})
+	}
+	lastHour := currentHour.Add(-time.Hour)
+
+	// Computed at minute 50 of its own hour.
+	store(lastHour, lastHour.Add(50*time.Minute))
+	status := m.GetRangeCacheStatus(rangeStatusTenant, []string{"epinet"}, 48, 0)
+	if status.Action != "refresh_current" || !slices.Equal(status.MissingHours, []string{utilities.FormatHourKey(lastHour)}) || !status.FoundAny {
+		t.Errorf("closed hour computed during the hour: %+v; want refresh_current for that hour only", status)
+	}
+
+	// Computed 30 seconds after the hour ended: still inside the grace minute.
+	store(lastHour, currentHour.Add(30*time.Second))
+	if got := m.GetRangeCacheStatus(rangeStatusTenant, []string{"epinet"}, 48, 0); got.Action != "refresh_current" {
+		t.Errorf("closed hour computed 30 s after its end: %q; want refresh_current", got.Action)
+	}
+
+	// Computed two minutes after the hour ended: final.
+	store(lastHour, currentHour.Add(2*time.Minute))
+	if got := m.GetRangeCacheStatus(rangeStatusTenant, []string{"epinet"}, 48, 0); got.Action != "proceed" {
+		t.Errorf("closed hour computed 2 min after its end: %+v; want proceed", got)
+	}
+
+	// An hour older than the newest 24, computed during itself, needs the full warm.
+	oldHour := currentHour.Add(-30 * time.Hour)
+	store(oldHour, oldHour.Add(10*time.Minute))
+	if got := m.GetRangeCacheStatus(rangeStatusTenant, []string{"epinet"}, 48, 0); got.Action != "load_range" {
+		t.Errorf("old closed hour computed during the hour: %q; want load_range", got.Action)
+	}
+}
+
+// DeleteEpinetBins removes one epinet's bins and no other's, also when one id is the
+// start of another.
+func TestDeleteEpinetBins(t *testing.T) {
+	m := newRangeStatusManager(t)
+	hourKeys := utilities.GetHourKeysForCustomRange(3, 0)
+	storeFreshBins(m, "ep", hourKeys)
+	storeFreshBins(m, "ep2", hourKeys)
+
+	m.DeleteEpinetBins(rangeStatusTenant, "ep")
+	if found, _ := m.GetHourlyEpinetRange(rangeStatusTenant, "ep", hourKeys); len(found) != 0 {
+		t.Errorf("%d bins of the deleted epinet remain", len(found))
+	}
+	if found, _ := m.GetHourlyEpinetRange(rangeStatusTenant, "ep2", hourKeys); len(found) != len(hourKeys) {
+		t.Errorf("%d of %d bins of the other epinet remain", len(found), len(hourKeys))
+	}
+}

@@ -112,13 +112,18 @@ func (m *Manager) InitializeTenant(tenantID string) {
 	}
 }
 
+// closedHourGrace is how long after an hour ends its bin must have been computed to
+// count as final: it leaves time for inserts that were in flight at the rollover.
+const closedHourGrace = time.Minute
+
 // recentRefreshHours is how many of the newest hours (offsets 0..23) a gap may
 // span and still be filled by the recent-hours refresh instead of a full warm.
 const recentRefreshHours = 24
 
 // GetRangeCacheStatus checks every epinet's hourly bins for the range. A bin that is
-// absent, or older than its TTL, counts as missing for the whole range, and each
-// missing hour is listed once. The action is "proceed" when nothing is missing,
+// absent, or older than its TTL, or that belongs to a closed hour but was computed
+// before that hour had ended (plus closedHourGrace), counts as missing for the whole
+// range, and each missing hour is listed once. The action is "proceed" when nothing is missing,
 // "refresh_current" (the recent-hours refresh) when every missing hour is within the
 // newest recentRefreshHours hours, and "load_range" (the full warm) otherwise.
 func (m *Manager) GetRangeCacheStatus(tenantID string, epinetIDs []string, startHour, endHour int) types.RangeCacheStatus {
@@ -163,11 +168,18 @@ func (m *Manager) GetRangeCacheStatus(tenantID string, epinetIDs []string, start
 		}
 
 		for hourKey, bin := range foundBins {
-			ttl := config.AnalyticsBinTTL
 			if hourKey == currentHourKey {
-				ttl = config.CurrentHourTTL
+				if time.Since(bin.ComputedAt) > config.CurrentHourTTL {
+					addMissing(hourKey)
+				}
+				continue
 			}
-			if time.Since(bin.ComputedAt) > ttl {
+			if time.Since(bin.ComputedAt) > config.AnalyticsBinTTL {
+				addMissing(hourKey)
+				continue
+			}
+			// A closed hour computed while it was still running misses its last events.
+			if hour, err := utilities.ParseHourKeyToDate(hourKey); err == nil && bin.ComputedAt.Before(hour.Add(time.Hour+closedHourGrace)) {
 				addMissing(hourKey)
 			}
 		}
@@ -207,28 +219,6 @@ func (m *Manager) GetHourlyEpinetBin(tenantID, epinetID, hourKey string) (*types
 // SetHourlyEpinetBin stores an hourly bin for an Epinet in the cache.
 func (m *Manager) SetHourlyEpinetBin(tenantID, epinetID, hourKey string, bin *types.HourlyEpinetBin) {
 	m.analyticsStore.SetHourlyEpinetBin(tenantID, epinetID, hourKey, bin)
-	m.updateTenantAccessTime(tenantID)
-}
-
-// GetHourlyContentBin retrieves a cached hourly bin for a specific content item.
-func (m *Manager) GetHourlyContentBin(tenantID, contentID, hourKey string) (*types.HourlyContentBin, bool) {
-	return m.analyticsStore.GetHourlyContentBin(tenantID, contentID, hourKey)
-}
-
-// SetHourlyContentBin stores an hourly bin for a content item in the cache.
-func (m *Manager) SetHourlyContentBin(tenantID, contentID, hourKey string, bin *types.HourlyContentBin) {
-	m.analyticsStore.SetHourlyContentBin(tenantID, contentID, hourKey, bin)
-	m.updateTenantAccessTime(tenantID)
-}
-
-// GetHourlySiteBin retrieves a cached hourly bin for the entire site.
-func (m *Manager) GetHourlySiteBin(tenantID, hourKey string) (*types.HourlySiteBin, bool) {
-	return m.analyticsStore.GetHourlySiteBin(tenantID, hourKey)
-}
-
-// SetHourlySiteBin stores an hourly bin for the site in the cache.
-func (m *Manager) SetHourlySiteBin(tenantID, hourKey string, bin *types.HourlySiteBin) {
-	m.analyticsStore.SetHourlySiteBin(tenantID, hourKey, bin)
 	m.updateTenantAccessTime(tenantID)
 }
 
@@ -309,10 +299,20 @@ func (m *Manager) InvalidateAnalyticsCache(tenantID string) {
 	m.updateTenantAccessTime(tenantID)
 }
 
-// UpdateLastFullHour records the most recent hour for which analytics data has been fully processed.
-func (m *Manager) UpdateLastFullHour(tenantID, hourKey string) {
-	m.analyticsStore.UpdateLastFullHour(tenantID, hourKey)
-	m.updateTenantAccessTime(tenantID)
+// DeleteEpinetBins removes every hourly analytics bin of one epinet.
+func (m *Manager) DeleteEpinetBins(tenantID, epinetID string) {
+	m.analyticsStore.DeleteEpinetBins(tenantID, epinetID)
+}
+
+// GetKnownVisitors returns the cached set of fingerprint ids linked to a lead and
+// when it was read; ok is false when it was never read.
+func (m *Manager) GetKnownVisitors(tenantID string) (map[string]struct{}, time.Time, bool) {
+	return m.analyticsStore.GetKnownVisitors(tenantID)
+}
+
+// SetKnownVisitors stores the set of fingerprint ids linked to a lead, read at readAt.
+func (m *Manager) SetKnownVisitors(tenantID string, known map[string]struct{}, readAt time.Time) {
+	m.analyticsStore.SetKnownVisitors(tenantID, known, readAt)
 }
 
 // GetTractStack retrieves a TractStack node from the tenant's content cache.

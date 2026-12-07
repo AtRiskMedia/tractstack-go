@@ -81,19 +81,18 @@ type TenantAnalyticsCache struct {
 	// User journey analysis (epinets)
 	EpinetBins map[string]*HourlyEpinetBin // "epinetId:hourKey" -> bin
 
-	// Content performance analytics
-	ContentBins map[string]*HourlyContentBin // "contentId:hourKey" -> bin
-
-	// Site-wide analytics
-	SiteBins map[string]*HourlySiteBin // "hourKey" -> bin
+	// KnownVisitors is the set of fingerprint ids linked to a lead, as read from the
+	// database at KnownVisitorsAt; nil until first read. Analytics requests re-read it
+	// once it is older than the current-hour TTL.
+	KnownVisitors   map[string]struct{}
+	KnownVisitorsAt time.Time
 
 	// Computed metrics (shorter TTL)
 	LeadMetrics   *LeadMetricsCache
 	DashboardData *DashboardCache
 
 	// Cache metadata
-	LastFullHour string // Last processed hour key
-	LastUpdated  time.Time
+	LastUpdated time.Time
 	// LastRequest is when an analytics request last read this tenant's bins (set by
 	// the analytics handlers, never by warms); the cleanup worker drops the bins of a
 	// tenant idle for a day.

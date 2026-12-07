@@ -33,9 +33,9 @@ func seedRange(tenantCtx *tenant.Context, epinetID string, startHour int, curren
 }
 
 func visitorStep(n int, prefix string) map[string]*types.HourlyEpinetStepData {
-	visitors := make(map[string]bool, n)
+	visitors := make(map[string]struct{}, n)
 	for i := range n {
-		visitors[fmt.Sprintf("%s-%05d", prefix, i)] = false
+		visitors[fmt.Sprintf("%s-%05d", prefix, i)] = struct{}{}
 	}
 	return map[string]*types.HourlyEpinetStepData{
 		"commitmentAction_StoryFragment_PAGEVIEWED_sf1": {Visitors: visitors, Name: "PAGEVIEWED", StepIndex: 1},
@@ -135,5 +135,37 @@ func TestUserCountsCappedOnAllAndEpinet(t *testing.T) {
 				t.Errorf("%s: refreshing %v on a fresh range", path, body["refreshing"])
 			}
 		}
+	}
+}
+
+// /analytics/all answers its journey, user list and hourly activity for the promoted
+// epinet, not for the one with the lowest id, and names a visitor's active hours.
+func TestAllAnalyticsAnswersForThePromotedEpinet(t *testing.T) {
+	router, _, tenantCtx := newAnalyticsTestRouter(t, "primary-tenant", "01-first")
+	if _, err := tenantCtx.Database.Conn.Exec(`INSERT INTO epinets (id, title, options_payload) VALUES ('02-promoted', 'Promoted', '{"promoted":true,"steps":[]}')`); err != nil {
+		t.Fatal(err)
+	}
+	seedRange(tenantCtx, "01-first", 168, visitorStep(2, "first"), time.Now().UTC())
+	seedRange(tenantCtx, "02-promoted", 168, visitorStep(1, "promoted"), time.Now().UTC())
+
+	code, body := getJSON(t, router, "/analytics/all")
+	if code != http.StatusOK {
+		t.Fatalf("/all: %d %v", code, body)
+	}
+	counts, _ := body["userCounts"].([]any)
+	if len(counts) != 1 {
+		t.Fatalf("userCounts %v; want the promoted epinet's one visitor", body["userCounts"])
+	}
+	if first, _ := counts[0].(map[string]any); first["id"] != "promoted-00000" || first["count"] != float64(1) {
+		t.Errorf("userCounts[0] %v; want promoted-00000 with 1 active hour", counts[0])
+	}
+	activity, _ := body["hourlyNodeActivity"].(map[string]any)
+	if visitors, _ := activity["visitors"].([]any); len(visitors) != 1 || visitors[0] != "promoted-00000" {
+		t.Errorf("hourlyNodeActivity visitors %v; want the promoted epinet's", activity["visitors"])
+	}
+	// The dashboard totals still cover every epinet.
+	dashboard, _ := body["dashboard"].(map[string]any)
+	if stats, _ := dashboard["stats"].(map[string]any); stats["daily"] != float64(3) {
+		t.Errorf("dashboard stats %v; want 3 visitors across both epinets", dashboard["stats"])
 	}
 }

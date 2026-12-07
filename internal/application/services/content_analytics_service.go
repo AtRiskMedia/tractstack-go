@@ -18,7 +18,7 @@ type HourlyActivity struct {
 	Hours    map[string]map[string]*HourNodeActivity `json:"hours"`
 }
 
-// HourNodeActivity is one content item's activity in one hour: event counts by verb,
+// HourNodeActivity is one content item's activity in one hour: visitor counts by verb,
 // and its unique visitors as indexes into HourlyActivity.Visitors (ascending).
 type HourNodeActivity struct {
 	Events   map[string]int `json:"events"`
@@ -40,6 +40,8 @@ type StoryfragmentAnalytics struct {
 // ContentAnalyticsService handles analysis of content usage and engagement.
 type ContentAnalyticsService struct {
 	logger *logging.ChanneledLogger
+	// now replaces time.Now in tests; nil means time.Now.
+	now func() time.Time
 }
 
 // NewContentAnalyticsService creates a new instance of ContentAnalyticsService.
@@ -49,16 +51,13 @@ func NewContentAnalyticsService(logger *logging.ChanneledLogger) *ContentAnalyti
 	}
 }
 
-// GetHourlyNodeActivity retrieves activity data for nodes grouped by hour. Each
-// content's visitor set is built once per hour, from every step of that content.
-func (s *ContentAnalyticsService) GetHourlyNodeActivity(tenantCtx *tenant.Context, epinetID string, startHour, endHour *int) (*HourlyActivity, error) {
+// GetHourlyNodeActivity retrieves activity data for nodes grouped by hour. A content
+// item's Events hold, per verb, the number of visitors who did it in the hour; its
+// visitor set is built once per hour, from every node of that content. An action node
+// is listed under its content id, a belief or identifyAs node under its own node id.
+func (s *ContentAnalyticsService) GetHourlyNodeActivity(tenantCtx *tenant.Context, epinetID string, startHour, endHour int) (*HourlyActivity, error) {
 	start := time.Now()
-	var hourKeys []string
-	if startHour != nil && endHour != nil {
-		hourKeys = utilities.GetHourKeysForCustomRange(*startHour, *endHour)
-	} else {
-		hourKeys = s.getHourKeysForTimeRange(168)
-	}
+	hourKeys := utilities.GetHourKeysForCustomRangeAt(timeNow(s.now), startHour, endHour)
 
 	activity := NewHourlyActivity()
 	visitorIndex := make(map[string]int)
@@ -86,26 +85,16 @@ func (s *ContentAnalyticsService) GetHourlyNodeActivity(tenantCtx *tenant.Contex
 			if len(stepData.Visitors) == 0 {
 				continue
 			}
-
-			var contentID string
-			var verb string
-
-			if strings.HasPrefix(nodeID, "identifyAs_") || strings.HasPrefix(nodeID, "belief_") {
-				parts := strings.SplitN(nodeID, "_", 3)
-				if len(parts) == 3 {
-					contentID = nodeID
-					verb = parts[2]
-				}
-			} else if strings.HasPrefix(nodeID, "commitmentAction_") || strings.HasPrefix(nodeID, "conversionAction_") {
-				parts := strings.Split(nodeID, "_")
-				if len(parts) >= 4 {
-					contentID = parts[len(parts)-1]
-					verb = parts[len(parts)-2]
-				}
+			node, ok := parseNodeID(nodeID)
+			if !ok {
+				continue
 			}
 
-			if contentID == "" || verb == "" {
-				continue
+			contentID := nodeID
+			verb := node.Value
+			if node.isAction() {
+				contentID = node.ContentID
+				verb = node.Verb
 			}
 
 			if events[contentID] == nil {
@@ -205,16 +194,4 @@ func (s *ContentAnalyticsService) extractContentIDFromNodeID(nodeID string) stri
 
 func (s *ContentAnalyticsService) isStoryFragmentStep(stepID string) bool {
 	return strings.Contains(stepID, "storyfragment")
-}
-
-func (s *ContentAnalyticsService) getHourKeysForTimeRange(hoursBack int) []string {
-	hourKeys := make([]string, hoursBack)
-	now := time.Now().UTC()
-
-	for i := range hoursBack {
-		hourTime := now.Add(-time.Duration(i) * time.Hour)
-		hourKeys[i] = hourTime.Format("2006-01-02-15")
-	}
-
-	return hourKeys
 }

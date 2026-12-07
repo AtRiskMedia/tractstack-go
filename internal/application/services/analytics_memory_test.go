@@ -12,15 +12,14 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/utilities"
 )
 
-// Each step holds every visitor once, in Visitors, with the known flag as the value,
-// and a warm's bins share one string per visitor id.
+// Each node holds every visitor once, in the Visitors set, and a warm's bins share
+// one string per visitor id.
 func TestStepDataSingleVisitorMap(t *testing.T) {
 	ws := &WarmingService{}
 	epinet := types.EpinetConfig{ID: "ep1", Steps: []types.EpinetStep{
 		{GateType: "commitmentAction", Values: []string{"PAGEVIEWED"}, ObjectType: "StoryFragment"},
 	}}
 	contentMap := map[string]types.FullContentMapItem{"sf1": {ID: "sf1", Title: "Page"}}
-	known := map[string]bool{"lead-visitor": true}
 	// Two scans of the same id give two separate strings, as rows from the database do.
 	idA1 := strings.Clone("anon-visitor")
 	idA2 := strings.Clone("anon-visitor")
@@ -29,13 +28,13 @@ func TestStepDataSingleVisitorMap(t *testing.T) {
 	hour1 := ws.buildStepsFromEvents(epinet, []analytics.ActionEvent{
 		{ObjectID: "sf1", ObjectType: "StoryFragment", Verb: "PAGEVIEWED", FingerprintID: idA1},
 		{ObjectID: "sf1", ObjectType: "StoryFragment", Verb: "PAGEVIEWED", FingerprintID: "lead-visitor"},
-	}, nil, contentMap, known, ids)
+	}, nil, contentMap, ids)
 	hour2 := ws.buildStepsFromEvents(epinet, []analytics.ActionEvent{
 		{ObjectID: "sf1", ObjectType: "StoryFragment", Verb: "PAGEVIEWED", FingerprintID: idA2},
-	}, nil, contentMap, known, ids)
+	}, nil, contentMap, ids)
 
 	node := "commitmentAction_StoryFragment_PAGEVIEWED_sf1"
-	want := map[string]bool{"anon-visitor": false, "lead-visitor": true}
+	want := map[string]struct{}{"anon-visitor": {}, "lead-visitor": {}}
 	if got := hour1[node].Visitors; !reflect.DeepEqual(got, want) {
 		t.Errorf("hour 1 visitors %v; want %v", got, want)
 	}
@@ -55,28 +54,32 @@ func TestStepDataSingleVisitorMap(t *testing.T) {
 }
 
 // hourlyNodeActivity sends each visitor id once and per content the indexes of its
-// unique visitors (over every step of the content in the hour) and the event counts.
+// unique visitors (over every node of the content in the hour) and, per verb, the
+// number of visitors who did it.
 func TestHourlyNodeActivityVisitorIndex(t *testing.T) {
 	tenantCtx := newCountsTestContext(t)
 	hourKeys := utilities.GetHourKeysForCustomRange(2, 0)
-	store := func(hourKey string, steps map[string]map[string]bool) {
+	store := func(hourKey string, steps map[string][]string) {
 		data := &types.HourlyEpinetData{Steps: map[string]*types.HourlyEpinetStepData{}}
 		for nodeID, visitors := range steps {
-			data.Steps[nodeID] = &types.HourlyEpinetStepData{Visitors: visitors}
+			set := map[string]struct{}{}
+			for _, id := range visitors {
+				set[id] = struct{}{}
+			}
+			data.Steps[nodeID] = &types.HourlyEpinetStepData{Visitors: set}
 		}
 		tenantCtx.CacheManager.SetHourlyEpinetBin(countsTestTenant, countsTestEpinet, hourKey, &types.HourlyEpinetBin{Data: data, ComputedAt: time.Now().UTC()})
 	}
-	store(hourKeys[0], map[string]map[string]bool{
-		"commitmentAction_StoryFragment_PAGEVIEWED_sf1": {"a": false, "b": true},
-		"commitmentAction_StoryFragment_ENTERED_sf1":    {"a": false},
-		"commitmentAction_Pane_CLICKED_pane1":           {"c": false},
+	store(hourKeys[0], map[string][]string{
+		"commitmentAction_StoryFragment_PAGEVIEWED_sf1": {"a", "b"},
+		"commitmentAction_StoryFragment_ENTERED_sf1":    {"a"},
+		"commitmentAction_Pane_CLICKED_pane1":           {"c"},
 	})
-	store(hourKeys[2], map[string]map[string]bool{
-		"commitmentAction_StoryFragment_PAGEVIEWED_sf1": {"b": true},
+	store(hourKeys[2], map[string][]string{
+		"commitmentAction_StoryFragment_PAGEVIEWED_sf1": {"b"},
 	})
 
-	start, end := 2, 0
-	activity, err := NewContentAnalyticsService(tenantCtx.Logger).GetHourlyNodeActivity(tenantCtx, countsTestEpinet, &start, &end)
+	activity, err := NewContentAnalyticsService(tenantCtx.Logger).GetHourlyNodeActivity(tenantCtx, countsTestEpinet, 2, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

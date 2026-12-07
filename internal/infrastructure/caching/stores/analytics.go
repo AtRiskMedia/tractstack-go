@@ -2,6 +2,7 @@
 package stores
 
 import (
+	"strings"
 	"sync"
 	"time"
 
@@ -40,11 +41,8 @@ func (as *AnalyticsStore) InitializeTenant(tenantID string) {
 	if as.tenantCaches[tenantID] == nil {
 		as.tenantCaches[tenantID] = &types.TenantAnalyticsCache{
 			EpinetBins:    make(map[string]*types.HourlyEpinetBin),
-			ContentBins:   make(map[string]*types.HourlyContentBin),
-			SiteBins:      make(map[string]*types.HourlySiteBin),
 			LeadMetrics:   nil,
 			DashboardData: nil,
-			LastFullHour:  "",
 			LastUpdated:   time.Now().UTC(),
 		}
 
@@ -148,35 +146,42 @@ func (as *AnalyticsStore) TouchRequest(tenantID string) {
 	cache.LastRequest = time.Now().UTC()
 }
 
-// =============================================================================
-// Hourly Content Bin Operations
-// =============================================================================
-
-// GetHourlyContentBin retrieves an hourly content bin
-func (as *AnalyticsStore) GetHourlyContentBin(tenantID, contentID, hourKey string) (*types.HourlyContentBin, bool) {
-	start := time.Now()
+// DeleteEpinetBins removes every hourly bin of one epinet, so the next analytics
+// request finds its hours missing and warms them again.
+func (as *AnalyticsStore) DeleteEpinetBins(tenantID, epinetID string) {
 	cache, exists := as.GetTenantCache(tenantID)
 	if !exists {
-		if as.logger != nil {
-			as.logger.Cache().Debug("Cache operation", "operation", "get", "type", "content_bin", "tenantId", tenantID, "contentId", contentID, "hourKey", hourKey, "hit", false, "reason", "tenant_not_initialized", "duration", time.Since(start))
+		return
+	}
+
+	cache.Mu.Lock()
+	defer cache.Mu.Unlock()
+
+	prefix := epinetID + ":"
+	for binKey := range cache.EpinetBins {
+		if strings.HasPrefix(binKey, prefix) {
+			delete(cache.EpinetBins, binKey)
 		}
-		return nil, false
+	}
+	cache.LastUpdated = time.Now().UTC()
+}
+
+// GetKnownVisitors returns the cached set of fingerprint ids linked to a lead and
+// when it was read; ok is false when it was never read.
+func (as *AnalyticsStore) GetKnownVisitors(tenantID string) (known map[string]struct{}, readAt time.Time, ok bool) {
+	cache, exists := as.GetTenantCache(tenantID)
+	if !exists {
+		return nil, time.Time{}, false
 	}
 
 	cache.Mu.RLock()
 	defer cache.Mu.RUnlock()
-
-	binKey := contentID + ":" + hourKey
-	bin, found := cache.ContentBins[binKey]
-	if as.logger != nil {
-		as.logger.Cache().Debug("Cache operation", "operation", "get", "type", "content_bin", "tenantId", tenantID, "contentId", contentID, "hourKey", hourKey, "hit", found, "duration", time.Since(start))
-	}
-	return bin, found
+	return cache.KnownVisitors, cache.KnownVisitorsAt, cache.KnownVisitors != nil
 }
 
-// SetHourlyContentBin stores an hourly content bin
-func (as *AnalyticsStore) SetHourlyContentBin(tenantID, contentID, hourKey string, bin *types.HourlyContentBin) {
-	start := time.Now()
+// SetKnownVisitors stores the set of fingerprint ids linked to a lead, read at readAt.
+// The set is never changed after it is stored.
+func (as *AnalyticsStore) SetKnownVisitors(tenantID string, known map[string]struct{}, readAt time.Time) {
 	cache, exists := as.GetTenantCache(tenantID)
 	if !exists {
 		as.InitializeTenant(tenantID)
@@ -185,59 +190,8 @@ func (as *AnalyticsStore) SetHourlyContentBin(tenantID, contentID, hourKey strin
 
 	cache.Mu.Lock()
 	defer cache.Mu.Unlock()
-
-	binKey := contentID + ":" + hourKey
-	cache.ContentBins[binKey] = bin
-	cache.LastUpdated = time.Now().UTC()
-
-	if as.logger != nil {
-		as.logger.Cache().Debug("Cache operation", "operation", "set", "type", "content_bin", "tenantId", tenantID, "contentId", contentID, "hourKey", hourKey, "duration", time.Since(start))
-	}
-}
-
-// =============================================================================
-// Hourly Site Bin Operations
-// =============================================================================
-
-// GetHourlySiteBin retrieves an hourly site bin
-func (as *AnalyticsStore) GetHourlySiteBin(tenantID, hourKey string) (*types.HourlySiteBin, bool) {
-	start := time.Now()
-	cache, exists := as.GetTenantCache(tenantID)
-	if !exists {
-		if as.logger != nil {
-			as.logger.Cache().Debug("Cache operation", "operation", "get", "type", "site_bin", "tenantId", tenantID, "hourKey", hourKey, "hit", false, "reason", "tenant_not_initialized", "duration", time.Since(start))
-		}
-		return nil, false
-	}
-
-	cache.Mu.RLock()
-	defer cache.Mu.RUnlock()
-
-	bin, found := cache.SiteBins[hourKey]
-	if as.logger != nil {
-		as.logger.Cache().Debug("Cache operation", "operation", "get", "type", "site_bin", "tenantId", tenantID, "hourKey", hourKey, "hit", found, "duration", time.Since(start))
-	}
-	return bin, found
-}
-
-// SetHourlySiteBin stores an hourly site bin
-func (as *AnalyticsStore) SetHourlySiteBin(tenantID, hourKey string, bin *types.HourlySiteBin) {
-	start := time.Now()
-	cache, exists := as.GetTenantCache(tenantID)
-	if !exists {
-		as.InitializeTenant(tenantID)
-		cache, _ = as.GetTenantCache(tenantID)
-	}
-
-	cache.Mu.Lock()
-	defer cache.Mu.Unlock()
-
-	cache.SiteBins[hourKey] = bin
-	cache.LastUpdated = time.Now().UTC()
-
-	if as.logger != nil {
-		as.logger.Cache().Debug("Cache operation", "operation", "set", "type", "site_bin", "tenantId", tenantID, "hourKey", hourKey, "duration", time.Since(start))
-	}
+	cache.KnownVisitors = known
+	cache.KnownVisitorsAt = readAt
 }
 
 // =============================================================================
@@ -381,62 +335,19 @@ func (as *AnalyticsStore) PurgeExpiredBins(tenantID string, olderThan string) {
 	cache.Mu.Lock()
 	defer cache.Mu.Unlock()
 
-	purgeCounts := map[string]int{
-		"epinet_bins":  0,
-		"content_bins": 0,
-		"site_bins":    0,
-	}
-
-	// Purge epinet bins
+	purged := 0
 	for binKey := range cache.EpinetBins {
 		parts := splitBinKey(binKey)
 		if len(parts) == 2 && parts[1] < olderThan {
 			delete(cache.EpinetBins, binKey)
-			purgeCounts["epinet_bins"]++
-		}
-	}
-
-	// Purge content bins
-	for binKey := range cache.ContentBins {
-		parts := splitBinKey(binKey)
-		if len(parts) == 2 && parts[1] < olderThan {
-			delete(cache.ContentBins, binKey)
-			purgeCounts["content_bins"]++
-		}
-	}
-
-	// Purge site bins
-	for hourKey := range cache.SiteBins {
-		if hourKey < olderThan {
-			delete(cache.SiteBins, hourKey)
-			purgeCounts["site_bins"]++
+			purged++
 		}
 	}
 
 	cache.LastUpdated = time.Now().UTC()
 
 	if as.logger != nil {
-		as.logger.Cache().Info("Cache purge completed", "tenantId", tenantID, "olderThan", olderThan, "purged_epinet_bins", purgeCounts["epinet_bins"], "purged_content_bins", purgeCounts["content_bins"], "purged_site_bins", purgeCounts["site_bins"], "duration", time.Since(start))
-	}
-}
-
-// UpdateLastFullHour updates the last processed hour for a tenant
-func (as *AnalyticsStore) UpdateLastFullHour(tenantID, hourKey string) {
-	start := time.Now()
-	cache, exists := as.GetTenantCache(tenantID)
-	if !exists {
-		as.InitializeTenant(tenantID)
-		cache, _ = as.GetTenantCache(tenantID)
-	}
-
-	cache.Mu.Lock()
-	defer cache.Mu.Unlock()
-
-	cache.LastFullHour = hourKey
-	cache.LastUpdated = time.Now().UTC()
-
-	if as.logger != nil {
-		as.logger.Cache().Debug("Cache operation", "operation", "update_last_hour", "tenantId", tenantID, "hourKey", hourKey, "duration", time.Since(start))
+		as.logger.Cache().Info("Cache purge completed", "tenantId", tenantID, "olderThan", olderThan, "purged_epinet_bins", purged, "duration", time.Since(start))
 	}
 }
 

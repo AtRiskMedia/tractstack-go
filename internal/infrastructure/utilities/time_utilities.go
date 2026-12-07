@@ -69,16 +69,21 @@ func GetHourKeysForTimeRange(hours int) []string {
 	return hourKeys
 }
 
-// GetHourKeysForCustomRange generates hour keys for a custom range, oldest first.
-// Both offsets are clamped to [0, MaxAnalyticsHour], so no input gives more than
-// MaxAnalyticsHour+1 keys.
+// GetHourKeysForCustomRange generates hour keys for a custom range, oldest first,
+// counted back from the current hour.
 func GetHourKeysForCustomRange(startHour, endHour int) []string {
+	return GetHourKeysForCustomRangeAt(time.Now(), startHour, endHour)
+}
+
+// GetHourKeysForCustomRangeAt generates hour keys for a custom range, oldest first,
+// counted back from the hour that holds now. Both offsets are clamped to
+// [0, MaxAnalyticsHour], so no input gives more than MaxAnalyticsHour+1 keys.
+func GetHourKeysForCustomRangeAt(now time.Time, startHour, endHour int) []string {
 	var hourKeys []string
 	startHour = clampAnalyticsHour(startHour)
 	endHour = clampAnalyticsHour(endHour)
 
-	now := time.Now().UTC()
-	currentHour := time.Date(now.Year(), now.Month(), now.Day(), now.Hour(), 0, 0, 0, time.UTC)
+	currentHour := now.UTC().Truncate(time.Hour)
 
 	// Ensure proper order (min to max)
 	minHour := endHour

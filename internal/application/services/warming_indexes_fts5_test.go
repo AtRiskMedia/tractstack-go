@@ -48,8 +48,8 @@ func TestWarmingQueriesUseIndexes(t *testing.T) {
 	end := time.Now().UTC()
 	start := end.Add(-674 * time.Hour)
 	analysis := &EpinetAnalysis{
-		BeliefValues:     map[string]bool{"BELIEVES_YES": true},
-		IdentifyAsValues: map[string]bool{"Customer": true},
+		BeliefValues:     map[string]map[string]bool{"rate": {"BELIEVES_YES": true}, "trust": {"BELIEVES_YES": true}},
+		IdentifyAsValues: map[string]map[string]bool{"who": {"Customer": true}},
 		ActionVerbs:      map[string]bool{"PAGEVIEWED": true, "ENTERED": true},
 	}
 	beliefQuery, beliefArgs := beliefEventsQuery(analysis)
