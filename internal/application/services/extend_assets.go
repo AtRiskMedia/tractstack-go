@@ -306,6 +306,9 @@ func (s *ExtendAssetService) GetFile(tenantID, rel string) (string, error) {
 
 // PutFile writes text content (creates parents).
 func (s *ExtendAssetService) PutFile(tenantID, rel, content string) error {
+	lock := assetTreeLock(tenantID)
+	lock.RLock()
+	defer lock.RUnlock()
 	_, abs, err := s.resolve(tenantID, rel)
 	if err != nil {
 		return err
@@ -324,6 +327,9 @@ func (s *ExtendAssetService) PutFile(tenantID, rel, content string) error {
 
 // Mkdir creates a directory under the asset root.
 func (s *ExtendAssetService) Mkdir(tenantID, rel string) error {
+	lock := assetTreeLock(tenantID)
+	lock.RLock()
+	defer lock.RUnlock()
 	_, abs, err := s.resolve(tenantID, rel)
 	if err != nil {
 		return err
@@ -336,6 +342,9 @@ func (s *ExtendAssetService) Mkdir(tenantID, rel string) error {
 
 // Rename moves from → to under the asset root.
 func (s *ExtendAssetService) Rename(tenantID, from, to string) error {
+	lock := assetTreeLock(tenantID)
+	lock.RLock()
+	defer lock.RUnlock()
 	_, fromAbs, err := s.resolve(tenantID, from)
 	if err != nil {
 		return err
@@ -373,6 +382,9 @@ func (s *ExtendAssetService) Rename(tenantID, from, to string) error {
 // Delete removes a file or directory after the reference scan unless force=1.
 // Directory deletes never accept force when referenced.
 func (s *ExtendAssetService) Delete(tenantID, rel string, force bool) error {
+	lock := assetTreeLock(tenantID)
+	lock.RLock()
+	defer lock.RUnlock()
 	_, abs, err := s.resolve(tenantID, rel)
 	if err != nil {
 		return err
@@ -536,6 +548,9 @@ func multipartRelPath(part *multipart.Part) string {
 // is history recorded, in one write, and are the files moved into place, so an upload
 // in which any file is refused or fails to arrive writes nothing.
 func (s *ExtendAssetService) UploadFromMultipart(tenantID string, mr *multipart.Reader) error {
+	lock := assetTreeLock(tenantID)
+	lock.RLock()
+	defer lock.RUnlock()
 	if _, err := s.ensureRoot(tenantID); err != nil {
 		return err
 	}
@@ -648,6 +663,9 @@ func (s *ExtendAssetService) stageUpload(tenantID, rel, tmp string, r io.Reader,
 // second pass writes each file through a temp file of its own, so an I/O error part-way
 // leaves only whole files.
 func (s *ExtendAssetService) Unzip(tenantID, zipRel, targetRel string, keep bool) error {
+	lock := assetTreeLock(tenantID)
+	lock.RLock()
+	defer lock.RUnlock()
 	_, zipAbs, err := s.resolve(tenantID, zipRel)
 	if err != nil {
 		return err

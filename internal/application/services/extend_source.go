@@ -282,6 +282,8 @@ func (s *ExtendSourceService) GetFile(tenantID, rel string) (string, error) {
 
 // PutFile writes text to an allowlisted source file. Refuses core blades.
 func (s *ExtendSourceService) PutFile(tenantID, rel, content string) error {
+	sourceTreeMu.RLock()
+	defer sourceTreeMu.RUnlock()
 	root, err := s.sourceRoot()
 	if err != nil {
 		return err

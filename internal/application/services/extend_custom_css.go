@@ -94,19 +94,40 @@ func (s *ExtendCustomCSSService) Put(tenantCtx *tenant.Context, content string) 
 		return 0, ErrCustomCSSNotText
 	}
 
-	path := CustomCSSPath(config.BackendPath, tenantCtx.TenantID)
+	if err := s.writeFile(tenantCtx.TenantID, content); err != nil {
+		return 0, err
+	}
+	return s.BumpStylesVer(tenantCtx)
+}
+
+// writeFile captures the current custom.css and replaces it, under the file's lock. The
+// lock is released before the version bump, which updates the tenant's config.
+func (s *ExtendCustomCSSService) writeFile(tenantID, content string) error {
+	lock := customCSSLock(tenantID)
+	lock.RLock()
+	defer lock.RUnlock()
+
+	path := CustomCSSPath(config.BackendPath, tenantID)
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return 0, fmt.Errorf("create css directory: %w", err)
+		return fmt.Errorf("create css directory: %w", err)
 	}
 	if s.history != nil {
-		if err := s.history.SnapshotBeforeWrite(tenantCtx.TenantID, HistoryNsCustomCSS(), path); err != nil {
-			return 0, err
+		if err := s.history.SnapshotBeforeWrite(tenantID, HistoryNsCustomCSS(), path); err != nil {
+			return err
 		}
 	}
 	if err := utilities.WriteFileAtomic(path, []byte(content), 0o644); err != nil {
-		return 0, fmt.Errorf("write custom.css: %w", err)
+		return fmt.Errorf("write custom.css: %w", err)
 	}
+	return nil
+}
 
+// BumpStylesVer sets STYLES_VER to now, so the stylesheet's URL changes and browsers
+// fetch the new custom.css.
+func (s *ExtendCustomCSSService) BumpStylesVer(tenantCtx *tenant.Context) (int64, error) {
+	if tenantCtx == nil || tenantCtx.Config == nil || tenantCtx.Config.BrandConfig == nil {
+		return 0, fmt.Errorf("brand configuration not loaded")
+	}
 	newVersion := time.Now().Unix()
 	// Bump the version on the published brand config (UpdateBrand copies it)
 	if _, err := s.configService.UpdateBrand(tenantCtx, func(cfg *tenant.Config) error {
@@ -115,6 +136,5 @@ func (s *ExtendCustomCSSService) Put(tenantCtx *tenant.Context, content string) 
 	}); err != nil {
 		return 0, fmt.Errorf("update STYLES_VER: %w", err)
 	}
-
 	return newVersion, nil
 }

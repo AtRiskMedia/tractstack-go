@@ -669,6 +669,10 @@ func (c *ConfigService) updateBrandColorsInCustomCSS(mediaPath, brandColours str
 
 	// CSS file paths
 	cssPath := filepath.Join(mediaPath, "css", "custom.css")
+	// The same lock ExtendCustomCSSService and a site restore take for this file.
+	lock := pathLock(cssPath)
+	lock.RLock()
+	defer lock.RUnlock()
 
 	// Read current CSS
 	content, err := os.ReadFile(cssPath)

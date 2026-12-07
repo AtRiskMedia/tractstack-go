@@ -24,6 +24,7 @@ const (
 	historySchemaVersion = 1
 	historyMetaFile      = "meta.json"
 	historyManifestFile  = "MANIFEST.json"
+	historyPendingFile   = "restore-pending.json"
 	nsCustomCSS          = "media/css/custom.css"
 	nsAssetPrefix        = "custom/"
 	nsSourcePrefix       = "src/"
@@ -103,7 +104,8 @@ type SiteRestoreResult struct {
 type ExtendHistoryService struct {
 	logger     *logging.ChanneledLogger
 	cssService *ExtendCustomCSSService
-	mu         sync.Map // tenantID -> *sync.Mutex
+	mu         sync.Map // tenantID -> *sync.Mutex, guards meta.json
+	siteMu     sync.Map // tenantID -> *sync.Mutex, guards site points and a site restore
 }
 
 // NewExtendHistoryService creates the history service.
@@ -118,6 +120,15 @@ func (s *ExtendHistoryService) SetCustomCSSService(css *ExtendCustomCSSService) 
 
 func (s *ExtendHistoryService) lock(tenantID string) *sync.Mutex {
 	v, _ := s.mu.LoadOrStore(tenantID, &sync.Mutex{})
+	return v.(*sync.Mutex)
+}
+
+// siteLock serialises a tenant's site restore with sealing, committing and aborting
+// site points, so a restore never reads a seal that is being pruned and a seal is
+// never taken from a half-restored tree. It is taken before the tree locks and before
+// the meta mutex.
+func (s *ExtendHistoryService) siteLock(tenantID string) *sync.Mutex {
+	v, _ := s.siteMu.LoadOrStore(tenantID, &sync.Mutex{})
 	return v.(*sync.Mutex)
 }
 
@@ -447,6 +458,15 @@ func (s *ExtendHistoryService) RestoreFileSlot(tenantCtx *tenant.Context, nsPath
 	if isCSS && s.cssService == nil {
 		return ErrHistoryNoCustomCSS
 	}
+	if !isCSS {
+		// custom.css takes its own lock inside Put.
+		lock := &sourceTreeMu
+		if strings.HasPrefix(nsPath, nsAssetPrefix) {
+			lock = assetTreeLock(tenantID)
+		}
+		lock.RLock()
+		defer lock.RUnlock()
+	}
 
 	var staged *utilities.AtomicFile
 	var cssBytes []byte
@@ -619,7 +639,7 @@ func (s *ExtendHistoryService) EnumerateDesignTree(tenantID string) ([]designFil
 	assetRoot := AssetRoot(config.BackendPath, tenantID)
 	probe := probeMarkerName(tenantID)
 	if info, err := os.Stat(assetRoot); err == nil && info.IsDir() {
-		_ = filepath.WalkDir(assetRoot, func(path string, d fs.DirEntry, walkErr error) error {
+		err = filepath.WalkDir(assetRoot, func(path string, d fs.DirEntry, walkErr error) error {
 			if walkErr != nil || d.IsDir() {
 				return walkErr
 			}
@@ -638,6 +658,11 @@ func (s *ExtendHistoryService) EnumerateDesignTree(tenantID string) ([]designFil
 			out = append(out, designFile{NS: ns, Abs: path})
 			return nil
 		})
+		if err != nil {
+			// A partial list would seal a partial tree, which a restore would then
+			// take as deletions.
+			return nil, err
+		}
 	}
 
 	cssPath := CustomCSSPath(config.BackendPath, tenantID)
@@ -655,6 +680,9 @@ func (s *ExtendHistoryService) BeginSitePoint(tenantID, jobID string) error {
 	if !isSafeJobID(jobID) {
 		return ErrHistoryInvalidJob
 	}
+	site := s.siteLock(tenantID)
+	site.Lock()
+	defer site.Unlock()
 	mu := s.lock(tenantID)
 	mu.Lock()
 	defer mu.Unlock()
@@ -735,6 +763,9 @@ func (s *ExtendHistoryService) CommitSitePoint(tenantID, jobID, builtAt string) 
 	if !isSafeJobID(jobID) {
 		return ErrHistoryInvalidJob
 	}
+	site := s.siteLock(tenantID)
+	site.Lock()
+	defer site.Unlock()
 	mu := s.lock(tenantID)
 	mu.Lock()
 	defer mu.Unlock()
@@ -856,6 +887,9 @@ func (s *ExtendHistoryService) AbortSitePoint(tenantID, jobID string) error {
 	if !isSafeJobID(jobID) {
 		return ErrHistoryInvalidJob
 	}
+	site := s.siteLock(tenantID)
+	site.Lock()
+	defer site.Unlock()
 	mu := s.lock(tenantID)
 	mu.Lock()
 	defer mu.Unlock()
@@ -924,7 +958,22 @@ func (s *ExtendHistoryService) ReadManifest(tenantID, jobID string) (*SiteManife
 	return &m, nil
 }
 
-// RestoreSitePoint restores a sealed site point onto the live design tree.
+// pendingRestore is restore-pending.json: a site restore that has started writing files
+// and has not finished. It is how a restore cut short by a crash is completed at the
+// next start.
+type pendingRestore struct {
+	JobID     string `json:"jobId"`
+	StartedAt string `json:"startedAt"`
+}
+
+func pendingRestorePath(tenantID string) string {
+	return filepath.Join(historyRoot(tenantID), historyPendingFile)
+}
+
+// RestoreSitePoint restores a sealed site point onto the live design tree, file by
+// file. It writes the files the seal lists and deletes the files the design tree lists
+// today that the seal lacks; everything the seal never covered (dot-files, .env files,
+// node_modules, symlinks, empty folders, the legacy extend.json) is left alone.
 // Caller must RegenerateAll + InvalidateTenant afterwards.
 func (s *ExtendHistoryService) RestoreSitePoint(tenantCtx *tenant.Context, jobID string) (*SiteRestoreResult, error) {
 	if tenantCtx == nil {
@@ -934,13 +983,32 @@ func (s *ExtendHistoryService) RestoreSitePoint(tenantCtx *tenant.Context, jobID
 	if !isSafeJobID(jobID) {
 		return nil, ErrHistoryInvalidJob
 	}
+	result, cssChanged, err := s.restoreSiteFiles(tenantID, jobID, true)
+	if err != nil {
+		return result, err
+	}
+	if err := s.finishRestore(tenantCtx, cssChanged); err != nil {
+		return result, err
+	}
+	return result, nil
+}
+
+// restoreSiteFiles does the file part of a site restore under the site lock and the
+// write side of every tree lock. With mark set it records the restore as pending before
+// the first write; the marker is removed by finishRestore. Running it again for the
+// same point changes nothing more: it is how an interrupted restore is completed.
+func (s *ExtendHistoryService) restoreSiteFiles(tenantID, jobID string, mark bool) (*SiteRestoreResult, bool, error) {
+	site := s.siteLock(tenantID)
+	site.Lock()
+	defer site.Unlock()
+
 	// Only committed points (meta.Sites) are restorable.
 	mu := s.lock(tenantID)
 	mu.Lock()
 	meta, err := s.loadMeta(tenantID)
+	mu.Unlock()
 	if err != nil {
-		mu.Unlock()
-		return nil, err
+		return nil, false, err
 	}
 	committed := false
 	for _, p := range meta.Sites {
@@ -949,206 +1017,184 @@ func (s *ExtendHistoryService) RestoreSitePoint(tenantCtx *tenant.Context, jobID
 			break
 		}
 	}
-	mu.Unlock()
 	if !committed {
-		return nil, ErrHistoryNotFound
+		return nil, false, ErrHistoryNotFound
 	}
 	manifest, err := s.ReadManifest(tenantID, jobID)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	treeRoot := filepath.Join(historyRoot(tenantID), "site", jobID, "tree")
 
-	manifestSet := make(map[string]ManifestFileEntry, len(manifest.Files))
-	for _, f := range manifest.Files {
-		manifestSet[f.Path] = f
-	}
+	sourceTreeMu.Lock()
+	defer sourceTreeMu.Unlock()
+	assets := assetTreeLock(tenantID)
+	assets.Lock()
+	defer assets.Unlock()
+	css := customCSSLock(tenantID)
+	css.Lock()
+	defer css.Unlock()
 
 	live, err := s.EnumerateDesignTree(tenantID)
-	if err != nil && !errors.Is(err, ErrExtendDisabled) {
-		return nil, err
+	if err != nil {
+		return nil, false, err
 	}
-	liveSet := make(map[string]designFile, len(live))
+	liveSet := make(map[string]string, len(live))
 	for _, f := range live {
-		liveSet[f.NS] = f
+		liveSet[f.NS] = f.Abs
 	}
 
-	// Snapshot every path that will change (epoch rule).
-	for ns, f := range liveSet {
-		if _, ok := manifestSet[ns]; !ok {
-			_ = s.SnapshotBeforeWrite(tenantID, ns, f.Abs)
-			continue
-		}
-		_ = s.SnapshotBeforeWrite(tenantID, ns, f.Abs)
+	// What will change: files whose bytes differ from the seal, files the seal has
+	// and the tree lacks, and files the tree has and the seal lacks.
+	type change struct {
+		ns     string
+		abs    string
+		delete bool
 	}
-	for ns := range manifestSet {
-		if _, ok := liveSet[ns]; ok {
-			continue
+	var changes []change
+	sealed := make(map[string]struct{}, len(manifest.Files))
+	for _, entry := range manifest.Files {
+		sealed[entry.Path] = struct{}{}
+		abs, ok := liveSet[entry.Path]
+		if ok {
+			if _, sum, err := hashFile(abs); err == nil && sum == entry.SHA256 {
+				continue
+			}
+		} else {
+			abs, err = s.resolveLiveAbs(tenantID, entry.Path)
+			if err != nil {
+				return nil, false, fmt.Errorf("restore %s: %w", entry.Path, err)
+			}
 		}
-		abs, rerr := s.resolveLiveAbs(tenantID, ns)
-		if rerr == nil {
-			_ = s.SnapshotBeforeWrite(tenantID, ns, abs)
+		changes = append(changes, change{ns: entry.Path, abs: abs})
+	}
+	for _, f := range live {
+		if _, ok := sealed[f.NS]; !ok {
+			changes = append(changes, change{ns: f.NS, abs: f.Abs, delete: true})
 		}
 	}
 
 	result := &SiteRestoreResult{Written: []string{}, Deleted: []string{}}
-
-	// --- source: src/custom dir swap ---
-	srcRoot := SourceRoot(config.BackendPath)
-	customLive := filepath.Join(srcRoot, "src", "custom")
-	customTree := filepath.Join(treeRoot, "src", "custom")
-	if err := s.swapDirFromTree(customTree, customLive); err != nil {
-		return result, fmt.Errorf("restore src/custom: %w", err)
-	}
-	for ns := range manifestSet {
-		if strings.HasPrefix(ns, "src/custom/") {
-			result.Written = append(result.Written, ns)
-		}
+	if len(changes) == 0 {
+		return result, false, nil
 	}
 
-	// --- codehooks + route shells: copy/delete individually ---
-	for ns, entry := range manifestSet {
-		if !strings.HasPrefix(ns, "src/pages/") {
-			continue
-		}
-		if strings.HasPrefix(ns, "src/custom/") {
-			continue
-		}
-		src := filepath.Join(treeRoot, filepath.FromSlash(ns))
-		dst := filepath.Join(srcRoot, filepath.FromSlash(ns))
-		if _, _, err := copyFileAtomic(src, dst); err != nil {
-			return result, fmt.Errorf("restore %s: %w", ns, err)
-		}
-		_ = entry
-		result.Written = append(result.Written, ns)
+	// Every version about to be overwritten or deleted is captured first, in one
+	// history write; if that fails nothing is changed.
+	items := make([]SnapshotItem, len(changes))
+	for i, c := range changes {
+		items[i] = SnapshotItem{NS: c.ns, Abs: c.abs}
 	}
-	// delete live allowlisted blades/shells not in manifest
-	for ns := range liveSet {
-		if !strings.HasPrefix(ns, "src/pages/") {
-			continue
-		}
-		if _, ok := manifestSet[ns]; ok {
-			continue
-		}
-		abs := filepath.Join(srcRoot, filepath.FromSlash(ns))
-		if err := os.Remove(abs); err != nil && !os.IsNotExist(err) {
-			return result, err
-		}
-		result.Deleted = append(result.Deleted, ns)
-		// rmdir empty route dir
-		if strings.HasSuffix(ns, "/[param1].astro") {
-			_ = os.Remove(filepath.Dir(abs))
-		}
+	if err := s.SnapshotBatch(tenantID, items); err != nil {
+		return nil, false, err
 	}
 
-	// --- assets dir swap ---
-	assetLive := AssetRoot(config.BackendPath, tenantID)
-	assetTree := filepath.Join(treeRoot, "custom")
-	if err := s.swapDirFromTree(assetTree, assetLive); err != nil {
-		return result, fmt.Errorf("restore assets: %w", err)
-	}
-	// re-create probe marker
-	probe := filepath.Join(assetLive, probeMarkerName(tenantID))
-	if _, err := os.Stat(probe); os.IsNotExist(err) {
-		_ = os.WriteFile(probe, nil, 0o644)
-	}
-	for ns := range manifestSet {
-		if strings.HasPrefix(ns, nsAssetPrefix) {
-			result.Written = append(result.Written, ns)
-		}
-	}
-	for ns := range liveSet {
-		if strings.HasPrefix(ns, nsAssetPrefix) {
-			if _, ok := manifestSet[ns]; !ok {
-				result.Deleted = append(result.Deleted, ns)
-			}
-		}
-	}
-
-	// --- custom.css via Put when present in manifest ---
-	if entry, ok := manifestSet[nsCustomCSS]; ok {
-		if s.cssService == nil {
-			return result, ErrHistoryNoCustomCSS
-		}
-		b, err := os.ReadFile(filepath.Join(treeRoot, filepath.FromSlash(nsCustomCSS)))
+	if mark {
+		pending, err := json.Marshal(pendingRestore{JobID: jobID, StartedAt: time.Now().UTC().Format(time.RFC3339)})
 		if err != nil {
-			return result, err
+			return nil, false, err
 		}
-		if _, err := s.cssService.Put(tenantCtx, string(b)); err != nil {
-			return result, err
+		if err := utilities.WriteFileAtomic(pendingRestorePath(tenantID), pending, 0o644); err != nil {
+			return nil, false, err
 		}
-		_ = entry
-		result.Written = append(result.Written, nsCustomCSS)
 	}
 
-	return result, nil
+	cssChanged := false
+	for _, c := range changes {
+		if c.delete {
+			if err := os.Remove(c.abs); err != nil && !os.IsNotExist(err) {
+				return result, cssChanged, fmt.Errorf("restore %s: %w", c.ns, err)
+			}
+			removeEmptiedDirs(c.ns, c.abs)
+			result.Deleted = append(result.Deleted, c.ns)
+			continue
+		}
+		if _, _, err := copyFileAtomic(filepath.Join(treeRoot, filepath.FromSlash(c.ns)), c.abs); err != nil {
+			return result, cssChanged, fmt.Errorf("restore %s: %w", c.ns, err)
+		}
+		result.Written = append(result.Written, c.ns)
+		if c.ns == nsCustomCSS {
+			cssChanged = true
+		}
+	}
+	return result, cssChanged, nil
 }
 
-// swapDirFromTree builds live from treeDir (may be missing → empty dir), atomic rename swap.
-func (s *ExtendHistoryService) swapDirFromTree(treeDir, liveDir string) error {
-	parent := filepath.Dir(liveDir)
-	if err := os.MkdirAll(parent, 0o755); err != nil {
-		return err
+// removeEmptiedDirs removes the folders a restore's delete left empty, upwards from the
+// deleted file, stopping at the folder that is always there: src/custom, the code-hook
+// folder, src/pages, the asset root. Each folder held the deleted file, so none was
+// empty before.
+func removeEmptiedDirs(ns, abs string) {
+	var keep int // leading path segments of ns that are never removed
+	switch {
+	case strings.HasPrefix(ns, "src/pages/codehooks/"):
+		keep = 3
+	case strings.HasPrefix(ns, "src/custom/"), strings.HasPrefix(ns, "src/pages/"):
+		keep = 2
+	case strings.HasPrefix(ns, nsAssetPrefix):
+		keep = 1
+	default:
+		return
 	}
-	staging := liveDir + ".restore-new"
-	old := liveDir + ".restore-old"
-	_ = os.RemoveAll(staging)
-	_ = os.RemoveAll(old)
+	depth := len(strings.Split(ns, "/")) - 1 // folders above the file
+	dir := filepath.Dir(abs)
+	for ; depth > keep; depth-- {
+		if os.Remove(dir) != nil { // not empty, or already gone
+			return
+		}
+		dir = filepath.Dir(dir)
+	}
+}
 
-	if err := os.MkdirAll(staging, 0o755); err != nil {
-		return err
-	}
-	if info, err := os.Stat(treeDir); err == nil && info.IsDir() {
-		if err := copyDirContents(treeDir, staging); err != nil {
-			_ = os.RemoveAll(staging)
+// finishRestore bumps STYLES_VER when custom.css was rewritten, then clears the pending
+// marker. It runs with no tree lock held: the bump updates the tenant's config.
+func (s *ExtendHistoryService) finishRestore(tenantCtx *tenant.Context, cssChanged bool) error {
+	if cssChanged {
+		if s.cssService == nil {
+			return ErrHistoryNoCustomCSS
+		}
+		if _, err := s.cssService.BumpStylesVer(tenantCtx); err != nil {
 			return err
 		}
 	}
-
-	liveExists := false
-	if _, err := os.Stat(liveDir); err == nil {
-		liveExists = true
-		if err := os.Rename(liveDir, old); err != nil {
-			_ = os.RemoveAll(staging)
-			return err
-		}
-	} else if !os.IsNotExist(err) {
-		_ = os.RemoveAll(staging)
+	if err := os.Remove(pendingRestorePath(tenantCtx.TenantID)); err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	if err := os.Rename(staging, liveDir); err != nil {
-		if liveExists {
-			_ = os.Rename(old, liveDir)
-		}
-		_ = os.RemoveAll(staging)
-		return err
-	}
-	_ = os.RemoveAll(old)
 	return nil
 }
 
-func copyDirContents(src, dst string) error {
-	return filepath.WalkDir(src, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
+// RecoverPendingRestore completes the file part of a site restore that a crash cut
+// short. It reports whether one was pending; the caller then calls
+// FinishPendingRestore once the tenant's context can be built. Startup runs it before
+// the registry is regenerated from source.
+func (s *ExtendHistoryService) RecoverPendingRestore(tenantID string) (bool, error) {
+	b, err := os.ReadFile(pendingRestorePath(tenantID))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
 		}
-		rel, err := filepath.Rel(src, path)
-		if err != nil {
-			return err
-		}
-		if rel == "." {
-			return nil
-		}
-		target := filepath.Join(dst, rel)
-		if d.IsDir() {
-			return os.MkdirAll(target, 0o755)
-		}
-		if d.Type()&os.ModeSymlink != 0 {
-			return nil
-		}
-		_, _, err = copyFileAtomic(path, target)
-		return err
-	})
+		return false, err
+	}
+	var pending pendingRestore
+	if err := json.Unmarshal(b, &pending); err != nil {
+		return false, fmt.Errorf("parse %s: %w", historyPendingFile, err)
+	}
+	if !isSafeJobID(pending.JobID) {
+		return false, ErrHistoryInvalidJob
+	}
+	if _, _, err := s.restoreSiteFiles(tenantID, pending.JobID, false); err != nil {
+		return true, err
+	}
+	return true, nil
+}
+
+// FinishPendingRestore ends a recovered restore: custom.css may have been rewritten
+// before the crash, so STYLES_VER is bumped, and the marker is cleared.
+func (s *ExtendHistoryService) FinishPendingRestore(tenantCtx *tenant.Context) error {
+	if tenantCtx == nil {
+		return fmt.Errorf("tenant context required")
+	}
+	return s.finishRestore(tenantCtx, s.cssService != nil)
 }
 
 // CurrentStamp returns the live build stamp for API responses.

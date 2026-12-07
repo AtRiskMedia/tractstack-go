@@ -67,6 +67,8 @@ func (s *ExtendRegistryService) loadOrDiscover(root, tenantID string) (*ExtendRe
 
 // CreateHook implements POST /source/hooks.
 func (s *ExtendRegistryService) CreateHook(tenantID, id, kind string) (*HookCreateResult, error) {
+	sourceTreeMu.RLock()
+	defer sourceTreeMu.RUnlock()
 	if kind == "" {
 		kind = "astro"
 	}
@@ -142,6 +144,8 @@ func (s *ExtendRegistryService) CreateHook(tenantID, id, kind string) (*HookCrea
 
 // DeleteHook implements DELETE /source/hooks/:id.
 func (s *ExtendRegistryService) DeleteHook(requestTenantID, id string) (*RegistryRemoveResult, error) {
+	sourceTreeMu.RLock()
+	defer sourceTreeMu.RUnlock()
 	if IsCoreBladeID(id) {
 		return nil, ErrExtendCoreID
 	}
@@ -207,6 +211,8 @@ func (s *ExtendRegistryService) DeleteHook(requestTenantID, id string) (*Registr
 
 // CreateRoute implements POST /source/routes.
 func (s *ExtendRegistryService) CreateRoute(requestTenantID, name string) (*RouteCreateResult, error) {
+	sourceTreeMu.RLock()
+	defer sourceTreeMu.RUnlock()
 	if !extendIDRe.MatchString(name) {
 		return nil, ErrExtendBadID
 	}
@@ -300,6 +306,8 @@ func (s *ExtendRegistryService) CreateRoute(requestTenantID, name string) (*Rout
 // DeleteRoute implements DELETE /source/routes/:name.
 // Removes shell and view trunks; does not cascade into imports.
 func (s *ExtendRegistryService) DeleteRoute(requestTenantID, name string) (*RegistryRemoveResult, error) {
+	sourceTreeMu.RLock()
+	defer sourceTreeMu.RUnlock()
 	if s.usage == nil {
 		return nil, fmt.Errorf("usage service not configured")
 	}

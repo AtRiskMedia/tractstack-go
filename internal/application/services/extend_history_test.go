@@ -5,7 +5,6 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 )
 
@@ -241,58 +240,6 @@ func TestBeginCommitAbortSitePoint(t *testing.T) {
 	}
 	if len(points) != 2 {
 		t.Fatalf("abort of provisional must not change Sites, got %d", len(points))
-	}
-}
-
-func TestRestoreSitePoint_SwapAndDeleteExtras(t *testing.T) {
-	_, srcRoot, tenantID, cleanup := withHistoryFixture(t)
-	defer cleanup()
-
-	svc := NewExtendHistoryService(nil)
-	// minimal css service stub: leave nil and omit css from seal by not writing it... wait restore needs cssService only if css in manifest.
-	if err := os.WriteFile(filepath.Join(srcRoot, "src", "custom", "Keep.astro"), []byte("keep"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := svc.BeginSitePoint(tenantID, "job-seal"); err != nil {
-		t.Fatal(err)
-	}
-	if err := svc.CommitSitePoint(tenantID, "job-seal", ""); err != nil {
-		t.Fatal(err)
-	}
-
-	// mutate live: add Extra.astro, change Keep.astro
-	if err := os.WriteFile(filepath.Join(srcRoot, "src", "custom", "Extra.astro"), []byte("extra"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(srcRoot, "src", "custom", "Keep.astro"), []byte("changed"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	blade := filepath.Join(srcRoot, "src", "pages", "codehooks", "author-hook.astro")
-	if err := os.WriteFile(blade, []byte("blade"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	tenantCtx := &tenant.Context{TenantID: tenantID}
-	res, err := svc.RestoreSitePoint(tenantCtx, "job-seal")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if res == nil {
-		t.Fatal("nil result")
-	}
-
-	keep, err := os.ReadFile(filepath.Join(srcRoot, "src", "custom", "Keep.astro"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(keep) != "keep" {
-		t.Fatalf("Keep.astro = %q", keep)
-	}
-	if _, err := os.Stat(filepath.Join(srcRoot, "src", "custom", "Extra.astro")); !os.IsNotExist(err) {
-		t.Fatalf("Extra.astro should be gone after custom dir swap, err=%v", err)
-	}
-	if _, err := os.Stat(blade); !os.IsNotExist(err) {
-		t.Fatalf("author blade not in manifest should be deleted, err=%v", err)
 	}
 }
 

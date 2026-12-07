@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/application/container"
+	"github.com/AtRiskMedia/tractstack-go/internal/application/services"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/cleanup"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/utilities"
@@ -101,6 +102,9 @@ func Initialize() error {
 		}
 		extendTenantIDs = append(extendTenantIDs, tenantID)
 	}
+	// A site restore that a crash cut short is completed first, so the registry is
+	// regenerated from the restored source.
+	restoredTenantIDs := recoverPendingRestores(appContainer.ExtendHistoryService, extendTenantIDs)
 	if err := appContainer.ExtendRegistryService.RegenerateAll(extendTenantIDs); err != nil {
 		log.Printf("%s✗ Extend registry regenerate failed: %v%s", yellow, err, reset)
 	} else {
@@ -127,6 +131,9 @@ func Initialize() error {
 	if unavailable := tenantManager.UnavailableTenants(); len(unavailable) > 0 {
 		log.Printf("%s✗ Tenants unavailable (retried on request): %v%s", yellow, unavailable, reset)
 	}
+
+	// A recovered restore ends here, now that the tenant's context can be built.
+	finishPendingRestores(appContainer.ExtendHistoryService, tenantManager, restoredTenantIDs)
 
 	// --- Step 6: Initialize and Warm Tenant Caches ---
 	stepStart = time.Now()
@@ -233,6 +240,38 @@ func Initialize() error {
 		time.Since(totalStart).Round(time.Second), time.Since(shutdownStart))
 
 	return serveFailure
+}
+
+// recoverPendingRestores completes the file part of every interrupted site restore and
+// returns the tenants that had one.
+func recoverPendingRestores(history *services.ExtendHistoryService, tenantIDs []string) []string {
+	var restored []string
+	for _, tenantID := range tenantIDs {
+		pending, err := history.RecoverPendingRestore(tenantID)
+		if err != nil {
+			log.Printf("✗ Interrupted site restore not completed for %s: %v", tenantID, err)
+			continue
+		}
+		if pending {
+			log.Printf("✓ Interrupted site restore completed (%s)", tenantID)
+			restored = append(restored, tenantID)
+		}
+	}
+	return restored
+}
+
+// finishPendingRestores bumps STYLES_VER and clears the marker for each recovered
+// restore. A failure leaves the marker, so the next start tries again.
+func finishPendingRestores(history *services.ExtendHistoryService, tenantManager *tenant.Manager, tenantIDs []string) {
+	for _, tenantID := range tenantIDs {
+		tenantCtx, err := tenantManager.NewContextFromID(tenantID)
+		if err == nil {
+			err = history.FinishPendingRestore(tenantCtx)
+		}
+		if err != nil {
+			log.Printf("✗ Interrupted site restore not finished for %s: %v", tenantID, err)
+		}
+	}
 }
 
 // workerShutdownWait bounds how long the shutdown waits for the background workers.
