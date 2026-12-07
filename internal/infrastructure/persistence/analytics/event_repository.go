@@ -531,7 +531,7 @@ func (r *SQLEventRepository) LoadFingerprintBeliefs(fingerprintID string) (map[s
 		FROM heldbeliefs hb
 		JOIN beliefs b ON hb.belief_id = b.id
 		WHERE hb.fingerprint_id = ?
-		ORDER BY hb.updated_at ASC`
+		ORDER BY hb.updated_at ASC, hb.rowid ASC`
 
 	start := time.Now()
 	r.logger.Database().Debug("Loading fingerprint beliefs", "fingerprintId", fingerprintID)

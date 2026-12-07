@@ -43,7 +43,6 @@ type Container struct {
 	SessionBeliefService *services.SessionBeliefService
 	WidgetContextService *services.WidgetContextService
 	FragmentService      *services.FragmentService
-	ScrollTargetService  *services.ScrollTargetService
 	UnsetButtonRenderer  *templates.UnsetButtonRenderer
 
 	// Analytics Services
@@ -144,7 +143,6 @@ func NewContainer(tenantManager *tenant.Manager, cacheManager *manager.Manager) 
 	beliefRegistryService := services.NewBeliefRegistryService(logger)
 	sessionBeliefService := services.NewSessionBeliefService()
 	widgetContextService := services.NewWidgetContextService(sessionBeliefService)
-	scrollTargetService := services.NewScrollTargetService()
 	unsetButtonRenderer := templates.NewUnsetButtonRenderer()
 	fragmentService := services.NewFragmentService(
 		widgetContextService,
@@ -152,7 +150,6 @@ func NewContainer(tenantManager *tenant.Manager, cacheManager *manager.Manager) 
 		beliefEvaluationService,
 		logger,
 		unsetButtonRenderer,
-		scrollTargetService,
 	)
 
 	// --- Core Content Services (Ordered by Dependency) ---
@@ -293,7 +290,6 @@ func NewContainer(tenantManager *tenant.Manager, cacheManager *manager.Manager) 
 		SessionBeliefService: sessionBeliefService,
 		WidgetContextService: widgetContextService,
 		FragmentService:      fragmentService,
-		ScrollTargetService:  scrollTargetService,
 		UnsetButtonRenderer:  unsetButtonRenderer,
 
 		// Analytics Services

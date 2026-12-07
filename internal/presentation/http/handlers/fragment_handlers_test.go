@@ -27,7 +27,7 @@ func newFragmentTestRouter(t *testing.T) *gin.Engine {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := NewFragmentHandlers(services.NewFragmentService(nil, nil, nil, logger, nil, nil), logger)
+	h := NewFragmentHandlers(services.NewFragmentService(nil, nil, nil, logger, nil), logger)
 
 	router := gin.New()
 	router.Use(func(c *gin.Context) {

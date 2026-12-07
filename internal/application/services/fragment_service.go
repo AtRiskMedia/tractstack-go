@@ -26,7 +26,6 @@ type FragmentService struct {
 	beliefEvaluationService *BeliefEvaluationService
 	logger                  *logging.ChanneledLogger
 	buttonRenderer          *templates.UnsetButtonRenderer
-	scrollTargetSvc         *ScrollTargetService
 }
 
 // NewFragmentService creates a new fragment service
@@ -36,7 +35,6 @@ func NewFragmentService(
 	beliefEvaluationService *BeliefEvaluationService,
 	logger *logging.ChanneledLogger,
 	buttonRenderer *templates.UnsetButtonRenderer,
-	scrollTargetSvc *ScrollTargetService,
 ) *FragmentService {
 	return &FragmentService{
 		widgetContextService:    widgetContextService,
@@ -44,7 +42,6 @@ func NewFragmentService(
 		beliefEvaluationService: beliefEvaluationService,
 		logger:                  logger,
 		buttonRenderer:          buttonRenderer,
-		scrollTargetSvc:         scrollTargetSvc,
 	}
 }
 
@@ -331,8 +328,7 @@ func (s *FragmentService) applyBeliefVisibility(
 			if len(effectiveFilter) > 0 {
 				beliefsToUnset := s.beliefEvaluationService.ExtractBeliefsToUnset(effectiveFilter)
 				if len(beliefsToUnset) > 0 {
-					gotoPaneID := s.scrollTargetSvc.FindScrollTargetPane(beliefsToUnset, beliefRegistry)
-					buttonHTML := s.buttonRenderer.RenderUnsetButton(paneID, beliefsToUnset, gotoPaneID)
+					buttonHTML := s.buttonRenderer.RenderUnsetButton(paneID, beliefsToUnset)
 					result = s.buttonRenderer.InjectButtonIntoHTML(result, buttonHTML)
 				}
 			}

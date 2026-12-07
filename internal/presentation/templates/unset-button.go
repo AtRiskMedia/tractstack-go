@@ -18,7 +18,6 @@ func NewUnsetButtonRenderer() *UnsetButtonRenderer {
 func (r *UnsetButtonRenderer) RenderUnsetButton(
 	paneID string,
 	beliefIDs []string,
-	gotoPaneID string,
 ) string {
 	if len(beliefIDs) == 0 {
 		return ""
@@ -26,14 +25,7 @@ func (r *UnsetButtonRenderer) RenderUnsetButton(
 
 	unsetBeliefIDs := strings.Join(beliefIDs, ",")
 
-	var hxVals string
-	if gotoPaneID != "" {
-		hxVals = fmt.Sprintf(`{"unsetBeliefIds": %q, "paneId": %q, "gotoPaneID": %q}`,
-			unsetBeliefIDs, paneID, gotoPaneID)
-	} else {
-		hxVals = fmt.Sprintf(`{"unsetBeliefIds": %q, "paneId": %q}`,
-			unsetBeliefIDs, paneID)
-	}
+	hxVals := fmt.Sprintf(`{"unsetBeliefIds": %q, "paneId": %q, "goBack": "1"}`, unsetBeliefIDs, paneID)
 
 	return fmt.Sprintf(`
         <button

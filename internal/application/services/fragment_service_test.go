@@ -27,7 +27,7 @@ func newFragmentTestService(t *testing.T, logDir string) *FragmentService {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = logger.Close() })
-	return NewFragmentService(nil, nil, nil, logger, nil, nil)
+	return NewFragmentService(nil, nil, nil, logger, nil)
 }
 
 func fragmentTestTenant() *tenant.Context {

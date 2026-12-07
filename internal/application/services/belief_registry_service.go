@@ -2,11 +2,14 @@
 package services
 
 import (
+	"encoding/json"
 	"strings"
 	"time"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/entities/content"
+	"github.com/AtRiskMedia/tractstack-go/internal/domain/entities/rendering"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/types"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/lisp"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 )
@@ -43,6 +46,7 @@ func (brs *BeliefRegistryService) BuildRegistryFromLoadedPanes(tenantCtx *tenant
 		RequiredBadges:     []string{},
 		PaneWidgetBeliefs:  make(map[string][]string),
 		AllWidgetBeliefs:   make(map[string]bool),
+		PaneBeliefControls: make(map[string][]types.BeliefControl),
 		LastUpdated:        time.Now().UTC(),
 	}
 
@@ -71,6 +75,16 @@ func (brs *BeliefRegistryService) BuildRegistryFromLoadedPanes(tenantCtx *tenant
 			for _, beliefSlug := range widgetBeliefs {
 				registry.AllWidgetBeliefs[beliefSlug] = true
 			}
+		}
+
+		// Task 3: Collect every control that sets a belief, so "Go Back" can find the
+		// pane a section was opened from.
+		controls := beliefButtonsOfPane(paneNode)
+		for _, beliefSlug := range widgetBeliefs {
+			controls = append(controls, types.BeliefControl{Slug: beliefSlug})
+		}
+		if len(controls) > 0 {
+			registry.PaneBeliefControls[paneID] = controls
 		}
 	}
 
@@ -300,6 +314,59 @@ func (brs *BeliefRegistryService) scanNodeRecursive(nodeData any, foundBeliefs *
 			brs.scanNodeRecursive(child, foundBeliefs)
 		}
 	}
+}
+
+// beliefButtonsOfPane finds the buttons of a pane whose action sets a belief (declare or
+// identifyAs): in the editor's nodes and in a creative pane's markup tree.
+func beliefButtonsOfPane(paneNode *content.PaneNode) []types.BeliefControl {
+	var controls []types.BeliefControl
+	add := func(action string) {
+		if parsed := lisp.Parse(action, paneNode.ID, ""); parsed.IsValid && parsed.HxVals["beliefType"] == "Belief" {
+			value := parsed.HxVals["beliefObject"]
+			if value == "" {
+				value = parsed.HxVals["beliefValue"]
+			}
+			controls = append(controls, types.BeliefControl{Slug: parsed.HxVals["beliefId"], Value: value})
+		}
+	}
+
+	var scanNodes func(nodes []any)
+	scanNodes = func(nodes []any) {
+		for _, item := range nodes {
+			node, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			if payload, ok := node["buttonPayload"].(map[string]any); ok && node["tagName"] == "button" {
+				if action, _ := payload["callbackPayload"].(string); action != "" {
+					add(action)
+				}
+			}
+			if children, ok := node["children"].([]any); ok {
+				scanNodes(children)
+			}
+		}
+	}
+	if nodes, ok := paneNode.OptionsPayload["nodes"].([]any); ok {
+		scanNodes(nodes)
+	}
+
+	var scanTree func(nodes []rendering.HTMLASTNode)
+	scanTree = func(nodes []rendering.HTMLASTNode) {
+		for _, node := range nodes {
+			if action := node.Attrs["data-callback"]; node.Tag == "button" && action != "" {
+				add(action)
+			}
+			scanTree(node.Children)
+		}
+	}
+	if stored, ok := paneNode.OptionsPayload["htmlAst"]; ok {
+		var ast rendering.HTMLAST
+		if raw, err := json.Marshal(stored); err == nil && json.Unmarshal(raw, &ast) == nil {
+			scanTree(ast.Tree)
+		}
+	}
+	return controls
 }
 
 // extractWidgetTypeFromCopy parses the widget type from the node's `copy` field (e.g., "belief(...)" -> "belief").

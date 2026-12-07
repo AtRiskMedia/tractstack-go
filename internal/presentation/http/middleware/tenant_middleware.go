@@ -2,7 +2,6 @@
 package middleware
 
 import (
-	"database/sql"
 	"errors"
 	"fmt"
 	"math"
@@ -12,7 +11,6 @@ import (
 	"time"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/application/services"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/security"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/gin-gonic/gin"
 )
@@ -142,40 +140,9 @@ func TenantMiddleware(tenantManager *tenant.Manager) gin.HandlerFunc {
 		cookieSessionID, _ := c.Cookie("tractstack_session_id")
 		cookieFingerprint, _ := c.Cookie("tractstack_fingerprint")
 
-		if cookieFingerprint != "" && cookieSessionID != "" && tenantCtx.Database != nil && tenantCtx.Config != nil {
-			cookieFingerprintID, signed := security.VerifyFingerprintToken(tenantCtx.TenantID, cookieFingerprint, tenantCtx.Config.JWTSecret)
-			_, sessionExists := tenantCtx.CacheManager.GetSession(tenantCtx.TenantID, cookieSessionID)
-
-			if signed && !sessionExists {
-				var dbFingerprintID string
-				var dbLeadID sql.NullString
-				var latestVisitID string
-
-				query := `
-					SELECT f.id, f.lead_id, v.id 
-					FROM fingerprints f 
-					JOIN visits v ON f.id = v.fingerprint_id 
-					WHERE f.id = ? 
-					ORDER BY v.created_at DESC 
-					LIMIT 1`
-
-				err := tenantCtx.Database.Conn.QueryRowContext(c.Request.Context(), query, cookieFingerprintID).Scan(&dbFingerprintID, &dbLeadID, &latestVisitID)
-
-				if err == nil && dbFingerprintID == cookieFingerprintID {
-					// The session comes back with its belief state, as a new session
-					// has: without it every belief the visitor sets would be dropped.
-					var leadID *string
-					if dbLeadID.Valid && dbLeadID.String != "" {
-						leadID = &dbLeadID.String
-					}
-					services.CacheVisitorSession(tenantCtx, logger, cookieSessionID, cookieFingerprintID, latestVisitID, leadID)
-
-					logger.Tenant().Info("Restored session from fingerprint cookie",
-						"sessionId", cookieSessionID,
-						"fingerprintId", cookieFingerprintID,
-						"visitId", latestVisitID,
-						"tenantId", tenantCtx.TenantID)
-				}
+		if cookieFingerprint != "" && cookieSessionID != "" {
+			if _, sessionExists := tenantCtx.CacheManager.GetSession(tenantCtx.TenantID, cookieSessionID); !sessionExists {
+				services.RestoreVisitorSession(c.Request.Context(), tenantCtx, logger, cookieSessionID, cookieFingerprint)
 			}
 		}
 

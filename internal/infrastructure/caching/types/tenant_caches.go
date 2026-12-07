@@ -142,13 +142,21 @@ type OrphanAnalysisPayload struct {
 
 // StoryfragmentBeliefRegistry stores extracted belief requirements per storyfragment
 type StoryfragmentBeliefRegistry struct {
-	StoryfragmentID    string                    `json:"storyfragmentId"`
-	PaneBeliefPayloads map[string]PaneBeliefData `json:"paneBeliefPayloads"` // paneId -> belief data
-	RequiredBeliefs    map[string]bool           `json:"requiredBeliefs"`    // flat list for lookup
-	RequiredBadges     []string                  `json:"requiredBadges"`     // badge requirements
-	PaneWidgetBeliefs  map[string][]string       `json:"paneWidgetBeliefs"`  // paneId -> belief slugs used by widgets
-	AllWidgetBeliefs   map[string]bool           `json:"allWidgetBeliefs"`   // flat lookup for all widget beliefs
-	LastUpdated        time.Time                 `json:"lastUpdated"`
+	StoryfragmentID    string                     `json:"storyfragmentId"`
+	PaneBeliefPayloads map[string]PaneBeliefData  `json:"paneBeliefPayloads"` // paneId -> belief data
+	RequiredBeliefs    map[string]bool            `json:"requiredBeliefs"`    // flat list for lookup
+	RequiredBadges     []string                   `json:"requiredBadges"`     // badge requirements
+	PaneWidgetBeliefs  map[string][]string        `json:"paneWidgetBeliefs"`  // paneId -> belief slugs used by widgets
+	AllWidgetBeliefs   map[string]bool            `json:"allWidgetBeliefs"`   // flat lookup for all widget beliefs
+	PaneBeliefControls map[string][]BeliefControl `json:"paneBeliefControls"` // paneId -> widgets and buttons that set a belief
+	LastUpdated        time.Time                  `json:"lastUpdated"`
+}
+
+// BeliefControl is a widget or button in a pane with which a visitor sets a belief.
+// Value is the one answer a button gives; a widget offers several and leaves it empty.
+type BeliefControl struct {
+	Slug  string `json:"slug"`
+	Value string `json:"value"`
 }
 
 // PaneBeliefData represents extracted belief data from a single pane

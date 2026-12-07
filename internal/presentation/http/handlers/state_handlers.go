@@ -45,13 +45,21 @@ func (h *StateHandlers) PostState(c *gin.Context) {
 
 	start := time.Now()
 
+	// The event a page sends as it closes is a plain form request: custom headers would
+	// need a CORS preflight while the page is going away. It carries the ids as fields.
 	sessionID := c.GetHeader("X-TractStack-Session-ID")
+	if sessionID == "" {
+		sessionID = c.PostForm("sessionId")
+	}
 	if sessionID == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Session ID required"})
 		return
 	}
 
 	storyFragmentID := c.GetHeader("X-StoryFragment-ID")
+	if storyFragmentID == "" {
+		storyFragmentID = c.PostForm("storyfragmentId")
+	}
 	h.logger.System().Debug("UNSET DEBUG: Headers received",
 		"sessionId", sessionID,
 		"storyFragmentId", storyFragmentID,
@@ -75,7 +83,9 @@ func (h *StateHandlers) PostState(c *gin.Context) {
 			}
 		}
 		paneID = c.PostForm("paneId")
-		gotoPaneID = c.PostForm("gotoPaneID")
+		if c.PostForm("goBack") != "" {
+			gotoPaneID = h.eventProcessor.GoBackTarget(tenantCtx, sessionID, storyFragmentID, paneID, beliefIDs)
+		}
 	} else { // Handle single belief or action event
 		var req struct {
 			BeliefID     string `form:"beliefId"`

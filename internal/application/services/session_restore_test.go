@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	domainEvents "github.com/AtRiskMedia/tractstack-go/internal/domain/events"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/security"
 )
 
 const (
@@ -53,8 +54,8 @@ func TestRestoredSessionAcceptsBeliefs(t *testing.T) {
 	}
 }
 
-// A known lead's stored beliefs come back with the restored session; an anonymous
-// visitor's do not; and a state already in the cache is kept as it is.
+// A visitor's stored beliefs come back with the restored session, a known lead's and an
+// anonymous visitor's alike; and a state already in the cache is kept as it is.
 func TestRestoredSessionLoadsLeadBeliefs(t *testing.T) {
 	bt := setupBeliefTest(t)
 	if _, err := bt.db.Exec(`INSERT INTO heldbeliefs (id, belief_id, fingerprint_id, verb, updated_at) VALUES ('h1', ?, ?, 'BELIEVES_YES', '2026-12-01 10:00:00'), ('h2', ?, 'anonymous-fp', 'BELIEVES_YES', '2026-12-01 10:00:00')`,
@@ -76,12 +77,11 @@ func TestRestoredSessionLoadsLeadBeliefs(t *testing.T) {
 	}
 
 	CacheVisitorSession(bt.tenantCtx, bt.logger, "anonymous-session", "anonymous-fp", "visit-2", nil)
-	if state, ok := bt.cm.GetFingerprintState(beliefTestTenant, "anonymous-fp"); !ok || len(state.HeldBeliefs) != 0 {
-		t.Fatalf("an anonymous visitor's restored beliefs = %+v, %v; want a state with none", state, ok)
+	if state, ok := bt.cm.GetFingerprintState(beliefTestTenant, "anonymous-fp"); !ok || len(state.HeldBeliefs[beliefTestSlug]) != 1 || state.HeldBeliefs[beliefTestSlug][0] != "BELIEVES_YES" {
+		t.Fatalf("an anonymous visitor's restored beliefs = %+v, %v; want the stored belief", state, ok)
 	}
 
-	// A second session of an anonymous visitor keeps the beliefs already in memory
-	// (they are not reloaded from the database, so a fresh state would lose them).
+	// A second session of an anonymous visitor keeps the beliefs already in memory.
 	if _, err := bt.events.processBelief(bt.tenantCtx, "anonymous-session", domainEvents.Event{ID: beliefTestSlug, Type: "Belief", Verb: "BELIEVES_NO", Object: beliefTestSlug}); err != nil {
 		t.Fatal(err)
 	}
@@ -98,5 +98,101 @@ func TestRestoredSessionLoadsLeadBeliefs(t *testing.T) {
 	state, _ = bt.cm.GetFingerprintState(beliefTestTenant, restoredFP)
 	if got := state.HeldBeliefs[beliefTestSlug]; len(got) != 1 || got[0] != "BELIEVES_NO" {
 		t.Fatalf("beliefs in memory after a second session = %v, want them kept", state.HeldBeliefs)
+	}
+}
+
+// An open page re-establishes its session after a server restart. With the visitor's
+// signed token it is the same visitor with the answers they gave, so taking one back
+// works; without a valid token it is a new visitor.
+func TestVisitRestoresTheVisitorAfterARestart(t *testing.T) {
+	bt := setupBeliefTest(t)
+	for _, ddl := range []string{
+		`CREATE TABLE fingerprints (id TEXT PRIMARY KEY, lead_id TEXT, created_at TIMESTAMP)`,
+		`CREATE TABLE visits (id TEXT PRIMARY KEY, fingerprint_id TEXT, campaign_id TEXT, created_at TIMESTAMP)`,
+	} {
+		if _, err := bt.db.Exec(ddl); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bt.tenantCtx.Config.JWTSecret = "restart-test-secret"
+	sessions := NewSessionService(bt.broadcast, bt.logger)
+	sessionID := "open-page"
+	visit := func(token string) *SessionResult {
+		t.Helper()
+		result := sessions.ProcessVisitRequest(&VisitRequest{SessionID: &sessionID, FingerprintToken: token}, beliefTestStory, bt.tenantCtx)
+		if !result.Success || result.SessionID != sessionID {
+			t.Fatalf("visit = %+v", result)
+		}
+		return result
+	}
+	click := func(verb string) bool {
+		t.Helper()
+		changed, err := bt.events.processBelief(bt.tenantCtx, sessionID, beliefEvent(beliefTestSlug, verb, beliefTestSlug))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return changed
+	}
+	restart := func() { bt.cm.InvalidateUserStateCache(beliefTestTenant) }
+
+	first := visit("")
+	if !click("BELIEVES_YES") {
+		t.Fatal("the first answer changed nothing")
+	}
+
+	restart()
+	again := visit(first.FingerprintToken)
+	if again.FingerprintID != first.FingerprintID || again.VisitID != first.VisitID || again.FingerprintToken != first.FingerprintToken {
+		t.Fatalf("after a restart = %+v, want the visitor of %+v", again, first)
+	}
+	if !click("UNSET") {
+		t.Fatal("taking back an answer given before the restart changed nothing")
+	}
+
+	restart()
+	visit(first.FingerprintToken)
+	if !click("BELIEVES_YES") {
+		t.Fatal("an answer taken back before the restart is held again after it")
+	}
+
+	for name, token := range map[string]string{
+		"no token":           "",
+		"an unsigned id":     first.FingerprintID,
+		"another secret":     security.SignFingerprint(beliefTestTenant, first.FingerprintID, "other-secret"),
+		"another tenant":     security.SignFingerprint("other-tenant", first.FingerprintID, "restart-test-secret"),
+		"an unknown visitor": security.SignFingerprint(beliefTestTenant, security.GenerateULID(), "restart-test-secret"),
+	} {
+		restart()
+		other := visit(token)
+		if other.FingerprintID == first.FingerprintID || other.FingerprintToken == "" {
+			t.Errorf("%s: visit = %+v, want a new visitor", name, other)
+		}
+		state, ok := bt.cm.GetFingerprintState(beliefTestTenant, other.FingerprintID)
+		if !ok || len(state.HeldBeliefs) != 0 {
+			t.Errorf("%s: a new visitor's beliefs = %+v, %v; want an empty state", name, state, ok)
+		}
+	}
+
+	// A session in memory is the visitor it already is, whatever token comes with it.
+	restart()
+	known := visit("")
+	if same := visit(first.FingerprintToken); same.FingerprintID != known.FingerprintID {
+		t.Fatalf("a known session changed visitor: %s, want %s", same.FingerprintID, known.FingerprintID)
+	}
+}
+
+// Choosing another "identify as" answer stores UNSET and the new answer within the same
+// second; the later row wins when they are loaded.
+func TestStoredBeliefsOfOneSecondLoadInOrder(t *testing.T) {
+	bt := setupBeliefTest(t)
+	if _, err := bt.db.Exec(`INSERT INTO heldbeliefs (id, belief_id, fingerprint_id, verb, object, updated_at) VALUES
+		('c', ?, 'fp-order', 'IDENTIFY_AS', 'One', '2026-12-01 10:00:00'),
+		('b', ?, 'fp-order', 'UNSET', NULL, '2026-12-01 10:00:00'),
+		('a', ?, 'fp-order', 'IDENTIFY_AS', 'Two', '2026-12-01 10:00:00')`, beliefTestBeliefID, beliefTestBeliefID, beliefTestBeliefID); err != nil {
+		t.Fatal(err)
+	}
+	beliefs, err := bt.tenantCtx.EventRepo().LoadFingerprintBeliefs("fp-order")
+	if err != nil || len(beliefs[beliefTestSlug]) != 1 || beliefs[beliefTestSlug][0] != "Two" {
+		t.Fatalf("beliefs = %v, %v; want Two", beliefs, err)
 	}
 }

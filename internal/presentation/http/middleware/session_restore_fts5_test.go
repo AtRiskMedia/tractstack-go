@@ -19,8 +19,8 @@ import (
 )
 
 // After a restart nothing is in memory. A request carrying the visitor's session id and
-// signed fingerprint cookie gets the session back together with its belief state, and a
-// known lead's stored beliefs; an unsigned cookie restores nothing.
+// signed fingerprint cookie gets the session back together with the visitor's stored
+// beliefs, a known lead or not; an unsigned cookie restores nothing.
 func TestTenantMiddlewareRestoresSessionWithBeliefState(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	previous := pkgconfig.BackendPath
@@ -113,7 +113,7 @@ func TestTenantMiddlewareRestoresSessionWithBeliefState(t *testing.T) {
 		t.Fatal("an unsigned fingerprint cookie restored a session")
 	}
 
-	// An anonymous visitor: session, latest visit, and an empty belief state.
+	// An anonymous visitor: session, latest visit, and the stored beliefs.
 	serve("01SESSIONANON00000000000000", sign(fpAnon))
 	session, ok := cache.GetSession("default", "01SESSIONANON00000000000000")
 	if !ok || session.FingerprintID != fpAnon || session.VisitID != "visit-new" || session.LeadID != nil {
@@ -123,8 +123,8 @@ func TestTenantMiddlewareRestoresSessionWithBeliefState(t *testing.T) {
 	if !ok {
 		t.Fatal("the restored anonymous session has no belief state")
 	}
-	if len(state.HeldBeliefs) != 0 {
-		t.Fatalf("an anonymous visitor's restored beliefs = %v, want none", state.HeldBeliefs)
+	if len(state.HeldBeliefs["Persona"]) != 1 || state.HeldBeliefs["Persona"][0] != "Lead" {
+		t.Fatalf("an anonymous visitor's restored beliefs = %v, want Persona = Lead", state.HeldBeliefs)
 	}
 
 	// A known lead: the session carries the lead and the stored beliefs come back.
