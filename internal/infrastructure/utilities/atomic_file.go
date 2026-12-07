@@ -15,44 +15,90 @@ import (
 // umask and the directory's default ACL apply, as with os.WriteFile; an existing file
 // keeps its mode.
 func WriteFileAtomic(path string, data []byte, perm os.FileMode) error {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
-
-	f, err := createTempExclusive(dir, filepath.Base(path), perm)
+	a, err := CreateAtomic(path, perm)
 	if err != nil {
 		return err
 	}
-	tmp := f.Name()
-
-	if _, err := f.Write(data); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmp)
+	if _, err := a.Write(data); err != nil {
+		a.Abort()
 		return err
 	}
-	if info, err := os.Stat(path); err == nil {
-		if err := f.Chmod(info.Mode().Perm()); err != nil {
-			_ = f.Close()
-			_ = os.Remove(tmp)
+	return a.Commit()
+}
+
+// AtomicFile is a file being written beside its target. Nothing is visible at the
+// target path until Commit; Abort leaves the target as it was.
+type AtomicFile struct {
+	f    *os.File
+	path string
+	dir  string
+}
+
+// CreateAtomic starts an atomic write of path, with WriteFileAtomic's rules, for a
+// caller that streams the content or must do other work between writing and replacing.
+func CreateAtomic(path string, perm os.FileMode) (*AtomicFile, error) {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, err
+	}
+	f, err := createTempExclusive(dir, filepath.Base(path), perm)
+	if err != nil {
+		return nil, err
+	}
+	return &AtomicFile{f: f, path: path, dir: dir}, nil
+}
+
+// Write appends to the pending content.
+func (a *AtomicFile) Write(p []byte) (int, error) {
+	return a.f.Write(p)
+}
+
+// Abort discards the pending content.
+func (a *AtomicFile) Abort() {
+	_ = a.f.Close()
+	_ = os.Remove(a.f.Name())
+}
+
+// Commit syncs the pending content and renames it over the target, then syncs the
+// directory. On any failure the temp file is removed and the target is untouched.
+func (a *AtomicFile) Commit() error {
+	return a.replace(true)
+}
+
+// Replace renames the pending content over the target without syncing. A reader still
+// never sees a partial file; a power loss may lose the new file. For bulk writers that
+// place many files in one request.
+func (a *AtomicFile) Replace() error {
+	return a.replace(false)
+}
+
+func (a *AtomicFile) replace(durable bool) error {
+	tmp := a.f.Name()
+	if info, err := os.Stat(a.path); err == nil {
+		if err := a.f.Chmod(info.Mode().Perm()); err != nil {
+			a.Abort()
 			return err
 		}
 	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
+	if durable {
+		if err := a.f.Sync(); err != nil {
+			a.Abort()
+			return err
+		}
+	}
+	if err := a.f.Close(); err != nil {
 		_ = os.Remove(tmp)
 		return err
 	}
-	if err := f.Close(); err != nil {
+	if err := os.Rename(tmp, a.path); err != nil {
 		_ = os.Remove(tmp)
 		return err
 	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-		return err
+	if !durable {
+		return nil
 	}
 
-	d, err := os.Open(dir)
+	d, err := os.Open(a.dir)
 	if err != nil {
 		return err
 	}

@@ -16,6 +16,7 @@ import (
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/utilities"
 	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 )
 
@@ -126,12 +127,47 @@ func historyRoot(tenantID string) string {
 	return filepath.Join(config.BackendPath, "config", tenantID, "extend-history")
 }
 
-func HistoryNsSource(rel string) string {
-	return filepath.ToSlash(filepath.Clean(rel))
+// cleanHistoryRel cleans a relative history path. It refuses an empty or absolute path
+// and any ".." segment before cleaning, so a path can never collapse into another
+// namespace.
+func cleanHistoryRel(rel string) (string, error) {
+	slash := filepath.ToSlash(rel)
+	if slash == "" || strings.HasPrefix(slash, "/") {
+		return "", ErrHistoryInvalidPath
+	}
+	for _, seg := range strings.Split(slash, "/") {
+		if seg == ".." {
+			return "", ErrHistoryInvalidPath
+		}
+	}
+	cleaned := filepath.ToSlash(filepath.Clean(slash))
+	if cleaned == "." {
+		return "", ErrHistoryInvalidPath
+	}
+	return cleaned, nil
 }
 
-func HistoryNsAsset(rel string) string {
-	return nsAssetPrefix + filepath.ToSlash(filepath.Clean(rel))
+// HistoryNsSource is the history key of a source file. Source keys are the path under
+// SourceRoot and always begin with src/, so they cannot name an asset or custom.css.
+func HistoryNsSource(rel string) (string, error) {
+	cleaned, err := cleanHistoryRel(rel)
+	if err != nil {
+		return "", err
+	}
+	if !strings.HasPrefix(cleaned, nsSourcePrefix) {
+		return "", ErrHistoryInvalidPath
+	}
+	return cleaned, nil
+}
+
+// HistoryNsAsset is the history key of an asset: custom/ plus the path under the
+// tenant's asset root.
+func HistoryNsAsset(rel string) (string, error) {
+	cleaned, err := cleanHistoryRel(rel)
+	if err != nil {
+		return "", err
+	}
+	return nsAssetPrefix + cleaned, nil
 }
 
 func HistoryNsCustomCSS() string {
@@ -151,72 +187,38 @@ func isSafeJobID(jobID string) bool {
 	return true
 }
 
-func atomicWriteFile(path string, data []byte, mode os.FileMode) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
-	tmp := path + ".tmp"
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
-	if err != nil {
-		return err
-	}
-	if _, err := f.Write(data); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := f.Close(); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	return os.Rename(tmp, path)
-}
-
-func copyFileAtomic(src, dst string) (size int64, sum string, err error) {
+// stageCopy copies src into a pending file beside dst. Nothing changes at dst until
+// the returned file is committed.
+func stageCopy(src, dst string) (staged *utilities.AtomicFile, size int64, sum string, err error) {
 	in, err := os.Open(src)
 	if err != nil {
-		return 0, "", err
+		return nil, 0, "", err
 	}
 	defer in.Close()
-	info, err := in.Stat()
+	staged, err = utilities.CreateAtomic(dst, 0o644)
 	if err != nil {
-		return 0, "", err
-	}
-	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-		return 0, "", err
-	}
-	tmp := dst + ".tmp"
-	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
-	if err != nil {
-		return 0, "", err
+		return nil, 0, "", err
 	}
 	h := sha256.New()
-	n, err := io.Copy(io.MultiWriter(out, h), in)
+	n, err := io.Copy(io.MultiWriter(staged, h), in)
 	if err != nil {
-		_ = out.Close()
-		_ = os.Remove(tmp)
+		staged.Abort()
+		return nil, 0, "", err
+	}
+	return staged, n, hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// copyFileAtomic copies src over dst through a temp file of its own, so two copies to
+// one destination never share bytes and a reader never sees a partial file.
+func copyFileAtomic(src, dst string) (size int64, sum string, err error) {
+	staged, size, sum, err := stageCopy(src, dst)
+	if err != nil {
 		return 0, "", err
 	}
-	if err := out.Sync(); err != nil {
-		_ = out.Close()
-		_ = os.Remove(tmp)
+	if err := staged.Commit(); err != nil {
 		return 0, "", err
 	}
-	if err := out.Close(); err != nil {
-		_ = os.Remove(tmp)
-		return 0, "", err
-	}
-	if err := os.Rename(tmp, dst); err != nil {
-		_ = os.Remove(tmp)
-		return 0, "", err
-	}
-	_ = info
-	return n, hex.EncodeToString(h.Sum(nil)), nil
+	return size, sum, nil
 }
 
 func hashFile(path string) (size int64, sum string, err error) {
@@ -272,15 +274,45 @@ func (s *ExtendHistoryService) saveMeta(tenantID string, meta *HistoryMeta) erro
 		return err
 	}
 	b = append(b, '\n')
-	return atomicWriteFile(filepath.Join(historyRoot(tenantID), historyMetaFile), b, 0o644)
+	if err := utilities.WriteFileAtomic(filepath.Join(historyRoot(tenantID), historyMetaFile), b, 0o644); err != nil {
+		return err
+	}
+	if historyMetaSaved != nil {
+		historyMetaSaved(tenantID)
+	}
+	return nil
+}
+
+// historyMetaSaved, when set, is called after each meta.json write. Tests count writes
+// with it.
+var historyMetaSaved func(tenantID string)
+
+// SnapshotItem names one live file to capture: its history key and its path on disk.
+type SnapshotItem struct {
+	NS  string
+	Abs string
 }
 
 // SnapshotBeforeWrite captures pre-write bytes for nsPath under the live stamp epoch.
 // Idempotent: if a slot for the current stamp already exists, this is a no-op.
 func (s *ExtendHistoryService) SnapshotBeforeWrite(tenantID, nsPath, absPath string) error {
-	nsPath = filepath.ToSlash(filepath.Clean(nsPath))
-	if nsPath == "." || nsPath == "" || strings.Contains(nsPath, "..") {
-		return ErrHistoryInvalidPath
+	return s.SnapshotBatch(tenantID, []SnapshotItem{{NS: nsPath, Abs: absPath}})
+}
+
+// SnapshotBatch captures every item under the live stamp epoch, reading meta.json once
+// and writing it once, so a request that changes many files costs one metadata write.
+// A path deleted later keeps its slots: they are the only way to undo the delete.
+func (s *ExtendHistoryService) SnapshotBatch(tenantID string, items []SnapshotItem) error {
+	if len(items) == 0 {
+		return nil
+	}
+	keys := make([]string, len(items))
+	for i, item := range items {
+		ns, err := cleanHistoryRel(item.NS)
+		if err != nil {
+			return err
+		}
+		keys[i] = ns
 	}
 	mu := s.lock(tenantID)
 	mu.Lock()
@@ -291,10 +323,33 @@ func (s *ExtendHistoryService) SnapshotBeforeWrite(tenantID, nsPath, absPath str
 	if err != nil {
 		return err
 	}
+	changed := false
+	var firstErr error
+	for i, item := range items {
+		added, err := s.captureSlot(tenantID, meta, stamp, keys[i], item.Abs)
+		if err != nil {
+			firstErr = err
+			break
+		}
+		changed = changed || added
+	}
+	// The slots captured before a failure are recorded, so no slot file is left unlisted.
+	if changed {
+		if err := s.saveMeta(tenantID, meta); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+// captureSlot adds the current-epoch slot for nsPath to meta, copying the live file when
+// it exists, and prunes the oldest slots. It reports whether meta changed. The caller
+// holds the tenant mutex and saves meta.
+func (s *ExtendHistoryService) captureSlot(tenantID string, meta *HistoryMeta, stamp BuildStamp, nsPath, absPath string) (bool, error) {
 	slots := meta.Files[nsPath]
 	for _, slot := range slots {
 		if slot.JobID == stamp.JobID {
-			return nil // epoch already captured
+			return false, nil // epoch already captured
 		}
 	}
 
@@ -310,16 +365,15 @@ func (s *ExtendHistoryService) SnapshotBeforeWrite(tenantID, nsPath, absPath str
 		dest := filepath.Join(historyRoot(tenantID), "files", stamp.JobID, filepath.FromSlash(nsPath))
 		size, sum, copyErr := copyFileAtomic(absPath, dest)
 		if copyErr != nil {
-			return copyErr
+			return false, copyErr
 		}
 		slot.Size = size
 		slot.SHA256 = sum
 	} else if err != nil && !os.IsNotExist(err) {
-		return err
+		return false, err
 	}
 
 	meta.Files[nsPath] = append([]FileHistorySlot{slot}, slots...)
-	// prune
 	maxSlots := config.ExtendFileHistorySlots
 	if maxSlots < 1 {
 		maxSlots = 1
@@ -331,12 +385,15 @@ func (s *ExtendHistoryService) SnapshotBeforeWrite(tenantID, nsPath, absPath str
 			_ = os.Remove(filepath.Join(historyRoot(tenantID), "files", old.JobID, filepath.FromSlash(nsPath)))
 		}
 	}
-	return s.saveMeta(tenantID, meta)
+	return true, nil
 }
 
 // ListFileSlots returns newest-first slots for a namespaced path.
 func (s *ExtendHistoryService) ListFileSlots(tenantID, nsPath string) ([]FileHistorySlot, error) {
-	nsPath = filepath.ToSlash(filepath.Clean(nsPath))
+	nsPath, err := cleanHistoryRel(nsPath)
+	if err != nil {
+		return nil, err
+	}
 	mu := s.lock(tenantID)
 	mu.Lock()
 	defer mu.Unlock()
@@ -363,68 +420,81 @@ func (s *ExtendHistoryService) findSlot(meta *HistoryMeta, nsPath, jobID string)
 }
 
 // RestoreFileSlot writes historical bytes live for one namespaced path.
-// Source/asset restore is done here; custom.css uses cssService.Put when tenantCtx is set.
+// Source/asset restore is done here; custom.css uses cssService.Put.
 // Caller is responsible for RegenerateAll after source restores.
+//
+// The slot's bytes are taken first (staged beside the live file, or read into memory
+// for custom.css), because capturing the current version may prune the very slot being
+// restored. If that capture fails, nothing is changed.
 func (s *ExtendHistoryService) RestoreFileSlot(tenantCtx *tenant.Context, nsPath, jobID string) error {
 	if tenantCtx == nil {
 		return fmt.Errorf("tenant context required")
 	}
 	tenantID := tenantCtx.TenantID
-	nsPath = filepath.ToSlash(filepath.Clean(nsPath))
+	nsPath, err := cleanHistoryRel(nsPath)
+	if err != nil {
+		return err
+	}
 	if !isSafeJobID(jobID) {
 		return ErrHistoryInvalidJob
 	}
-
-	mu := s.lock(tenantID)
-	mu.Lock()
-	meta, err := s.loadMeta(tenantID)
-	if err != nil {
-		mu.Unlock()
-		return err
-	}
-	slot, ok := s.findSlot(meta, nsPath, jobID)
-	mu.Unlock()
-	if !ok {
-		return ErrHistoryNotFound
-	}
-
 	liveAbs, err := s.resolveLiveAbs(tenantID, nsPath)
 	if err != nil {
 		return err
 	}
-	// Capture current epoch before overwrite (idempotent).
-	_ = s.SnapshotBeforeWrite(tenantID, nsPath, liveAbs)
+	isCSS := nsPath == nsCustomCSS
+	if isCSS && s.cssService == nil {
+		return ErrHistoryNoCustomCSS
+	}
 
-	if nsPath == nsCustomCSS {
-		if s.cssService == nil {
-			return ErrHistoryNoCustomCSS
+	var staged *utilities.AtomicFile
+	var cssBytes []byte
+	mu := s.lock(tenantID)
+	mu.Lock()
+	meta, err := s.loadMeta(tenantID)
+	var slot FileHistorySlot
+	found := false
+	if err == nil {
+		slot, found = s.findSlot(meta, nsPath, jobID)
+		if found && slot.Existed {
+			src := filepath.Join(historyRoot(tenantID), "files", jobID, filepath.FromSlash(nsPath))
+			if isCSS {
+				cssBytes, err = os.ReadFile(src)
+			} else {
+				staged, _, _, err = stageCopy(src, liveAbs)
+			}
 		}
-		if !slot.Existed {
-			// Leave file; no css delete API. Treat as restore of empty content.
-			_, err := s.cssService.Put(tenantCtx, "")
-			return err
-		}
-		b, err := os.ReadFile(filepath.Join(historyRoot(tenantID), "files", jobID, filepath.FromSlash(nsPath)))
-		if err != nil {
-			return err
-		}
-		_, err = s.cssService.Put(tenantCtx, string(b))
+	}
+	mu.Unlock()
+	if err != nil {
+		return err
+	}
+	if !found {
+		return ErrHistoryNotFound
+	}
+
+	if isCSS {
+		// Put captures the current version itself and fails if it cannot.
+		_, err := s.cssService.Put(tenantCtx, string(cssBytes))
 		return err
 	}
 
+	if err := s.SnapshotBeforeWrite(tenantID, nsPath, liveAbs); err != nil {
+		if staged != nil {
+			staged.Abort()
+		}
+		return err
+	}
 	if !slot.Existed {
 		if err := os.Remove(liveAbs); err != nil && !os.IsNotExist(err) {
 			return err
 		}
 		return nil
 	}
-	src := filepath.Join(historyRoot(tenantID), "files", jobID, filepath.FromSlash(nsPath))
-	_, _, err = copyFileAtomic(src, liveAbs)
-	return err
+	return staged.Commit()
 }
 
 func (s *ExtendHistoryService) resolveLiveAbs(tenantID, nsPath string) (string, error) {
-	nsPath = filepath.ToSlash(filepath.Clean(nsPath))
 	switch {
 	case nsPath == nsCustomCSS:
 		return CustomCSSPath(config.BackendPath, tenantID), nil
@@ -494,7 +564,11 @@ func (s *ExtendHistoryService) EnumerateDesignTree(tenantID string) ([]designFil
 			if IsDeniedSourcePath(relSlash) || relSlash == "src/custom/extend.json" {
 				return nil
 			}
-			out = append(out, designFile{NS: HistoryNsSource(relSlash), Abs: path})
+			ns, err := HistoryNsSource(relSlash)
+			if err != nil {
+				return err
+			}
+			out = append(out, designFile{NS: ns, Abs: path})
 			return nil
 		})
 		if err != nil {
@@ -517,8 +591,7 @@ func (s *ExtendHistoryService) EnumerateDesignTree(tenantID string) ([]designFil
 			if IsCoreBladeID(id) {
 				continue
 			}
-			rel := "src/pages/codehooks/" + name
-			out = append(out, designFile{NS: HistoryNsSource(rel), Abs: filepath.Join(codehooksDir, name)})
+			out = append(out, designFile{NS: "src/pages/codehooks/" + name, Abs: filepath.Join(codehooksDir, name)})
 		}
 	}
 
@@ -536,7 +609,7 @@ func (s *ExtendHistoryService) EnumerateDesignTree(tenantID string) ([]designFil
 			rel := "src/pages/" + name + "/[param1].astro"
 			abs := filepath.Join(root, filepath.FromSlash(rel))
 			if fi, err := os.Stat(abs); err == nil && !fi.IsDir() {
-				out = append(out, designFile{NS: HistoryNsSource(rel), Abs: abs})
+				out = append(out, designFile{NS: rel, Abs: abs})
 			}
 		}
 	}
@@ -557,7 +630,11 @@ func (s *ExtendHistoryService) EnumerateDesignTree(tenantID string) ([]designFil
 			if relSlash == probe || strings.HasPrefix(relSlash, probe+"/") {
 				return nil
 			}
-			out = append(out, designFile{NS: HistoryNsAsset(relSlash), Abs: path})
+			ns, err := HistoryNsAsset(relSlash)
+			if err != nil {
+				return err
+			}
+			out = append(out, designFile{NS: ns, Abs: path})
 			return nil
 		})
 	}
@@ -631,7 +708,7 @@ func (s *ExtendHistoryService) BeginSitePoint(tenantID, jobID string) error {
 		return err
 	}
 	mb = append(mb, '\n')
-	if err := atomicWriteFile(filepath.Join(tmpDir, historyManifestFile), mb, 0o644); err != nil {
+	if err := utilities.WriteFileAtomic(filepath.Join(tmpDir, historyManifestFile), mb, 0o644); err != nil {
 		_ = os.RemoveAll(tmpDir)
 		return err
 	}

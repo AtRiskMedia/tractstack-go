@@ -48,13 +48,13 @@ func withHistoryFixture(t *testing.T) (backend, srcRoot, tenantID string, cleanu
 }
 
 func TestHistoryNsNoCollision(t *testing.T) {
-	if HistoryNsSource("src/custom/x.ts") == HistoryNsAsset("x.ts") {
+	if mustNsSource(t, "src/custom/x.ts") == mustNsAsset(t, "x.ts") {
 		t.Fatal("source and asset namespaces collided")
 	}
-	if HistoryNsCustomCSS() == HistoryNsAsset("media/css/custom.css") {
+	if HistoryNsCustomCSS() == mustNsAsset(t, "media/css/custom.css") {
 		t.Fatal("css and asset namespaces collided")
 	}
-	if HistoryNsSource("src/custom/a") == HistoryNsCustomCSS() {
+	if mustNsSource(t, "src/custom/a") == HistoryNsCustomCSS() {
 		t.Fatal("source and css namespaces collided")
 	}
 }
@@ -68,7 +68,7 @@ func TestSnapshotBeforeWrite_EpochIdempotent(t *testing.T) {
 	if err := os.WriteFile(path, []byte("v1"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	ns := HistoryNsSource("src/custom/HeaderWidget.astro")
+	ns := mustNsSource(t, "src/custom/HeaderWidget.astro")
 
 	if err := svc.SnapshotBeforeWrite(tenantID, ns, path); err != nil {
 		t.Fatal(err)
@@ -106,7 +106,7 @@ func TestSnapshotBeforeWrite_TombstoneAndPrune(t *testing.T) {
 
 	svc := NewExtendHistoryService(nil)
 	path := filepath.Join(srcRoot, "src", "custom", "New.astro")
-	ns := HistoryNsSource("src/custom/New.astro")
+	ns := mustNsSource(t, "src/custom/New.astro")
 
 	// create under stamp-S (did not exist)
 	if err := svc.SnapshotBeforeWrite(tenantID, ns, path); err != nil {
@@ -301,7 +301,7 @@ func TestSnapshot_ExistedFalse(t *testing.T) {
 	defer cleanup()
 	svc := NewExtendHistoryService(nil)
 	path := filepath.Join(srcRoot, "src", "custom", "Missing.astro")
-	ns := HistoryNsSource("src/custom/Missing.astro")
+	ns := mustNsSource(t, "src/custom/Missing.astro")
 	if err := svc.SnapshotBeforeWrite(tenantID, ns, path); err != nil {
 		t.Fatal(err)
 	}
@@ -309,4 +309,22 @@ func TestSnapshot_ExistedFalse(t *testing.T) {
 	if len(slots) != 1 || slots[0].Existed {
 		t.Fatalf("want existed=false tombstone, got %+v", slots)
 	}
+}
+
+func mustNsSource(t *testing.T, rel string) string {
+	t.Helper()
+	ns, err := HistoryNsSource(rel)
+	if err != nil {
+		t.Fatalf("HistoryNsSource(%q): %v", rel, err)
+	}
+	return ns
+}
+
+func mustNsAsset(t *testing.T, rel string) string {
+	t.Helper()
+	ns, err := HistoryNsAsset(rel)
+	if err != nil {
+		t.Fatalf("HistoryNsAsset(%q): %v", rel, err)
+	}
+	return ns
 }

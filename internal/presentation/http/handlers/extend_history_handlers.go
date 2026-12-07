@@ -58,7 +58,7 @@ func (h *ExtendHistoryHandlers) writeError(c *gin.Context, err error) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 	default:
 		h.logger.System().Error("extend history error", "error", err.Error(), "path", c.Request.URL.Path)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "internal error"})
 	}
 }
 
@@ -107,7 +107,11 @@ func (h *ExtendHistoryHandlers) GetSourceSlots(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "path required"})
 		return
 	}
-	ns := services.HistoryNsSource(path)
+	ns, err := services.HistoryNsSource(path)
+	if err != nil {
+		h.writeError(c, err)
+		return
+	}
 	slots, err := h.historyService.ListFileSlots(tenantCtx.TenantID, ns)
 	if err != nil {
 		h.writeError(c, err)
@@ -127,7 +131,11 @@ func (h *ExtendHistoryHandlers) RestoreSource(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "path and jobId required"})
 		return
 	}
-	ns := services.HistoryNsSource(body.Path)
+	ns, err := services.HistoryNsSource(body.Path)
+	if err != nil {
+		h.writeError(c, err)
+		return
+	}
 	if err := h.historyService.RestoreFileSlot(tenantCtx, ns, body.JobID); err != nil {
 		h.writeError(c, err)
 		return
@@ -150,7 +158,11 @@ func (h *ExtendHistoryHandlers) GetAssetSlots(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "path required"})
 		return
 	}
-	ns := services.HistoryNsAsset(path)
+	ns, err := services.HistoryNsAsset(path)
+	if err != nil {
+		h.writeError(c, err)
+		return
+	}
 	slots, err := h.historyService.ListFileSlots(tenantCtx.TenantID, ns)
 	if err != nil {
 		h.writeError(c, err)
@@ -170,7 +182,11 @@ func (h *ExtendHistoryHandlers) RestoreAsset(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "path and jobId required"})
 		return
 	}
-	ns := services.HistoryNsAsset(body.Path)
+	ns, err := services.HistoryNsAsset(body.Path)
+	if err != nil {
+		h.writeError(c, err)
+		return
+	}
 	if err := h.historyService.RestoreFileSlot(tenantCtx, ns, body.JobID); err != nil {
 		h.writeError(c, err)
 		return

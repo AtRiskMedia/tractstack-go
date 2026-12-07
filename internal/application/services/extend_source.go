@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/utilities"
 	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 )
 
@@ -306,8 +307,22 @@ func (s *ExtendSourceService) PutFile(tenantID, rel, content string) error {
 	} else if info.IsDir() {
 		return ErrSourceNotFound
 	}
-	if s.history != nil {
-		_ = s.history.SnapshotBeforeWrite(tenantID, HistoryNsSource(rel), abs)
+	if err := snapshotSourceFile(s.history, tenantID, rel, abs); err != nil {
+		return err
 	}
-	return os.WriteFile(abs, []byte(content), 0o644)
+	return utilities.WriteFileAtomic(abs, []byte(content), 0o644)
+}
+
+// snapshotSourceFile captures a source file's current version before it is written or
+// removed. A capture that fails is returned, so the caller changes nothing: history
+// never silently skips a version.
+func snapshotSourceFile(h *ExtendHistoryService, tenantID, rel, abs string) error {
+	if h == nil {
+		return nil
+	}
+	ns, err := HistoryNsSource(rel)
+	if err != nil {
+		return err
+	}
+	return h.SnapshotBeforeWrite(tenantID, ns, abs)
 }

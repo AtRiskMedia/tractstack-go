@@ -66,7 +66,7 @@ func (h *ExtendSourceHandlers) writeSourceError(c *gin.Context, err error) {
 		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
 	default:
 		h.logger.System().Error("extend source error", "error", err.Error(), "path", c.Request.URL.Path)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "internal error"})
 	}
 }
 

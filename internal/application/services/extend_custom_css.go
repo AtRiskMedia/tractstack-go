@@ -10,6 +10,7 @@ import (
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/utilities"
 	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 )
 
@@ -98,29 +99,12 @@ func (s *ExtendCustomCSSService) Put(tenantCtx *tenant.Context, content string) 
 		return 0, fmt.Errorf("create css directory: %w", err)
 	}
 	if s.history != nil {
-		_ = s.history.SnapshotBeforeWrite(tenantCtx.TenantID, HistoryNsCustomCSS(), path)
-	}
-
-	tmpPath := path + ".tmp"
-	goodPath := path + ".good"
-	if err := os.WriteFile(tmpPath, []byte(content), 0o644); err != nil {
-		return 0, fmt.Errorf("write temp custom.css: %w", err)
-	}
-
-	hadOriginal := false
-	if _, err := os.Stat(path); err == nil {
-		hadOriginal = true
-		if err := os.Rename(path, goodPath); err != nil {
-			_ = os.Remove(tmpPath)
-			return 0, fmt.Errorf("backup custom.css: %w", err)
+		if err := s.history.SnapshotBeforeWrite(tenantCtx.TenantID, HistoryNsCustomCSS(), path); err != nil {
+			return 0, err
 		}
 	}
-	if err := os.Rename(tmpPath, path); err != nil {
-		if hadOriginal {
-			_ = os.Rename(goodPath, path)
-		}
-		_ = os.Remove(tmpPath)
-		return 0, fmt.Errorf("activate custom.css: %w", err)
+	if err := utilities.WriteFileAtomic(path, []byte(content), 0o644); err != nil {
+		return 0, fmt.Errorf("write custom.css: %w", err)
 	}
 
 	newVersion := time.Now().Unix()

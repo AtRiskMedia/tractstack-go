@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/utilities"
 )
 
 var extendIDRe = regexp.MustCompile(`^[a-z][a-z0-9-]{1,62}$`)
@@ -110,10 +112,10 @@ func (s *ExtendRegistryService) CreateHook(tenantID, id, kind string) (*HookCrea
 	if err := os.MkdirAll(filepath.Dir(bladeAbs), 0o755); err != nil {
 		return nil, err
 	}
-	if s.history != nil {
-		_ = s.history.SnapshotBeforeWrite(tenantID, HistoryNsSource(bladeRel), bladeAbs)
+	if err := snapshotSourceFile(s.history, tenantID, bladeRel, bladeAbs); err != nil {
+		return nil, err
 	}
-	if err := os.WriteFile(bladeAbs, []byte(GenerateHookScaffold(id, kind)), 0o644); err != nil {
+	if err := utilities.WriteFileAtomic(bladeAbs, []byte(GenerateHookScaffold(id, kind)), 0o644); err != nil {
 		return nil, err
 	}
 
@@ -180,8 +182,8 @@ func (s *ExtendRegistryService) DeleteHook(requestTenantID, id string) (*Registr
 		blade = "src/pages/codehooks/" + id + ".astro"
 	}
 	bladeAbs := filepath.Join(root, filepath.FromSlash(blade))
-	if s.history != nil {
-		_ = s.history.SnapshotBeforeWrite(requestTenantID, HistoryNsSource(blade), bladeAbs)
+	if err := snapshotSourceFile(s.history, requestTenantID, blade, bladeAbs); err != nil {
+		return nil, err
 	}
 	_ = os.Remove(bladeAbs)
 
@@ -257,10 +259,10 @@ func (s *ExtendRegistryService) CreateRoute(requestTenantID, name string) (*Rout
 	if err := os.MkdirAll(filepath.Dir(shellAbs), 0o755); err != nil {
 		return nil, err
 	}
-	if s.history != nil {
-		_ = s.history.SnapshotBeforeWrite(requestTenantID, HistoryNsSource(shellRel), shellAbs)
+	if err := snapshotSourceFile(s.history, requestTenantID, shellRel, shellAbs); err != nil {
+		return nil, err
 	}
-	if err := os.WriteFile(shellAbs, []byte(GenerateShell(name)), 0o644); err != nil {
+	if err := utilities.WriteFileAtomic(shellAbs, []byte(GenerateShell(name)), 0o644); err != nil {
 		return nil, err
 	}
 
@@ -270,10 +272,10 @@ func (s *ExtendRegistryService) CreateRoute(requestTenantID, name string) (*Rout
 		return nil, err
 	}
 	if _, err := os.Stat(viewAbs); os.IsNotExist(err) {
-		if s.history != nil {
-			_ = s.history.SnapshotBeforeWrite(requestTenantID, HistoryNsSource(viewRel), viewAbs)
+		if err := snapshotSourceFile(s.history, requestTenantID, viewRel, viewAbs); err != nil {
+			return nil, err
 		}
-		if err := os.WriteFile(viewAbs, []byte(GenerateRouteView(name)), 0o644); err != nil {
+		if err := utilities.WriteFileAtomic(viewAbs, []byte(GenerateRouteView(name)), 0o644); err != nil {
 			return nil, err
 		}
 	} else if err != nil {
@@ -340,9 +342,11 @@ func (s *ExtendRegistryService) DeleteRoute(requestTenantID, name string) (*Regi
 	removed := []string{}
 	shellAbs := filepath.Join(root, filepath.FromSlash(shellRel))
 	viewAbs := filepath.Join(root, filepath.FromSlash(viewRel))
-	if s.history != nil {
-		_ = s.history.SnapshotBeforeWrite(requestTenantID, HistoryNsSource(shellRel), shellAbs)
-		_ = s.history.SnapshotBeforeWrite(requestTenantID, HistoryNsSource(viewRel), viewAbs)
+	if err := snapshotSourceFile(s.history, requestTenantID, shellRel, shellAbs); err != nil {
+		return nil, err
+	}
+	if err := snapshotSourceFile(s.history, requestTenantID, viewRel, viewAbs); err != nil {
+		return nil, err
 	}
 	if err := os.Remove(shellAbs); err == nil {
 		removed = append(removed, shellRel)
@@ -389,8 +393,8 @@ func (s *ExtendRegistryService) writeManagedManifest(root, tenantID string, reg 
 	}
 	rel := "src/custom/codehooks.ts"
 	abs := filepath.Join(root, filepath.FromSlash(rel))
-	if s.history != nil {
-		_ = s.history.SnapshotBeforeWrite(tenantID, HistoryNsSource(rel), abs)
+	if err := snapshotSourceFile(s.history, tenantID, rel, abs); err != nil {
+		return err
 	}
-	return os.WriteFile(abs, []byte(GenerateManagedManifest(ids)), 0o644)
+	return utilities.WriteFileAtomic(abs, []byte(GenerateManagedManifest(ids)), 0o644)
 }

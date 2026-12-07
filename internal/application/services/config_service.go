@@ -669,8 +669,6 @@ func (c *ConfigService) updateBrandColorsInCustomCSS(mediaPath, brandColours str
 
 	// CSS file paths
 	cssPath := filepath.Join(mediaPath, "css", "custom.css")
-	tmpPath := cssPath + ".tmp"
-	goodPath := cssPath + ".good"
 
 	// Read current CSS
 	content, err := os.ReadFile(cssPath)
@@ -687,28 +685,8 @@ func (c *ConfigService) updateBrandColorsInCustomCSS(mediaPath, brandColours str
 		updatedContent = re.ReplaceAllString(updatedContent, replacement)
 	}
 
-	// Write to temp file
-	if err := os.WriteFile(tmpPath, []byte(updatedContent), 0o644); err != nil {
-		return fmt.Errorf("failed to write temp CSS: %w", err)
-	}
-
-	// Verify temp file can be read
-	if _, err := os.ReadFile(tmpPath); err != nil {
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("failed to verify temp CSS: %w", err)
-	}
-
-	// Atomic replacement: backup original, activate new
-	if err := os.Rename(cssPath, goodPath); err != nil {
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("failed to backup CSS: %w", err)
-	}
-
-	if err := os.Rename(tmpPath, cssPath); err != nil {
-		// Restore from backup on failure. This MUST be synchronous.
-		_ = os.Rename(goodPath, cssPath)
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("failed to activate new CSS: %w", err)
+	if err := utilities.WriteFileAtomic(cssPath, []byte(updatedContent), 0o644); err != nil {
+		return fmt.Errorf("failed to write custom.css: %w", err)
 	}
 
 	return nil

@@ -17,6 +17,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/utilities"
 	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 )
 
@@ -104,11 +105,28 @@ func (s *ExtendAssetService) SetHistory(h *ExtendHistoryService) {
 	s.history = h
 }
 
-func (s *ExtendAssetService) snapshotAsset(tenantID, rel, abs string) {
-	if s.history == nil {
-		return
+// assetWrite is one asset about to be written or removed: its path under the asset
+// root and its path on disk.
+type assetWrite struct {
+	rel string
+	abs string
+}
+
+// snapshot captures the current version of every file in one history write. A capture
+// that fails is returned, so the caller changes nothing.
+func (s *ExtendAssetService) snapshot(tenantID string, files ...assetWrite) error {
+	if s.history == nil || len(files) == 0 {
+		return nil
 	}
-	_ = s.history.SnapshotBeforeWrite(tenantID, HistoryNsAsset(rel), abs)
+	items := make([]SnapshotItem, 0, len(files))
+	for _, f := range files {
+		ns, err := HistoryNsAsset(f.rel)
+		if err != nil {
+			return err
+		}
+		items = append(items, SnapshotItem{NS: ns, Abs: f.abs})
+	}
+	return s.history.SnapshotBatch(tenantID, items)
 }
 
 func probeMarkerName(tenantID string) string {
@@ -298,11 +316,10 @@ func (s *ExtendAssetService) PutFile(tenantID, rel, content string) error {
 	if !isTextAsset(rel) {
 		return ErrAssetNotText
 	}
-	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+	if err := s.snapshot(tenantID, assetWrite{rel, abs}); err != nil {
 		return err
 	}
-	s.snapshotAsset(tenantID, rel, abs)
-	return os.WriteFile(abs, []byte(content), 0o644)
+	return utilities.WriteFileAtomic(abs, []byte(content), 0o644)
 }
 
 // Mkdir creates a directory under the asset root.
@@ -347,8 +364,9 @@ func (s *ExtendAssetService) Rename(tenantID, from, to string) error {
 	if err := os.MkdirAll(filepath.Dir(toAbs), 0o755); err != nil {
 		return err
 	}
-	s.snapshotAsset(tenantID, from, fromAbs)
-	s.snapshotAsset(tenantID, to, toAbs)
+	if err := s.snapshot(tenantID, assetWrite{from, fromAbs}, assetWrite{to, toAbs}); err != nil {
+		return err
+	}
 	return os.Rename(fromAbs, toAbs)
 }
 
@@ -383,10 +401,10 @@ func (s *ExtendAssetService) Delete(tenantID, rel string, force bool) error {
 		if len(entries) > 0 {
 			return fmt.Errorf("%w: directory not empty", ErrAssetForbidden)
 		}
-		s.snapshotAsset(tenantID, rel, abs)
-		return os.Remove(abs)
 	}
-	s.snapshotAsset(tenantID, rel, abs)
+	if err := s.snapshot(tenantID, assetWrite{rel, abs}); err != nil {
+		return err
+	}
 	return os.Remove(abs)
 }
 
@@ -514,10 +532,29 @@ func multipartRelPath(part *multipart.Part) string {
 }
 
 // UploadFromMultipart reads all file parts; each part filename is the relative path.
+// Every part is checked and received into a staging folder first. Only when all are in
+// is history recorded, in one write, and are the files moved into place, so an upload
+// in which any file is refused or fails to arrive writes nothing.
 func (s *ExtendAssetService) UploadFromMultipart(tenantID string, mr *multipart.Reader) error {
 	if _, err := s.ensureRoot(tenantID); err != nil {
 		return err
 	}
+	// Beside the asset root, on the same file system, and never served.
+	stageParent := historyRoot(tenantID)
+	if err := os.MkdirAll(stageParent, 0o755); err != nil {
+		return err
+	}
+	stageDir, err := os.MkdirTemp(stageParent, ".upload-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(stageDir)
+
+	type stagedUpload struct {
+		assetWrite
+		tmp string
+	}
+	var staged []stagedUpload
 	remaining := int64(assetMaxUploadBytes)
 	for {
 		part, err := mr.NextPart()
@@ -533,38 +570,48 @@ func (s *ExtendAssetService) UploadFromMultipart(tenantID string, mr *multipart.
 			continue
 		}
 		rel := filepath.ToSlash(name)
-		if err := s.streamUpload(tenantID, rel, part, &remaining); err != nil {
-			_ = part.Close()
+		tmp := filepath.Join(stageDir, fmt.Sprintf("%d", len(staged)))
+		abs, err := s.stageUpload(tenantID, rel, tmp, part, &remaining)
+		_ = part.Close()
+		if err != nil {
 			return err
 		}
-		_ = part.Close()
+		staged = append(staged, stagedUpload{assetWrite{rel, abs}, tmp})
+	}
+
+	files := make([]assetWrite, len(staged))
+	for i, u := range staged {
+		files[i] = u.assetWrite
+	}
+	if err := s.snapshot(tenantID, files...); err != nil {
+		return err
+	}
+	for _, u := range staged {
+		if err := os.MkdirAll(filepath.Dir(u.abs), 0o755); err != nil {
+			return err
+		}
+		if err := os.Rename(u.tmp, u.abs); err != nil {
+			return err
+		}
 	}
 	return nil
 }
 
-func (s *ExtendAssetService) streamUpload(tenantID, rel string, r io.Reader, remaining *int64) error {
+// stageUpload checks one uploaded file's path and type and receives its bytes into tmp.
+// It returns the path the file will be moved to.
+func (s *ExtendAssetService) stageUpload(tenantID, rel, tmp string, r io.Reader, remaining *int64) (string, error) {
 	_, abs, err := s.resolve(tenantID, rel)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if err := validateAssetFileType(rel); err != nil {
-		return err
+		return "", err
 	}
-	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(filepath.Dir(abs), ".upload-*")
+	out, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
-		return err
+		return "", err
 	}
-	tmpName := tmp.Name()
-	ok := false
-	defer func() {
-		_ = tmp.Close()
-		if !ok {
-			_ = os.Remove(tmpName)
-		}
-	}()
+	defer out.Close()
 
 	var written int64
 	buf := make([]byte, 32*1024)
@@ -572,34 +619,34 @@ func (s *ExtendAssetService) streamUpload(tenantID, rel string, r io.Reader, rem
 		nr, readErr := r.Read(buf)
 		if nr > 0 {
 			if written+int64(nr) > *remaining {
-				return ErrAssetTooLarge
+				return "", ErrAssetTooLarge
 			}
-			nw, werr := tmp.Write(buf[:nr])
+			nw, werr := out.Write(buf[:nr])
 			written += int64(nw)
 			if werr != nil {
-				return werr
+				return "", werr
 			}
 		}
 		if readErr == io.EOF {
 			break
 		}
 		if readErr != nil {
-			return readErr
+			return "", readErr
 		}
 	}
 	*remaining -= written
-	if err := tmp.Close(); err != nil {
-		return err
+	if err := out.Close(); err != nil {
+		return "", err
 	}
-	s.snapshotAsset(tenantID, rel, abs)
-	if err := os.Rename(tmpName, abs); err != nil {
-		return err
-	}
-	ok = true
-	return nil
+	return abs, nil
 }
 
 // Unzip expands an already-uploaded zip at path into target.
+//
+// The first pass checks every entry and writes nothing, so a refused zip leaves nothing
+// behind, not even the target folder. Then history is recorded in one write, and the
+// second pass writes each file through a temp file of its own, so an I/O error part-way
+// leaves only whole files.
 func (s *ExtendAssetService) Unzip(tenantID, zipRel, targetRel string, keep bool) error {
 	_, zipAbs, err := s.resolve(tenantID, zipRel)
 	if err != nil {
@@ -617,15 +664,10 @@ func (s *ExtendAssetService) Unzip(tenantID, zipRel, targetRel string, keep bool
 			return err
 		}
 	}
-	var targetAbs string
-	if targetClean == "." {
-		targetAbs = root
-	} else {
+	targetAbs := root
+	if targetClean != "." {
 		_, targetAbs, err = s.resolve(tenantID, targetClean)
 		if err != nil {
-			return err
-		}
-		if err := os.MkdirAll(targetAbs, 0o755); err != nil {
 			return err
 		}
 	}
@@ -636,12 +678,10 @@ func (s *ExtendAssetService) Unzip(tenantID, zipRel, targetRel string, keep bool
 	}
 	defer zr.Close()
 
-	var totalUncompressed int64
 	if len(zr.File) > assetMaxUnzipEntries {
 		return fmt.Errorf("%w: too many entries", ErrAssetUnzipRejected)
 	}
-	// Every file entry must be an allowed type before anything is unpacked, so a
-	// refused zip leaves nothing behind.
+	// Every file entry must be an allowed type before anything is unpacked.
 	for _, f := range zr.File {
 		name := filepath.ToSlash(f.Name)
 		if name == "" || strings.HasSuffix(name, "/") || f.FileInfo().IsDir() {
@@ -651,6 +691,15 @@ func (s *ExtendAssetService) Unzip(tenantID, zipRel, targetRel string, keep bool
 			return fmt.Errorf("%w: %s: %v", ErrAssetUnzipRejected, name, err)
 		}
 	}
+
+	type unzipEntry struct {
+		assetWrite
+		file  *zip.File
+		isDir bool
+	}
+	var entries []unzipEntry
+	var files []assetWrite
+	var totalUncompressed int64
 	for _, f := range zr.File {
 		if f.Mode()&os.ModeSymlink != 0 {
 			return fmt.Errorf("%w: symlink entry", ErrAssetUnzipRejected)
@@ -667,7 +716,7 @@ func (s *ExtendAssetService) Unzip(tenantID, zipRel, targetRel string, keep bool
 		if totalUncompressed > assetMaxUnzipBytes {
 			return fmt.Errorf("%w: uncompressed size", ErrAssetUnzipRejected)
 		}
-		destRel := cleaned
+		destRel := filepath.ToSlash(cleaned)
 		if targetClean != "." {
 			destRel = filepath.ToSlash(filepath.Join(targetClean, cleaned))
 		}
@@ -683,34 +732,51 @@ func (s *ExtendAssetService) Unzip(tenantID, zipRel, targetRel string, keep bool
 		if err != nil || relToTarget == ".." || strings.HasPrefix(relToTarget, ".."+string(filepath.Separator)) {
 			return fmt.Errorf("%w: zip-slip target", ErrAssetUnzipRejected)
 		}
-		if f.FileInfo().IsDir() {
-			if err := os.MkdirAll(destAbs, 0o755); err != nil {
+		entry := unzipEntry{assetWrite{destRel, destAbs}, f, f.FileInfo().IsDir()}
+		entries = append(entries, entry)
+		if !entry.isDir {
+			files = append(files, entry.assetWrite)
+		}
+	}
+
+	if err := s.snapshot(tenantID, files...); err != nil {
+		return err
+	}
+
+	if err := os.MkdirAll(targetAbs, 0o755); err != nil {
+		return err
+	}
+	for _, e := range entries {
+		if e.isDir {
+			if err := os.MkdirAll(e.abs, 0o755); err != nil {
 				return err
 			}
 			continue
 		}
-		if err := os.MkdirAll(filepath.Dir(destAbs), 0o755); err != nil {
+		if err := unzipFile(e.file, e.abs); err != nil {
 			return err
-		}
-		s.snapshotAsset(tenantID, destRel, destAbs)
-		rc, err := f.Open()
-		if err != nil {
-			return err
-		}
-		out, err := os.OpenFile(destAbs, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
-		if err != nil {
-			_ = rc.Close()
-			return err
-		}
-		_, copyErr := io.Copy(out, io.LimitReader(rc, assetMaxUnzipBytes+1))
-		_ = out.Close()
-		_ = rc.Close()
-		if copyErr != nil {
-			return copyErr
 		}
 	}
 	if !keep {
 		_ = os.Remove(zipAbs)
 	}
 	return nil
+}
+
+// unzipFile writes one zip entry to dst through a temp file beside it.
+func unzipFile(f *zip.File, dst string) error {
+	rc, err := f.Open()
+	if err != nil {
+		return err
+	}
+	defer rc.Close()
+	out, err := utilities.CreateAtomic(dst, 0o644)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, io.LimitReader(rc, assetMaxUnzipBytes+1)); err != nil {
+		out.Abort()
+		return err
+	}
+	return out.Replace()
 }
