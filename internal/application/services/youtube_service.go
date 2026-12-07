@@ -44,8 +44,8 @@ type YouTubeService struct {
 	resourceService *ResourceService
 	requestGroup    singleflight.Group
 
-	// Push topics Disconnect has asked the hub to unsubscribe, by tenant id, until the
-	// hub has verified the request. In memory: the channel keys are already cleared.
+	// Push topics Disconnect has asked the hub to unsubscribe, by tenant id, with how long
+	// the hub has to verify it. In memory: the channel keys are already cleared.
 	pendingUnsubscribes map[string]youtubePendingUnsubscribe
 	unsubscribeMutex    sync.Mutex
 }

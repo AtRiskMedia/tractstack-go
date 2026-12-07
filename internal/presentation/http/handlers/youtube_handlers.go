@@ -287,10 +287,12 @@ func (h *YouTubeHandlers) HandleSubscribe(c *gin.Context) {
 		return
 	}
 
+	// What is stored now: the request's own config is from before the subscribe.
+	cfg := tenantCtx.CurrentConfig()
 	c.JSON(http.StatusOK, gin.H{
-		"youtubeWebSubStatus":             services.YouTubeWebSubStatus(tenantCtx.Config, time.Now()),
-		"youtubeWebSubExpiresAt":          tenantCtx.Config.YouTubeWebSubExpiresAt,
-		"youtubeWebSubLastNotificationAt": tenantCtx.Config.YouTubeWebSubLastNotice,
+		"youtubeWebSubStatus":             services.YouTubeWebSubStatus(cfg, time.Now()),
+		"youtubeWebSubExpiresAt":          cfg.YouTubeWebSubExpiresAt,
+		"youtubeWebSubLastNotificationAt": cfg.YouTubeWebSubLastNotice,
 	})
 }
 
@@ -341,7 +343,7 @@ func (h *YouTubeHandlers) HandleWebSubVerify(c *gin.Context) {
 	}
 
 	challenge := c.Query("hub.challenge")
-	if challenge == "" || !h.youtubeService.VerifyWebSubIntent(tenantCtx, c.Query("hub.mode"), c.Query("hub.topic"), c.Query("hub.lease_seconds")) {
+	if challenge == "" || !h.youtubeService.VerifyWebSubIntent(tenantCtx, c.Query("hub.mode"), c.Query("hub.topic"), c.Query("code"), c.Query("hub.lease_seconds")) {
 		h.logger.System().Warn("YouTube hub verification refused", "tenantId", tenantCtx.TenantID, "mode", c.Query("hub.mode"))
 		c.Status(http.StatusNotFound)
 		return

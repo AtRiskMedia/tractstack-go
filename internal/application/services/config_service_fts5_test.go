@@ -91,3 +91,36 @@ func TestDisconnectYouTubeNotUndoneByStaleWrite(t *testing.T) {
 		t.Fatal("the published config has the channel back")
 	}
 }
+
+// Disconnect YouTube unsubscribes the callback that was subscribed, and the hub's
+// verification is confirmed although the channel and the secret are already cleared.
+func TestDisconnectYouTubeUnsubscribesTheSubscribedCallback(t *testing.T) {
+	site := newHubTestSite(t, nil)
+	tenantCtx := siteContext(t, site.workerTestSite)
+	if err := database.NewTableCreator().CreateSchema(tenantCtx.Database.Conn); err != nil {
+		t.Fatal(err)
+	}
+	logger := workerTestLogger(t)
+	contentMap := NewContentMapService(logger)
+	site.youtube.resourceService = NewResourceService(logger, contentMap, NewImageFileService(logger, contentMap))
+
+	if err := site.subscribe(hubTestBase); err != nil {
+		t.Fatal(err)
+	}
+	// The calendar slot is in use (workerTestEnv), so Disconnect makes no revoke call.
+	if _, err := site.youtube.Disconnect(context.Background(), siteContext(t, site.workerTestSite)); err != nil {
+		t.Fatal(err)
+	}
+	if len(site.posts) != 2 || site.posts[1].Get("hub.mode") != "unsubscribe" || site.posts[1].Get("hub.callback") != site.posts[0].Get("hub.callback") {
+		t.Fatal("Disconnect did not unsubscribe the subscribed callback")
+	}
+	if stored := loadSiteConfig(t); stored.YouTubeHubSecret != "" || stored.YouTubeWebhookBase != "" {
+		t.Fatal("Disconnect left the push subscription keys")
+	}
+	if !site.hubAsks(siteContext(t, site.workerTestSite), site.posts[1], "") {
+		t.Fatal("the hub's unsubscribe was refused")
+	}
+	if site.hubAsks(siteContext(t, site.workerTestSite), site.posts[0], hubTestLease) {
+		t.Fatal("a late subscribe was accepted after Disconnect")
+	}
+}

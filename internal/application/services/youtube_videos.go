@@ -944,6 +944,7 @@ func (s *YouTubeService) Disconnect(ctx context.Context, tenantCtx *tenant.Conte
 	token := tenantCtx.Config.YouTubeRefreshToken
 	calendarConnected := tenantCtx.Config.GoogleRefreshToken != ""
 	webhookBase := tenantCtx.Config.YouTubeWebhookBase
+	hubSecret := tenantCtx.Config.YouTubeHubSecret
 	channelID := tenantCtx.Config.YouTubeChannelID
 
 	deleted, err := s.deleteStoredYouTubeData(tenantCtx)
@@ -952,7 +953,7 @@ func (s *YouTubeService) Disconnect(ctx context.Context, tenantCtx *tenant.Conte
 	}
 
 	if webhookBase != "" && channelID != "" {
-		if err := s.unsubscribe(ctx, tenantCtx.TenantID, webhookBase, channelID); err != nil {
+		if err := s.unsubscribe(ctx, tenantCtx.TenantID, webhookBase, hubSecret, channelID); err != nil {
 			s.logger.System().Warn("Failed to end the YouTube push subscription", "tenantId", tenantCtx.TenantID, "error", err)
 		}
 	}

@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha1"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/xml"
 	"errors"
@@ -57,6 +58,7 @@ var ErrYouTubeInvalidWebhookBase = errors.New("invalid backend address")
 
 type youtubePendingUnsubscribe struct {
 	topic string
+	code  string
 	until time.Time
 }
 
@@ -68,10 +70,26 @@ type YouTubeNotification struct {
 	Deleted bool
 }
 
-// YouTubeWebhookURL is the URL YouTube's hub calls for a tenant. The tenant id is part
-// of it, because webhook requests carry no tenant header.
+// YouTubeWebhookURL is a tenant's webhook for YouTube's hub. The tenant id is part of it,
+// because webhook requests carry no tenant header.
 func YouTubeWebhookURL(webhookBase, tenantID string) string {
 	return fmt.Sprintf("%s/api/v1/hooks/youtube?tenantId=%s", webhookBase, url.QueryEscape(tenantID))
+}
+
+// youtubeCallbackCode is what tells the hub's verification request, which is not signed,
+// from anyone else's. It is computed from what is stored, so it is the same for every
+// renewal (the hub knows a subscription by its topic and callback) and after a restart,
+// and it differs for another backend address, tenant or secret.
+func youtubeCallbackCode(webhookBase, tenantID, hubSecret string) string {
+	mac := hmac.New(sha256.New, []byte(hubSecret))
+	mac.Write([]byte(YouTubeWebhookURL(webhookBase, tenantID)))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// youtubeCallbackURL is the address given to the hub, and only to the hub: the webhook
+// with the tenant's code. The hub keeps the query string on every request it sends.
+func youtubeCallbackURL(webhookBase, tenantID, hubSecret string) string {
+	return YouTubeWebhookURL(webhookBase, tenantID) + "&code=" + youtubeCallbackCode(webhookBase, tenantID, hubSecret)
 }
 
 // youtubeTopicURL is the feed of a channel's activity.
@@ -170,7 +188,7 @@ func (s *YouTubeService) Subscribe(ctx context.Context, tenantCtx *tenant.Contex
 	}
 
 	form := url.Values{}
-	form.Set("hub.callback", YouTubeWebhookURL(base, tenantCtx.TenantID))
+	form.Set("hub.callback", youtubeCallbackURL(base, tenantCtx.TenantID, cfg.YouTubeHubSecret))
 	form.Set("hub.mode", "subscribe")
 	form.Set("hub.topic", youtubeTopicURL(cfg.YouTubeChannelID))
 	form.Set("hub.verify", "async")
@@ -179,44 +197,58 @@ func (s *YouTubeService) Subscribe(ctx context.Context, tenantCtx *tenant.Contex
 	return s.postToHub(ctx, form)
 }
 
-// unsubscribe asks the hub to stop sending a channel's notifications. The topic is
-// remembered until the hub has verified the request, since the caller has already
-// cleared the channel from the tenant's config.
-func (s *YouTubeService) unsubscribe(ctx context.Context, tenantID, webhookBase, channelID string) error {
+// unsubscribe asks the hub to stop sending a channel's notifications. The topic and the
+// callback's code are remembered for youtubeUnsubscribeWindow, since the caller has
+// already cleared the channel and the secret from the tenant's config.
+func (s *YouTubeService) unsubscribe(ctx context.Context, tenantID, webhookBase, hubSecret, channelID string) error {
 	topic := youtubeTopicURL(channelID)
 
 	s.unsubscribeMutex.Lock()
-	s.pendingUnsubscribes[tenantID] = youtubePendingUnsubscribe{topic: topic, until: time.Now().Add(youtubeUnsubscribeWindow)}
+	s.pendingUnsubscribes[tenantID] = youtubePendingUnsubscribe{
+		topic: topic,
+		code:  youtubeCallbackCode(webhookBase, tenantID, hubSecret),
+		until: time.Now().Add(youtubeUnsubscribeWindow),
+	}
 	s.unsubscribeMutex.Unlock()
 
 	form := url.Values{}
-	form.Set("hub.callback", YouTubeWebhookURL(webhookBase, tenantID))
+	form.Set("hub.callback", youtubeCallbackURL(webhookBase, tenantID, hubSecret))
 	form.Set("hub.mode", "unsubscribe")
 	form.Set("hub.topic", topic)
 	form.Set("hub.verify", "async")
 	return s.postToHub(ctx, form)
 }
 
-// VerifyWebSubIntent answers the hub's verification request: whether this tenant asked
-// for the subscribe or unsubscribe it names. A verified subscription stores its expiry
-// from the lease the hub granted.
-func (s *YouTubeService) VerifyWebSubIntent(tenantCtx *tenant.Context, mode, topic, leaseSeconds string) bool {
-	cfg := tenantCtx.Config
+// errYouTubeNotRequested means a verification request names a subscription this tenant
+// did not ask the hub for, or does not come from the hub.
+var errYouTubeNotRequested = errors.New("youtube subscription not requested")
 
+// VerifyWebSubIntent answers the hub's verification request: whether this tenant asked
+// for the subscribe or unsubscribe it names. code is the one in the callback URL, which
+// only the hub was given. The hub may ask more than once, and gets the same answer. A
+// verified subscription stores its expiry from the lease the hub granted.
+func (s *YouTubeService) VerifyWebSubIntent(tenantCtx *tenant.Context, mode, topic, code, leaseSeconds string) bool {
 	switch mode {
 	case "subscribe":
-		if cfg.YouTubeChannelID == "" || cfg.YouTubeWebhookBase == "" || topic != youtubeTopicURL(cfg.YouTubeChannelID) {
-			return false
-		}
 		lease, err := strconv.Atoi(leaseSeconds)
 		if err != nil || lease <= 0 {
 			lease = config.YouTubeWebSubLeaseSeconds
 		}
 		expiresAt := time.Now().Add(time.Duration(lease) * time.Second).UTC().Format(time.RFC3339)
-		if _, err := s.configService.UpdateAdvanced(tenantCtx, func(next *tenant.Config) error {
+		// Asked of the config being changed: a Disconnect may have come in between.
+		_, err = s.configService.UpdateAdvanced(tenantCtx, func(next *tenant.Config) error {
+			// No secret means no subscription was asked for, or Disconnect has cleared it.
+			if next.YouTubeHubSecret == "" || topic != youtubeTopicURL(next.YouTubeChannelID) ||
+				!hmac.Equal([]byte(code), []byte(youtubeCallbackCode(next.YouTubeWebhookBase, tenantCtx.TenantID, next.YouTubeHubSecret))) {
+				return errYouTubeNotRequested
+			}
 			next.YouTubeWebSubExpiresAt = expiresAt
 			return nil
-		}); err != nil {
+		})
+		if errors.Is(err, errYouTubeNotRequested) {
+			return false
+		}
+		if err != nil {
 			s.logger.System().Warn("Failed to persist the youtube push subscription expiry", "error", err, "tenantId", tenantCtx.TenantID)
 		}
 		return true
@@ -225,11 +257,7 @@ func (s *YouTubeService) VerifyWebSubIntent(tenantCtx *tenant.Context, mode, top
 		s.unsubscribeMutex.Lock()
 		defer s.unsubscribeMutex.Unlock()
 		pending, found := s.pendingUnsubscribes[tenantCtx.TenantID]
-		if !found || pending.topic != topic || time.Now().After(pending.until) {
-			return false
-		}
-		delete(s.pendingUnsubscribes, tenantCtx.TenantID)
-		return true
+		return found && pending.topic == topic && hmac.Equal([]byte(code), []byte(pending.code)) && !time.Now().After(pending.until)
 	}
 	return false
 }

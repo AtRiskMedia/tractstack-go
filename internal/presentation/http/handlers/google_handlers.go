@@ -76,6 +76,10 @@ func storyKeepRedirect(purpose, status string) string {
 	return "/storykeep/advanced?" + url.Values{statusKey: []string{status}}.Encode()
 }
 
+// errYouTubeOtherChannel means a YouTube sign-in is for another channel than the one the
+// site is connected to.
+var errYouTubeOtherChannel = errors.New("the site is connected to another youtube channel")
+
 // HandleOAuthStart creates state and returns oauth consent URL.
 func (h *GoogleHandlers) HandleOAuthStart(c *gin.Context) {
 	tenantCtx, exists := middleware.GetTenantContext(c)
@@ -190,6 +194,11 @@ func (h *GoogleHandlers) HandleOAuthCallback(c *gin.Context) {
 		}
 
 		if _, err := h.configService.UpdateAdvanced(tenantCtx, func(cfg *tenant.Config) error {
+			// Reconnecting keeps the channel. Switching to another one is Disconnect, which
+			// deletes the imported videos and ends the push subscription, then Connect.
+			if cfg.YouTubeChannelID != "" && cfg.YouTubeChannelID != channel.ID {
+				return errYouTubeOtherChannel
+			}
 			cfg.YouTubeAccessToken = payload.AccessToken
 			cfg.YouTubeRefreshToken = payload.RefreshToken
 			cfg.YouTubeTokenExpiry = tokenExpiry
@@ -200,7 +209,11 @@ func (h *GoogleHandlers) HandleOAuthCallback(c *gin.Context) {
 			// Connecting again cancels the pending deletion of the imported videos.
 			cfg.YouTubeDisconnectedAt = ""
 			return nil
-		}); err != nil {
+		}); errors.Is(err, errYouTubeOtherChannel) {
+			h.logger.System().Warn("YouTube sign-in refused", "tenantId", tenantCtx.TenantID, "error", err)
+			c.Redirect(http.StatusFound, storyKeepRedirect(purpose, "other_channel"))
+			return
+		} else if err != nil {
 			h.logger.System().Error("Failed to persist YouTube OAuth tokens", "tenantId", tenantCtx.TenantID, "error", err)
 			c.Redirect(http.StatusFound, storyKeepRedirect(purpose, "persist_failed"))
 			return

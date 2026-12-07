@@ -7,8 +7,10 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -527,21 +529,53 @@ func TestSignedOutCallerGets401BeforeTheFeatureIsAsked(t *testing.T) {
 	}
 }
 
-// The hub's verification is answered by its handler with every feature off: 404 for
-// what this tenant did not ask for, never the feature middleware's answer.
+// The hub's verification is answered by its handler with YouTube off: the challenge for
+// what this tenant asked the hub for, 404 for anything else, never the feature
+// middleware's answer.
 func TestYouTubeHubVerificationHasNoFeature(t *testing.T) {
-	// Only the hub's verification is requested here, and it calls no vendor.
+	var youtube *services.YouTubeService
 	site := newRoutesTestSiteWith(t, allConnectedEnv(), func(c *container.Container) {
-		c.YouTubeService = services.NewYouTubeService(c.Logger, nil, c.ConfigService, nil)
+		youtube = services.NewYouTubeService(c.Logger, nil, c.ConfigService, nil)
+		c.YouTubeService = youtube
 	})
-	site.set(map[string]any{"ENABLE_YOUTUBE": false, "YOUTUBE_WEBHOOK_BASE": "https://backend.example.com"})
+	site.set(map[string]any{"ENABLE_YOUTUBE": false})
 
-	topic := "https://www.youtube.com/xml/feeds/videos.xml?channel_id=UC1"
-	path := "/api/v1/hooks/youtube?hub.mode=subscribe&hub.challenge=abc&hub.lease_seconds=60&hub.topic=" + strings.ReplaceAll(strings.ReplaceAll(topic, "?", "%3F"), "=", "%3D")
+	// The hub is stubbed: it keeps what the site posts to it.
+	var posted url.Values
+	transport := http.DefaultTransport
+	http.DefaultTransport = hubStub(func(r *http.Request) (*http.Response, error) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			return nil, err
+		}
+		posted, err = url.ParseQuery(string(body))
+		return &http.Response{StatusCode: http.StatusAccepted, Header: http.Header{}, Body: http.NoBody}, err
+	})
+	t.Cleanup(func() { http.DefaultTransport = transport })
+
+	cfg, err := tenant.LoadTenantConfig("default", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := youtube.Subscribe(context.Background(), &tenant.Context{TenantID: "default", Config: cfg}, "https://backend.example.com"); err != nil {
+		t.Fatal(err)
+	}
+	callback, err := url.Parse(posted.Get("hub.callback"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	question := url.Values{"hub.mode": {"subscribe"}, "hub.challenge": {"abc"}, "hub.lease_seconds": {"60"}, "hub.topic": {posted.Get("hub.topic")}}.Encode()
+
 	recorder := httptest.NewRecorder()
-	site.router.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, path, nil))
+	site.router.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, callback.RequestURI()+"&"+question, nil))
 	if recorder.Code != http.StatusOK || recorder.Body.String() != "abc" {
-		t.Errorf("verification of this tenant's own topic = %d %q, want 200 abc", recorder.Code, recorder.Body.String())
+		t.Errorf("the hub's verification of this tenant's subscribe = %d %q, want 200 abc", recorder.Code, recorder.Body.String())
+	}
+
+	recorder = httptest.NewRecorder()
+	site.router.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/api/v1/hooks/youtube?"+question, nil))
+	if recorder.Code != http.StatusNotFound {
+		t.Errorf("a subscribe without the callback's code = %d, want 404", recorder.Code)
 	}
 
 	recorder = httptest.NewRecorder()
@@ -550,3 +584,7 @@ func TestYouTubeHubVerificationHasNoFeature(t *testing.T) {
 		t.Errorf("verification of an unsubscribe nobody asked for = %d, want 404", recorder.Code)
 	}
 }
+
+type hubStub func(*http.Request) (*http.Response, error)
+
+func (f hubStub) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

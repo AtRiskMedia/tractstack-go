@@ -53,12 +53,14 @@ type youtubeBroadcast struct {
 	PrivacyStatus string
 }
 
-// GetSettings returns the tenant's stored YouTube settings.
+// GetSettings returns the tenant's stored YouTube settings, including a change made
+// since the caller's context was taken.
 func (s *YouTubeService) GetSettings(tenantCtx *tenant.Context) YouTubeSettings {
+	cfg := tenantCtx.CurrentConfig()
 	return YouTubeSettings{
-		AutoImport:      tenantCtx.Config.YouTubeAutoImport,
-		AutoImportGroup: tenantCtx.Config.YouTubeAutoImportGroup,
-		TrackBroadcasts: tenantCtx.Config.YouTubeTrackBroadcasts,
+		AutoImport:      cfg.YouTubeAutoImport,
+		AutoImportGroup: cfg.YouTubeAutoImportGroup,
+		TrackBroadcasts: cfg.YouTubeTrackBroadcasts,
 	}
 }
 
