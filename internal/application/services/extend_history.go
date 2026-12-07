@@ -51,6 +51,7 @@ type FileHistorySlot struct {
 type SiteHistoryMeta struct {
 	JobID      string `json:"jobId"`
 	SealedAt   string `json:"sealedAt"`
+	BuiltAt    string `json:"builtAt,omitempty"`
 	FileCount  int    `json:"fileCount"`
 	TotalBytes int64  `json:"totalBytes"`
 }
@@ -82,14 +83,14 @@ type SiteManifest struct {
 	TotalBytes    int64               `json:"totalBytes"`
 }
 
-// SitePointSummary is returned by ListSitePoints (optional job join fields filled by handler).
+// SitePointSummary is returned by ListSitePoints. BuiltAt is the build time stored when
+// the point was committed.
 type SitePointSummary struct {
 	JobID      string `json:"jobId"`
 	SealedAt   string `json:"sealedAt"`
 	FileCount  int    `json:"fileCount"`
 	TotalBytes int64  `json:"totalBytes"`
 	BuiltAt    string `json:"builtAt,omitempty"`
-	Status     string `json:"status,omitempty"`
 }
 
 // SiteRestoreResult counts from RestoreSitePoint.
@@ -694,7 +695,7 @@ func (s *ExtendHistoryService) BeginSitePoint(tenantID, jobID string) error {
 	manifest := SiteManifest{
 		SchemaVersion: historySchemaVersion,
 		JobID:         jobID,
-		BuiltAt:       "", // filled at commit / concierge success; empty while provisional
+		BuiltAt:       "", // filled by CommitSitePoint; empty while provisional
 		SealedAt:      sealedAt,
 		TenantID:      tenantID,
 		Stamp:         stamp,
@@ -727,9 +728,10 @@ func (s *ExtendHistoryService) BeginSitePoint(tenantID, jobID string) error {
 	return nil
 }
 
-// CommitSitePoint promotes a provisional site/<jobID>/ into meta.Sites (durable history).
+// CommitSitePoint promotes a provisional site/<jobID>/ into meta.Sites (durable history)
+// and stores builtAt, the build's time, in the manifest and in meta.
 // Idempotent if already listed. Requires the seal directory to exist.
-func (s *ExtendHistoryService) CommitSitePoint(tenantID, jobID string) error {
+func (s *ExtendHistoryService) CommitSitePoint(tenantID, jobID, builtAt string) error {
 	if !isSafeJobID(jobID) {
 		return ErrHistoryInvalidJob
 	}
@@ -760,9 +762,20 @@ func (s *ExtendHistoryService) CommitSitePoint(tenantID, jobID string) error {
 			return nil // already committed
 		}
 	}
+
+	manifest.BuiltAt = builtAt
+	mb, err := json.MarshalIndent(manifest, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := utilities.WriteFileAtomic(manifestPath, append(mb, '\n'), 0o644); err != nil {
+		return err
+	}
+
 	meta.Sites = append([]SiteHistoryMeta{{
 		JobID:      jobID,
 		SealedAt:   manifest.SealedAt,
+		BuiltAt:    builtAt,
 		FileCount:  manifest.FileCount,
 		TotalBytes: manifest.TotalBytes,
 	}}, meta.Sites...)
@@ -777,6 +790,64 @@ func (s *ExtendHistoryService) CommitSitePoint(tenantID, jobID string) error {
 		_ = os.RemoveAll(filepath.Join(historyRoot(tenantID), "site", old.JobID))
 	}
 	return s.saveMeta(tenantID, meta)
+}
+
+// PendingSitePoints lists the provisional seals: site/<jobID>/ folders that meta.Sites
+// does not list.
+func (s *ExtendHistoryService) PendingSitePoints(tenantID string) ([]string, error) {
+	mu := s.lock(tenantID)
+	mu.Lock()
+	defer mu.Unlock()
+	entries, err := os.ReadDir(filepath.Join(historyRoot(tenantID), "site"))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	meta, err := s.loadMeta(tenantID)
+	if err != nil {
+		return nil, err
+	}
+	listed := make(map[string]struct{}, len(meta.Sites))
+	for _, p := range meta.Sites {
+		listed[p.JobID] = struct{}{}
+	}
+	var pending []string
+	for _, e := range entries {
+		if !e.IsDir() || !isSafeJobID(e.Name()) {
+			continue
+		}
+		if _, ok := listed[e.Name()]; !ok {
+			pending = append(pending, e.Name())
+		}
+	}
+	return pending, nil
+}
+
+// RemoveUnfinishedSeals deletes site/.tmp-<jobID>/ folders. One exists only while
+// BeginSitePoint runs, so the caller must exclude a running BeginSitePoint (the rebuild
+// service holds its lock); what is found then was left by a crash.
+func (s *ExtendHistoryService) RemoveUnfinishedSeals(tenantID string) error {
+	mu := s.lock(tenantID)
+	mu.Lock()
+	defer mu.Unlock()
+	siteDir := filepath.Join(historyRoot(tenantID), "site")
+	entries, err := os.ReadDir(siteDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	for _, e := range entries {
+		if e.IsDir() && strings.HasPrefix(e.Name(), ".tmp-") {
+			if err := os.RemoveAll(filepath.Join(siteDir, e.Name())); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // AbortSitePoint discards a provisional (or committed) site/<jobID>/ and removes it from meta.Sites.
@@ -828,6 +899,7 @@ func (s *ExtendHistoryService) ListSitePoints(tenantID string) ([]SitePointSumma
 			SealedAt:   p.SealedAt,
 			FileCount:  p.FileCount,
 			TotalBytes: p.TotalBytes,
+			BuiltAt:    p.BuiltAt,
 		})
 	}
 	return out, nil

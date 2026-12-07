@@ -11,19 +11,31 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/utilities"
 )
 
-// StateDir is the concierge CSV trigger mailbox (t8k-concierge.sh hardcodes it).
-// Watched by t8k-build-watcher.path — must not hold durable job artifacts.
-const StateDir = "/home/t8k/state"
+// T8KHome is the host directory that holds every production install: the main
+// install lives in it, a dedicated one in sites/<site> under it. The concierge names
+// the same directory T8K_HOME. A variable so tests can point it at a temp directory.
+var T8KHome = "/home/t8k"
 
-// JobsDirPath is the machine-global rebuild job JSON/log directory (sibling of StateDir).
-const JobsDirPath = "/home/t8k/jobs"
-
-// JobsDir returns JobsDirPath (concierge job JSON + logs + latest.json).
-func JobsDir() string {
-	return JobsDirPath
+// StateDir is the concierge CSV trigger mailbox, shared by every install on the host.
+// Watched by t8k-build-watcher.path: any write there starts the concierge, so it must
+// hold nothing but trigger files.
+func StateDir() string {
+	return filepath.Join(T8KHome, "state")
 }
 
-var dedicatedSitePath = regexp.MustCompile(`^/home/t8k/sites/([a-z0-9-]{3,12})$`)
+// HeartbeatPath is the file the concierge touches every 10 s while it runs. It is
+// outside StateDir, so touching it starts nothing.
+func HeartbeatPath() string {
+	return filepath.Join(T8KHome, "log", "concierge.heartbeat")
+}
+
+// JobsDir is this install's own rebuild job directory (job JSON, logs, latest.json):
+// <T8KHome>/jobs for the main install, <T8KHome>/sites/<site>/jobs for a dedicated one.
+func JobsDir(backendPath string) string {
+	return filepath.Join(InstallBase(backendPath), "jobs")
+}
+
+var dedicatedSiteID = regexp.MustCompile(`^[a-z0-9-]{3,12}$`)
 
 // PublishTarget describes where rebuild csvs should land for this install.
 // Type is "main", "dedicated", or empty when publishing is unsupported.
@@ -50,11 +62,11 @@ func AssetRoot(backendPath, tenantID string) string {
 
 // ResolvePublishTarget maps InstallBase to a publish target or none.
 func ResolvePublishTarget(installBase string) (PublishTarget, bool) {
-	if installBase == "/home/t8k" {
+	if installBase == T8KHome {
 		return PublishTarget{Type: "main"}, true
 	}
-	if m := dedicatedSitePath.FindStringSubmatch(installBase); m != nil {
-		return PublishTarget{Type: "dedicated", Site: m[1]}, true
+	if site, ok := strings.CutPrefix(installBase, T8KHome+"/sites/"); ok && dedicatedSiteID.MatchString(site) {
+		return PublishTarget{Type: "dedicated", Site: site}, true
 	}
 	return PublishTarget{}, false
 }
@@ -75,7 +87,7 @@ func PublishEnabled(backendPath string) bool {
 	if _, ok := PublishTargetFromBackend(backendPath); !ok {
 		return false
 	}
-	return isWritableDir(StateDir)
+	return isWritableDir(StateDir())
 }
 
 // isWritableDir reports whether the process may create files in dir. It asks

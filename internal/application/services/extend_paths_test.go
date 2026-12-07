@@ -62,13 +62,23 @@ func TestSourceRootAndAssetRoot(t *testing.T) {
 	}
 }
 
-func TestJobsDir_OutsideStateDir(t *testing.T) {
-	got := JobsDir()
-	if got != "/home/t8k/jobs" {
-		t.Fatalf("JobsDir() = %q, want /home/t8k/jobs", got)
+// Each install keeps its jobs in its own tree, and never in the watched state folder.
+func TestJobsDir_PerInstall(t *testing.T) {
+	for backend, want := range map[string]string{
+		"/home/t8k/t8k-go-server/":           "/home/t8k/jobs",
+		"/home/t8k/sites/abc/t8k-go-server/": "/home/t8k/sites/abc/jobs",
+		"/home/t8k/sites/abc/t8k-go-server":  "/home/t8k/sites/abc/jobs",
+	} {
+		got := JobsDir(backend)
+		if got != want {
+			t.Errorf("JobsDir(%q) = %q, want %q", backend, got, want)
+		}
+		if got == StateDir() || strings.HasPrefix(got, StateDir()+string(os.PathSeparator)) {
+			t.Errorf("JobsDir(%q) = %q is inside the watched state folder", backend, got)
+		}
 	}
-	if got == StateDir || strings.HasPrefix(got, StateDir+string(os.PathSeparator)) {
-		t.Fatalf("JobsDir() %q must not be under StateDir %q", got, StateDir)
+	if HeartbeatPath() == StateDir() || strings.HasPrefix(HeartbeatPath(), StateDir()+string(os.PathSeparator)) {
+		t.Errorf("the heartbeat %q is inside the watched state folder", HeartbeatPath())
 	}
 }
 

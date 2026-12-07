@@ -143,6 +143,7 @@ func registerTenantRoutes(
 	extendHistoryHandlers := handlers.NewExtendHistoryHandlers(
 		container.ExtendHistoryService,
 		container.ExtendRegistryService,
+		container.ExtendRebuildService,
 		container.TenantManager,
 		container.Logger,
 	)

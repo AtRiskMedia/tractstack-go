@@ -59,7 +59,12 @@ func (h *ExtendRebuildHandlers) PostRebuild(c *gin.Context) {
 
 // GetLatest handles GET /api/v1/extend/rebuild/latest
 func (h *ExtendRebuildHandlers) GetLatest(c *gin.Context) {
-	job, err := h.rebuildService.GetLatest()
+	tenantCtx, exists := middleware.GetTenantContext(c)
+	if !exists {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
+		return
+	}
+	job, err := h.rebuildService.GetLatest(tenantCtx.TenantID)
 	if err != nil {
 		h.writeRebuildError(c, err)
 		return

@@ -1,7 +1,7 @@
 #!/bin/bash
 
 # TractStack v2 Build Concierge
-# Processes build commands from /home/t8k/state/ directory
+# Processes build commands from the state directory (/home/t8k/state)
 # Monitors for ULID-named CSV files and processes sequentially
 
 set -e
@@ -33,14 +33,16 @@ run_logged() {
   "$@"
 }
 
+# The host directory that holds every install: the main install lives in it, a
+# dedicated one in sites/<site> under it. Tests point it at a temp directory.
+T8K_HOME="${T8K_HOME:-/home/t8k}"
 # CSV trigger mailbox (watched by t8k-build-watcher.path)
-STATE_DIR="/home/t8k/state"
-# Rebuild job JSON/logs/latest.json — outside STATE_DIR so path watches do not false-trigger
-JOBS_DIR="/home/t8k/jobs"
-LOG_FILE="/home/t8k/log/concierge.log"
-
-# Ensure log directory exists
-mkdir -p "$(dirname "$LOG_FILE")"
+STATE_DIR="$T8K_HOME/state"
+# Touched every HEARTBEAT_SECONDS while the concierge runs, so each install's Go can
+# tell a job that is waiting or building from one that nothing will ever finish.
+# Outside STATE_DIR: a write there would start the concierge again.
+HEARTBEAT_FILE="$T8K_HOME/log/concierge.heartbeat"
+HEARTBEAT_SECONDS=10
 
 # Function to parse CSV line
 parse_csv() {
@@ -76,9 +78,9 @@ determine_build_paths() {
 
   case "$type" in
   "main" | "prod" | "multi")
-    BUILD_SRC_DIR="/home/t8k/src"
-    BUILD_BIN_DIR="/home/t8k/bin"
-    BUILD_DATA_DIR="/home/t8k/t8k-go-server"
+    BUILD_SRC_DIR="$T8K_HOME/src"
+    BUILD_BIN_DIR="$T8K_HOME/bin"
+    BUILD_DATA_DIR="$T8K_HOME/t8k-go-server"
     BUILD_TENANT_ID="${tenant:-default}"
     ;;
   "dedicated")
@@ -86,9 +88,9 @@ determine_build_paths() {
       log_error "Dedicated build requires site parameter"
       return 1
     fi
-    BUILD_SRC_DIR="/home/t8k/sites/$site/src"
-    BUILD_BIN_DIR="/home/t8k/sites/$site/bin"
-    BUILD_DATA_DIR="/home/t8k/sites/$site/t8k-go-server"
+    BUILD_SRC_DIR="$T8K_HOME/sites/$site/src"
+    BUILD_BIN_DIR="$T8K_HOME/sites/$site/bin"
+    BUILD_DATA_DIR="$T8K_HOME/sites/$site/t8k-go-server"
     BUILD_TENANT_ID="$site"
     ;;
   *)
@@ -133,8 +135,25 @@ iso_now() {
   date -u +%Y-%m-%dT%H:%M:%SZ
 }
 
+# Rebuild job JSON, logs and latest.json live in the install's own jobs directory.
+# Go writes the queued job file before the trigger, so a dedicated install whose Go
+# keeps its jobs in its own tree is recognised by that file; an older Go, and the main
+# install, use the host directory.
+resolve_jobs_dir() {
+  local type="$1"
+  local site="$2"
+  local job_id="$3"
+  if [[ "$type" == "dedicated" && -n "$site" && -f "$T8K_HOME/sites/$site/jobs/$job_id.json" ]]; then
+    echo "$T8K_HOME/sites/$site/jobs"
+  else
+    echo "$T8K_HOME/jobs"
+  fi
+}
+
 # Write job JSON (rebuild-frontend). Extra optional JSON object fields as raw suffix.
 # Always includes jobId from CSV_JOB. Includes builtAt when JOB_BUILT_AT is set (after stamp).
+# The file is replaced whole (temp file, then rename), so a reader never sees half of it;
+# the temp name does not end in .json, which is what readers list.
 write_job_record() {
   local job_file="$1"
   local status="$2"
@@ -153,9 +172,10 @@ write_job_record() {
   if [[ -n "${JOB_BUILT_AT:-}" ]]; then
     built_at_json=", \"builtAt\":\"$JOB_BUILT_AT\""
   fi
-  cat >"$job_file" <<EOF
+  cat >"$job_file.tmp.$$" <<EOF
 {"status":"$status","jobId":"$CSV_JOB","startedAt":"$JOB_STARTED_AT","type":"$CSV_TYPE","site":${site_json}${built_at_json}${extra_json}}
 EOF
+  mv -f "$job_file.tmp.$$" "$job_file"
 }
 
 prune_releases() {
@@ -213,15 +233,11 @@ prune_jobs() {
     [[ -n "$path" ]] && jsons+=("$path")
   done < <(find "$jobs_dir" -maxdepth 1 -name '*.json' ! -name 'latest.json' -printf '%T@ %p\n' 2>/dev/null | sort -rn)
 
+  # Only one concierge runs and it has just finished its job here, so a file still
+  # marked started or building belongs to a run that died: it ages out like the rest.
   local kept=0
-  local f status base
+  local f base
   for f in "${jsons[@]}"; do
-    status=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1])).get('status',''))" "$f" 2>/dev/null || echo "")
-    case "$status" in
-    started | building | swapping | reloading)
-      continue
-      ;;
-    esac
     if [[ $kept -lt 20 ]]; then
       kept=$((kept + 1))
       continue
@@ -254,7 +270,7 @@ build_astro_release() {
   # First-run conversion: real dist directory → releases/legacy + symlink
   if [[ -d dist && ! -L dist ]]; then
     log "Converting dist directory to releases/legacy + symlink"
-    mkdir -p releases && mv dist releases/legacy && ln -s releases/legacy dist && touch "$JOBS_DIR/.layout-releases"
+    mkdir -p releases && mv dist releases/legacy && ln -s releases/legacy dist
   fi
 
   mkdir -p src/generated releases
@@ -290,7 +306,7 @@ EOF
   local go_templates_dir="$BUILD_SRC_DIR/tractstack-go/internal/presentation/templates"
   local whitelist_output="$BUILD_DATA_DIR/config/default/tailwindWhitelist.json"
 
-  if python3 /home/t8k/scripts/extractTailwindWhitelist.py "$astro_dist_dir" "$whitelist_output" "$go_templates_dir"; then
+  if python3 "$T8K_HOME/scripts/extractTailwindWhitelist.py" "$astro_dist_dir" "$whitelist_output" "$go_templates_dir"; then
     log "Tailwind whitelist extracted successfully"
   else
     log_error "Failed to extract Tailwind whitelist"
@@ -347,7 +363,7 @@ build_astro_frontend() {
 # Author rebuild-frontend: no git pull, pnpm up, go build, or systemctl restart
 process_rebuild_frontend() {
   local csv_file="$1"
-  local jobs_dir="$JOBS_DIR"
+  local jobs_dir
   local job_id="$CSV_JOB"
   local astro_src_dir
 
@@ -362,6 +378,7 @@ process_rebuild_frontend() {
   fi
 
   astro_src_dir="$BUILD_SRC_DIR/my-tractstack"
+  jobs_dir=$(resolve_jobs_dir "$CSV_TYPE" "$CSV_SITE" "$job_id")
   mkdir -p "$jobs_dir"
   JOB_STARTED_AT=$(iso_now)
   JOB_JSON="$jobs_dir/$job_id.json"
@@ -435,7 +452,7 @@ process_rebuild_frontend() {
     succeed_extras+=("\"whitelist\":\"failed\"")
   fi
   write_job_record "$JOB_JSON" "succeeded" "${succeed_extras[@]}"
-  cp -f "$JOB_JSON" "$jobs_dir/latest.json"
+  cp -f "$JOB_JSON" "$jobs_dir/latest.json.tmp.$$" && mv -f "$jobs_dir/latest.json.tmp.$$" "$jobs_dir/latest.json"
   rm -f "$csv_file"
   log "Removed processed file: $csv_file"
 
@@ -551,6 +568,24 @@ process_build_command() {
   return 0
 }
 
+# Touch the heartbeat now and every HEARTBEAT_SECONDS until the concierge exits.
+start_heartbeat() {
+  mkdir -p "$(dirname "$HEARTBEAT_FILE")"
+  touch "$HEARTBEAT_FILE"
+  (
+    # Stop at once when the concierge exits, without leaving a sleep behind.
+    trap 'kill "$beat_sleep" 2>/dev/null; exit 0' TERM
+    while true; do
+      sleep "$HEARTBEAT_SECONDS" &
+      beat_sleep=$!
+      wait "$beat_sleep"
+      touch "$HEARTBEAT_FILE"
+    done
+  ) &
+  HEARTBEAT_PID=$!
+  trap 'kill "$HEARTBEAT_PID" 2>/dev/null || true' EXIT
+}
+
 # Main function
 main() {
   log "TractStack Build Concierge starting"
@@ -561,31 +596,45 @@ main() {
     exit 1
   fi
 
-  # Find all build-*.csv files and sort by name (chronological order for ULIDs)
-  local build_files=()
-  while IFS= read -r -d '' file; do
-    build_files+=("$file")
-  done < <(find "$STATE_DIR" -name "build-*.csv" -type f -print0 | sort -z)
+  start_heartbeat
 
-  if [[ ${#build_files[@]} -eq 0 ]]; then
+  # Process build-*.csv files in name order (chronological for ULIDs), then look again:
+  # a trigger written while a build was running is picked up by this same run. A file
+  # is handled once per run, so one that fails and stays behind cannot loop.
+  declare -A handled=()
+  local processed=0
+  local failed=0
+  local build_files file
+
+  while true; do
+    build_files=()
+    while IFS= read -r -d '' file; do
+      if [[ -z "${handled[$file]:-}" ]]; then
+        build_files+=("$file")
+      fi
+    done < <(find "$STATE_DIR" -name "build-*.csv" -type f -print0 | sort -z)
+
+    if [[ ${#build_files[@]} -eq 0 ]]; then
+      break
+    fi
+
+    log "Found ${#build_files[@]} build file(s) to process"
+
+    for file in "${build_files[@]}"; do
+      handled["$file"]=1
+      if process_build_command "$file"; then
+        processed=$((processed + 1))
+      else
+        failed=$((failed + 1))
+        log_error "Failed to process: $file"
+      fi
+    done
+  done
+
+  if [[ $((processed + failed)) -eq 0 ]]; then
     log "No build files found in $STATE_DIR"
     exit 0
   fi
-
-  log "Found ${#build_files[@]} build file(s) to process"
-
-  # Process each file sequentially
-  local processed=0
-  local failed=0
-
-  for build_file in "${build_files[@]}"; do
-    if process_build_command "$build_file"; then
-      processed=$((processed + 1))
-    else
-      failed=$((failed + 1))
-      log_error "Failed to process: $build_file"
-    fi
-  done
 
   log "Build processing complete - Processed: $processed, Failed: $failed"
 
@@ -595,10 +644,10 @@ main() {
   fi
 
   log "All builds completed successfully"
-  echo "About to exit with 0"
   exit 0
-
 }
 
-# Run main function
-main "$@"
+# Run main only when executed, so tests can source the functions.
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi

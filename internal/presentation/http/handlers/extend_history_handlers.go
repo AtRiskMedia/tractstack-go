@@ -1,11 +1,8 @@
 package handlers
 
 import (
-	"encoding/json"
 	"errors"
 	"net/http"
-	"os"
-	"path/filepath"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/application/services"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
@@ -18,6 +15,7 @@ import (
 type ExtendHistoryHandlers struct {
 	historyService  *services.ExtendHistoryService
 	registryService *services.ExtendRegistryService
+	rebuildService  *services.ExtendRebuildService
 	tenantManager   *tenant.Manager
 	logger          *logging.ChanneledLogger
 }
@@ -26,12 +24,14 @@ type ExtendHistoryHandlers struct {
 func NewExtendHistoryHandlers(
 	historyService *services.ExtendHistoryService,
 	registryService *services.ExtendRegistryService,
+	rebuildService *services.ExtendRebuildService,
 	tenantManager *tenant.Manager,
 	logger *logging.ChanneledLogger,
 ) *ExtendHistoryHandlers {
 	return &ExtendHistoryHandlers{
 		historyService:  historyService,
 		registryService: registryService,
+		rebuildService:  rebuildService,
 		tenantManager:   tenantManager,
 		logger:          logger,
 	}
@@ -232,25 +232,13 @@ func (h *ExtendHistoryHandlers) GetSitePoints(c *gin.Context) {
 	if !ok {
 		return
 	}
+	// A finished build whose rebuild window was closed becomes a listed point here.
+	h.rebuildService.Settle(tenantCtx.TenantID)
 	stamp := h.historyService.CurrentStamp()
 	points, err := h.historyService.ListSitePoints(tenantCtx.TenantID)
 	if err != nil {
 		h.writeError(c, err)
 		return
-	}
-	// Join optional builtAt/status from jobs/<jobId>.json when present.
-	for i := range points {
-		jobPath := filepath.Join(services.JobsDir(), points[i].JobID+".json")
-		b, err := os.ReadFile(jobPath)
-		if err != nil {
-			continue
-		}
-		var job services.RebuildJob
-		if json.Unmarshal(b, &job) != nil {
-			continue
-		}
-		points[i].BuiltAt = job.BuiltAt
-		points[i].Status = job.Status
 	}
 	c.JSON(http.StatusOK, gin.H{
 		"stamp":  gin.H{"jobId": stamp.JobID, "builtAt": stamp.BuiltAt},

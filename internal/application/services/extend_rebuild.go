@@ -8,18 +8,29 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/security"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/utilities"
 	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 )
 
 const (
-	rebuildBusyWindow     = 30 * time.Minute
-	rebuildUnsupportedAge = 90 * time.Second
-	rebuildLogTailLines   = 200
-	rebuildUnsupportedMsg = "installed concierge does not handle rebuild-frontend; replace /home/t8k/scripts/t8k-concierge.sh by hand"
+	// rebuildLiveWindow is how long an unfinished job is trusted without a sign of the
+	// concierge: three missed heartbeats (it touches HeartbeatPath every 10 s), and the
+	// time a new job is given to be picked up (the host starts the concierge within a
+	// second of the trigger file).
+	rebuildLiveWindow   = 30 * time.Second
+	rebuildLogTailLines = 200
+
+	rebuildNotPickedUpMsg  = "the build watcher did not pick up this job: check systemctl status t8k-build-watcher.path and that /home/t8k/scripts/t8k-concierge.sh is current"
+	rebuildTriggerLostMsg  = "build trigger lost: the job's trigger file disappeared before the build started"
+	rebuildInterruptedMsg  = "build interrupted: the build concierge stopped before the job finished"
+	rebuildStatusQueued    = "queued"
+	rebuildStatusSucceeded = "succeeded"
+	rebuildStatusFailed    = "failed"
 )
 
 var (
@@ -27,7 +38,7 @@ var (
 	ErrRebuildNotFound    = errors.New("rebuild job not found")
 )
 
-// ErrRebuildBusy is returned when an in-progress job younger than 30 minutes exists.
+// ErrRebuildBusy is returned when a job is queued or running.
 type ErrRebuildBusy struct {
 	JobID string
 }
@@ -57,6 +68,13 @@ type RebuildJobResponse struct {
 	LogTail string `json:"logTail,omitempty"`
 }
 
+// rebuildMu serialises everything that reads or settles this install's jobs and seals.
+// It is per process, which is per install: each install has its own jobs directory.
+var rebuildMu sync.Mutex
+
+// rebuildNow is the clock; tests replace it.
+var rebuildNow = time.Now
+
 // ExtendRebuildService serves /api/v1/extend/rebuild*.
 type ExtendRebuildService struct {
 	logger  *logging.ChanneledLogger
@@ -68,7 +86,7 @@ func NewExtendRebuildService(logger *logging.ChanneledLogger) *ExtendRebuildServ
 	return &ExtendRebuildService{logger: logger}
 }
 
-// SetHistory attaches provisional site history on rebuild queue / finalize.
+// SetHistory attaches provisional site history on rebuild queue / settle.
 func (s *ExtendRebuildService) SetHistory(h *ExtendHistoryService) {
 	s.history = h
 }
@@ -80,21 +98,139 @@ func (s *ExtendRebuildService) requirePublish() error {
 	return nil
 }
 
-// finalizeSiteHistory commits provisional seals on succeeded, aborts on failed/unsupported.
-func (s *ExtendRebuildService) finalizeSiteHistory(tenantID, jobID, status string) {
-	if s.history == nil || tenantID == "" || jobID == "" {
-		return
-	}
-	switch status {
-	case "succeeded":
-		_ = s.history.CommitSitePoint(tenantID, jobID)
-	case "failed", "unsupported":
-		_ = s.history.AbortSitePoint(tenantID, jobID)
+func (s *ExtendRebuildService) warn(msg string, args ...any) {
+	if s.logger != nil {
+		s.logger.System().Warn(msg, args...)
 	}
 }
 
+func isTerminalJobStatus(status string) bool {
+	return status == rebuildStatusSucceeded || status == rebuildStatusFailed
+}
+
+// heartbeatFresh reports whether the concierge touched its heartbeat within the live
+// window, which means it is running or stopped moments ago.
+func heartbeatFresh(now time.Time) bool {
+	info, err := os.Stat(HeartbeatPath())
+	return err == nil && now.Sub(info.ModTime()) < rebuildLiveWindow
+}
+
+// jobAlive reports whether an unfinished job can still finish: the concierge is
+// running, or the job was queued so recently that the concierge may not have started.
+func jobAlive(job *RebuildJob, now time.Time) bool {
+	if heartbeatFresh(now) {
+		return true
+	}
+	if job.Status != rebuildStatusQueued {
+		return false
+	}
+	queuedAt, err := parseJobTime(job.QueuedAt)
+	return err == nil && now.Sub(queuedAt) < rebuildLiveWindow
+}
+
+// settle brings this install's jobs and the tenant's seals to rest. The caller holds
+// rebuildMu.
+//   - An unfinished job that is no longer alive becomes failed, with a message saying
+//     whether it was never picked up, lost its trigger file, or was interrupted.
+//   - A provisional seal is committed when its job succeeded and aborted when its job
+//     failed or has no job file (a crash between sealing and writing the job).
+//   - A half-made seal folder is removed.
+//
+// It returns the id of the job still queued or running, if any.
+func (s *ExtendRebuildService) settle(tenantID string) (busyID string) {
+	jobsDir := JobsDir(config.BackendPath)
+	now := rebuildNow()
+	jobs := map[string]*RebuildJob{}
+	entries, _ := os.ReadDir(jobsDir)
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || !strings.HasSuffix(name, ".json") || name == "latest.json" {
+			continue
+		}
+		id := strings.TrimSuffix(name, ".json")
+		jobPath := filepath.Join(jobsDir, name)
+		job, err := readJobJSON(jobPath)
+		if err != nil {
+			continue
+		}
+		if !isTerminalJobStatus(job.Status) {
+			if jobAlive(job, now) {
+				busyID = id
+			} else {
+				s.failDeadJob(job, jobPath, id)
+			}
+		}
+		jobs[id] = job
+	}
+
+	if s.history == nil || tenantID == "" {
+		return busyID
+	}
+	pending, err := s.history.PendingSitePoints(tenantID)
+	if err != nil {
+		s.warn("extend rebuild: cannot list pending site points", "tenantId", tenantID, "error", err.Error())
+		return busyID
+	}
+	for _, id := range pending {
+		job, ok := jobs[id]
+		switch {
+		case !ok || job.Status == rebuildStatusFailed:
+			err = s.history.AbortSitePoint(tenantID, id)
+		case job.Status == rebuildStatusSucceeded:
+			err = s.history.CommitSitePoint(tenantID, id, job.BuiltAt)
+		default:
+			err = nil // still queued or running
+		}
+		if err != nil {
+			s.warn("extend rebuild: cannot settle site point", "tenantId", tenantID, "jobId", id, "error", err.Error())
+		}
+	}
+	if err := s.history.RemoveUnfinishedSeals(tenantID); err != nil {
+		s.warn("extend rebuild: cannot remove unfinished seals", "tenantId", tenantID, "error", err.Error())
+	}
+	return busyID
+}
+
+// failDeadJob marks an unfinished job that can no longer finish as failed.
+func (s *ExtendRebuildService) failDeadJob(job *RebuildJob, jobPath, jobID string) {
+	message := rebuildInterruptedMsg
+	if job.Status == rebuildStatusQueued {
+		csvPath := filepath.Join(StateDir(), "build-"+jobID+".csv")
+		if _, err := os.Stat(csvPath); err == nil {
+			// Nothing picked the trigger up; remove it so it cannot start a build
+			// for a job already reported as failed.
+			_ = os.Remove(csvPath)
+			message = rebuildNotPickedUpMsg
+		} else {
+			message = rebuildTriggerLostMsg
+		}
+	}
+	job.Status = rebuildStatusFailed
+	job.Message = message
+	if job.JobID == "" {
+		job.JobID = jobID
+	}
+	if err := writeJobJSON(jobPath, job); err != nil {
+		s.warn("extend rebuild: cannot mark job failed", "jobId", jobID, "error", err.Error())
+		return
+	}
+	s.warn("extend rebuild: job marked failed", "jobId", jobID, "reason", message)
+}
+
+// Settle settles this install's jobs and the tenant's seals for a reader of site
+// history. It does nothing where rebuilds are unavailable.
+func (s *ExtendRebuildService) Settle(tenantID string) {
+	if s.requirePublish() != nil {
+		return
+	}
+	rebuildMu.Lock()
+	defer rebuildMu.Unlock()
+	s.settle(tenantID)
+}
+
 // QueueRebuild begins a provisional site history point, mints a ULID, writes queued job + csv.
-// Begin failure aborts before job/CSV are written. Later write failures AbortSitePoint.
+// One job at a time: while a job is queued or running the request is refused with that
+// job's id. Begin failure aborts before job/CSV are written. Later write failures AbortSitePoint.
 func (s *ExtendRebuildService) QueueRebuild(tenantID string) (string, error) {
 	if err := s.requirePublish(); err != nil {
 		return "", err
@@ -103,8 +239,24 @@ func (s *ExtendRebuildService) QueueRebuild(tenantID string) (string, error) {
 	if !ok {
 		return "", ErrRebuildUnavailable
 	}
+	var csvLine func(jobID string) string
+	switch target.Type {
+	case "main":
+		csvLine = func(jobID string) string {
+			return fmt.Sprintf("type=main,command=rebuild-frontend,job=%s\n", jobID)
+		}
+	case "dedicated":
+		csvLine = func(jobID string) string {
+			return fmt.Sprintf("type=dedicated,site=%s,command=rebuild-frontend,job=%s\n", target.Site, jobID)
+		}
+	default:
+		return "", ErrRebuildUnavailable
+	}
 
-	if busyID, busy := s.findBusyJob(); busy {
+	rebuildMu.Lock()
+	defer rebuildMu.Unlock()
+
+	if busyID := s.settle(tenantID); busyID != "" {
 		return "", &ErrRebuildBusy{JobID: busyID}
 	}
 
@@ -114,55 +266,41 @@ func (s *ExtendRebuildService) QueueRebuild(tenantID string) (string, error) {
 			return "", fmt.Errorf("begin site history: %w", err)
 		}
 	}
-
-	jobsDir := JobsDir()
-	if err := os.MkdirAll(jobsDir, 0o755); err != nil {
+	abort := func() {
 		if s.history != nil {
 			_ = s.history.AbortSitePoint(tenantID, jobID)
 		}
+	}
+
+	jobsDir := JobsDir(config.BackendPath)
+	if err := os.MkdirAll(jobsDir, 0o755); err != nil {
+		abort()
 		return "", fmt.Errorf("mkdir jobs: %w", err)
 	}
 
-	now := time.Now().UTC().Format(time.RFC3339)
 	job := RebuildJob{
-		Status:   "queued",
+		Status:   rebuildStatusQueued,
 		JobID:    jobID,
-		QueuedAt: now,
+		QueuedAt: rebuildNow().UTC().Format(time.RFC3339),
 	}
+	// The job file is written before the trigger: the concierge finds this install's
+	// jobs directory by where the job file is.
 	jobPath := filepath.Join(jobsDir, jobID+".json")
 	if err := writeJobJSON(jobPath, &job); err != nil {
-		if s.history != nil {
-			_ = s.history.AbortSitePoint(tenantID, jobID)
-		}
+		abort()
 		return "", err
 	}
 
-	csvPath := filepath.Join(StateDir, "build-"+jobID+".csv")
-	var csvLine string
-	switch target.Type {
-	case "main":
-		csvLine = fmt.Sprintf("type=main,command=rebuild-frontend,job=%s\n", jobID)
-	case "dedicated":
-		csvLine = fmt.Sprintf("type=dedicated,site=%s,command=rebuild-frontend,job=%s\n", target.Site, jobID)
-	default:
+	csvPath := filepath.Join(StateDir(), "build-"+jobID+".csv")
+	if err := os.WriteFile(csvPath, []byte(csvLine(jobID)), 0o644); err != nil {
 		_ = os.Remove(jobPath)
-		if s.history != nil {
-			_ = s.history.AbortSitePoint(tenantID, jobID)
-		}
-		return "", ErrRebuildUnavailable
-	}
-	if err := os.WriteFile(csvPath, []byte(csvLine), 0o644); err != nil {
-		_ = os.Remove(jobPath)
-		if s.history != nil {
-			_ = s.history.AbortSitePoint(tenantID, jobID)
-		}
+		abort()
 		return "", fmt.Errorf("write csv: %w", err)
 	}
 	return jobID, nil
 }
 
-// GetJob returns job JSON plus log tail when building|failed; applies unsupported timeout
-// and finalizes provisional site history on terminal status.
+// GetJob returns job JSON plus log tail when building|failed, after settling.
 func (s *ExtendRebuildService) GetJob(tenantID, jobID string) (*RebuildJobResponse, error) {
 	if err := s.requirePublish(); err != nil {
 		return nil, err
@@ -171,8 +309,12 @@ func (s *ExtendRebuildService) GetJob(tenantID, jobID string) (*RebuildJobRespon
 		return nil, ErrRebuildNotFound
 	}
 
-	jobPath := filepath.Join(JobsDir(), jobID+".json")
-	job, err := readJobJSON(jobPath)
+	rebuildMu.Lock()
+	defer rebuildMu.Unlock()
+	s.settle(tenantID)
+
+	jobsDir := JobsDir(config.BackendPath)
+	job, err := readJobJSON(filepath.Join(jobsDir, jobID+".json"))
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, ErrRebuildNotFound
@@ -183,19 +325,9 @@ func (s *ExtendRebuildService) GetJob(tenantID, jobID string) (*RebuildJobRespon
 		job.JobID = jobID
 	}
 
-	if job.Status == "queued" {
-		if marked, markErr := s.maybeMarkUnsupported(tenantID, job, jobPath, jobID); markErr != nil {
-			return nil, markErr
-		} else if marked != nil {
-			job = marked
-		}
-	}
-
-	s.finalizeSiteHistory(tenantID, jobID, job.Status)
-
 	resp := &RebuildJobResponse{RebuildJob: *job}
-	if job.Status == "building" || job.Status == "failed" {
-		logPath := filepath.Join(JobsDir(), jobID+".log")
+	if job.Status == "building" || job.Status == rebuildStatusFailed {
+		logPath := filepath.Join(jobsDir, jobID+".log")
 		if job.Log != "" {
 			logPath = job.Log
 		}
@@ -206,13 +338,17 @@ func (s *ExtendRebuildService) GetJob(tenantID, jobID string) (*RebuildJobRespon
 	return resp, nil
 }
 
-// GetLatest returns latest.json object, or nil when file is missing (caller returns 200 null).
-func (s *ExtendRebuildService) GetLatest() (*RebuildJob, error) {
+// GetLatest returns latest.json object, or nil when file is missing (caller returns
+// 200 null), after settling.
+func (s *ExtendRebuildService) GetLatest(tenantID string) (*RebuildJob, error) {
 	if err := s.requirePublish(); err != nil {
 		return nil, err
 	}
-	path := filepath.Join(JobsDir(), "latest.json")
-	job, err := readJobJSON(path)
+	rebuildMu.Lock()
+	defer rebuildMu.Unlock()
+	s.settle(tenantID)
+
+	job, err := readJobJSON(filepath.Join(JobsDir(config.BackendPath), "latest.json"))
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, nil
@@ -220,90 +356,6 @@ func (s *ExtendRebuildService) GetLatest() (*RebuildJob, error) {
 		return nil, err
 	}
 	return job, nil
-}
-
-// ReadLatestFrontendBuild returns jobId/status/builtAt when all present on latest.json.
-func ReadLatestFrontendBuild() (jobID, status, builtAt string, ok bool) {
-	if !PublishEnabled(config.BackendPath) {
-		return "", "", "", false
-	}
-	job, err := readJobJSON(filepath.Join(JobsDir(), "latest.json"))
-	if err != nil || job == nil {
-		return "", "", "", false
-	}
-	if job.JobID == "" || job.Status == "" || job.BuiltAt == "" {
-		return "", "", "", false
-	}
-	return job.JobID, job.Status, job.BuiltAt, true
-}
-
-func (s *ExtendRebuildService) maybeMarkUnsupported(tenantID string, job *RebuildJob, jobPath, jobID string) (*RebuildJob, error) {
-	queuedAt, err := time.Parse(time.RFC3339, job.QueuedAt)
-	if err != nil {
-		// try without monotonic / Z variants
-		queuedAt, err = time.Parse(time.RFC3339Nano, job.QueuedAt)
-		if err != nil {
-			return nil, nil
-		}
-	}
-	if time.Since(queuedAt) < rebuildUnsupportedAge {
-		return nil, nil
-	}
-	csvPath := filepath.Join(StateDir, "build-"+jobID+".csv")
-	if _, err := os.Stat(csvPath); err != nil {
-		return nil, nil
-	}
-	_ = os.Remove(csvPath)
-	job.Status = "unsupported"
-	job.Message = rebuildUnsupportedMsg
-	if err := writeJobJSON(jobPath, job); err != nil {
-		return nil, err
-	}
-	s.finalizeSiteHistory(tenantID, jobID, "unsupported")
-	return job, nil
-}
-
-func (s *ExtendRebuildService) findBusyJob() (string, bool) {
-	jobsDir := JobsDir()
-	entries, err := os.ReadDir(jobsDir)
-	if err != nil {
-		return "", false
-	}
-	cutoff := time.Now().Add(-rebuildBusyWindow)
-	check := func(name string) (string, bool) {
-		path := filepath.Join(jobsDir, name)
-		job, err := readJobJSON(path)
-		if err != nil {
-			return "", false
-		}
-		switch job.Status {
-		case "started", "building", "swapping", "reloading":
-		default:
-			return "", false
-		}
-		started, err := parseJobTime(job.StartedAt)
-		if err != nil || started.Before(cutoff) {
-			return "", false
-		}
-		id := job.JobID
-		if id == "" {
-			id = strings.TrimSuffix(name, ".json")
-			if id == "latest" {
-				return "", false
-			}
-		}
-		return id, true
-	}
-	// Prefer named job files; also check latest.json
-	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
-			continue
-		}
-		if id, ok := check(e.Name()); ok {
-			return id, true
-		}
-	}
-	return "", false
 }
 
 func parseJobTime(s string) (time.Time, error) {
@@ -328,12 +380,14 @@ func readJobJSON(path string) (*RebuildJob, error) {
 	return &job, nil
 }
 
+// writeJobJSON replaces the job file whole. Its temp file ends in .tmp, so neither Go
+// nor the concierge, which both list *.json, ever reads a half-written job.
 func writeJobJSON(path string, job *RebuildJob) error {
 	b, err := json.Marshal(job)
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, b, 0o644)
+	return utilities.WriteFileAtomic(path, b, 0o644)
 }
 
 func tailFileLines(path string, n int) (string, error) {

@@ -48,7 +48,7 @@ func TestAssetHistoryRoutes_NamespaceAndGenericError(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	dir := tempBackend(t)
 	history := services.NewExtendHistoryService(quietLogger(t))
-	handlers := NewExtendHistoryHandlers(history, nil, nil, quietLogger(t))
+	handlers := NewExtendHistoryHandlers(history, nil, services.NewExtendRebuildService(quietLogger(t)), nil, quietLogger(t))
 	tenantCtx := &tenant.Context{TenantID: "default", Config: &tenant.Config{TenantID: "default"}}
 	setTenant := func(c *gin.Context) { c.Set("tenant", tenantCtx) }
 	router := gin.New()

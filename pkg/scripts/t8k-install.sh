@@ -360,7 +360,7 @@ setup_directories() {
     echo -e "${GREEN}✅ Production directories created at /home/t8k/${RESET}"
     ;;
   "dedicated")
-    sudo -u t8k mkdir -p "/home/t8k/sites/${SITE_ID}"/{src,t8k-go-server,bin}
+    sudo -u t8k mkdir -p "/home/t8k/sites/${SITE_ID}"/{src,t8k-go-server,bin,jobs}
     sudo -u t8k mkdir -p /home/t8k/{etc/letsencrypt,log/letsencrypt,state,jobs}
     sudo -u t8k mkdir -p /home/t8k/etc/pm2
 

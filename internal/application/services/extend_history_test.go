@@ -189,10 +189,10 @@ func TestBeginCommitAbortSitePoint(t *testing.T) {
 		t.Fatalf("provisional must not list in Sites, got %d", len(points))
 	}
 
-	if err := svc.CommitSitePoint(tenantID, "job-1"); err != nil {
+	if err := svc.CommitSitePoint(tenantID, "job-1", ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := svc.CommitSitePoint(tenantID, "job-1"); err != nil {
+	if err := svc.CommitSitePoint(tenantID, "job-1", ""); err != nil {
 		t.Fatal(err) // idempotent
 	}
 	points, err = svc.ListSitePoints(tenantID)
@@ -206,13 +206,13 @@ func TestBeginCommitAbortSitePoint(t *testing.T) {
 	if err := svc.BeginSitePoint(tenantID, "job-2"); err != nil {
 		t.Fatal(err)
 	}
-	if err := svc.CommitSitePoint(tenantID, "job-2"); err != nil {
+	if err := svc.CommitSitePoint(tenantID, "job-2", ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := svc.BeginSitePoint(tenantID, "job-3"); err != nil {
 		t.Fatal(err)
 	}
-	if err := svc.CommitSitePoint(tenantID, "job-3"); err != nil {
+	if err := svc.CommitSitePoint(tenantID, "job-3", ""); err != nil {
 		t.Fatal(err)
 	}
 	points, err = svc.ListSitePoints(tenantID)
@@ -256,7 +256,7 @@ func TestRestoreSitePoint_SwapAndDeleteExtras(t *testing.T) {
 	if err := svc.BeginSitePoint(tenantID, "job-seal"); err != nil {
 		t.Fatal(err)
 	}
-	if err := svc.CommitSitePoint(tenantID, "job-seal"); err != nil {
+	if err := svc.CommitSitePoint(tenantID, "job-seal", ""); err != nil {
 		t.Fatal(err)
 	}
 
