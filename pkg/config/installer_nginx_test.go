@@ -75,3 +75,34 @@ func TestInstallerNginxMediaCustomHeaders(t *testing.T) {
 		}
 	}
 }
+
+// Each variant lets the site's own 10 MiB request limit decide (the editor's CSS compile
+// carries a picked photo in its body): without the line nginx refuses a body over its
+// 1 MiB default before the site sees it.
+func TestInstallerNginxProxyBodyLimit(t *testing.T) {
+	data, err := os.ReadFile("../scripts/t8k-install.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := string(data)
+
+	for _, name := range []string{`"prod")`, `"multi")`, `"dedicated")`} {
+		start := strings.Index(script, "  "+name+"\n    nginx_config=$(")
+		if start < 0 {
+			t.Fatalf("no %s variant", name)
+		}
+		end := strings.Index(script[start:], "\nEOF\n")
+		variant := script[start : start+end]
+
+		site := locationBlock(t, variant, "/")
+		if !strings.Contains(site, "proxy_pass http://127.0.0.1:${ALLOCATED_ASTRO_PORT};") {
+			t.Fatalf("%s: location / does not proxy to the site", name)
+		}
+		if strings.Count(site, "client_max_body_size 10m;") != 1 {
+			t.Errorf("%s: location / lacks client_max_body_size 10m", name)
+		}
+		if strings.Count(variant, "client_max_body_size") != 1 {
+			t.Errorf("%s: a body limit outside location /", name)
+		}
+	}
+}
