@@ -1,6 +1,7 @@
 package fts
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -14,9 +15,9 @@ type Counts struct{ Panes, Pages, Resources int }
 // Rebuild empties the search tables and fills them from the saved content, with the rules a
 // save uses. It is one transaction: a failure leaves the tables as they were. The first
 // statement is a write, so no save can land between the reading and the filling.
-func Rebuild(db *sql.DB) (Counts, error) {
+func Rebuild(ctx context.Context, db *sql.DB) (Counts, error) {
 	var counts Counts
-	tx, err := db.Begin()
+	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return counts, fmt.Errorf("failed to begin: %w", err)
 	}
@@ -45,14 +46,14 @@ func Rebuild(db *sql.DB) (Counts, error) {
 			return ResourceBodyText(payload), err
 		}},
 	} {
-		if _, err := tx.Exec(`DELETE FROM ` + source.table.name); err != nil {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM `+source.table.name); err != nil {
 			return Counts{}, fmt.Errorf("failed to empty %s: %w", source.table.name, err)
 		}
-		items, err := readItems(tx, source.query, source.text)
+		items, err := readItems(ctx, tx, source.query, source.text)
 		if err != nil {
 			return Counts{}, fmt.Errorf("failed to read the content for %s: %w", source.table.name, err)
 		}
-		if *source.count, err = source.table.insert(tx, items...); err != nil {
+		if *source.count, err = source.table.insert(ctx, tx, items...); err != nil {
 			return Counts{}, err
 		}
 	}
@@ -62,8 +63,8 @@ func Rebuild(db *sql.DB) (Counts, error) {
 	return counts, nil
 }
 
-func readItems(tx *sql.Tx, query string, text func(id, first, second string) (string, error)) ([]item, error) {
-	rows, err := tx.Query(query)
+func readItems(ctx context.Context, tx *sql.Tx, query string, text func(id, first, second string) (string, error)) ([]item, error) {
+	rows, err := tx.QueryContext(ctx, query)
 	if err != nil {
 		return nil, err
 	}

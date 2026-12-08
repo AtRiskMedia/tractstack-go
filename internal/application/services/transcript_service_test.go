@@ -49,7 +49,7 @@ func storeTestTranscript(t *testing.T, tenantCtx *tenant.Context, resourceID str
 func setupTranscriptSchema(t *testing.T) (*ResourceService, *tenant.Context) {
 	t.Helper()
 	resourceService, tenantCtx := setupBunnyResourceTest(t)
-	if err := database.NewTableCreator().CreateSchema(tenantCtx.Database.Conn); err != nil {
+	if err := database.NewTableCreator().CreateSchema(t.Context(), tenantCtx.Database.Conn); err != nil {
 		t.Fatalf("schema creation failed: %v", err)
 	}
 	return resourceService, tenantCtx

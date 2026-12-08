@@ -262,7 +262,7 @@ func TestMigrateTenantRepairsDanglingContent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := database.NewTableCreator().CreateSchema(loose); err != nil {
+	if err := database.NewTableCreator().CreateSchema(t.Context(), loose); err != nil {
 		t.Fatal(err)
 	}
 	for _, statement := range []string{

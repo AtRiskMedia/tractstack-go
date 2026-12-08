@@ -9,6 +9,7 @@ import (
 
 	entity "github.com/AtRiskMedia/tractstack-go/internal/domain/entities/emailoutbox"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/database"
 )
 
 const messageColumns = `id, category, template_name, recipients, data, status, attempts, next_run_at, claimed_at, sent_at, last_error, created_at, updated_at`
@@ -88,6 +89,9 @@ func nullable(value string) any {
 
 // Create inserts a new message.
 func (r *SQLEmailOutboxRepository) Create(tenantID string, message *entity.Message) error {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	recipients, err := json.Marshal(message.Recipients)
 	if err != nil {
 		return fmt.Errorf("failed to encode email recipients: %w", err)
@@ -105,7 +109,7 @@ func (r *SQLEmailOutboxRepository) Create(tenantID string, message *entity.Messa
 		INSERT INTO email_outbox (` + messageColumns + `)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 
-	if _, err := r.db.Exec(
+	if _, err := r.db.ExecContext(ctx,
 		query,
 		message.ID,
 		message.Category,
@@ -128,6 +132,9 @@ func (r *SQLEmailOutboxRepository) Create(tenantID string, message *entity.Messa
 
 // FindDue lists the rows the worker must send now, oldest due first.
 func (r *SQLEmailOutboxRepository) FindDue(tenantID string, now time.Time, limit int) ([]*entity.Message, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	query := `
 		SELECT ` + messageColumns + `
 		FROM email_outbox
@@ -135,7 +142,7 @@ func (r *SQLEmailOutboxRepository) FindDue(tenantID string, now time.Time, limit
 		ORDER BY next_run_at ASC
 		LIMIT ?`
 
-	rows, err := r.db.Query(query, now.UTC(), limit)
+	rows, err := r.db.QueryContext(ctx, query, now.UTC(), limit)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query due email outbox rows: %w", err)
 	}
@@ -170,12 +177,15 @@ func rowsAffected(res sql.Result) (int, error) {
 // Claim moves a due row to sending, counting the attempt. Only one caller can move a
 // given row, so two workers on one database never both send it.
 func (r *SQLEmailOutboxRepository) Claim(tenantID, id string, now time.Time) (bool, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	query := `
 		UPDATE email_outbox
 		SET status = 'sending', attempts = attempts + 1, claimed_at = ?, updated_at = ?
 		WHERE id = ? AND status IN (` + dueStatuses + `)`
 
-	res, err := r.db.Exec(query, now.UTC(), now.UTC(), id)
+	res, err := r.db.ExecContext(ctx, query, now.UTC(), now.UTC(), id)
 	if err != nil {
 		return false, fmt.Errorf("failed to claim email outbox row: %w", err)
 	}
@@ -188,12 +198,15 @@ func (r *SQLEmailOutboxRepository) Claim(tenantID, id string, now time.Time) (bo
 
 // MarkSent records the send and empties the data, so no reset link or token is kept.
 func (r *SQLEmailOutboxRepository) MarkSent(tenantID, id string, now time.Time) error {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	query := `
 		UPDATE email_outbox
 		SET status = 'sent', data = '{}', sent_at = ?, last_error = NULL, updated_at = ?
 		WHERE id = ? AND status = 'sending'`
 
-	if _, err := r.db.Exec(query, now.UTC(), now.UTC(), id); err != nil {
+	if _, err := r.db.ExecContext(ctx, query, now.UTC(), now.UTC(), id); err != nil {
 		return fmt.Errorf("failed to mark email outbox row sent: %w", err)
 	}
 	return nil
@@ -201,12 +214,15 @@ func (r *SQLEmailOutboxRepository) MarkSent(tenantID, id string, now time.Time) 
 
 // MarkRetry schedules another attempt.
 func (r *SQLEmailOutboxRepository) MarkRetry(tenantID, id string, nextRunAt time.Time, lastError string, now time.Time) error {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	query := `
 		UPDATE email_outbox
 		SET status = 'retry', next_run_at = ?, last_error = ?, updated_at = ?
 		WHERE id = ? AND status = 'sending'`
 
-	if _, err := r.db.Exec(query, nextRunAt.UTC(), nullable(lastError), now.UTC(), id); err != nil {
+	if _, err := r.db.ExecContext(ctx, query, nextRunAt.UTC(), nullable(lastError), now.UTC(), id); err != nil {
 		return fmt.Errorf("failed to mark email outbox row for retry: %w", err)
 	}
 	return nil
@@ -214,12 +230,15 @@ func (r *SQLEmailOutboxRepository) MarkRetry(tenantID, id string, nextRunAt time
 
 // MarkFailed gives the row up; its data is kept until the purge.
 func (r *SQLEmailOutboxRepository) MarkFailed(tenantID, id string, lastError string, now time.Time) error {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	query := `
 		UPDATE email_outbox
 		SET status = 'failed', last_error = ?, updated_at = ?
 		WHERE id = ? AND status = 'sending'`
 
-	if _, err := r.db.Exec(query, nullable(lastError), now.UTC(), id); err != nil {
+	if _, err := r.db.ExecContext(ctx, query, nullable(lastError), now.UTC(), id); err != nil {
 		return fmt.Errorf("failed to mark email outbox row failed: %w", err)
 	}
 	return nil
@@ -228,13 +247,16 @@ func (r *SQLEmailOutboxRepository) MarkFailed(tenantID, id string, lastError str
 // ResetStaleSending returns rows left in sending by a crash mid-send: to retry, due now,
 // or to failed once they have used every attempt.
 func (r *SQLEmailOutboxRepository) ResetStaleSending(tenantID string, claimedBefore time.Time, maxAttempts int, now time.Time) (int, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	query := `
 		UPDATE email_outbox
 		SET status = CASE WHEN attempts >= ? THEN 'failed' ELSE 'retry' END,
 		    next_run_at = ?, last_error = 'send interrupted (left in sending)', updated_at = ?
 		WHERE status = 'sending' AND claimed_at < ?`
 
-	res, err := r.db.Exec(query, maxAttempts, now.UTC(), now.UTC(), claimedBefore.UTC())
+	res, err := r.db.ExecContext(ctx, query, maxAttempts, now.UTC(), now.UTC(), claimedBefore.UTC())
 	if err != nil {
 		return 0, fmt.Errorf("failed to reset stale email outbox rows: %w", err)
 	}
@@ -243,7 +265,10 @@ func (r *SQLEmailOutboxRepository) ResetStaleSending(tenantID string, claimedBef
 
 // PurgeBefore deletes sent and failed rows last changed before the boundary.
 func (r *SQLEmailOutboxRepository) PurgeBefore(tenantID string, boundary time.Time) (int, error) {
-	res, err := r.db.Exec(`DELETE FROM email_outbox WHERE status IN ('sent','failed') AND updated_at < ?`, boundary.UTC())
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
+	res, err := r.db.ExecContext(ctx, `DELETE FROM email_outbox WHERE status IN ('sent','failed') AND updated_at < ?`, boundary.UTC())
 	if err != nil {
 		return 0, fmt.Errorf("failed to purge email outbox rows: %w", err)
 	}

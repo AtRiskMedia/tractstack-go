@@ -47,7 +47,7 @@ func setupImageDeleteTest(t *testing.T) (*ImageFileService, *tenant.Context, []s
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
-	if err := database.NewTableCreator().CreateSchema(db); err != nil {
+	if err := database.NewTableCreator().CreateSchema(t.Context(), db); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.Exec(`INSERT INTO files (id, filename, alt_description, url, src_set) VALUES ('f', 'f.webp', '', '/media/images/2026-12/f_1920px.webp', '/media/images/2026-12/f_1920px.webp 1920w, /media/images/2026-12/f_600px.webp 600w')`); err != nil {

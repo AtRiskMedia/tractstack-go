@@ -10,6 +10,8 @@ import (
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/fts"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/database"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/tursoretry"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 )
@@ -21,6 +23,7 @@ func RebuildFTS() error {
 	if err := config.Err(); err != nil {
 		return fmt.Errorf("invalid configuration (.env or environment):\n%w", err)
 	}
+	tursoretry.LimitHTTP()
 	loggerConfig := logging.DefaultLoggerConfig()
 	loggerConfig.OutputToFile = false // the log files belong to the server
 	loggerConfig.DefaultLevel = slog.LevelWarn
@@ -52,9 +55,12 @@ func RebuildFTS() error {
 }
 
 func rebuildTenantFTS(manager *tenant.Manager, tenantID string) (fts.Counts, error) {
+	dbCtx, cancel := database.StartupContext()
+	defer cancel()
+
 	ctx, err := manager.NewContextFromID(tenantID)
 	if err != nil {
 		return fts.Counts{}, err
 	}
-	return fts.Rebuild(ctx.Database.Conn)
+	return fts.Rebuild(dbCtx, ctx.Database.Conn)
 }

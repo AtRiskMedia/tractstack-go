@@ -9,6 +9,7 @@ import (
 
 	entity "github.com/AtRiskMedia/tractstack-go/internal/domain/entities/shopifywebhook"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/database"
 )
 
 const deliveryColumns = `webhook_id, topic, event_id, shop_domain, triggered_at, body, status, attempts, next_run_at, claimed_at, processed_at, last_error, received_at, updated_at`
@@ -47,12 +48,15 @@ func rowsAffected(res sql.Result) (int, error) {
 
 // Insert records a delivery once, keyed by its webhook id, like InsertWebhookEvent.
 func (r *SQLShopifyWebhookRepository) Insert(tenantID string, d *entity.Delivery) (bool, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	query := `
 		INSERT INTO shopify_webhooks (` + deliveryColumns + `)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(webhook_id) DO NOTHING`
 
-	res, err := r.db.Exec(
+	res, err := r.db.ExecContext(ctx,
 		query,
 		d.WebhookID,
 		d.Topic,
@@ -82,6 +86,9 @@ func (r *SQLShopifyWebhookRepository) Insert(tenantID string, d *entity.Delivery
 // FindDue lists the rows the worker must process now: order and refund topics first, so
 // a slow product sync never delays a payment, then oldest received first.
 func (r *SQLShopifyWebhookRepository) FindDue(tenantID string, now time.Time, limit int) ([]*entity.Delivery, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	query := `
 		SELECT ` + deliveryColumns + `
 		FROM shopify_webhooks
@@ -89,7 +96,7 @@ func (r *SQLShopifyWebhookRepository) FindDue(tenantID string, now time.Time, li
 		ORDER BY CASE WHEN topic LIKE 'orders/%' OR topic LIKE 'refunds/%' THEN 0 ELSE 1 END, received_at ASC
 		LIMIT ?`
 
-	rows, err := r.db.Query(query, now.UTC(), limit)
+	rows, err := r.db.QueryContext(ctx, query, now.UTC(), limit)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query due shopify webhooks: %w", err)
 	}
@@ -145,12 +152,15 @@ func (r *SQLShopifyWebhookRepository) FindDue(tenantID string, now time.Time, li
 // Claim moves a due row to processing, counting the attempt. Only one caller can move a
 // given row, so two workers on one database never both process it.
 func (r *SQLShopifyWebhookRepository) Claim(tenantID, webhookID string, now time.Time) (bool, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	query := `
 		UPDATE shopify_webhooks
 		SET status = 'processing', attempts = attempts + 1, claimed_at = ?, updated_at = ?
 		WHERE webhook_id = ? AND status IN (` + dueStatuses + `)`
 
-	res, err := r.db.Exec(query, now.UTC(), now.UTC(), webhookID)
+	res, err := r.db.ExecContext(ctx, query, now.UTC(), now.UTC(), webhookID)
 	if err != nil {
 		return false, fmt.Errorf("failed to claim shopify webhook: %w", err)
 	}
@@ -163,12 +173,15 @@ func (r *SQLShopifyWebhookRepository) Claim(tenantID, webhookID string, now time
 
 // MarkDone records the work and empties the body (sub-decision 1a (i)).
 func (r *SQLShopifyWebhookRepository) MarkDone(tenantID, webhookID string, now time.Time) error {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	query := `
 		UPDATE shopify_webhooks
 		SET status = 'done', body = '', processed_at = ?, last_error = NULL, updated_at = ?
 		WHERE webhook_id = ? AND status = 'processing'`
 
-	if _, err := r.db.Exec(query, now.UTC(), now.UTC(), webhookID); err != nil {
+	if _, err := r.db.ExecContext(ctx, query, now.UTC(), now.UTC(), webhookID); err != nil {
 		return fmt.Errorf("failed to mark shopify webhook done: %w", err)
 	}
 	return nil
@@ -176,12 +189,15 @@ func (r *SQLShopifyWebhookRepository) MarkDone(tenantID, webhookID string, now t
 
 // MarkRetry schedules another attempt.
 func (r *SQLShopifyWebhookRepository) MarkRetry(tenantID, webhookID string, nextRunAt time.Time, lastError string, now time.Time) error {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	query := `
 		UPDATE shopify_webhooks
 		SET status = 'retry', next_run_at = ?, last_error = ?, updated_at = ?
 		WHERE webhook_id = ? AND status = 'processing'`
 
-	if _, err := r.db.Exec(query, nextRunAt.UTC(), nullable(lastError), now.UTC(), webhookID); err != nil {
+	if _, err := r.db.ExecContext(ctx, query, nextRunAt.UTC(), nullable(lastError), now.UTC(), webhookID); err != nil {
 		return fmt.Errorf("failed to mark shopify webhook for retry: %w", err)
 	}
 	return nil
@@ -190,12 +206,15 @@ func (r *SQLShopifyWebhookRepository) MarkRetry(tenantID, webhookID string, next
 // MarkFailed gives the row up; its body is kept until the purge, so the admin can see
 // what failed.
 func (r *SQLShopifyWebhookRepository) MarkFailed(tenantID, webhookID string, lastError string, now time.Time) error {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	query := `
 		UPDATE shopify_webhooks
 		SET status = 'failed', processed_at = ?, last_error = ?, updated_at = ?
 		WHERE webhook_id = ? AND status = 'processing'`
 
-	if _, err := r.db.Exec(query, now.UTC(), nullable(lastError), now.UTC(), webhookID); err != nil {
+	if _, err := r.db.ExecContext(ctx, query, now.UTC(), nullable(lastError), now.UTC(), webhookID); err != nil {
 		return fmt.Errorf("failed to mark shopify webhook failed: %w", err)
 	}
 	return nil
@@ -204,13 +223,16 @@ func (r *SQLShopifyWebhookRepository) MarkFailed(tenantID, webhookID string, las
 // ResetStuck returns rows left in processing by a crash mid-work: to retry, due now, or
 // to failed once they have used every attempt (attempts count at claim).
 func (r *SQLShopifyWebhookRepository) ResetStuck(tenantID string, claimedBefore time.Time, maxAttempts int, now time.Time) (int, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	query := `
 		UPDATE shopify_webhooks
 		SET status = CASE WHEN attempts >= ? THEN 'failed' ELSE 'retry' END,
 		    next_run_at = ?, last_error = 'processing interrupted (left in processing)', updated_at = ?
 		WHERE status = 'processing' AND claimed_at < ?`
 
-	res, err := r.db.Exec(query, maxAttempts, now.UTC(), now.UTC(), claimedBefore.UTC())
+	res, err := r.db.ExecContext(ctx, query, maxAttempts, now.UTC(), now.UTC(), claimedBefore.UTC())
 	if err != nil {
 		return 0, fmt.Errorf("failed to reset stuck shopify webhooks: %w", err)
 	}
@@ -219,7 +241,10 @@ func (r *SQLShopifyWebhookRepository) ResetStuck(tenantID string, claimedBefore 
 
 // PurgeBefore deletes done and failed rows last changed before the boundary.
 func (r *SQLShopifyWebhookRepository) PurgeBefore(tenantID string, boundary time.Time) (int, error) {
-	res, err := r.db.Exec(`DELETE FROM shopify_webhooks WHERE status IN ('done','failed') AND updated_at < ?`, boundary.UTC())
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
+	res, err := r.db.ExecContext(ctx, `DELETE FROM shopify_webhooks WHERE status IN ('done','failed') AND updated_at < ?`, boundary.UTC())
 	if err != nil {
 		return 0, fmt.Errorf("failed to purge shopify webhooks: %w", err)
 	}

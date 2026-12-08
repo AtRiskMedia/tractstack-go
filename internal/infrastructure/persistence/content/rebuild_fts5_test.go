@@ -93,7 +93,7 @@ func TestRebuildStoresWhatSavesStore(t *testing.T) {
 		if _, err := f.db.Exec(damage); err != nil {
 			t.Fatal(err)
 		}
-		counts, err := fts.Rebuild(f.db)
+		counts, err := fts.Rebuild(t.Context(), f.db)
 		if err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
@@ -113,7 +113,7 @@ func TestFailedRebuildChangesNothing(t *testing.T) {
 	if _, err := f.db.Exec(`INSERT INTO resources (id, title, slug, oneliner, options_payload) VALUES ('broken', 'B', 'b', '', '{')`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := fts.Rebuild(f.db); err == nil || !strings.Contains(err.Error(), "broken") {
+	if _, err := fts.Rebuild(t.Context(), f.db); err == nil || !strings.Contains(err.Error(), "broken") {
 		t.Fatalf("err = %v, want one that names the resource", err)
 	}
 	if !maps.Equal(f.searchRows(t), before) {
@@ -127,7 +127,7 @@ func TestRebuildKeepsSavesMadeMeanwhile(t *testing.T) {
 	var wg sync.WaitGroup
 	wg.Go(func() {
 		for range 10 {
-			if _, err := fts.Rebuild(f.db); err != nil {
+			if _, err := fts.Rebuild(t.Context(), f.db); err != nil {
 				t.Error(err)
 			}
 		}

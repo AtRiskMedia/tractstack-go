@@ -29,6 +29,9 @@ func NewContentMapBuilder(db *database.DB, logger *logging.ChanneledLogger) *Con
 
 // BuildContentMap executes single UNION query to build complete content map
 func (cmb *ContentMapBuilder) BuildContentMap(tenantID string) ([]*content.MapItem, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	start := time.Now()
 	cmb.logger.Database().Debug("Starting content map build", "tenantID", tenantID)
 
@@ -200,7 +203,7 @@ func (cmb *ContentMapBuilder) BuildContentMap(tenantID string) ([]*content.MapIt
 
 	cmb.logger.Database().Debug("Executing content map UNION query")
 
-	rows, err := cmb.db.Query(query)
+	rows, err := cmb.db.QueryContext(ctx, query)
 	if err != nil {
 		cmb.logger.Database().Error("Content map UNION query failed", "error", err.Error(), "tenantID", tenantID)
 		return nil, fmt.Errorf("failed to execute content map query: %w", err)

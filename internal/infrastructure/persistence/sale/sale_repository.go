@@ -12,6 +12,7 @@ import (
 	bookingEntity "github.com/AtRiskMedia/tractstack-go/internal/domain/entities/booking"
 	saleEntity "github.com/AtRiskMedia/tractstack-go/internal/domain/entities/sale"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/database"
 )
 
 // SQLSaleRepository implements the sale repository interface using SQLite.
@@ -33,6 +34,9 @@ func NewSaleRepository(db *sql.DB, logger *logging.ChanneledLogger) *SQLSaleRepo
 // order-id scheme keeps its id and is updated in place. A refunded or cancelled sale
 // keeps its status.
 func (r *SQLSaleRepository) UpsertByShopifyOrderID(tenantID string, s *saleEntity.Sale) error {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	productsJSON, err := json.Marshal(s.Products)
 	if err != nil {
 		return fmt.Errorf("failed to marshal sale products: %w", err)
@@ -59,7 +63,7 @@ func (r *SQLSaleRepository) UpsertByShopifyOrderID(tenantID string, s *saleEntit
 			products = excluded.products,
 			appointment_intent = excluded.appointment_intent`
 
-	if _, err := r.db.Exec(
+	if _, err := r.db.ExecContext(ctx,
 		query,
 		s.ID,
 		traceID,
@@ -100,6 +104,9 @@ func (r *SQLSaleRepository) FindByShopifyOrderID(tenantID, orderID string) (*sal
 }
 
 func (r *SQLSaleRepository) findOne(query string, arg string) (*saleEntity.Sale, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	var s saleEntity.Sale
 	var traceID sql.NullString
 	var leadID sql.NullString
@@ -108,7 +115,7 @@ func (r *SQLSaleRepository) findOne(query string, arg string) (*saleEntity.Sale,
 	var productsJSON string
 	var appointmentIntent int
 
-	err := r.db.QueryRow(query, arg).Scan(
+	err := r.db.QueryRowContext(ctx, query, arg).Scan(
 		&s.ID,
 		&traceID,
 		&leadID,
@@ -148,6 +155,9 @@ func (r *SQLSaleRepository) findOne(query string, arg string) (*saleEntity.Sale,
 // refunded total and status from every refund recorded for it, in one transaction, so a
 // refund delivered twice is counted once.
 func (r *SQLSaleRepository) ApplyRefund(tenantID, orderID, refundID string, amounts []string, now time.Time) (*saleEntity.Sale, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	refund := zeroAmount()
 	for _, raw := range amounts {
 		amount, err := parseMinorAmount(raw)
@@ -157,7 +167,7 @@ func (r *SQLSaleRepository) ApplyRefund(tenantID, orderID, refundID string, amou
 		refund = refund.plus(amount)
 	}
 
-	tx, err := r.db.Begin()
+	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to begin refund transaction: %w", err)
 	}
@@ -168,19 +178,19 @@ func (r *SQLSaleRepository) ApplyRefund(tenantID, orderID, refundID string, amou
 	}()
 
 	var totalRaw, status string
-	err = tx.QueryRow(`SELECT total_amount, status FROM sales WHERE shopify_order_id = ?`, orderID).Scan(&totalRaw, &status)
+	err = tx.QueryRowContext(ctx, `SELECT total_amount, status FROM sales WHERE shopify_order_id = ?`, orderID).Scan(&totalRaw, &status)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to read sale for refund: %w", err)
 	}
-	if _, err := tx.Exec(`INSERT INTO sale_refunds (refund_id, shopify_order_id, amount, created_at) VALUES (?, ?, ?, ?) ON CONFLICT(refund_id) DO NOTHING`,
+	if _, err := tx.ExecContext(ctx, `INSERT INTO sale_refunds (refund_id, shopify_order_id, amount, created_at) VALUES (?, ?, ?, ?) ON CONFLICT(refund_id) DO NOTHING`,
 		refundID, orderID, refund.format(refund.scale), now.UTC()); err != nil {
 		return nil, fmt.Errorf("failed to record refund: %w", err)
 	}
 
-	rows, err := tx.Query(`SELECT amount FROM sale_refunds WHERE shopify_order_id = ?`, orderID)
+	rows, err := tx.QueryContext(ctx, `SELECT amount FROM sale_refunds WHERE shopify_order_id = ?`, orderID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read refunds: %w", err)
 	}
@@ -198,6 +208,9 @@ func (r *SQLSaleRepository) ApplyRefund(tenantID, orderID, refundID string, amou
 		}
 		refunded = refunded.plus(amount)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("failed to read refunds: %w", err)
+	}
 	if err := rows.Close(); err != nil {
 		return nil, fmt.Errorf("failed to read refunds: %w", err)
 	}
@@ -207,7 +220,7 @@ func (r *SQLSaleRepository) ApplyRefund(tenantID, orderID, refundID string, amou
 		return nil, fmt.Errorf("sale total of order %s: %w", orderID, err)
 	}
 	newStatus := refundStatus(saleEntity.SaleStatus(status), refunded, total)
-	if _, err := tx.Exec(`UPDATE sales SET refunded_amount = ?, status = ? WHERE shopify_order_id = ?`,
+	if _, err := tx.ExecContext(ctx, `UPDATE sales SET refunded_amount = ?, status = ? WHERE shopify_order_id = ?`,
 		refunded.format(max(refunded.scale, total.scale)), string(newStatus), orderID); err != nil {
 		return nil, fmt.Errorf("failed to update refunded sale: %w", err)
 	}
@@ -232,7 +245,10 @@ func refundStatus(current saleEntity.SaleStatus, refunded, total minorAmount) sa
 
 // MarkCancelled sets the order's sale to CANCELLED.
 func (r *SQLSaleRepository) MarkCancelled(tenantID, orderID string) (bool, error) {
-	res, err := r.db.Exec(`UPDATE sales SET status = ? WHERE shopify_order_id = ?`, string(saleEntity.SaleStatusCancelled), orderID)
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
+	res, err := r.db.ExecContext(ctx, `UPDATE sales SET status = ? WHERE shopify_order_id = ?`, string(saleEntity.SaleStatusCancelled), orderID)
 	if err != nil {
 		return false, fmt.Errorf("failed to cancel sale: %w", err)
 	}
@@ -245,8 +261,11 @@ func (r *SQLSaleRepository) MarkCancelled(tenantID, orderID string) (bool, error
 
 // FindAllPaginatedWithBooking lists sales with sale-level lead and nested booking data.
 func (r *SQLSaleRepository) FindAllPaginatedWithBooking(tenantID string, limit, offset int) ([]*saleEntity.SaleListItem, int, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	var count int
-	if err := r.db.QueryRow(`SELECT COUNT(*) FROM sales`).Scan(&count); err != nil {
+	if err := r.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sales`).Scan(&count); err != nil {
 		return nil, 0, fmt.Errorf("failed to count sales: %w", err)
 	}
 
@@ -264,7 +283,7 @@ func (r *SQLSaleRepository) FindAllPaginatedWithBooking(tenantID string, limit, 
 		ORDER BY s.created_at DESC
 		LIMIT ? OFFSET ?`
 
-	rows, err := r.db.Query(query, limit, offset)
+	rows, err := r.db.QueryContext(ctx, query, limit, offset)
 	if err != nil {
 		return nil, 0, fmt.Errorf("failed to query paginated sales: %w", err)
 	}
@@ -292,6 +311,9 @@ func (r *SQLSaleRepository) FindAllPaginatedWithBooking(tenantID string, limit, 
 
 // GetMetrics calculates paid receipt aggregates for the Shopify dashboard.
 func (r *SQLSaleRepository) GetMetrics(tenantID string, now time.Time) (*saleEntity.SaleMetrics, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	monthStart := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, now.Location())
 	yearStart := time.Date(now.Year(), 1, 1, 0, 0, 0, 0, now.Location())
 	metrics := &saleEntity.SaleMetrics{
@@ -315,7 +337,7 @@ func (r *SQLSaleRepository) GetMetrics(tenantID string, now time.Time) (*saleEnt
 			COALESCE(SUM(CASE WHEN status IN ('PAID', 'PARTIALLY_REFUNDED') AND created_at >= ? AND booking_id IS NULL AND appointment_intent = 1 THEN 1 ELSE 0 END), 0) AS orphan_orders_month
 		FROM sales`
 
-	if err := r.db.QueryRow(countQuery, monthStart, yearStart, monthStart, monthStart, monthStart).Scan(
+	if err := r.db.QueryRowContext(ctx, countQuery, monthStart, yearStart, monthStart, monthStart, monthStart).Scan(
 		&metrics.PaidOrdersMonth,
 		&metrics.PaidOrdersYear,
 		&metrics.PaidOrdersAllTime,
@@ -327,7 +349,7 @@ func (r *SQLSaleRepository) GetMetrics(tenantID string, now time.Time) (*saleEnt
 		return nil, fmt.Errorf("failed to fetch sales count metrics: %w", err)
 	}
 
-	rows, err := r.db.Query(`
+	rows, err := r.db.QueryContext(ctx, `
 		SELECT id, total_amount, refunded_amount, status, products, created_at
 		FROM sales
 		WHERE status IN ('PAID', 'PARTIALLY_REFUNDED')`)

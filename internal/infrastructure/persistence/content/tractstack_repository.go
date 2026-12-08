@@ -10,6 +10,7 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/entities/content"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/interfaces"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/database"
 	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 )
 
@@ -114,12 +115,15 @@ func (r *TractStackRepository) FindByIDs(tenantID string, ids []string) ([]*cont
 
 // Store saves a new TractStack node into the persistence layer.
 func (r *TractStackRepository) Store(tenantID string, tractStack *content.TractStackNode) error {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	query := `INSERT INTO tractstacks (id, title, slug, social_image_path) VALUES (?, ?, ?, ?)`
 
 	start := time.Now()
 	r.logger.Database().Debug("Executing tractstack insert", "id", tractStack.ID)
 
-	_, err := r.db.Exec(query, tractStack.ID, tractStack.Title, tractStack.Slug, tractStack.SocialImagePath)
+	_, err := r.db.ExecContext(ctx, query, tractStack.ID, tractStack.Title, tractStack.Slug, tractStack.SocialImagePath)
 	if err != nil {
 		r.logger.Database().Error("Tractstack insert failed", "error", err.Error(), "id", tractStack.ID)
 		return fmt.Errorf("failed to insert tractstack: %w", err)
@@ -136,14 +140,18 @@ func (r *TractStackRepository) Store(tenantID string, tractStack *content.TractS
 
 // Update modifies an existing TractStack node in the persistence layer.
 func (r *TractStackRepository) Update(tenantID string, tractStack *content.TractStackNode) error {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	query := `UPDATE tractstacks SET title = ?, slug = ?, social_image_path = ? WHERE id = ?`
 
 	start := time.Now()
 	r.logger.Database().Debug("Executing tractstack update", "id", tractStack.ID)
 
-	_, err := r.db.Exec(query, tractStack.Title, tractStack.Slug, tractStack.SocialImagePath, tractStack.ID)
+	_, err := r.db.ExecContext(ctx, query, tractStack.Title, tractStack.Slug, tractStack.SocialImagePath, tractStack.ID)
 	if err != nil {
 		r.logger.Database().Error("Tractstack update failed", "error", err.Error(), "id", tractStack.ID)
+		r.cache.InvalidateTractStack(tenantID, tractStack.ID) // the write may have landed
 		return fmt.Errorf("failed to update tractstack: %w", err)
 	}
 
@@ -168,6 +176,7 @@ func (r *TractStackRepository) Delete(tenantID, id string) error {
 		[]string{`SELECT id, title FROM storyfragments WHERE tractstack_id = ? ORDER BY title`}, nil)
 	if err != nil {
 		r.logger.Database().Error("Tractstack delete failed", "error", err.Error(), "id", id)
+		r.cache.InvalidateTractStack(tenantID, id) // the write may have landed
 		return fmt.Errorf("failed to delete tractstack: %w", err)
 	}
 
@@ -180,12 +189,15 @@ func (r *TractStackRepository) Delete(tenantID, id string) error {
 }
 
 func (r *TractStackRepository) loadAllIDsFromDB() ([]string, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	query := `SELECT id FROM tractstacks ORDER BY title`
 
 	start := time.Now()
 	r.logger.Database().Debug("Loading all tractstack IDs from database")
 
-	rows, err := r.db.Query(query)
+	rows, err := r.db.QueryContext(ctx, query)
 	if err != nil {
 		r.logger.Database().Error("Failed to query tractstack IDs", "error", err.Error())
 		return nil, fmt.Errorf("failed to query tractstacks: %w", err)
@@ -214,12 +226,15 @@ func (r *TractStackRepository) loadAllIDsFromDB() ([]string, error) {
 }
 
 func (r *TractStackRepository) loadFromDB(id string) (*content.TractStackNode, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	query := `SELECT id, title, slug, social_image_path FROM tractstacks WHERE id = ?`
 
 	start := time.Now()
 	r.logger.Database().Debug("Loading tractstack from database", "id", id)
 
-	row := r.db.QueryRow(query, id)
+	row := r.db.QueryRowContext(ctx, query, id)
 
 	var ts content.TractStackNode
 	var socialImagePath sql.NullString
@@ -249,6 +264,9 @@ func (r *TractStackRepository) loadFromDB(id string) (*content.TractStackNode, e
 }
 
 func (r *TractStackRepository) loadMultipleFromDB(ids []string) ([]*content.TractStackNode, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	if len(ids) == 0 {
 		return []*content.TractStackNode{}, nil
 	}
@@ -266,7 +284,7 @@ func (r *TractStackRepository) loadMultipleFromDB(ids []string) ([]*content.Trac
 	start := time.Now()
 	r.logger.Database().Debug("Loading multiple tractstacks from database", "count", len(ids))
 
-	rows, err := r.db.Query(query, args...)
+	rows, err := r.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		r.logger.Database().Error("Failed to query multiple tractstacks", "error", err.Error(), "count", len(ids))
 		return nil, fmt.Errorf("failed to query tractstacks: %w", err)
@@ -305,13 +323,16 @@ func (r *TractStackRepository) loadMultipleFromDB(ids []string) ([]*content.Trac
 }
 
 func (r *TractStackRepository) getIDBySlugFromDB(slug string) (string, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	query := `SELECT id FROM tractstacks WHERE slug = ? LIMIT 1`
 
 	start := time.Now()
 	r.logger.Database().Debug("Loading tractstack ID by slug from database", "slug", slug)
 
 	var id string
-	err := r.db.QueryRow(query, slug).Scan(&id)
+	err := r.db.QueryRowContext(ctx, query, slug).Scan(&id)
 	if err == sql.ErrNoRows {
 		r.logger.Database().Debug("Tractstack not found by slug", "slug", slug)
 		return "", nil

@@ -5,7 +5,6 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"log"
 	"strings"
 	"time"
 
@@ -93,9 +92,12 @@ func (s *SessionService) ProcessVisitRequest(req *VisitRequest, storyfragmentID 
 
 	// A session this server lost (a restart): the same visitor, with their answers
 	if req.FingerprintToken != "" {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if RestoreVisitorSession(ctx, tenantCtx, s.logger, sessionID, req.FingerprintToken) {
+		found, err := RestoreVisitorSession(tenantCtx, s.logger, sessionID, req.FingerprintToken)
+		if err != nil {
+			// Not knowing is not a new visitor: the browser asks again and keeps its token.
+			return &SessionResult{Success: false, Error: "failed to look up the visitor"}
+		}
+		if found {
 			if restored, exists := tenantCtx.CacheManager.GetSession(tenantCtx.TenantID, sessionID); exists {
 				return s.processExistingSession(restored, sessionID, storyfragmentID, consentValue, tenantCtx)
 			}
@@ -164,7 +166,9 @@ func (s *SessionService) processSessionWarming(sessionID, consent string, tenant
 		HeldBadges:    make(map[string]string),
 		LastActivity:  time.Now().UTC(),
 	})
-	s.updateCacheStates(tenantCtx, sessionID, fingerprintID, visitID, nil)
+	if err := s.updateCacheStates(tenantCtx, sessionID, fingerprintID, visitID, nil); err != nil {
+		return &SessionResult{Success: false, Error: "failed to create session"}
+	}
 
 	return &SessionResult{
 		Success:          true,
@@ -240,7 +244,7 @@ func (s *SessionService) CreateFingerprint(fingerprintID string, leadID *string,
 }
 
 // FindFingerprintByLeadID looks up a fingerprint ID associated with a lead.
-func (s *SessionService) FindFingerprintByLeadID(leadID string, tenantCtx *tenant.Context) *string {
+func (s *SessionService) FindFingerprintByLeadID(leadID string, tenantCtx *tenant.Context) (*string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
@@ -248,13 +252,12 @@ func (s *SessionService) FindFingerprintByLeadID(leadID string, tenantCtx *tenan
 	query := `SELECT id FROM fingerprints WHERE lead_id = ? LIMIT 1`
 	err := tenantCtx.Database.Conn.QueryRowContext(ctx, query, leadID).Scan(&fingerprintID)
 	if err == sql.ErrNoRows {
-		return nil
+		return nil, nil
 	}
 	if err != nil {
-		log.Printf("Error finding fingerprint by lead ID: %v", err)
-		return nil
+		return nil, fmt.Errorf("failed to find the lead's fingerprint: %w", err)
 	}
-	return &fingerprintID
+	return &fingerprintID, nil
 }
 
 // GetLeadByFingerprint retrieves the lead associated with a fingerprint.
@@ -445,7 +448,11 @@ func (s *SessionService) HandleProfileSession(tenantCtx *tenant.Context, profile
 
 	var fingerprintID string
 
-	if existingFpID := s.FindFingerprintByLeadID(profile.LeadID, tenantCtx); existingFpID != nil {
+	existingFpID, err := s.FindFingerprintByLeadID(profile.LeadID, tenantCtx)
+	if err != nil {
+		return nil, err
+	}
+	if existingFpID != nil {
 		fingerprintID = *existingFpID
 		s.logger.Auth().Debug("HandleProfileSession EXISTING_FINGERPRINT_FOUND",
 			"sessionId", sessionID,
@@ -467,7 +474,9 @@ func (s *SessionService) HandleProfileSession(tenantCtx *tenant.Context, profile
 		}
 	}
 
+	isNew := true
 	if err := s.CreateFingerprint(fingerprintID, &profile.LeadID, tenantCtx); err != nil {
+		isNew = false
 		if !strings.Contains(err.Error(), "UNIQUE constraint failed") {
 			s.logger.Auth().Debug("HandleProfileSession CREATE_FINGERPRINT_FAILED",
 				"sessionId", sessionID,
@@ -508,6 +517,40 @@ func (s *SessionService) HandleProfileSession(tenantCtx *tenant.Context, profile
 			"newVisitId", visitID)
 	}
 
+	heldBeliefsCount := 0
+	touched := tenantCtx.CacheManager.UpdateFingerprintState(tenantCtx.TenantID, fingerprintID, func(next *types.FingerprintState) bool {
+		next.LastActivity = time.Now().UTC()
+		heldBeliefsCount = len(next.HeldBeliefs)
+		return true
+	})
+	if touched {
+		s.logger.Auth().Debug("HandleProfileSession PRESERVED_EXISTING_BELIEFS",
+			"fingerprintId", fingerprintID,
+			"existingBeliefCount", heldBeliefsCount)
+	} else {
+		// Cache miss - load the stored beliefs; a fingerprint made just now holds none.
+		beliefs := make(map[string][]string)
+		if !isNew {
+			loadedBeliefs, err := tenantCtx.EventRepo().LoadFingerprintBeliefs(fingerprintID)
+			if err != nil {
+				return nil, fmt.Errorf("failed to load the visitor's stored answers: %w", err)
+			}
+			beliefs = loadedBeliefs
+			s.logger.Auth().Debug("HandleProfileSession LOADED_DB_BELIEFS",
+				"fingerprintId", fingerprintID,
+				"beliefCount", len(beliefs))
+		}
+
+		tenantCtx.CacheManager.SetFingerprintState(tenantCtx.TenantID, &types.FingerprintState{
+			FingerprintID: fingerprintID,
+			LeadID:        &profile.LeadID,
+			HeldBeliefs:   beliefs,
+			HeldBadges:    make(map[string]string),
+			LastActivity:  time.Now().UTC(),
+		})
+		heldBeliefsCount = len(beliefs)
+	}
+
 	sessionData := &types.SessionData{
 		SessionID:     sessionID,
 		FingerprintID: fingerprintID,
@@ -525,44 +568,6 @@ func (s *SessionService) HandleProfileSession(tenantCtx *tenant.Context, profile
 		"leadId", profile.LeadID,
 		"fingerprintId", fingerprintID,
 		"visitId", visitID)
-
-	heldBeliefsCount := 0
-	touched := tenantCtx.CacheManager.UpdateFingerprintState(tenantCtx.TenantID, fingerprintID, func(next *types.FingerprintState) bool {
-		next.LastActivity = time.Now().UTC()
-		heldBeliefsCount = len(next.HeldBeliefs)
-		return true
-	})
-	if touched {
-		s.logger.Auth().Debug("HandleProfileSession PRESERVED_EXISTING_BELIEFS",
-			"fingerprintId", fingerprintID,
-			"existingBeliefCount", heldBeliefsCount)
-	} else {
-		// Cache miss - load beliefs from database if this is an existing user
-		beliefs := make(map[string][]string)
-		if profile.LeadID != "" {
-			loadedBeliefs, err := tenantCtx.EventRepo().LoadFingerprintBeliefs(fingerprintID)
-			if err != nil {
-				s.logger.Auth().Debug("HandleProfileSession FAILED_TO_LOAD_DB_BELIEFS",
-					"error", err.Error(),
-					"fingerprintId", fingerprintID,
-					"leadId", profile.LeadID)
-			} else {
-				beliefs = loadedBeliefs
-				s.logger.Auth().Debug("HandleProfileSession LOADED_DB_BELIEFS",
-					"fingerprintId", fingerprintID,
-					"beliefCount", len(beliefs))
-			}
-		}
-
-		tenantCtx.CacheManager.SetFingerprintState(tenantCtx.TenantID, &types.FingerprintState{
-			FingerprintID: fingerprintID,
-			LeadID:        &profile.LeadID,
-			HeldBeliefs:   beliefs,
-			HeldBadges:    make(map[string]string),
-			LastActivity:  time.Now().UTC(),
-		})
-		heldBeliefsCount = len(beliefs)
-	}
 
 	s.logger.Auth().Debug("HandleProfileSession FINGERPRINT_CACHE_UPDATED",
 		"sessionId", sessionID,
@@ -596,22 +601,26 @@ func (s *SessionService) HandleProfileSession(tenantCtx *tenant.Context, profile
 	}, nil
 }
 
-func (s *SessionService) updateCacheStates(tenantCtx *tenant.Context, sessionID, fingerprintID, visitID string, leadID *string) {
-	CacheVisitorSession(tenantCtx, s.logger, sessionID, fingerprintID, visitID, leadID)
+func (s *SessionService) updateCacheStates(tenantCtx *tenant.Context, sessionID, fingerprintID, visitID string, leadID *string) error {
+	return CacheVisitorSession(tenantCtx, s.logger, sessionID, fingerprintID, visitID, leadID)
 }
 
 // RestoreVisitorSession brings back a session that is not in memory from the visitor's
 // signed fingerprint token: the same fingerprint, its latest visit and its stored
 // beliefs. An unsigned or tampered token is ignored without a query. It reports whether
-// the session was restored.
-func RestoreVisitorSession(ctx context.Context, tenantCtx *tenant.Context, logger *logging.ChanneledLogger, sessionID, fingerprintToken string) bool {
+// the session was restored. An error means the database did not answer: the visitor may
+// be known, and nothing is cached.
+func RestoreVisitorSession(tenantCtx *tenant.Context, logger *logging.ChanneledLogger, sessionID, fingerprintToken string) (bool, error) {
 	if tenantCtx.Database == nil || tenantCtx.Config == nil {
-		return false
+		return false, nil
 	}
 	fingerprintID, signed := security.VerifyFingerprintToken(tenantCtx.TenantID, fingerprintToken, tenantCtx.Config.JWTSecret)
 	if !signed {
-		return false
+		return false, nil
 	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 
 	var dbLeadID sql.NullString
 	var latestVisitID string
@@ -622,30 +631,38 @@ func RestoreVisitorSession(ctx context.Context, tenantCtx *tenant.Context, logge
 		WHERE f.id = ?
 		ORDER BY v.created_at DESC
 		LIMIT 1`
-	if err := tenantCtx.Database.Conn.QueryRowContext(ctx, query, fingerprintID).Scan(&dbLeadID, &latestVisitID); err != nil {
-		return false
+	err := tenantCtx.Database.Conn.QueryRowContext(ctx, query, fingerprintID).Scan(&dbLeadID, &latestVisitID)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	if err != nil {
+		logger.Auth().Error("Failed to look up a returning visitor", "error", err, "fingerprintId", fingerprintID, "tenantId", tenantCtx.TenantID)
+		return false, fmt.Errorf("failed to look up the visitor: %w", err)
 	}
 
 	var leadID *string
 	if dbLeadID.Valid && dbLeadID.String != "" {
 		leadID = &dbLeadID.String
 	}
-	CacheVisitorSession(tenantCtx, logger, sessionID, fingerprintID, latestVisitID, leadID)
+	if err := CacheVisitorSession(tenantCtx, logger, sessionID, fingerprintID, latestVisitID, leadID); err != nil {
+		return false, err
+	}
 
 	logger.Tenant().Info("Restored session from fingerprint token",
 		"sessionId", sessionID,
 		"fingerprintId", fingerprintID,
 		"visitId", latestVisitID,
 		"tenantId", tenantCtx.TenantID)
-	return true
+	return true, nil
 }
 
 // CacheVisitorSession puts a visitor's session in the cache together with everything a
 // session needs: the fingerprint's belief state (kept when it is already cached; else
 // created, with the visitor's stored beliefs loaded from the database) and the visit
 // state. Every path that makes or restores a session goes through it, so a session
-// never exists without its belief state.
-func CacheVisitorSession(tenantCtx *tenant.Context, logger *logging.ChanneledLogger, sessionID, fingerprintID, visitID string, leadID *string) {
+// never exists without its belief state. When the stored beliefs cannot be read it caches
+// nothing: the visitor would go on without their answers.
+func CacheVisitorSession(tenantCtx *tenant.Context, logger *logging.ChanneledLogger, sessionID, fingerprintID, visitID string, leadID *string) error {
 	cacheManager := tenantCtx.CacheManager
 
 	sessionData := &types.SessionData{
@@ -659,8 +676,6 @@ func CacheVisitorSession(tenantCtx *tenant.Context, logger *logging.ChanneledLog
 		IsExpired:     false,
 	}
 
-	cacheManager.SetSession(tenantCtx.TenantID, sessionData)
-
 	touched := cacheManager.UpdateFingerprintState(tenantCtx.TenantID, fingerprintID, func(next *types.FingerprintState) bool {
 		next.LastActivity = time.Now().UTC()
 		return true
@@ -672,12 +687,11 @@ func CacheVisitorSession(tenantCtx *tenant.Context, logger *logging.ChanneledLog
 			logger.Auth().Error("Failed to load fingerprint beliefs from database",
 				"error", err.Error(),
 				"fingerprintId", fingerprintID)
-			beliefs = make(map[string][]string)
-		} else {
-			logger.Auth().Debug("Loaded fingerprint beliefs from database",
-				"fingerprintId", fingerprintID,
-				"beliefCount", len(beliefs))
+			return fmt.Errorf("failed to load the visitor's stored answers: %w", err)
 		}
+		logger.Auth().Debug("Loaded fingerprint beliefs from database",
+			"fingerprintId", fingerprintID,
+			"beliefCount", len(beliefs))
 
 		cacheManager.SetFingerprintState(tenantCtx.TenantID, &types.FingerprintState{
 			FingerprintID: fingerprintID,
@@ -688,6 +702,8 @@ func CacheVisitorSession(tenantCtx *tenant.Context, logger *logging.ChanneledLog
 		})
 	}
 
+	cacheManager.SetSession(tenantCtx.TenantID, sessionData)
+
 	visitState := &types.VisitState{
 		VisitID:       visitID,
 		FingerprintID: fingerprintID,
@@ -696,4 +712,5 @@ func CacheVisitorSession(tenantCtx *tenant.Context, logger *logging.ChanneledLog
 		LastActivity:  time.Now().UTC(),
 	}
 	cacheManager.SetVisitState(tenantCtx.TenantID, visitState)
+	return nil
 }

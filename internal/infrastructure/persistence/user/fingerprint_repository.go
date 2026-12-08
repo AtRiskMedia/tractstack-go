@@ -28,6 +28,9 @@ func NewSQLFingerprintRepository(db *database.DB, logger *logging.ChanneledLogge
 
 // FindByID retrieves a Fingerprint by its unique identifier.
 func (r *SQLFingerprintRepository) FindByID(id string) (*user.Fingerprint, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	const query = `
 		SELECT id, lead_id, created_at
 		FROM fingerprints 
@@ -36,7 +39,7 @@ func (r *SQLFingerprintRepository) FindByID(id string) (*user.Fingerprint, error
 	start := time.Now()
 	r.logger.Database().Debug("Loading fingerprint by ID", "id", id)
 
-	row := r.db.QueryRow(query, id)
+	row := r.db.QueryRowContext(ctx, query, id)
 	fingerprint, err := r.scanFingerprint(row)
 	if err != nil {
 		if err == sql.ErrNoRows {
@@ -60,6 +63,9 @@ func (r *SQLFingerprintRepository) FindByID(id string) (*user.Fingerprint, error
 
 // FindByLeadID retrieves a Fingerprint associated with a specific Lead.
 func (r *SQLFingerprintRepository) FindByLeadID(leadID string) (*user.Fingerprint, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	const query = `
 		SELECT id, lead_id, created_at
 		FROM fingerprints 
@@ -69,7 +75,7 @@ func (r *SQLFingerprintRepository) FindByLeadID(leadID string) (*user.Fingerprin
 	start := time.Now()
 	r.logger.Database().Debug("Loading fingerprint by lead ID", "leadId", leadID)
 
-	row := r.db.QueryRow(query, leadID)
+	row := r.db.QueryRowContext(ctx, query, leadID)
 	fingerprint, err := r.scanFingerprint(row)
 	if err != nil {
 		if err == sql.ErrNoRows {
@@ -93,6 +99,9 @@ func (r *SQLFingerprintRepository) FindByLeadID(leadID string) (*user.Fingerprin
 
 // Create saves a new Fingerprint to the database.
 func (r *SQLFingerprintRepository) Create(fingerprint *user.Fingerprint) error {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	const query = `
 		INSERT INTO fingerprints (id, lead_id, created_at)
 		VALUES (?, ?, ?)`
@@ -100,7 +109,7 @@ func (r *SQLFingerprintRepository) Create(fingerprint *user.Fingerprint) error {
 	start := time.Now()
 	r.logger.Database().Debug("Executing fingerprint insert", "id", fingerprint.ID, "leadId", fingerprint.LeadID)
 
-	_, err := r.db.Exec(
+	_, err := r.db.ExecContext(ctx,
 		query,
 		fingerprint.ID,
 		fingerprint.LeadID,
@@ -122,6 +131,9 @@ func (r *SQLFingerprintRepository) Create(fingerprint *user.Fingerprint) error {
 
 // LinkToLead associates a Fingerprint with a Lead by updating the lead_id.
 func (r *SQLFingerprintRepository) LinkToLead(fingerprintID, leadID string) error {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	const query = `
 		UPDATE fingerprints 
 		SET lead_id = ?
@@ -130,7 +142,7 @@ func (r *SQLFingerprintRepository) LinkToLead(fingerprintID, leadID string) erro
 	start := time.Now()
 	r.logger.Database().Debug("Executing fingerprint link to lead", "fingerprintId", fingerprintID, "leadId", leadID)
 
-	_, err := r.db.Exec(query, leadID, fingerprintID)
+	_, err := r.db.ExecContext(ctx, query, leadID, fingerprintID)
 	if err != nil {
 		r.logger.Database().Error("Fingerprint link to lead failed", "error", err.Error(), "fingerprintId", fingerprintID, "leadId", leadID)
 		return err
@@ -147,6 +159,9 @@ func (r *SQLFingerprintRepository) LinkToLead(fingerprintID, leadID string) erro
 
 // Exists checks if a Fingerprint with the given ID exists.
 func (r *SQLFingerprintRepository) Exists(fingerprintID string) (bool, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	const query = `
 		SELECT 1 FROM fingerprints 
 		WHERE id = ? 
@@ -156,7 +171,7 @@ func (r *SQLFingerprintRepository) Exists(fingerprintID string) (bool, error) {
 	r.logger.Database().Debug("Checking fingerprint existence", "fingerprintId", fingerprintID)
 
 	var exists int
-	err := r.db.QueryRow(query, fingerprintID).Scan(&exists)
+	err := r.db.QueryRowContext(ctx, query, fingerprintID).Scan(&exists)
 	if err != nil {
 		if err == sql.ErrNoRows {
 			r.logger.Database().Debug("Fingerprint does not exist", "fingerprintId", fingerprintID, "duration", time.Since(start))

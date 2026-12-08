@@ -26,12 +26,18 @@ func NewSQLAdminRepository(db *database.DB, logger *logging.ChanneledLogger) *SQ
 }
 
 func (r *SQLAdminRepository) FindByID(id string) (*user.Admin, error) {
-	row := r.db.QueryRow(`SELECT `+adminSelectCols+` FROM admins WHERE id = ?`, id)
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
+	row := r.db.QueryRowContext(ctx, `SELECT `+adminSelectCols+` FROM admins WHERE id = ?`, id)
 	return r.scanAdmin(row)
 }
 
 func (r *SQLAdminRepository) FindByUsername(username string) (*user.Admin, error) {
-	row := r.db.QueryRow(
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
+	row := r.db.QueryRowContext(ctx,
 		`SELECT `+adminSelectCols+` FROM admins WHERE username = ? COLLATE NOCASE`,
 		strings.TrimSpace(username),
 	)
@@ -39,7 +45,10 @@ func (r *SQLAdminRepository) FindByUsername(username string) (*user.Admin, error
 }
 
 func (r *SQLAdminRepository) FindByEmail(email string) (*user.Admin, error) {
-	row := r.db.QueryRow(
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
+	row := r.db.QueryRowContext(ctx,
 		`SELECT `+adminSelectCols+` FROM admins WHERE email = ? COLLATE NOCASE`,
 		strings.ToLower(strings.TrimSpace(email)),
 	)
@@ -47,7 +56,10 @@ func (r *SQLAdminRepository) FindByEmail(email string) (*user.Admin, error) {
 }
 
 func (r *SQLAdminRepository) List() ([]*user.Admin, error) {
-	rows, err := r.db.Query(`SELECT ` + adminSelectCols + ` FROM admins ORDER BY is_main DESC, username ASC`)
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
+	rows, err := r.db.QueryContext(ctx, `SELECT `+adminSelectCols+` FROM admins ORDER BY is_main DESC, username ASC`)
 	if err != nil {
 		return nil, err
 	}
@@ -65,6 +77,9 @@ func (r *SQLAdminRepository) List() ([]*user.Admin, error) {
 }
 
 func (r *SQLAdminRepository) Store(admin *user.Admin) error {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	var createdBy any
 	if admin.CreatedBy != nil {
 		createdBy = *admin.CreatedBy
@@ -78,7 +93,7 @@ func (r *SQLAdminRepository) Store(admin *user.Admin) error {
 		mcp = 1
 	}
 	displayName := admin.DisplayName
-	_, err := r.db.Exec(`
+	_, err := r.db.ExecContext(ctx, `
 		INSERT INTO admins (
 			id, username, email, display_name, role, is_main,
 			password_hash, must_change_password, token_version, created_by, created_at
@@ -100,12 +115,15 @@ func (r *SQLAdminRepository) Store(admin *user.Admin) error {
 }
 
 func (r *SQLAdminRepository) Update(admin *user.Admin) error {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	mcp := 0
 	if admin.MustChangePassword {
 		mcp = 1
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
-	_, err := r.db.Exec(`
+	_, err := r.db.ExecContext(ctx, `
 		UPDATE admins SET
 			username = ?, email = ?, display_name = ?, role = ?,
 			password_hash = ?, must_change_password = ?, token_version = ?,
@@ -126,24 +144,30 @@ func (r *SQLAdminRepository) Update(admin *user.Admin) error {
 }
 
 func (r *SQLAdminRepository) Delete(id string) error {
-	tx, err := r.db.Begin()
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
+	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if _, err := tx.Exec(`DELETE FROM admin_tokens WHERE admin_id = ?`, id); err != nil {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM admin_tokens WHERE admin_id = ?`, id); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`DELETE FROM admins WHERE id = ?`, id); err != nil {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM admins WHERE id = ?`, id); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
 func (r *SQLAdminRepository) TouchLastLogin(id string) error {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	now := time.Now().UTC().Format(time.RFC3339)
-	_, err := r.db.Exec(`UPDATE admins SET last_login_at = ? WHERE id = ?`, now, id)
+	_, err := r.db.ExecContext(ctx, `UPDATE admins SET last_login_at = ? WHERE id = ?`, now, id)
 	return err
 }
 

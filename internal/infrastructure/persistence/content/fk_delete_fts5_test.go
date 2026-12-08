@@ -40,7 +40,7 @@ func newFKFixture(t *testing.T) *fkFixture {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
-	if err := database.NewTableCreator().CreateSchema(db); err != nil {
+	if err := database.NewTableCreator().CreateSchema(t.Context(), db); err != nil {
 		t.Fatal(err)
 	}
 	var enforced int

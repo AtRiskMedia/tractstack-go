@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/types"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/database"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 )
@@ -128,13 +129,16 @@ func parseNodeID(nodeID string) (analyticsNode, bool) {
 // from the database at most once per tenant per current-hour TTL and kept in the
 // tenant's analytics cache, so a new lead shows as known within that time.
 func knownVisitors(tenantCtx *tenant.Context, now time.Time) (map[string]struct{}, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	if known, readAt, ok := tenantCtx.CacheManager.GetKnownVisitors(tenantCtx.TenantID); ok {
 		if age := now.Sub(readAt); age >= 0 && age <= config.CurrentHourTTL {
 			return known, nil
 		}
 	}
 
-	rows, err := tenantCtx.Database.Conn.Query(`SELECT id FROM fingerprints WHERE lead_id IS NOT NULL`)
+	rows, err := tenantCtx.Database.Conn.QueryContext(ctx, `SELECT id FROM fingerprints WHERE lead_id IS NOT NULL`)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read known visitors: %w", err)
 	}

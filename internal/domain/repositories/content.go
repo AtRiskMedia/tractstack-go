@@ -76,7 +76,6 @@ type ResourceRepository interface {
 	Delete(tenantID, id string) error
 	SearchBodies(tenantID, term string) ([]FTSResult, error)
 	FindFileIDsByResourceID(tenantID string, resourceID string) ([]string, error)
-	BatchUpsert(tenantID string, creates []*content.ResourceNode, updates []*content.ResourceNode) error
 	ExistsByShopifyGID(tenantID, gid string) (bool, error)
 	MergeOptionsPayloadFields(tenantID, id string, fields map[string]any) error
 }

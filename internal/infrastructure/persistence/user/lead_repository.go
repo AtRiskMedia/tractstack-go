@@ -28,6 +28,9 @@ func NewSQLLeadRepository(db *database.DB, logger *logging.ChanneledLogger) *SQL
 
 // FindByID retrieves a Lead by their unique identifier.
 func (r *SQLLeadRepository) FindByID(id string) (*user.Lead, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	const query = `
 		SELECT id, first_name, email, password_hash, contact_persona, 
 		       short_bio, encrypted_email, created_at, changed
@@ -37,7 +40,7 @@ func (r *SQLLeadRepository) FindByID(id string) (*user.Lead, error) {
 	start := time.Now()
 	r.logger.Database().Debug("Loading lead by ID", "id", id)
 
-	row := r.db.QueryRow(query, id)
+	row := r.db.QueryRowContext(ctx, query, id)
 	lead, err := r.scanLead(row)
 	if err != nil {
 		if err == sql.ErrNoRows {
@@ -63,6 +66,9 @@ func (r *SQLLeadRepository) FindByID(id string) (*user.Lead, error) {
 
 // FindByEmail retrieves a Lead by their email address.
 func (r *SQLLeadRepository) FindByEmail(email string) (*user.Lead, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	const query = `
 		SELECT id, first_name, email, password_hash, contact_persona, 
 		       short_bio, encrypted_email, created_at, changed
@@ -72,7 +78,7 @@ func (r *SQLLeadRepository) FindByEmail(email string) (*user.Lead, error) {
 	start := time.Now()
 	r.logger.Database().Debug("Loading lead by email")
 
-	row := r.db.QueryRow(query, email)
+	row := r.db.QueryRowContext(ctx, query, email)
 	lead, err := r.scanLead(row)
 	if err != nil {
 		if err == sql.ErrNoRows {
@@ -98,6 +104,9 @@ func (r *SQLLeadRepository) FindByEmail(email string) (*user.Lead, error) {
 
 // Store saves a new Lead to the database.
 func (r *SQLLeadRepository) Store(lead *user.Lead) error {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	const query = `
 		INSERT INTO leads (id, first_name, email, password_hash, contact_persona, 
 		                   short_bio, encrypted_email, created_at, changed)
@@ -106,7 +115,7 @@ func (r *SQLLeadRepository) Store(lead *user.Lead) error {
 	start := time.Now()
 	r.logger.Database().Debug("Executing lead insert", "id", lead.ID)
 
-	_, err := r.db.Exec(
+	_, err := r.db.ExecContext(ctx,
 		query,
 		lead.ID,
 		lead.FirstName,
@@ -136,6 +145,9 @@ func (r *SQLLeadRepository) Store(lead *user.Lead) error {
 
 // Update modifies an existing Lead in the database.
 func (r *SQLLeadRepository) Update(lead *user.Lead) error {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	const query = `
 		UPDATE leads 
 		SET first_name = ?, email = ?, password_hash = ?, contact_persona = ?,
@@ -145,7 +157,7 @@ func (r *SQLLeadRepository) Update(lead *user.Lead) error {
 	start := time.Now()
 	r.logger.Database().Debug("Executing lead update", "id", lead.ID)
 
-	_, err := r.db.Exec(
+	_, err := r.db.ExecContext(ctx,
 		query,
 		lead.FirstName,
 		lead.Email,

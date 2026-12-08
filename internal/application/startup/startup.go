@@ -15,6 +15,7 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/application/container"
 	"github.com/AtRiskMedia/tractstack-go/internal/application/services"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/cleanup"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/tursoretry"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/utilities"
 	"github.com/AtRiskMedia/tractstack-go/internal/presentation/http/server"
@@ -36,6 +37,7 @@ func Initialize() error {
 	}
 	defer func() { _ = listener.Close() }()
 	setupLogging()
+	tursoretry.LimitHTTP()
 
 	// --- One Dark ANSI Color Codes ---
 	const (

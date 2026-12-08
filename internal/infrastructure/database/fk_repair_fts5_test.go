@@ -40,7 +40,7 @@ func danglingDatabase(t *testing.T) *sql.DB {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := database.NewTableCreator().CreateSchema(loose); err != nil {
+	if err := database.NewTableCreator().CreateSchema(t.Context(), loose); err != nil {
 		t.Fatal(err)
 	}
 	for _, statement := range []string{
@@ -137,7 +137,7 @@ func TestRepairContentForeignKeys(t *testing.T) {
 		t.Fatal("a save naming a deleted menu passed before the repair")
 	}
 
-	if err := database.RepairContentForeignKeys(db, "default", logger); err != nil {
+	if err := database.RepairContentForeignKeys(t.Context(), db, "default", logger); err != nil {
 		t.Fatal(err)
 	}
 
@@ -177,7 +177,7 @@ func TestRepairContentForeignKeysIdempotent(t *testing.T) {
 	db := danglingDatabase(t)
 	logger := repairLogger(t)
 
-	if err := database.RepairContentForeignKeys(db, "default", logger); err != nil {
+	if err := database.RepairContentForeignKeys(t.Context(), db, "default", logger); err != nil {
 		t.Fatal(err)
 	}
 	snapshot := func() [6]int {
@@ -191,7 +191,7 @@ func TestRepairContentForeignKeysIdempotent(t *testing.T) {
 		}
 	}
 	before := snapshot()
-	if err := database.RepairContentForeignKeys(db, "default", logger); err != nil {
+	if err := database.RepairContentForeignKeys(t.Context(), db, "default", logger); err != nil {
 		t.Fatal(err)
 	}
 	if after := snapshot(); after != before {

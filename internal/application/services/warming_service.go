@@ -4,6 +4,7 @@
 package services
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"log"
@@ -20,6 +21,7 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/interfaces"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/types"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/database"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/utilities"
 	"github.com/AtRiskMedia/tractstack-go/internal/presentation/templates"
@@ -271,13 +273,13 @@ const (
 	countBeliefEventsQuery = `SELECT COUNT(*) FROM heldbeliefs WHERE updated_at >= ? AND updated_at < ?`
 )
 
-func (ws *WarmingService) countEventsInRange(tenantCtx *tenant.Context, startTime, endTime time.Time) (int, error) {
+func (ws *WarmingService) countEventsInRange(ctx context.Context, tenantCtx *tenant.Context, startTime, endTime time.Time) (int, error) {
 	var actionCount, beliefCount int
-	err := tenantCtx.Database.Conn.QueryRow(countActionEventsQuery, sqlTime(startTime), sqlTime(endTime)).Scan(&actionCount)
+	err := tenantCtx.Database.Conn.QueryRowContext(ctx, countActionEventsQuery, sqlTime(startTime), sqlTime(endTime)).Scan(&actionCount)
 	if err != nil {
 		return 0, fmt.Errorf("failed to count action events: %w", err)
 	}
-	err = tenantCtx.Database.Conn.QueryRow(countBeliefEventsQuery, sqlTime(startTime), sqlTime(endTime)).Scan(&beliefCount)
+	err = tenantCtx.Database.Conn.QueryRowContext(ctx, countBeliefEventsQuery, sqlTime(startTime), sqlTime(endTime)).Scan(&beliefCount)
 	if err != nil {
 		return 0, fmt.Errorf("failed to count belief events: %w", err)
 	}
@@ -299,7 +301,7 @@ func (ws *WarmingService) parseTimestamp(timestampStr string) (time.Time, error)
 	return time.Time{}, fmt.Errorf("unable to parse timestamp format: %s", timestampStr)
 }
 
-func (ws *WarmingService) getActionEventsForRange(tenantCtx *tenant.Context, startTime, endTime time.Time, analysis *EpinetAnalysis) ([]analytics.ActionEvent, error) {
+func (ws *WarmingService) getActionEventsForRange(ctx context.Context, tenantCtx *tenant.Context, startTime, endTime time.Time, analysis *EpinetAnalysis) ([]analytics.ActionEvent, error) {
 	var events []analytics.ActionEvent
 	if len(analysis.ActionVerbs) == 0 {
 		return events, nil
@@ -311,7 +313,7 @@ func (ws *WarmingService) getActionEventsForRange(tenantCtx *tenant.Context, sta
 	}
 	query := actionEventsQuery(len(analysis.ActionVerbs))
 
-	rows, err := tenantCtx.Database.Conn.Query(query, args...)
+	rows, err := tenantCtx.Database.Conn.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query action events: %w", err)
 	}
@@ -559,7 +561,7 @@ func (ws *WarmingService) applyVisibilityWrapper(htmlContent, visibility string)
 	}
 }
 
-func (ws *WarmingService) getBeliefEventsForRange(tenantCtx *tenant.Context, startTime, endTime time.Time, analysis *EpinetAnalysis) ([]analytics.BeliefEvent, error) {
+func (ws *WarmingService) getBeliefEventsForRange(ctx context.Context, tenantCtx *tenant.Context, startTime, endTime time.Time, analysis *EpinetAnalysis) ([]analytics.BeliefEvent, error) {
 	var events []analytics.BeliefEvent
 	if len(analysis.BeliefValues) == 0 && len(analysis.IdentifyAsValues) == 0 {
 		return events, nil
@@ -568,7 +570,7 @@ func (ws *WarmingService) getBeliefEventsForRange(tenantCtx *tenant.Context, sta
 	query, valueArgs := beliefEventsQuery(analysis)
 	args := append([]any{sqlTime(startTime), sqlTime(endTime)}, valueArgs...)
 
-	rows, err := tenantCtx.Database.Conn.Query(query, args...)
+	rows, err := tenantCtx.Database.Conn.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query belief events: %w", err)
 	}
@@ -783,13 +785,13 @@ func (ws *WarmingService) warmInputs(tenantCtx *tenant.Context) ([]types.EpinetC
 // epinet for each of hourKeys, all of which lie in the window. Each bin's ComputedAt
 // is the time just before the read, so events inserted while it ran are not taken
 // for included.
-func (ws *WarmingService) warmWindow(tenantCtx *tenant.Context, cache interfaces.WriteOnlyAnalyticsCache, epinets []types.EpinetConfig, analysis *EpinetAnalysis, contentMap map[string]types.FullContentMapItem, ids visitorInterner, windowStart, windowEnd time.Time, hourKeys []string) error {
+func (ws *WarmingService) warmWindow(ctx context.Context, tenantCtx *tenant.Context, cache interfaces.WriteOnlyAnalyticsCache, epinets []types.EpinetConfig, analysis *EpinetAnalysis, contentMap map[string]types.FullContentMapItem, ids visitorInterner, windowStart, windowEnd time.Time, hourKeys []string) error {
 	readAt := ws.currentTime().UTC()
-	actionEvents, err := ws.getActionEventsForRange(tenantCtx, windowStart, windowEnd, analysis)
+	actionEvents, err := ws.getActionEventsForRange(ctx, tenantCtx, windowStart, windowEnd, analysis)
 	if err != nil {
 		return fmt.Errorf("could not get action events: %w", err)
 	}
-	beliefEvents, err := ws.getBeliefEventsForRange(tenantCtx, windowStart, windowEnd, analysis)
+	beliefEvents, err := ws.getBeliefEventsForRange(ctx, tenantCtx, windowStart, windowEnd, analysis)
 	if err != nil {
 		return fmt.Errorf("could not get belief events: %w", err)
 	}
@@ -817,6 +819,9 @@ func (ws *WarmingService) warmWindow(tenantCtx *tenant.Context, cache interfaces
 // under a key that window writes: the batch of hour offsets [s, e) reads
 // [H-(e-1)h, H-(s-1)h) and writes the keys of offsets s to e-1.
 func (ws *WarmingService) WarmHourlyEpinetData(tenantCtx *tenant.Context, cache interfaces.WriteOnlyAnalyticsCache, hoursBack int) error {
+	ctx, cancel := database.StartupContext()
+	defer cancel()
+
 	const fullAnalyticsRange = utilities.MaxAnalyticsHour + 1
 
 	log.Printf("Starting analytics cache warming for tenant '%s' - full %d hour range (requested: %d)",
@@ -838,7 +843,7 @@ func (ws *WarmingService) WarmHourlyEpinetData(tenantCtx *tenant.Context, cache 
 		return currentHour.Add(-time.Duration(offset) * time.Hour)
 	}
 
-	estimatedEvents, err := ws.countEventsInRange(tenantCtx, hourAt(fullAnalyticsRange-1), hourAt(-1))
+	estimatedEvents, err := ws.countEventsInRange(ctx, tenantCtx, hourAt(fullAnalyticsRange-1), hourAt(-1))
 	if err != nil {
 		estimatedEvents = ws.eventCountThreshold + 1
 	}
@@ -858,7 +863,7 @@ func (ws *WarmingService) WarmHourlyEpinetData(tenantCtx *tenant.Context, cache 
 			hourKeys = append(hourKeys, utilities.FormatHourKey(hourAt(offset)))
 		}
 
-		if err := ws.warmWindow(tenantCtx, cache, epinets, analysis, contentMap, ids, hourAt(endHourOffset-1), hourAt(startHourOffset-1), hourKeys); err != nil {
+		if err := ws.warmWindow(ctx, tenantCtx, cache, epinets, analysis, contentMap, ids, hourAt(endHourOffset-1), hourAt(startHourOffset-1), hourKeys); err != nil {
 			ws.logger.Cache().Error("Analytics warming batch failed", "tenantId", tenantCtx.TenantID, "error", err)
 			return fmt.Errorf("batch failed for tenant '%s': %w", tenantCtx.TenantID, err)
 		}
@@ -873,6 +878,9 @@ func (ws *WarmingService) WarmHourlyEpinetData(tenantCtx *tenant.Context, cache 
 // hour whose bin was computed before it ended, or a gap in the newest hours) from one
 // read of the events from the oldest of them to the end of the current hour.
 func (ws *WarmingService) WarmRecentHours(tenantCtx *tenant.Context, cache interfaces.WriteOnlyAnalyticsCache, missingHourKeys []string) error {
+	ctx, cancel := database.StartupContext()
+	defer cancel()
+
 	if len(missingHourKeys) == 0 {
 		return nil
 	}
@@ -897,7 +905,7 @@ func (ws *WarmingService) WarmRecentHours(tenantCtx *tenant.Context, cache inter
 	}
 	endOfCurrentHour := ws.currentTime().UTC().Truncate(time.Hour).Add(time.Hour)
 
-	if err := ws.warmWindow(tenantCtx, cache, epinets, ws.analyzeEpinets(epinets), contentMap, make(visitorInterner), oldestHour, endOfCurrentHour, missingHourKeys); err != nil {
+	if err := ws.warmWindow(ctx, tenantCtx, cache, epinets, ws.analyzeEpinets(epinets), contentMap, make(visitorInterner), oldestHour, endOfCurrentHour, missingHourKeys); err != nil {
 		ws.logger.Cache().Error("Rapid catch-up failed", "tenantId", tenantCtx.TenantID, "error", err)
 		return fmt.Errorf("recent hours warming failed for tenant '%s': %w", tenantCtx.TenantID, err)
 	}

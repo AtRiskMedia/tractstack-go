@@ -2,6 +2,7 @@
 package content
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/interfaces"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/fts"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/database"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/security"
 	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 )
@@ -138,7 +140,10 @@ func (r *ResourceRepository) FindByIDs(tenantID string, ids []string) ([]*conten
 
 // Store persists a new resource node and establishes its file associations.
 func (r *ResourceRepository) Store(tenantID string, resource *content.ResourceNode, fileIDs []string) error {
-	tx, err := r.db.Begin()
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
+	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("failed to begin transaction for resource store: %w", err)
 	}
@@ -151,17 +156,17 @@ func (r *ResourceRepository) Store(tenantID string, resource *content.ResourceNo
 	optionsJSON, _ := json.Marshal(resource.OptionsPayload)
 	query := `INSERT INTO resources (id, title, slug, category_slug, oneliner, action_lisp, options_payload) VALUES (?, ?, ?, ?, ?, ?, ?)`
 
-	if _, err := tx.Exec(query, resource.ID, resource.Title, resource.Slug, resource.CategorySlug, resource.OneLiner, resource.ActionLisp, string(optionsJSON)); err != nil {
+	if _, err := tx.ExecContext(ctx, query, resource.ID, resource.Title, resource.Slug, resource.CategorySlug, resource.OneLiner, resource.ActionLisp, string(optionsJSON)); err != nil {
 		return fmt.Errorf("failed to insert resource: %w", err)
 	}
 
 	// Update file relationships
-	if err := r.bulkUpdateFileResourceRelationships(tx, resource.ID, fileIDs); err != nil {
+	if err := r.bulkUpdateFileResourceRelationships(ctx, tx, resource.ID, fileIDs); err != nil {
 		return fmt.Errorf("failed to update file relationships for resource store: %w", err)
 	}
 
 	// A failed search row does not fail the save.
-	if err := r.ftsService.IndexResourceBody(tx, resource.ID, fts.ResourceBodyText(resource.OptionsPayload)); err != nil {
+	if err := r.ftsService.IndexResourceBody(ctx, tx, resource.ID, fts.ResourceBodyText(resource.OptionsPayload)); err != nil {
 		r.logger.System().Warn("Failed to index new resource body", "error", err, "resourceId", resource.ID)
 	}
 
@@ -177,7 +182,10 @@ func (r *ResourceRepository) Store(tenantID string, resource *content.ResourceNo
 
 // Update refreshes an existing resource node's data and file links in the database.
 func (r *ResourceRepository) Update(tenantID string, resource *content.ResourceNode, fileIDs []string) error {
-	tx, err := r.db.Begin()
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
+	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("failed to begin transaction for resource update: %w", err)
 	}
@@ -190,21 +198,22 @@ func (r *ResourceRepository) Update(tenantID string, resource *content.ResourceN
 	optionsJSON, _ := json.Marshal(resource.OptionsPayload)
 	query := `UPDATE resources SET title = ?, slug = ?, category_slug = ?, oneliner = ?, action_lisp = ?, options_payload = ? WHERE id = ?`
 
-	if _, err := tx.Exec(query, resource.Title, resource.Slug, resource.CategorySlug, resource.OneLiner, resource.ActionLisp, string(optionsJSON), resource.ID); err != nil {
+	if _, err := tx.ExecContext(ctx, query, resource.Title, resource.Slug, resource.CategorySlug, resource.OneLiner, resource.ActionLisp, string(optionsJSON), resource.ID); err != nil {
 		return fmt.Errorf("failed to update resource: %w", err)
 	}
 
 	// Update file relationships
-	if err := r.bulkUpdateFileResourceRelationships(tx, resource.ID, fileIDs); err != nil {
+	if err := r.bulkUpdateFileResourceRelationships(ctx, tx, resource.ID, fileIDs); err != nil {
 		return fmt.Errorf("failed to update file relationships for resource update: %w", err)
 	}
 
 	// A failed search row does not fail the save.
-	if err := r.ftsService.IndexResourceBody(tx, resource.ID, fts.ResourceBodyText(resource.OptionsPayload)); err != nil {
+	if err := r.ftsService.IndexResourceBody(ctx, tx, resource.ID, fts.ResourceBodyText(resource.OptionsPayload)); err != nil {
 		r.logger.System().Warn("Failed to index updated resource body", "error", err, "resourceId", resource.ID)
 	}
 
 	if err := tx.Commit(); err != nil {
+		r.dropResource(tenantID, resource.ID) // the commit may have landed
 		return fmt.Errorf("failed to commit transaction for resource update: %w", err)
 	}
 
@@ -216,7 +225,10 @@ func (r *ResourceRepository) Update(tenantID string, resource *content.ResourceN
 
 // Delete removes a resource node and its associated file links from the database.
 func (r *ResourceRepository) Delete(tenantID, id string) error {
-	tx, err := r.db.Begin()
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
+	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("failed to begin transaction for resource delete: %w", err)
 	}
@@ -228,69 +240,62 @@ func (r *ResourceRepository) Delete(tenantID, id string) error {
 
 	// First, delete relationships from the junction table
 	relQuery := `DELETE FROM file_resources WHERE resource_id = ?`
-	if _, err := tx.Exec(relQuery, id); err != nil {
+	if _, err := tx.ExecContext(ctx, relQuery, id); err != nil {
 		return fmt.Errorf("failed to delete resource file relationships: %w", err)
 	}
 
-	if err := r.ftsService.DeleteResourceBody(tx, id); err != nil {
+	if err := r.ftsService.DeleteResourceBody(ctx, tx, id); err != nil {
 		r.logger.System().Warn("Failed to delete resource search row", "error", err, "resourceId", id)
 	}
 
 	// Then, delete the resource itself
 	query := `DELETE FROM resources WHERE id = ?`
-	if _, err := tx.Exec(query, id); err != nil {
+	if _, err := tx.ExecContext(ctx, query, id); err != nil {
 		return fmt.Errorf("failed to delete resource: %w", err)
 	}
 
 	if err := tx.Commit(); err != nil {
+		r.dropResource(tenantID, id) // the commit may have landed
 		return fmt.Errorf("failed to commit transaction for resource delete: %w", err)
 	}
 
-	r.cache.InvalidateResource(tenantID, id)
-	r.cache.InvalidateCategoryIndex(tenantID)
-	r.cache.TouchResourcesVersion(tenantID)
-
+	r.dropResource(tenantID, id)
 	return nil
 }
 
-func (r *ResourceRepository) bulkUpdateFileResourceRelationships(tx *sql.Tx, resourceID string, fileIDs []string) error {
+// dropResource takes a resource out of the cache, so that the next read asks the database.
+func (r *ResourceRepository) dropResource(tenantID, id string) {
+	r.cache.InvalidateResource(tenantID, id)
+	r.cache.InvalidateCategoryIndex(tenantID)
+	r.cache.TouchResourcesVersion(tenantID)
+}
+
+func (r *ResourceRepository) bulkUpdateFileResourceRelationships(ctx context.Context, tx *sql.Tx, resourceID string, fileIDs []string) error {
 	// First, delete all existing relationships for this resource
-	if _, err := tx.Exec("DELETE FROM file_resources WHERE resource_id = ?", resourceID); err != nil {
+	if _, err := tx.ExecContext(ctx, "DELETE FROM file_resources WHERE resource_id = ?", resourceID); err != nil {
 		return fmt.Errorf("failed to delete old file relationships for resource %s: %w", resourceID, err)
 	}
 
-	// If there are no new file IDs, we're done
-	if len(fileIDs) == 0 {
-		return nil
-	}
-
-	// Next, insert the new relationships
-	stmt, err := tx.Prepare("INSERT INTO file_resources (id, file_id, resource_id) VALUES (?, ?, ?)")
-	if err != nil {
-		return fmt.Errorf("failed to prepare insert statement for file_resources: %w", err)
-	}
-	defer func() {
-		if err := stmt.Close(); err != nil {
-			r.logger.Content().Debug("Failed to close insert statement for file_resources", "error", err.Error())
-		}
-	}()
-
+	links := make([][]any, 0, len(fileIDs))
 	for _, fileID := range fileIDs {
-		if _, err := stmt.Exec(security.GenerateULID(), fileID, resourceID); err != nil {
-			return fmt.Errorf("failed to insert file relationship for resource %s and file %s: %w", resourceID, fileID, err)
-		}
+		links = append(links, []any{security.GenerateULID(), fileID, resourceID})
 	}
-
+	if err := database.InsertRows(ctx, tx, "file_resources", []string{"id", "file_id", "resource_id"}, links); err != nil {
+		return fmt.Errorf("failed to insert file relationships for resource %s: %w", resourceID, err)
+	}
 	return nil
 }
 
 func (r *ResourceRepository) loadAllIDsFromDB() ([]string, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	query := `SELECT id FROM resources ORDER BY title`
 
 	start := time.Now()
 	r.logger.Database().Debug("Loading all resource IDs from database")
 
-	rows, err := r.db.Query(query)
+	rows, err := r.db.QueryContext(ctx, query)
 	if err != nil {
 		r.logger.Database().Error("Failed to query resource IDs", "error", err.Error())
 		return nil, fmt.Errorf("failed to query resources: %w", err)
@@ -319,13 +324,16 @@ func (r *ResourceRepository) loadAllIDsFromDB() ([]string, error) {
 }
 
 func (r *ResourceRepository) loadFromDB(id string) (*content.ResourceNode, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	query := `SELECT id, title, slug, category_slug, oneliner, action_lisp, options_payload 
               FROM resources WHERE id = ?`
 
 	start := time.Now()
 	r.logger.Database().Debug("Loading resource from database", "id", id)
 
-	row := r.db.QueryRow(query, id)
+	row := r.db.QueryRowContext(ctx, query, id)
 
 	var resource content.ResourceNode
 	var categorySlug, actionLisp sql.NullString
@@ -365,6 +373,9 @@ func (r *ResourceRepository) loadFromDB(id string) (*content.ResourceNode, error
 }
 
 func (r *ResourceRepository) loadMultipleFromDB(ids []string) ([]*content.ResourceNode, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	if len(ids) == 0 {
 		return []*content.ResourceNode{}, nil
 	}
@@ -382,7 +393,7 @@ func (r *ResourceRepository) loadMultipleFromDB(ids []string) ([]*content.Resour
 	start := time.Now()
 	r.logger.Database().Debug("Loading multiple resources from database", "count", len(ids))
 
-	rows, err := r.db.Query(query, args...)
+	rows, err := r.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		r.logger.Database().Error("Failed to query multiple resources", "error", err.Error(), "count", len(ids))
 		return nil, fmt.Errorf("failed to query resources: %w", err)
@@ -430,13 +441,16 @@ func (r *ResourceRepository) loadMultipleFromDB(ids []string) ([]*content.Resour
 }
 
 func (r *ResourceRepository) getIDBySlugFromDB(slug string) (string, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	query := `SELECT id FROM resources WHERE slug = ? LIMIT 1`
 
 	start := time.Now()
 	r.logger.Database().Debug("Loading resource ID by slug from database", "slug", slug)
 
 	var id string
-	err := r.db.QueryRow(query, slug).Scan(&id)
+	err := r.db.QueryRowContext(ctx, query, slug).Scan(&id)
 	if err == sql.ErrNoRows {
 		r.logger.Database().Debug("Resource not found by slug", "slug", slug)
 		return "", nil
@@ -455,12 +469,15 @@ func (r *ResourceRepository) getIDBySlugFromDB(slug string) (string, error) {
 }
 
 func (r *ResourceRepository) getIDsByCategoryFromDB(tenantID, category string) ([]string, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	query := `SELECT id FROM resources WHERE category_slug = ? ORDER BY title`
 
 	start := time.Now()
 	r.logger.Database().Debug("Loading resource IDs by category from database", "category", category)
 
-	rows, err := r.db.Query(query, category)
+	rows, err := r.db.QueryContext(ctx, query, category)
 	if err != nil {
 		r.logger.Database().Error("Failed to query resources by category", "error", err.Error(), "category", category)
 		return nil, fmt.Errorf("failed to query resources by category: %w", err)
@@ -496,6 +513,9 @@ func (r *ResourceRepository) getIDsByCategoryFromDB(tenantID, category string) (
 
 // FindByFilters performs a complex search for resources using optional IDs, categories, and slugs.
 func (r *ResourceRepository) FindByFilters(tenantID string, queryIDs []string, categories []string, slugs []string) ([]*content.ResourceNode, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	// Categories-only: serve from CategoryToIDs when every requested category is indexed.
 	if len(queryIDs) == 0 && len(slugs) == 0 && len(categories) > 0 {
 		allIndexed := true
@@ -569,7 +589,7 @@ func (r *ResourceRepository) FindByFilters(tenantID string, queryIDs []string, c
 			"slugs":      slugs,
 		})
 
-		rows, err := r.db.Query(queryBuilder.String(), args...)
+		rows, err := r.db.QueryContext(ctx, queryBuilder.String(), args...)
 		if err != nil {
 			r.logger.Database().Error("Failed to query resources by filters", "error", err.Error())
 			return nil, fmt.Errorf("failed to query resources by filters: %w", err)
@@ -640,6 +660,9 @@ func (r *ResourceRepository) FindByFilters(tenantID string, queryIDs []string, c
 // SearchBodies finds resources by their body, in the COLLECTION_ROUTES categories only: no
 // other resource has a page to open.
 func (r *ResourceRepository) SearchBodies(_, term string) ([]repositories.FTSResult, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	match := fts.BuildMatchQuery(term)
 	if match == "" || len(config.CollectionRoutes) == 0 {
 		return nil, nil
@@ -649,7 +672,7 @@ func (r *ResourceRepository) SearchBodies(_, term string) ([]repositories.FTSRes
 		args = append(args, route)
 	}
 	query := `SELECT resource_id, rank, snippet(resource_body_fts, 1, '>>>', '<<<', '...', 1) FROM resource_body_fts WHERE content MATCH ? AND resource_id IN (SELECT id FROM resources WHERE category_slug IN (?` + strings.Repeat(",?", len(config.CollectionRoutes)-1) + `)) ORDER BY rank LIMIT 10`
-	rows, err := r.db.Query(query, args...)
+	rows, err := r.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to search resource bodies: %w", err)
 	}
@@ -672,8 +695,11 @@ func (r *ResourceRepository) SearchBodies(_, term string) ([]repositories.FTSRes
 
 // FindFileIDsByResourceID queries the junction table for all file IDs linked to a specific resource ID.
 func (r *ResourceRepository) FindFileIDsByResourceID(_ string, resourceID string) ([]string, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	query := `SELECT file_id FROM file_resources WHERE resource_id = ?`
-	rows, err := r.db.Query(query, resourceID)
+	rows, err := r.db.QueryContext(ctx, query, resourceID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query file_resources by resource_id: %w", err)
 	}
@@ -699,88 +725,18 @@ func (r *ResourceRepository) FindFileIDsByResourceID(_ string, resourceID string
 	return fileIDs, nil
 }
 
-// BatchUpsert performs a bulk create and update operation in a single transaction
-func (r *ResourceRepository) BatchUpsert(tenantID string, creates []*content.ResourceNode, updates []*content.ResourceNode) error {
-	tx, err := r.db.Begin()
-	if err != nil {
-		return fmt.Errorf("failed to begin transaction for batch upsert: %w", err)
-	}
-	defer func() {
-		if err := tx.Rollback(); err != nil && err != sql.ErrTxDone {
-			r.logger.Database().Error("failed to rollback transaction for batch upsert", "error", err)
-		}
-	}()
-
-	// Process Creates
-	if len(creates) > 0 {
-		query := `INSERT INTO resources (id, title, slug, category_slug, oneliner, action_lisp, options_payload) VALUES (?, ?, ?, ?, ?, ?, ?)`
-		stmt, err := tx.Prepare(query)
-		if err != nil {
-			return fmt.Errorf("failed to prepare insert statement: %w", err)
-		}
-		defer func() { _ = stmt.Close() }()
-
-		for _, resource := range creates {
-			optionsJSON, err := json.Marshal(resource.OptionsPayload)
-			if err != nil {
-				return fmt.Errorf("failed to marshal options for resource %s: %w", resource.ID, err)
-			}
-
-			if _, err := stmt.Exec(resource.ID, resource.Title, resource.Slug, resource.CategorySlug, resource.OneLiner, resource.ActionLisp, string(optionsJSON)); err != nil {
-				return fmt.Errorf("failed to insert resource %s: %w", resource.ID, err)
-			}
-		}
-	}
-
-	// Process Updates
-	if len(updates) > 0 {
-		query := `UPDATE resources SET title = ?, slug = ?, category_slug = ?, oneliner = ?, action_lisp = ?, options_payload = ? WHERE id = ?`
-		stmt, err := tx.Prepare(query)
-		if err != nil {
-			return fmt.Errorf("failed to prepare update statement: %w", err)
-		}
-		defer func() { _ = stmt.Close() }()
-
-		for _, resource := range updates {
-			optionsJSON, err := json.Marshal(resource.OptionsPayload)
-			if err != nil {
-				return fmt.Errorf("failed to marshal options for resource %s: %w", resource.ID, err)
-			}
-
-			if _, err := stmt.Exec(resource.Title, resource.Slug, resource.CategorySlug, resource.OneLiner, resource.ActionLisp, string(optionsJSON), resource.ID); err != nil {
-				return fmt.Errorf("failed to update resource %s: %w", resource.ID, err)
-			}
-		}
-	}
-
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("failed to commit transaction for batch upsert: %w", err)
-	}
-
-	// Update cache
-	for _, resource := range creates {
-		r.cache.SetResource(tenantID, resource)
-	}
-	for _, resource := range updates {
-		r.cache.SetResource(tenantID, resource)
-	}
-	if len(creates) > 0 || len(updates) > 0 {
-		r.cache.InvalidateCategoryIndex(tenantID)
-		r.cache.TouchResourcesVersion(tenantID)
-	}
-
-	return nil
-}
-
 // ExistsByShopifyGID performs an O(1) indexed scalar lookup to verify if a Shopify resource
 // is currently tracked in the database. The tenantID is provided to satisfy interface
 // contracts but omitted from the query as the database connection is physically isolated.
 func (r *ResourceRepository) ExistsByShopifyGID(_ string, gid string) (bool, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	start := time.Now()
 	query := `SELECT 1 FROM resources WHERE json_extract(options_payload, '$.gid') = ? LIMIT 1`
 
 	var exists int
-	err := r.db.QueryRow(query, gid).Scan(&exists)
+	err := r.db.QueryRowContext(ctx, query, gid).Scan(&exists)
 
 	if err == sql.ErrNoRows {
 		return false, nil
@@ -807,6 +763,9 @@ func (r *ResourceRepository) ExistsByShopifyGID(_ string, gid string) (bool, err
 // than mutated. The resources version is touched so that bulk reads carrying
 // If-None-Match stop returning 304.
 func (r *ResourceRepository) MergeOptionsPayloadFields(tenantID, id string, fields map[string]any) error {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	if len(fields) == 0 {
 		return nil
 	}
@@ -853,8 +812,9 @@ func (r *ResourceRepository) MergeOptionsPayloadFields(tenantID, id string, fiel
 	args = append(args, id)
 
 	query := `UPDATE resources SET options_payload = json_set(options_payload` + setClause.String() + `) WHERE id = ?`
-	result, err := r.db.Exec(query, args...)
+	result, err := r.db.ExecContext(ctx, query, args...)
 	if err != nil {
+		r.dropResource(tenantID, id) // the write may have landed
 		return fmt.Errorf("failed to merge options payload fields for resource %s: %w", id, err)
 	}
 	if affected, err := result.RowsAffected(); err == nil && affected == 0 {

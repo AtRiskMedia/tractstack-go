@@ -68,7 +68,7 @@ func newOutboxTestSite(t *testing.T) *outboxTestSite {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := database.NewTableCreator().CreateSchema(tenantCtx.Database.Conn); err != nil {
+	if err := database.NewTableCreator().CreateSchema(t.Context(), tenantCtx.Database.Conn); err != nil {
 		t.Fatal(err)
 	}
 	// The template loader falls back to pkg/emails relative to the working directory.

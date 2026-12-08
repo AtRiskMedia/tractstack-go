@@ -479,6 +479,8 @@ func (s *PaneService) Update(tenantCtx *tenant.Context, pane *content.PaneNode) 
 
 	err = paneRepo.Update(tenantCtx.TenantID, pane, markdownBody)
 	if err != nil {
+		// The save may have landed, so the rendered pane goes with the cached one.
+		tenantCtx.CacheManager.InvalidateByDependency(tenantCtx.TenantID, pane.ID)
 		return fmt.Errorf("failed to update pane %s: %w", pane.ID, err)
 	}
 

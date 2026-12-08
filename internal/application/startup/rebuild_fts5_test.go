@@ -43,7 +43,7 @@ func TestRebuildFTSCoversActiveTenants(t *testing.T) {
 		}
 		t.Cleanup(func() { _ = db.Close() })
 		if id != "bad" {
-			if err := database.NewTableCreator().CreateSchema(db); err != nil {
+			if err := database.NewTableCreator().CreateSchema(t.Context(), db); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := db.Exec(`INSERT INTO resources (id, title, slug, oneliner, options_payload) VALUES ('r', 'R', 'r', '', '{"body":"walrus"}')`); err != nil {

@@ -13,6 +13,7 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/interfaces"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/types"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/database"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/utilities"
 )
@@ -261,6 +262,9 @@ func (s *OrphanAnalysisService) computeOrphanAnalysisParallel(tenantCtx *tenant.
 
 // scanFileDependenciesOptimized uses only the file_panes table without redundant JSON parsing
 func (s *OrphanAnalysisService) scanFileDependenciesOptimized(tenantCtx *tenant.Context) (map[string][]string, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	start := time.Now()
 	s.logger.Content().Debug("Starting optimized file dependency scan", "tenantId", tenantCtx.TenantID)
 
@@ -268,7 +272,7 @@ func (s *OrphanAnalysisService) scanFileDependenciesOptimized(tenantCtx *tenant.
 	dependencies := make(map[string][]string)
 
 	// Get all file IDs first
-	rows, err := db.Query("SELECT id FROM files")
+	rows, err := db.QueryContext(ctx, "SELECT id FROM files")
 	if err != nil {
 		s.logger.Content().Error("File IDs query failed", "error", err.Error(), "tenantId", tenantCtx.TenantID)
 		return nil, err
@@ -287,10 +291,13 @@ func (s *OrphanAnalysisService) scanFileDependenciesOptimized(tenantCtx *tenant.
 			fileCount++
 		}
 	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 	s.logger.Content().Debug("File IDs loaded", "fileCount", fileCount, "tenantId", tenantCtx.TenantID)
 
 	// Get file dependencies ONLY from file_panes table (no JSON parsing needed)
-	depRows, err := db.Query("SELECT file_id, pane_id FROM file_panes")
+	depRows, err := db.QueryContext(ctx, "SELECT file_id, pane_id FROM file_panes")
 	if err != nil {
 		s.logger.Content().Error("File dependencies query failed", "error", err.Error(), "tenantId", tenantCtx.TenantID)
 		return nil, err
@@ -311,9 +318,12 @@ func (s *OrphanAnalysisService) scanFileDependenciesOptimized(tenantCtx *tenant.
 			}
 		}
 	}
+	if err := depRows.Err(); err != nil {
+		return nil, err
+	}
 
 	// Also get file dependencies from file_resources table
-	resDepRows, err := db.Query("SELECT file_id, resource_id FROM file_resources")
+	resDepRows, err := db.QueryContext(ctx, "SELECT file_id, resource_id FROM file_resources")
 	if err != nil {
 		s.logger.Content().Error("File resource dependencies query failed", "error", err.Error(), "tenantId", tenantCtx.TenantID)
 		return nil, err
@@ -336,6 +346,9 @@ func (s *OrphanAnalysisService) scanFileDependenciesOptimized(tenantCtx *tenant.
 			}
 		}
 	}
+	if err := resDepRows.Err(); err != nil {
+		return nil, err
+	}
 
 	s.logger.Content().Debug("Optimized file dependencies scan completed", "tenantId", tenantCtx.TenantID,
 		"fileCount", fileCount, "depCount", depCount, "duration", time.Since(start))
@@ -344,6 +357,9 @@ func (s *OrphanAnalysisService) scanFileDependenciesOptimized(tenantCtx *tenant.
 
 // scanBeliefDependenciesFromCache uses cached belief registries instead of JSON parsing
 func (s *OrphanAnalysisService) scanBeliefDependenciesFromCache(tenantCtx *tenant.Context, cacheManager interfaces.Cache) (map[string][]string, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	start := time.Now()
 	s.logger.Content().Debug("Starting belief dependency scan from cache", "tenantId", tenantCtx.TenantID)
 
@@ -351,7 +367,7 @@ func (s *OrphanAnalysisService) scanBeliefDependenciesFromCache(tenantCtx *tenan
 	dependencies := make(map[string][]string)
 
 	// Get all belief IDs first
-	rows, err := db.Query("SELECT id FROM beliefs")
+	rows, err := db.QueryContext(ctx, "SELECT id FROM beliefs")
 	if err != nil {
 		s.logger.Content().Error("Belief IDs query failed", "error", err.Error(), "tenantId", tenantCtx.TenantID)
 		return nil, err
@@ -370,6 +386,9 @@ func (s *OrphanAnalysisService) scanBeliefDependenciesFromCache(tenantCtx *tenan
 			beliefCount++
 		}
 	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 	s.logger.Content().Debug("Belief IDs loaded", "beliefCount", beliefCount, "tenantId", tenantCtx.TenantID)
 
 	// Get all storyfragment belief registry IDs
@@ -378,10 +397,10 @@ func (s *OrphanAnalysisService) scanBeliefDependenciesFromCache(tenantCtx *tenan
 
 	// Build belief slug to ID mapping
 	beliefSlugToID := make(map[string]string)
-	slugRows, err := db.Query("SELECT id, slug FROM beliefs")
+	slugRows, err := db.QueryContext(ctx, "SELECT id, slug FROM beliefs")
 	if err != nil {
 		s.logger.Content().Error("Belief slug query failed", "error", err.Error(), "tenantId", tenantCtx.TenantID)
-		return dependencies, nil // Continue with what we have
+		return nil, err
 	}
 	defer func() {
 		if err := slugRows.Close(); err != nil {
@@ -394,6 +413,9 @@ func (s *OrphanAnalysisService) scanBeliefDependenciesFromCache(tenantCtx *tenan
 		if err := slugRows.Scan(&id, &slug); err == nil {
 			beliefSlugToID[slug] = id
 		}
+	}
+	if err := slugRows.Err(); err != nil {
+		return nil, err
 	}
 	s.logger.Content().Debug("Belief slug mapping created", "mappingCount", len(beliefSlugToID), "tenantId", tenantCtx.TenantID)
 

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/database"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/utilities"
 	"github.com/AtRiskMedia/tractstack-go/pkg/config"
@@ -99,8 +100,11 @@ func shopifyReconcileDue(last time.Time, found bool, now time.Time, interval tim
 
 // readShopifyLastSuccess returns when the tenant's last reconcile pass succeeded.
 func readShopifyLastSuccess(db *sql.DB) (time.Time, bool, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	var raw sql.NullString
-	err := db.QueryRow(`SELECT last_success_at FROM shopify_sync_state WHERE id = 1`).Scan(&raw)
+	err := db.QueryRowContext(ctx, `SELECT last_success_at FROM shopify_sync_state WHERE id = 1`).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return time.Time{}, false, nil
 	}
@@ -119,7 +123,10 @@ func readShopifyLastSuccess(db *sql.DB) (time.Time, bool, error) {
 
 // recordShopifySuccess stores the time of a successful reconcile pass.
 func recordShopifySuccess(db *sql.DB, at time.Time) error {
-	_, err := db.Exec(`INSERT INTO shopify_sync_state (id, last_success_at) VALUES (1, ?)
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
+	_, err := db.ExecContext(ctx, `INSERT INTO shopify_sync_state (id, last_success_at) VALUES (1, ?)
 		ON CONFLICT(id) DO UPDATE SET last_success_at = excluded.last_success_at`, at.UTC().Format(time.RFC3339Nano))
 	if err != nil {
 		return fmt.Errorf("failed to record the Shopify sync: %w", err)

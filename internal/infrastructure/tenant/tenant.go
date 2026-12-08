@@ -14,6 +14,8 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/database"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/fts"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
+	persistence "github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/database"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/utilities"
 	"github.com/gin-gonic/gin"
 )
 
@@ -24,9 +26,17 @@ const (
 	unavailableMaxBackoff     = 10 * time.Minute
 )
 
+// A tenant's boot steps run in the background. The start waits this long for each tenant,
+// and a request or a worker this long for a retry. Steps that take longer go on by
+// themselves; until they end the tenant is unavailable. Variables only for tests.
+var (
+	bootStepsWait  = 15 * time.Second
+	retryStepsWait = 5 * time.Second
+)
+
 // ErrTenantUnavailable is matched (errors.Is) by the error GetContext and
-// NewContextFromID return for a tenant that failed its boot steps and is waiting
-// for its next retry. The error is an *UnavailableError.
+// NewContextFromID return for a tenant whose boot steps failed or are still running. The
+// error is an *UnavailableError.
 var ErrTenantUnavailable = errors.New("tenant unavailable")
 
 // UnavailableError reports a tenant in the unavailable set and when it is next retried.
@@ -44,12 +54,14 @@ func (e *UnavailableError) Unwrap() error {
 	return ErrTenantUnavailable
 }
 
-// unavailableEntry records a tenant whose boot steps failed. It lives only in memory:
-// it is never written to tenants.json or Info.Status.
+// unavailableEntry records a tenant whose boot steps failed or are running. It lives only
+// in memory: it is never written to tenants.json or Info.Status.
 type unavailableEntry struct {
 	since     time.Time
 	nextRetry time.Time
 	attempts  int
+	// running is closed when the boot steps now running end; nil when none are.
+	running chan struct{}
 }
 
 // Manager coordinates tenant detection and context creation
@@ -111,14 +123,13 @@ func (m *Manager) NewContextFromID(tenantID string) (*Context, error) {
 
 // getOrBuild returns the cached context, or builds, stores and returns one under the
 // tenant mutex. A failed build is not cached. A tenant in the unavailable set is checked
-// before the cached-context lookup, so a context being built by a retry is never served
-// before its boot steps pass. getOrBuild must not be called with the tenant mutex held.
+// before the cached-context lookup, so a context whose boot steps are still running is
+// never served. getOrBuild must not be called with the tenant mutex held.
 func (m *Manager) getOrBuild(tenantID string) (*Context, error) {
 	if m.isUnavailable(tenantID) {
-		tenantMutex := m.tenantMutex(tenantID)
-		tenantMutex.Lock()
-		defer tenantMutex.Unlock()
-		return m.retryUnavailable(tenantID)
+		if err := m.retryUnavailable(tenantID); err != nil {
+			return nil, err
+		}
 	}
 
 	if ctx := m.cachedContext(tenantID); ctx != nil {
@@ -170,42 +181,94 @@ func (m *Manager) isUnavailable(tenantID string) bool {
 	return exists
 }
 
-// retryUnavailable runs with the tenant mutex held. Inside the back-off window it
-// returns an *UnavailableError without touching disk or database. After it, it re-runs
-// the tenant's boot steps: on success the entry is cleared and the migrated context is
-// returned; on failure the back-off doubles.
-func (m *Manager) retryUnavailable(tenantID string) (*Context, error) {
-	m.unavailableMu.RLock()
-	entry, exists := m.unavailable[tenantID]
-	var retryAt time.Time
-	if exists {
-		retryAt = entry.nextRetry
-	}
-	m.unavailableMu.RUnlock()
-
-	if !exists {
-		// Another request's retry succeeded while this one waited for the mutex.
-		return m.cachedOrBuildLocked(tenantID)
-	}
-
-	if m.now().Before(retryAt) {
-		return nil, &UnavailableError{TenantID: tenantID, RetryAt: retryAt}
-	}
-
-	if err := m.migrateTenant(tenantID); err != nil {
-		next := m.markUnavailable(tenantID, err)
-		return nil, &UnavailableError{TenantID: tenantID, RetryAt: next}
-	}
-
+// retryUnavailable returns nil once the tenant is no longer in the unavailable set. Inside
+// the back-off window it returns an *UnavailableError without touching disk or database.
+// After it, it starts the tenant's boot steps, or joins the ones already running, and
+// waits at most retryStepsWait for them.
+func (m *Manager) retryUnavailable(tenantID string) error {
 	m.unavailableMu.Lock()
+	entry, exists := m.unavailable[tenantID]
+	if !exists {
+		// Another request's retry succeeded just now.
+		m.unavailableMu.Unlock()
+		return nil
+	}
+	if entry.running == nil && m.now().Before(entry.nextRetry) {
+		retryAt := entry.nextRetry
+		m.unavailableMu.Unlock()
+		return &UnavailableError{TenantID: tenantID, RetryAt: retryAt}
+	}
+	running := m.startBootSteps(tenantID, entry)
+	m.unavailableMu.Unlock()
+	return m.awaitBootSteps(tenantID, running, retryStepsWait)
+}
+
+// startBootSteps starts the tenant's boot steps in the background, unless they are running
+// already, and returns the channel that closes when they end. It runs with unavailableMu
+// held.
+func (m *Manager) startBootSteps(tenantID string, entry *unavailableEntry) <-chan struct{} {
+	if entry.running == nil {
+		running := make(chan struct{})
+		entry.running = running
+		utilities.Go("boot steps "+tenantID, m.logger.System(), func() {
+			err := errors.New("boot steps stopped by a panic")
+			defer func() {
+				m.endBootSteps(tenantID, err)
+				close(running)
+			}()
+			// A config change or a reload of this tenant waits until the steps end.
+			tenantMutex := m.tenantMutex(tenantID)
+			tenantMutex.Lock()
+			defer tenantMutex.Unlock()
+			err = m.migrateTenant(tenantID)
+		})
+	}
+	return entry.running
+}
+
+// endBootSteps clears the tenant's entry when its boot steps passed, and otherwise sets
+// the next retry.
+func (m *Manager) endBootSteps(tenantID string, err error) {
+	if err != nil {
+		m.markUnavailable(tenantID, err)
+		return
+	}
+	m.unavailableMu.Lock()
+	retried := m.unavailable[tenantID].attempts > 0
 	delete(m.unavailable, tenantID)
 	m.unavailableMu.Unlock()
-	m.logger.System().Info("Tenant recovered after failing its boot steps", "tenantId", tenantID)
+	if retried {
+		m.logger.System().Info("Tenant recovered after failing its boot steps", "tenantId", tenantID)
+	}
+}
 
-	m.globalMutex.RLock()
-	ctx := m.contexts[tenantID]
-	m.globalMutex.RUnlock()
-	return ctx, nil
+// awaitBootSteps waits for boot steps to end, at most wait. It returns nil when they
+// passed. While they run on, a visitor is told to come back after unavailableInitialBackoff.
+func (m *Manager) awaitBootSteps(tenantID string, running <-chan struct{}, wait time.Duration) error {
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-running:
+	case <-timer.C:
+	}
+
+	m.unavailableMu.RLock()
+	defer m.unavailableMu.RUnlock()
+	entry, exists := m.unavailable[tenantID]
+	if !exists {
+		return nil
+	}
+	if entry.running != nil {
+		return &UnavailableError{TenantID: tenantID, RetryAt: m.now().Add(unavailableInitialBackoff)}
+	}
+	return &UnavailableError{TenantID: tenantID, RetryAt: entry.nextRetry}
+}
+
+func (m *Manager) bootStepsRunning(tenantID string) bool {
+	m.unavailableMu.RLock()
+	defer m.unavailableMu.RUnlock()
+	entry, exists := m.unavailable[tenantID]
+	return exists && entry.running != nil
 }
 
 // markUnavailable records a failed boot step for a tenant and returns its next retry
@@ -227,6 +290,7 @@ func (m *Manager) markUnavailable(tenantID string, cause error) time.Time {
 	}
 	backoff = min(backoff, unavailableMaxBackoff)
 	entry.nextRetry = now.Add(backoff)
+	entry.running = nil
 	attempts := entry.attempts
 	next := entry.nextRetry
 	m.unavailableMu.Unlock()
@@ -236,8 +300,8 @@ func (m *Manager) markUnavailable(tenantID string, cause error) time.Time {
 	return next
 }
 
-// UnavailableTenants returns the tenants that failed their boot steps and are waiting
-// for a retry, sorted.
+// UnavailableTenants returns the tenants whose boot steps failed or are still running,
+// sorted.
 func (m *Manager) UnavailableTenants() []string {
 	m.unavailableMu.RLock()
 	defer m.unavailableMu.RUnlock()
@@ -306,6 +370,9 @@ func (m *Manager) buildContext(tenantID string) (*Context, error) {
 // every step passes is the context stored. On any failure the tenant's cached context is
 // evicted, so a half-built one is never served (A05-5), and the error is returned.
 func (m *Manager) migrateTenant(tenantID string) error {
+	dbCtx, cancel := persistence.StartupContext()
+	defer cancel()
+
 	ctx, err := m.buildContext(tenantID)
 	if err != nil {
 		m.InvalidateTenantContext(tenantID)
@@ -314,12 +381,12 @@ func (m *Manager) migrateTenant(tenantID string) error {
 
 	// Run schema migrations to ensure all tables and indexes exist (idempotent)
 	tableCreator := database.NewTableCreator()
-	if err := tableCreator.CreateSchema(ctx.Database.Conn); err != nil {
+	if err := tableCreator.CreateSchema(dbCtx, ctx.Database.Conn); err != nil {
 		m.InvalidateTenantContext(tenantID)
 		return fmt.Errorf("schema: %w", err)
 	}
 
-	if err := database.RepairContentForeignKeys(ctx.Database.Conn, tenantID, m.logger); err != nil {
+	if err := database.RepairContentForeignKeys(dbCtx, ctx.Database.Conn, tenantID, m.logger); err != nil {
 		m.InvalidateTenantContext(tenantID)
 		return fmt.Errorf("foreign key repair: %w", err)
 	}
@@ -328,7 +395,7 @@ func (m *Manager) migrateTenant(tenantID string) error {
 	if ctx.Config != nil && ctx.Config.BrandConfig != nil {
 		adminEmail = ctx.Config.BrandConfig.AdminEmail
 	}
-	if err := database.EnsureMainAdmin(ctx.Database.Conn, adminEmail); err != nil {
+	if err := database.EnsureMainAdmin(dbCtx, ctx.Database.Conn, adminEmail); err != nil {
 		m.InvalidateTenantContext(tenantID)
 		return fmt.Errorf("main admin: %w", err)
 	}
@@ -338,8 +405,9 @@ func (m *Manager) migrateTenant(tenantID string) error {
 }
 
 // RunStartupMigrations runs every active or reserved tenant's boot steps. A tenant
-// that fails is logged at Error, evicted and put in the unavailable set; the others
-// carry on. Any other status is skipped.
+// that fails is logged at Error, evicted and put in the unavailable set; one that takes
+// longer than bootStepsWait goes on in the background and is in the set until it is done.
+// The others carry on. Any other status is skipped.
 func (m *Manager) RunStartupMigrations() {
 	registry := m.GetDetector().GetRegistry()
 
@@ -358,8 +426,15 @@ func (m *Manager) RunStartupMigrations() {
 
 		log.Printf("[MIGRATION] Processing tenant: %s", tenantID)
 
-		if err := m.migrateTenant(tenantID); err != nil {
-			m.markUnavailable(tenantID, err)
+		m.unavailableMu.Lock()
+		entry := &unavailableEntry{since: m.now()}
+		m.unavailable[tenantID] = entry
+		running := m.startBootSteps(tenantID, entry)
+		m.unavailableMu.Unlock()
+
+		_ = m.awaitBootSteps(tenantID, running, bootStepsWait)
+		if m.bootStepsRunning(tenantID) {
+			m.logger.System().Warn("Tenant's boot steps are slow; they go on in the background", "tenantId", tenantID, "waited", bootStepsWait.String())
 		}
 	}
 }
@@ -370,6 +445,9 @@ func (m *Manager) RunStartupMigrations() {
 // and the database type to tenants.json, and drops the cached "reserved" context. The
 // context it builds is not cached.
 func (m *Manager) preActivateSingleTenant(tenantID string) error {
+	dbCtx, cancel := persistence.StartupContext()
+	defer cancel()
+
 	ctx, err := m.buildContext(tenantID)
 	if err != nil {
 		return fmt.Errorf("failed to create context for tenant %s: %w", tenantID, err)
@@ -381,11 +459,11 @@ func (m *Manager) preActivateSingleTenant(tenantID string) error {
 	}()
 
 	// Test database connection
-	if err := ctx.Database.Conn.Ping(); err != nil {
+	if err := ctx.Database.Conn.PingContext(dbCtx); err != nil {
 		return fmt.Errorf("database connection test failed for tenant %s: %w", tenantID, err)
 	}
 
-	if err := database.NewTableCreator().SeedInitialContent(ctx.Database.Conn); err != nil {
+	if err := database.NewTableCreator().SeedInitialContent(dbCtx, ctx.Database.Conn); err != nil {
 		return fmt.Errorf("seeding failed for tenant %s: %w", tenantID, err)
 	}
 

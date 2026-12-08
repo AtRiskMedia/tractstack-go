@@ -28,6 +28,9 @@ func NewSQLVisitRepository(db *database.DB, logger *logging.ChanneledLogger) *SQ
 
 // FindByID retrieves a Visit by its unique identifier.
 func (r *SQLVisitRepository) FindByID(id string) (*user.Visit, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	const query = `
 		SELECT id, fingerprint_id, campaign_id, created_at
 		FROM visits 
@@ -36,7 +39,7 @@ func (r *SQLVisitRepository) FindByID(id string) (*user.Visit, error) {
 	start := time.Now()
 	r.logger.Database().Debug("Loading visit by ID", "id", id)
 
-	row := r.db.QueryRow(query, id)
+	row := r.db.QueryRowContext(ctx, query, id)
 	visit, err := r.scanVisit(row)
 	if err != nil {
 		if err == sql.ErrNoRows {
@@ -59,6 +62,9 @@ func (r *SQLVisitRepository) FindByID(id string) (*user.Visit, error) {
 
 // FindByFingerprintID retrieves all Visits associated with a specific Fingerprint.
 func (r *SQLVisitRepository) FindByFingerprintID(fingerprintID string) ([]*user.Visit, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	const query = `
 		SELECT id, fingerprint_id, campaign_id, created_at
 		FROM visits 
@@ -68,7 +74,7 @@ func (r *SQLVisitRepository) FindByFingerprintID(fingerprintID string) ([]*user.
 	start := time.Now()
 	r.logger.Database().Debug("Loading visits by fingerprint ID", "fingerprintId", fingerprintID)
 
-	rows, err := r.db.Query(query, fingerprintID)
+	rows, err := r.db.QueryContext(ctx, query, fingerprintID)
 	if err != nil {
 		r.logger.Database().Error("Failed to query visits by fingerprint ID", "error", err.Error(), "fingerprintId", fingerprintID)
 		return nil, err
@@ -104,6 +110,9 @@ func (r *SQLVisitRepository) FindByFingerprintID(fingerprintID string) ([]*user.
 
 // GetLatestByFingerprintID retrieves the most recent Visit for a Fingerprint.
 func (r *SQLVisitRepository) GetLatestByFingerprintID(fingerprintID string) (*user.Visit, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	const query = `
 		SELECT id, fingerprint_id, campaign_id, created_at
 		FROM visits 
@@ -114,7 +123,7 @@ func (r *SQLVisitRepository) GetLatestByFingerprintID(fingerprintID string) (*us
 	start := time.Now()
 	r.logger.Database().Debug("Loading latest visit by fingerprint ID", "fingerprintId", fingerprintID)
 
-	row := r.db.QueryRow(query, fingerprintID)
+	row := r.db.QueryRowContext(ctx, query, fingerprintID)
 	visit, err := r.scanVisit(row)
 	if err != nil {
 		if err == sql.ErrNoRows {
@@ -137,6 +146,9 @@ func (r *SQLVisitRepository) GetLatestByFingerprintID(fingerprintID string) (*us
 
 // Create saves a new Visit to the database.
 func (r *SQLVisitRepository) Create(visit *user.Visit) error {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	const query = `
 		INSERT INTO visits (id, fingerprint_id, campaign_id, created_at)
 		VALUES (?, ?, ?, ?)`
@@ -144,7 +156,7 @@ func (r *SQLVisitRepository) Create(visit *user.Visit) error {
 	start := time.Now()
 	r.logger.Database().Debug("Executing visit insert", "id", visit.ID, "fingerprintId", visit.FingerprintID, "campaignId", visit.CampaignID)
 
-	_, err := r.db.Exec(
+	_, err := r.db.ExecContext(ctx,
 		query,
 		visit.ID,
 		visit.FingerprintID,

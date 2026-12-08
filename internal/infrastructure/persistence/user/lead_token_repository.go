@@ -21,7 +21,10 @@ func NewSQLLeadTokenRepository(db *database.DB, logger *logging.ChanneledLogger)
 }
 
 func (r *SQLLeadTokenRepository) Store(token *user.LeadToken) error {
-	_, err := r.db.Exec(`
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
+	_, err := r.db.ExecContext(ctx, `
 		INSERT INTO lead_tokens (id, lead_id, purpose, token_hash, expires_at, created_at)
 		VALUES (?, ?, ?, ?, ?, ?)
 	`,
@@ -36,7 +39,10 @@ func (r *SQLLeadTokenRepository) Store(token *user.LeadToken) error {
 }
 
 func (r *SQLLeadTokenRepository) FindValidByHash(tokenHash string) (*user.LeadToken, error) {
-	row := r.db.QueryRow(`
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
+	row := r.db.QueryRowContext(ctx, `
 		SELECT id, lead_id, purpose, token_hash, expires_at, created_at
 		FROM lead_tokens
 		WHERE token_hash = ? AND used_at IS NULL
@@ -64,7 +70,10 @@ func (r *SQLLeadTokenRepository) FindValidByHash(tokenHash string) (*user.LeadTo
 }
 
 func (r *SQLLeadTokenRepository) MarkUsed(id string) (bool, error) {
-	result, err := r.db.Exec(`UPDATE lead_tokens SET used_at = ? WHERE id = ? AND used_at IS NULL`,
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
+	result, err := r.db.ExecContext(ctx, `UPDATE lead_tokens SET used_at = ? WHERE id = ? AND used_at IS NULL`,
 		time.Now().UTC().Format(time.RFC3339), id)
 	if err != nil {
 		return false, err
@@ -77,7 +86,10 @@ func (r *SQLLeadTokenRepository) MarkUsed(id string) (bool, error) {
 }
 
 func (r *SQLLeadTokenRepository) InvalidateFor(leadID, purpose string) error {
-	_, err := r.db.Exec(`
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
+	_, err := r.db.ExecContext(ctx, `
 		UPDATE lead_tokens SET used_at = ?
 		WHERE lead_id = ? AND purpose = ? AND used_at IS NULL
 	`, time.Now().UTC().Format(time.RFC3339), leadID, purpose)
@@ -85,7 +97,10 @@ func (r *SQLLeadTokenRepository) InvalidateFor(leadID, purpose string) error {
 }
 
 func (r *SQLLeadTokenRepository) PruneExpired() error {
-	_, err := r.db.Exec(`
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
+	_, err := r.db.ExecContext(ctx, `
 		DELETE FROM lead_tokens
 		WHERE used_at IS NOT NULL OR expires_at < ?
 	`, time.Now().UTC().Format(time.RFC3339))

@@ -16,7 +16,7 @@ func siteWithSchema(t *testing.T, changes map[string]any) (*workerTestSite, *ten
 	t.Helper()
 	site := newWorkerTestSite(t, changes)
 	tenantCtx := siteContext(t, site)
-	if err := database.NewTableCreator().CreateSchema(tenantCtx.Database.Conn); err != nil {
+	if err := database.NewTableCreator().CreateSchema(t.Context(), tenantCtx.Database.Conn); err != nil {
 		t.Fatal(err)
 	}
 	return site, tenantCtx
@@ -34,7 +34,7 @@ func TestChangeOwnPasswordUsesNewHash(t *testing.T) {
 		"ADMIN_PASSWORD_HASH": string(oldHash),
 		"JWT_SECRET":          "test-jwt-secret-at-least-32-bytes!!",
 	})
-	if err := database.EnsureMainAdmin(tenantCtx.Database.Conn, "a@example.com"); err != nil {
+	if err := database.EnsureMainAdmin(t.Context(), tenantCtx.Database.Conn, "a@example.com"); err != nil {
 		t.Fatal(err)
 	}
 	var mainID string
@@ -97,7 +97,7 @@ func TestDisconnectYouTubeNotUndoneByStaleWrite(t *testing.T) {
 func TestDisconnectYouTubeUnsubscribesTheSubscribedCallback(t *testing.T) {
 	site := newHubTestSite(t, nil)
 	tenantCtx := siteContext(t, site.workerTestSite)
-	if err := database.NewTableCreator().CreateSchema(tenantCtx.Database.Conn); err != nil {
+	if err := database.NewTableCreator().CreateSchema(t.Context(), tenantCtx.Database.Conn); err != nil {
 		t.Fatal(err)
 	}
 	logger := workerTestLogger(t)

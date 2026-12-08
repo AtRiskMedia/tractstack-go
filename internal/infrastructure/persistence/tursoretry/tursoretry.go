@@ -1,5 +1,6 @@
 // Package tursoretry wraps the libsql driver's connections, so that a Turso statement
-// which got no response is retried by database/sql where a retry cannot repeat a write.
+// which got no response is retried by database/sql where a retry cannot repeat a write,
+// and so that a transaction's end has a time limit, as its statements do.
 // Every Turso pool is opened with sql.OpenDB over NewConnector.
 package tursoretry
 
@@ -10,6 +11,7 @@ import (
 	"io"
 	"net"
 	"net/url"
+	"time"
 
 	"github.com/tursodatabase/libsql-client-go/libsql"
 )
@@ -100,7 +102,7 @@ func (c *conn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, e
 		return nil, retryable(err)
 	}
 	c.inTx = true
-	return &tx{Tx: inner, conn: c}, nil
+	return &tx{Tx: inner, conn: c, ctx: ctx}, nil
 }
 
 func (c *conn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
@@ -136,19 +138,33 @@ func (s *stmt) QueryContext(ctx context.Context, args []driver.NamedValue) (driv
 	return rows, err
 }
 
+// rollbackTimeout bounds a rollback. The transaction's own context cannot: a rollback
+// often runs because that context has ended. database/sql then closes the connection,
+// which ends the transaction on the server as well. A variable only for tests.
+var rollbackTimeout = 5 * time.Second
+
+// tx ends a transaction itself, because the libsql transaction sends COMMIT and ROLLBACK
+// without a context.
 type tx struct {
 	driver.Tx
 	conn *conn
+	ctx  context.Context
 }
 
+// Commit is bounded by the context the transaction began with. When that ends first, the
+// transaction may or may not have been committed.
 func (t *tx) Commit() error {
 	t.conn.inTx = false
-	return t.Tx.Commit()
+	_, err := t.conn.httpConn.ExecContext(t.ctx, "COMMIT", nil)
+	return err
 }
 
 func (t *tx) Rollback() error {
 	t.conn.inTx = false
-	return t.Tx.Rollback()
+	ctx, cancel := context.WithTimeout(context.Background(), rollbackTimeout)
+	defer cancel()
+	_, err := t.conn.httpConn.ExecContext(ctx, "ROLLBACK", nil)
+	return err
 }
 
 // badConnError reports a transport failure to database/sql as driver.ErrBadConn and

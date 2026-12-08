@@ -22,7 +22,7 @@ func TestBookingCleanupSkipsATenantWhoseFeatureIsOff(t *testing.T) {
 		t.Fatal(err)
 	}
 	conn := tenantCtx.Database.Conn
-	if err := database.NewTableCreator().CreateSchema(conn); err != nil {
+	if err := database.NewTableCreator().CreateSchema(t.Context(), conn); err != nil {
 		t.Fatal(err)
 	}
 

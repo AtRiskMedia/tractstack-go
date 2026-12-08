@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/database"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 )
 
@@ -31,10 +32,13 @@ func NewLeadAnalyticsService(logger *logging.ChanneledLogger) *LeadAnalyticsServ
 // ComputeLeadMetrics counts the tenant's leads. A count that cannot be read is an
 // error, never a zero.
 func (s *LeadAnalyticsService) ComputeLeadMetrics(tenantCtx *tenant.Context) (*LeadMetrics, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	start := time.Now()
 
 	var totalLeads int
-	if err := tenantCtx.Database.Conn.QueryRow(`SELECT COUNT(*) FROM leads`).Scan(&totalLeads); err != nil {
+	if err := tenantCtx.Database.Conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM leads`).Scan(&totalLeads); err != nil {
 		return nil, fmt.Errorf("failed to count leads: %w", err)
 	}
 
@@ -56,7 +60,10 @@ type LeadRow struct {
 // download and the on-screen list both show exactly these rows. A row that cannot be
 // read is an error; the list is never cut short silently.
 func (s *LeadAnalyticsService) ListLeads(tenantCtx *tenant.Context) ([]LeadRow, error) {
-	rows, err := tenantCtx.Database.Conn.Query(`
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
+	rows, err := tenantCtx.Database.Conn.QueryContext(ctx, `
 		SELECT id, first_name, email, created_at
 		FROM leads
 		ORDER BY created_at DESC, id

@@ -9,6 +9,7 @@ import (
 
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/entities/booking"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/database"
 )
 
 // SQLBookingRepository implements the booking repository interface using SQLite.
@@ -27,6 +28,9 @@ func NewBookingRepository(db *sql.DB, logger *logging.ChanneledLogger) *SQLBooki
 
 // FindByID retrieves a booking by its exact trace ID.
 func (r *SQLBookingRepository) FindByID(tenantID, id string) (*booking.Booking, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	query := `
 		SELECT id, resource_ids, lead_id, start_time, end_time, status, shopify_order_id, appointment_mode, google_event_id, google_meet_url, google_sync_status, google_last_error, confirmation_email_sent, link_added_email_sent, created_at
 		FROM bookings
@@ -44,7 +48,7 @@ func (r *SQLBookingRepository) FindByID(tenantID, id string) (*booking.Booking, 
 	var linkAddedEmailSent int
 	var resourceIDsJSON string
 
-	err := r.db.QueryRow(query, id).Scan(
+	err := r.db.QueryRowContext(ctx, query, id).Scan(
 		&b.ID,
 		&resourceIDsJSON,
 		&b.LeadID,
@@ -95,6 +99,9 @@ func (r *SQLBookingRepository) FindByID(tenantID, id string) (*booking.Booking, 
 
 // FindOverlapping retrieves any non-cancelled bookings that overlap with the provided time window globally.
 func (r *SQLBookingRepository) FindOverlapping(tenantID string, start, end time.Time) ([]*booking.Booking, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	args := []any{string(booking.StatusCancelled), end, start}
 
 	query := `
@@ -104,7 +111,7 @@ func (r *SQLBookingRepository) FindOverlapping(tenantID string, start, end time.
 		AND b.start_time < ?
 		AND b.end_time > ?`
 
-	rows, err := r.db.Query(query, args...)
+	rows, err := r.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query overlapping bookings: %w", err)
 	}
@@ -187,6 +194,9 @@ func (r *SQLBookingRepository) FindOverlapping(tenantID string, start, end time.
 // statement, so two processes writing the same database cannot both take the slot; the
 // two inserts are one transaction.
 func (r *SQLBookingRepository) StoreHold(tenantID string, b *booking.Booking, blockUntil time.Time, secretHash string) (bool, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	query := `
 		INSERT INTO bookings (id, resource_ids, lead_id, start_time, end_time, status, shopify_order_id, appointment_mode, google_event_id, google_meet_url, google_sync_status, google_last_error, confirmation_email_sent, link_added_email_sent, created_at)
 		SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
@@ -204,13 +214,13 @@ func (r *SQLBookingRepository) StoreHold(tenantID string, b *booking.Booking, bl
 		return false, fmt.Errorf("failed to serialize resource ids: %w", err)
 	}
 
-	tx, err := r.db.Begin()
+	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
 		return false, fmt.Errorf("failed to begin transaction for hold: %w", err)
 	}
 	defer r.rollback(tx)
 
-	res, err := tx.Exec(query,
+	res, err := tx.ExecContext(ctx, query,
 		b.ID,
 		string(resourceIDsBytes),
 		b.LeadID,
@@ -240,7 +250,7 @@ func (r *SQLBookingRepository) StoreHold(tenantID string, b *booking.Booking, bl
 	if affected != 1 {
 		return false, nil
 	}
-	if _, err := tx.Exec(
+	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO booking_holds (booking_id, secret_hash, created_at) VALUES (?, ?, ?)`,
 		b.ID, secretHash, b.CreatedAt,
 	); err != nil {
@@ -255,8 +265,11 @@ func (r *SQLBookingRepository) StoreHold(tenantID string, b *booking.Booking, bl
 // FindHoldSecretHash returns the stored secret hash of a hold, and false when the hold
 // has none (it is gone, confirmed, or was made before holds had secrets).
 func (r *SQLBookingRepository) FindHoldSecretHash(tenantID, bookingID string) (string, bool, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	var hash string
-	err := r.db.QueryRow(`SELECT secret_hash FROM booking_holds WHERE booking_id = ?`, bookingID).Scan(&hash)
+	err := r.db.QueryRowContext(ctx, `SELECT secret_hash FROM booking_holds WHERE booking_id = ?`, bookingID).Scan(&hash)
 	if err == sql.ErrNoRows {
 		return "", false, nil
 	}
@@ -270,17 +283,20 @@ func (r *SQLBookingRepository) FindHoldSecretHash(tenantID, bookingID string) (s
 // CONFIRMED, saving the Shopify order id when one is given, and removes its hold secret.
 // It returns false when the booking was in neither state.
 func (r *SQLBookingRepository) ConfirmPending(tenantID, id string, shopifyOrderID *string) (bool, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	var shopifyOrderIDNull sql.NullString
 	if shopifyOrderID != nil {
 		shopifyOrderIDNull = sql.NullString{String: *shopifyOrderID, Valid: true}
 	}
-	tx, err := r.db.Begin()
+	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
 		return false, fmt.Errorf("failed to begin transaction for confirm: %w", err)
 	}
 	defer r.rollback(tx)
 
-	res, err := tx.Exec(
+	res, err := tx.ExecContext(ctx,
 		`UPDATE bookings SET status = ?, shopify_order_id = COALESCE(?, shopify_order_id) WHERE id = ? AND (status = ? OR (? AND status = ?))`,
 		string(booking.StatusConfirmed), shopifyOrderIDNull, id, string(booking.StatusPending),
 		shopifyOrderID != nil, string(booking.StatusInCheckout),
@@ -295,7 +311,7 @@ func (r *SQLBookingRepository) ConfirmPending(tenantID, id string, shopifyOrderI
 	if affected != 1 {
 		return false, nil
 	}
-	if _, err := tx.Exec(`DELETE FROM booking_holds WHERE booking_id = ?`, id); err != nil {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM booking_holds WHERE booking_id = ?`, id); err != nil {
 		return false, fmt.Errorf("failed to remove hold secret: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
@@ -307,7 +323,10 @@ func (r *SQLBookingRepository) ConfirmPending(tenantID, id string, shopifyOrderI
 // MoveToCheckout hands a PENDING hold to Shopify checkout. Its hold secret stays: a
 // repeated checkout for the same hold still proves ownership with it.
 func (r *SQLBookingRepository) MoveToCheckout(tenantID, id string) (bool, error) {
-	res, err := r.db.Exec(`UPDATE bookings SET status = ? WHERE id = ? AND status = ?`,
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
+	res, err := r.db.ExecContext(ctx, `UPDATE bookings SET status = ? WHERE id = ? AND status = ?`,
 		string(booking.StatusInCheckout), id, string(booking.StatusPending))
 	if err != nil {
 		return false, fmt.Errorf("failed to move booking to checkout: %w", err)
@@ -327,7 +346,10 @@ func (r *SQLBookingRepository) rollback(tx *sql.Tx) {
 
 // UpdateStatus transitions a booking's state (e.g., from PENDING to CONFIRMED) and optionally saves the Shopify Order ID.
 func (r *SQLBookingRepository) UpdateStatus(tenantID, id string, status booking.BookingStatus, shopifyOrderID *string) error {
-	tx, err := r.db.Begin()
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
+	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("failed to begin transaction for update: %w", err)
 	}
@@ -347,7 +369,7 @@ func (r *SQLBookingRepository) UpdateStatus(tenantID, id string, status booking.
 		shopifyOrderIDNull = sql.NullString{String: *shopifyOrderID, Valid: true}
 	}
 
-	_, err = tx.Exec(query, string(status), shopifyOrderIDNull, id)
+	_, err = tx.ExecContext(ctx, query, string(status), shopifyOrderIDNull, id)
 	if err != nil {
 		return fmt.Errorf("failed to update booking status: %w", err)
 	}
@@ -360,7 +382,10 @@ func (r *SQLBookingRepository) UpdateStatus(tenantID, id string, status booking.
 // not confirmed, already has an event, or another create already claimed it, so one
 // booking gets at most one create.
 func (r *SQLBookingRepository) ClaimGoogleCreate(tenantID, id string) (bool, error) {
-	res, err := r.db.Exec(
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
+	res, err := r.db.ExecContext(ctx,
 		`UPDATE bookings SET google_sync_status = ?, google_last_error = NULL
 		 WHERE id = ? AND status = ? AND google_event_id IS NULL AND google_sync_status IN (?, ?)`,
 		string(booking.GoogleSyncPending), id, string(booking.StatusConfirmed),
@@ -378,7 +403,10 @@ func (r *SQLBookingRepository) ClaimGoogleCreate(tenantID, id string) (bool, err
 
 // UpdateGoogleSyncSuccess stores successful google event linkage.
 func (r *SQLBookingRepository) UpdateGoogleSyncSuccess(tenantID, id string, googleEventID, meetURL *string) error {
-	_, err := r.db.Exec(
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
+	_, err := r.db.ExecContext(ctx,
 		`UPDATE bookings SET google_event_id = COALESCE(?, google_event_id), google_meet_url = COALESCE(?, google_meet_url), google_sync_status = ?, google_last_error = NULL WHERE id = ? AND status != ?`,
 		googleEventID,
 		meetURL,
@@ -394,7 +422,10 @@ func (r *SQLBookingRepository) UpdateGoogleSyncSuccess(tenantID, id string, goog
 
 // UpdateGoogleDeletePending marks cancellation-side delete as pending.
 func (r *SQLBookingRepository) UpdateGoogleDeletePending(tenantID, id string) error {
-	_, err := r.db.Exec(
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
+	_, err := r.db.ExecContext(ctx,
 		`UPDATE bookings SET google_sync_status = ? WHERE id = ?`,
 		string(booking.GoogleSyncDeletePend), id,
 	)
@@ -406,7 +437,10 @@ func (r *SQLBookingRepository) UpdateGoogleDeletePending(tenantID, id string) er
 
 // UpdateGoogleDeleteSuccess marks cancellation delete synced and clears linkage.
 func (r *SQLBookingRepository) UpdateGoogleDeleteSuccess(tenantID, id string) error {
-	_, err := r.db.Exec(
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
+	_, err := r.db.ExecContext(ctx,
 		`UPDATE bookings SET google_sync_status = ?, google_last_error = NULL, google_event_id = NULL, google_meet_url = NULL WHERE id = ?`,
 		string(booking.GoogleSyncDeleteSynced), id,
 	)
@@ -418,7 +452,10 @@ func (r *SQLBookingRepository) UpdateGoogleDeleteSuccess(tenantID, id string) er
 
 // UpdateGoogleSyncFailure stores sync/delete failures.
 func (r *SQLBookingRepository) UpdateGoogleSyncFailure(tenantID, id string, syncStatus booking.GoogleSyncStatus, errorSummary string) error {
-	_, err := r.db.Exec(
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
+	_, err := r.db.ExecContext(ctx,
 		`UPDATE bookings SET google_sync_status = ?, google_last_error = ? WHERE id = ?`,
 		string(syncStatus), errorSummary, id,
 	)
@@ -430,7 +467,10 @@ func (r *SQLBookingRepository) UpdateGoogleSyncFailure(tenantID, id string, sync
 
 // MarkConfirmationEmailSent sets initial confirmation email sent flag.
 func (r *SQLBookingRepository) MarkConfirmationEmailSent(tenantID, id string) error {
-	_, err := r.db.Exec(`UPDATE bookings SET confirmation_email_sent = 1 WHERE id = ?`, id)
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
+	_, err := r.db.ExecContext(ctx, `UPDATE bookings SET confirmation_email_sent = 1 WHERE id = ?`, id)
 	if err != nil {
 		return fmt.Errorf("failed to mark confirmation email sent: %w", err)
 	}
@@ -439,7 +479,10 @@ func (r *SQLBookingRepository) MarkConfirmationEmailSent(tenantID, id string) er
 
 // MarkLinkAddedEmailSent sets follow-up link-added email sent flag.
 func (r *SQLBookingRepository) MarkLinkAddedEmailSent(tenantID, id string) error {
-	_, err := r.db.Exec(`UPDATE bookings SET link_added_email_sent = 1 WHERE id = ?`, id)
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
+	_, err := r.db.ExecContext(ctx, `UPDATE bookings SET link_added_email_sent = 1 WHERE id = ?`, id)
 	if err != nil {
 		return fmt.Errorf("failed to mark link-added email sent: %w", err)
 	}
@@ -448,6 +491,9 @@ func (r *SQLBookingRepository) MarkLinkAddedEmailSent(tenantID, id string) error
 
 // DeleteExpiredPending frees up abandoned slots by deleting PENDING rows older than the provided expiration boundary.
 func (r *SQLBookingRepository) FindUnsentRemoteConfirmations(tenantID string, now, syncLostBefore time.Time) ([]string, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	// NOT_SYNCED is the state from the hold until the sync goroutine marks PENDING, so
 	// both mean a sync may still be about to store the Meet link.
 	query := `
@@ -456,7 +502,7 @@ func (r *SQLBookingRepository) FindUnsentRemoteConfirmations(tenantID string, no
 		  AND (google_sync_status NOT IN (?, ?) OR created_at < ?)
 		ORDER BY start_time ASC`
 
-	rows, err := r.db.Query(query,
+	rows, err := r.db.QueryContext(ctx, query,
 		string(booking.StatusConfirmed),
 		string(booking.AppointmentModeRemote),
 		now.UTC(),
@@ -488,7 +534,10 @@ func (r *SQLBookingRepository) FindUnsentRemoteConfirmations(tenantID string, no
 }
 
 func (r *SQLBookingRepository) DeleteExpiredPending(tenantID string, pendingBefore, checkoutBefore time.Time) (int, error) {
-	tx, err := r.db.Begin()
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
+	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, fmt.Errorf("failed to begin transaction for deletion: %w", err)
 	}
@@ -502,7 +551,7 @@ func (r *SQLBookingRepository) DeleteExpiredPending(tenantID string, pendingBefo
 		DELETE FROM bookings
 		WHERE (status = ? AND created_at <= ?) OR (status = ? AND created_at <= ?)`
 
-	res, err := tx.Exec(query, string(booking.StatusPending), pendingBefore, string(booking.StatusInCheckout), checkoutBefore)
+	res, err := tx.ExecContext(ctx, query, string(booking.StatusPending), pendingBefore, string(booking.StatusInCheckout), checkoutBefore)
 	if err != nil {
 		return 0, fmt.Errorf("failed to delete expired pending bookings: %w", err)
 	}
@@ -513,7 +562,7 @@ func (r *SQLBookingRepository) DeleteExpiredPending(tenantID string, pendingBefo
 	}
 
 	// A hold secret lives only as long as its hold, pending or in checkout.
-	if _, err := tx.Exec(
+	if _, err := tx.ExecContext(ctx,
 		`DELETE FROM booking_holds WHERE booking_id NOT IN (SELECT id FROM bookings WHERE status IN (?, ?))`,
 		string(booking.StatusPending), string(booking.StatusInCheckout),
 	); err != nil {
@@ -530,13 +579,16 @@ func (r *SQLBookingRepository) DeleteExpiredPending(tenantID string, pendingBefo
 // DeletePendingByTraceID proactively removes a hold if it is still pending, with its
 // hold secret, in one transaction.
 func (r *SQLBookingRepository) DeletePendingByTraceID(tenantID string, traceID string) error {
-	tx, err := r.db.Begin()
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
+	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("failed to begin transaction for hold release: %w", err)
 	}
 	defer r.rollback(tx)
 
-	res, err := tx.Exec(`DELETE FROM bookings WHERE id = ? AND status = ?`, traceID, string(booking.StatusPending))
+	res, err := tx.ExecContext(ctx, `DELETE FROM bookings WHERE id = ? AND status = ?`, traceID, string(booking.StatusPending))
 	if err != nil {
 		r.logger.Database().Error("Failed to release hold", "error", err, "traceId", traceID)
 		return err
@@ -546,7 +598,7 @@ func (r *SQLBookingRepository) DeletePendingByTraceID(tenantID string, traceID s
 		r.logger.Database().Debug("No pending hold found to release", "traceId", traceID)
 		return nil
 	}
-	if _, err := tx.Exec(`DELETE FROM booking_holds WHERE booking_id = ?`, traceID); err != nil {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM booking_holds WHERE booking_id = ?`, traceID); err != nil {
 		return fmt.Errorf("failed to remove hold secret: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
@@ -558,6 +610,9 @@ func (r *SQLBookingRepository) DeletePendingByTraceID(tenantID string, traceID s
 
 // FindAllPaginated retrieves a paginated list of bookings, optionally filtered by status.
 func (r *SQLBookingRepository) FindAllPaginated(tenantID string, limit, offset int, status string) ([]*booking.Booking, int, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	var count int
 	countQuery := `SELECT COUNT(*) FROM bookings`
 	var countArgs []any
@@ -567,7 +622,7 @@ func (r *SQLBookingRepository) FindAllPaginated(tenantID string, limit, offset i
 		countArgs = append(countArgs, status)
 	}
 
-	if err := r.db.QueryRow(countQuery, countArgs...).Scan(&count); err != nil {
+	if err := r.db.QueryRowContext(ctx, countQuery, countArgs...).Scan(&count); err != nil {
 		return nil, 0, fmt.Errorf("failed to count bookings: %w", err)
 	}
 
@@ -585,7 +640,7 @@ func (r *SQLBookingRepository) FindAllPaginated(tenantID string, limit, offset i
 	query += ` ORDER BY b.start_time DESC LIMIT ? OFFSET ?`
 	args = append(args, limit, offset)
 
-	rows, err := r.db.Query(query, args...)
+	rows, err := r.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, 0, fmt.Errorf("failed to query paginated bookings: %w", err)
 	}
@@ -681,6 +736,9 @@ func boolToSQLiteInt(v bool) int {
 
 // GetMetrics executes a conditional aggregation to calculate booking volume and conversion metrics.
 func (r *SQLBookingRepository) GetMetrics(tenantID string, now time.Time) (*booking.BookingMetrics, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	monthStart := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, now.Location())
 	yearStart := time.Date(now.Year(), 1, 1, 0, 0, 0, 0, now.Location())
 	weekStart := now.AddDate(0, 0, -int(now.Weekday()))
@@ -697,7 +755,7 @@ func (r *SQLBookingRepository) GetMetrics(tenantID string, now time.Time) (*book
 		FROM bookings`
 
 	var m booking.BookingMetrics
-	err := r.db.QueryRow(query, monthStart, yearStart, weekStart, dayStart, dayStart).Scan(
+	err := r.db.QueryRowContext(ctx, query, monthStart, yearStart, weekStart, dayStart, dayStart).Scan(
 		&m.TotalMonthlyConfirmed,
 		&m.TotalAnnualConfirmed,
 		&m.TotalWeeklyConfirmed,

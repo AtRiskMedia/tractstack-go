@@ -2,6 +2,7 @@
 package content
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -15,6 +16,7 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/interfaces"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/fts"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/database"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/security"
 	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 )
@@ -117,7 +119,10 @@ func (r *PaneRepository) FindByIDs(tenantID string, ids []string) ([]*content.Pa
 
 // Store creates a pane and its associated markdown content within a single transaction.
 func (r *PaneRepository) Store(tenantID string, pane *content.PaneNode, markdownBody string) error {
-	tx, err := r.db.Begin()
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
+	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("failed to begin transaction: %w", err)
 	}
@@ -130,7 +135,7 @@ func (r *PaneRepository) Store(tenantID string, pane *content.PaneNode, markdown
 	if markdownBody != "" {
 		markdownID := security.GenerateULID()
 		pane.MarkdownID = &markdownID
-		if _, err := tx.Exec(`INSERT INTO markdowns (id, body) VALUES (?, ?)`, markdownID, markdownBody); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO markdowns (id, body) VALUES (?, ?)`, markdownID, markdownBody); err != nil {
 			return fmt.Errorf("failed to insert markdown: %w", err)
 		}
 	} else {
@@ -139,12 +144,12 @@ func (r *PaneRepository) Store(tenantID string, pane *content.PaneNode, markdown
 
 	optionsJSON, _ := json.Marshal(pane.OptionsPayload)
 	query := `INSERT INTO panes (id, title, slug, pane_type, created, changed, options_payload, is_context_pane, markdown_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-	if _, err := tx.Exec(query, pane.ID, pane.Title, pane.Slug, "component", pane.Created, pane.Changed, string(optionsJSON), pane.IsContextPane, pane.MarkdownID); err != nil {
+	if _, err := tx.ExecContext(ctx, query, pane.ID, pane.Title, pane.Slug, "component", pane.Created, pane.Changed, string(optionsJSON), pane.IsContextPane, pane.MarkdownID); err != nil {
 		return fmt.Errorf("failed to insert pane: %w", err)
 	}
 
 	// A failed search row does not fail the save.
-	if err := r.ftsService.IndexPaneContent(tx, pane.ID, fts.PaneText(pane.OptionsPayload, markdownBody)); err != nil {
+	if err := r.ftsService.IndexPaneContent(ctx, tx, pane.ID, fts.PaneText(pane.OptionsPayload, markdownBody)); err != nil {
 		r.logger.System().Warn("Failed to index new pane content", "error", err, "paneId", pane.ID)
 	}
 
@@ -161,7 +166,10 @@ func (r *PaneRepository) Store(tenantID string, pane *content.PaneNode, markdown
 // Update modifies a pane and its associated markdown within a single transaction.
 // It handles creating, updating, or deleting the markdown record as needed.
 func (r *PaneRepository) Update(tenantID string, pane *content.PaneNode, markdownBody string) error {
-	tx, err := r.db.Begin()
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
+	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("failed to begin transaction: %w", err)
 	}
@@ -172,20 +180,20 @@ func (r *PaneRepository) Update(tenantID string, pane *content.PaneNode, markdow
 	}()
 
 	var existingMarkdownID sql.NullString
-	if err := tx.QueryRow(`SELECT markdown_id FROM panes WHERE id = ?`, pane.ID).Scan(&existingMarkdownID); err != nil && err != sql.ErrNoRows {
+	if err := tx.QueryRowContext(ctx, `SELECT markdown_id FROM panes WHERE id = ?`, pane.ID).Scan(&existingMarkdownID); err != nil && err != sql.ErrNoRows {
 		return fmt.Errorf("failed to query existing markdown_id: %w", err)
 	}
 
 	if markdownBody != "" {
 		if existingMarkdownID.Valid {
 			pane.MarkdownID = &existingMarkdownID.String
-			if _, err := tx.Exec(`UPDATE markdowns SET body = ? WHERE id = ?`, markdownBody, *pane.MarkdownID); err != nil {
+			if _, err := tx.ExecContext(ctx, `UPDATE markdowns SET body = ? WHERE id = ?`, markdownBody, *pane.MarkdownID); err != nil {
 				return fmt.Errorf("failed to update markdown: %w", err)
 			}
 		} else {
 			markdownID := security.GenerateULID()
 			pane.MarkdownID = &markdownID
-			if _, err := tx.Exec(`INSERT INTO markdowns (id, body) VALUES (?, ?)`, markdownID, markdownBody); err != nil {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO markdowns (id, body) VALUES (?, ?)`, markdownID, markdownBody); err != nil {
 				return fmt.Errorf("failed to insert markdown: %w", err)
 			}
 		}
@@ -195,23 +203,24 @@ func (r *PaneRepository) Update(tenantID string, pane *content.PaneNode, markdow
 
 	optionsJSON, _ := json.Marshal(pane.OptionsPayload)
 	query := `UPDATE panes SET title = ?, slug = ?, changed = ?, options_payload = ?, is_context_pane = ?, markdown_id = ? WHERE id = ?`
-	if _, err := tx.Exec(query, pane.Title, pane.Slug, pane.Changed, string(optionsJSON), pane.IsContextPane, pane.MarkdownID, pane.ID); err != nil {
+	if _, err := tx.ExecContext(ctx, query, pane.Title, pane.Slug, pane.Changed, string(optionsJSON), pane.IsContextPane, pane.MarkdownID, pane.ID); err != nil {
 		return fmt.Errorf("failed to update pane: %w", err)
 	}
 
 	// The pane no longer points at its old markdown, so the row can go.
 	if markdownBody == "" && existingMarkdownID.Valid {
-		if _, err := tx.Exec(`DELETE FROM markdowns WHERE id = ?`, existingMarkdownID.String); err != nil {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM markdowns WHERE id = ?`, existingMarkdownID.String); err != nil {
 			return fmt.Errorf("failed to delete unused markdown: %w", err)
 		}
 	}
 
 	// A failed search row does not fail the save.
-	if err := r.ftsService.IndexPaneContent(tx, pane.ID, fts.PaneText(pane.OptionsPayload, markdownBody)); err != nil {
+	if err := r.ftsService.IndexPaneContent(ctx, tx, pane.ID, fts.PaneText(pane.OptionsPayload, markdownBody)); err != nil {
 		r.logger.System().Warn("Failed to index updated pane content", "error", err, "paneId", pane.ID)
 	}
 
 	if err := tx.Commit(); err != nil {
+		r.cache.InvalidatePane(tenantID, pane.ID) // the commit may have landed
 		return fmt.Errorf("failed to commit transaction: %w", err)
 	}
 	// Derive in-memory fields (CodeHookTarget/CodeHookPayload/BgColour/HTMLAST)
@@ -227,9 +236,12 @@ func (r *PaneRepository) Delete(tenantID, id string) error {
 }
 
 func (r *PaneRepository) loadAllIDsFromDB() ([]string, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	query := `SELECT id FROM panes ORDER BY title`
 	start := time.Now()
-	rows, err := r.db.Query(query)
+	rows, err := r.db.QueryContext(ctx, query)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query panes: %w", err)
 	}
@@ -259,9 +271,12 @@ func (r *PaneRepository) loadAllIDsFromDB() ([]string, error) {
 }
 
 func (r *PaneRepository) loadFromDB(id string) (*content.PaneNode, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	query := `SELECT id, title, slug, pane_type, created, changed, options_payload, is_context_pane, markdown_id FROM panes WHERE id = ?`
 	start := time.Now()
-	row := r.db.QueryRow(query, id)
+	row := r.db.QueryRowContext(ctx, query, id)
 
 	var pane content.PaneNode
 	var paneType, optionsPayloadStr, createdStr string
@@ -310,6 +325,9 @@ func (r *PaneRepository) loadFromDB(id string) (*content.PaneNode, error) {
 }
 
 func (r *PaneRepository) loadMultipleFromDB(ids []string) ([]*content.PaneNode, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	if len(ids) == 0 {
 		return []*content.PaneNode{}, nil
 	}
@@ -321,7 +339,7 @@ func (r *PaneRepository) loadMultipleFromDB(ids []string) ([]*content.PaneNode, 
 	}
 	query := `SELECT id, title, slug, pane_type, created, changed, options_payload, is_context_pane, markdown_id FROM panes WHERE id IN (` + strings.Join(placeholders, ",") + `)`
 	start := time.Now()
-	rows, err := r.db.Query(query, args...)
+	rows, err := r.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query panes: %w", err)
 	}
@@ -392,10 +410,13 @@ func (r *PaneRepository) loadMultipleFromDB(ids []string) ([]*content.PaneNode, 
 }
 
 func (r *PaneRepository) getIDBySlugFromDB(slug string) (string, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	query := `SELECT id FROM panes WHERE slug = ? LIMIT 1`
 	start := time.Now()
 	var id string
-	err := r.db.QueryRow(query, slug).Scan(&id)
+	err := r.db.QueryRowContext(ctx, query, slug).Scan(&id)
 	if err == sql.ErrNoRows {
 		return "", nil
 	}
@@ -410,10 +431,13 @@ func (r *PaneRepository) getIDBySlugFromDB(slug string) (string, error) {
 }
 
 func (r *PaneRepository) getMarkdownBody(id string) (string, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	query := `SELECT body FROM markdowns WHERE id = ?`
 	start := time.Now()
 	var body string
-	err := r.db.QueryRow(query, id).Scan(&body)
+	err := r.db.QueryRowContext(ctx, query, id).Scan(&body)
 	if err == sql.ErrNoRows {
 		return "", nil
 	}
@@ -428,6 +452,9 @@ func (r *PaneRepository) getMarkdownBody(id string) (string, error) {
 }
 
 func (r *PaneRepository) loadMultipleMarkdownFromDB(ids []string) (map[string]string, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	if len(ids) == 0 {
 		return make(map[string]string), nil
 	}
@@ -439,7 +466,7 @@ func (r *PaneRepository) loadMultipleMarkdownFromDB(ids []string) (map[string]st
 	}
 	query := `SELECT id, body FROM markdowns WHERE id IN (` + strings.Join(placeholders, ",") + `)`
 	start := time.Now()
-	rows, err := r.db.Query(query, args...)
+	rows, err := r.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query markdowns: %w", err)
 	}
@@ -539,8 +566,11 @@ func (r *PaneRepository) FindContext(tenantID string) ([]*content.PaneNode, erro
 
 // UpdateFilePaneRelationships updates file-pane relationships for multiple panes
 func (r *PaneRepository) UpdateFilePaneRelationships(tenantID string, relationships map[string][]string) error {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	start := time.Now()
-	tx, err := r.db.Begin()
+	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("failed to begin transaction: %w", err)
 	}
@@ -550,8 +580,6 @@ func (r *PaneRepository) UpdateFilePaneRelationships(tenantID string, relationsh
 		}
 	}()
 
-	totalRelationships := 0
-
 	var paneIDs, allFileIDs []string
 	for paneID, fileIDs := range relationships {
 		paneIDs = append(paneIDs, paneID)
@@ -559,27 +587,30 @@ func (r *PaneRepository) UpdateFilePaneRelationships(tenantID string, relationsh
 	}
 	sort.Strings(paneIDs)
 	sort.Strings(allFileIDs)
-	if err := requireRows(tx, "panes", "pane", paneIDs); err != nil {
+	if err := requireRows(ctx, tx, "panes", "pane", paneIDs); err != nil {
 		return err
 	}
-	if err := requireRows(tx, "files", "file", allFileIDs); err != nil {
+	if err := requireRows(ctx, tx, "files", "file", allFileIDs); err != nil {
 		return err
 	}
 
-	for paneID, fileIDs := range relationships {
-		if _, err := tx.Exec("DELETE FROM file_panes WHERE pane_id = ?", paneID); err != nil {
-			return fmt.Errorf("failed to delete existing file-pane relationships for pane %s: %w", paneID, err)
+	if len(paneIDs) > 0 {
+		args := make([]any, len(paneIDs))
+		for i, paneID := range paneIDs {
+			args[i] = paneID
 		}
-
-		for _, fileID := range fileIDs {
-			relationshipID := security.GenerateULID()
-
-			if _, err := tx.Exec("INSERT INTO file_panes (id, file_id, pane_id) VALUES (?, ?, ?)",
-				relationshipID, fileID, paneID); err != nil {
-				return fmt.Errorf("failed to insert file-pane relationship for pane %s, file %s: %w", paneID, fileID, err)
-			}
-			totalRelationships++
+		if _, err := tx.ExecContext(ctx, "DELETE FROM file_panes WHERE pane_id IN (?"+strings.Repeat(", ?", len(args)-1)+")", args...); err != nil {
+			return fmt.Errorf("failed to delete existing file-pane relationships: %w", err)
 		}
+	}
+	var links [][]any
+	for _, paneID := range paneIDs {
+		for _, fileID := range relationships[paneID] {
+			links = append(links, []any{security.GenerateULID(), fileID, paneID})
+		}
+	}
+	if err := database.InsertRows(ctx, tx, "file_panes", []string{"id", "file_id", "pane_id"}, links); err != nil {
+		return fmt.Errorf("failed to insert file-pane relationships: %w", err)
 	}
 
 	if err = tx.Commit(); err != nil {
@@ -596,9 +627,12 @@ func (r *PaneRepository) UpdateFilePaneRelationships(tenantID string, relationsh
 
 // SearchMarkdownContent performs a full-text search across all markdown nodes and returns the IDs of matching content.
 func (r *PaneRepository) SearchMarkdownContent(tenantID, searchTerm string) ([]string, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	query := `SELECT id FROM markdowns WHERE body LIKE ?`
 	start := time.Now()
-	rows, err := r.db.Query(query, "%"+searchTerm+"%")
+	rows, err := r.db.QueryContext(ctx, query, "%"+searchTerm+"%")
 	if err != nil {
 		return nil, fmt.Errorf("failed to search markdown content: %w", err)
 	}
@@ -629,6 +663,9 @@ func (r *PaneRepository) SearchMarkdownContent(tenantID, searchTerm string) ([]s
 
 // FindPaneIDsByMarkdownIDs resolves a list of markdown node IDs to the IDs of the panes that contain them.
 func (r *PaneRepository) FindPaneIDsByMarkdownIDs(tenantID string, markdownIDs []string) ([]string, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	if len(markdownIDs) == 0 {
 		return []string{}, nil
 	}
@@ -640,7 +677,7 @@ func (r *PaneRepository) FindPaneIDsByMarkdownIDs(tenantID string, markdownIDs [
 	}
 	query := `SELECT id FROM panes WHERE markdown_id IN (` + strings.Join(placeholders, ",") + `)`
 	start := time.Now()
-	rows, err := r.db.Query(query, args...)
+	rows, err := r.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query pane IDs by markdown IDs: %w", err)
 	}
@@ -672,12 +709,15 @@ func (r *PaneRepository) FindPaneIDsByMarkdownIDs(tenantID string, markdownIDs [
 // SearchContent finds panes by their text. A pane a visitor cannot open, one that is on no
 // page and is not a context pane, is left out.
 func (r *PaneRepository) SearchContent(_, term string) ([]repositories.FTSResult, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	match := fts.BuildMatchQuery(term)
 	if match == "" {
 		return nil, nil
 	}
 	query := `SELECT pane_id, rank, snippet(pane_content_fts, 1, '>>>', '<<<', '...', 1) FROM pane_content_fts WHERE content MATCH ? AND pane_id IN (SELECT id FROM panes WHERE is_context_pane = 1 UNION SELECT pane_id FROM storyfragment_panes) ORDER BY rank LIMIT 10`
-	rows, err := r.db.Query(query, match)
+	rows, err := r.db.QueryContext(ctx, query, match)
 	if err != nil {
 		return nil, fmt.Errorf("failed to search pane content: %w", err)
 	}
@@ -700,6 +740,9 @@ func (r *PaneRepository) SearchContent(_, term string) ([]repositories.FTSResult
 
 // FindPaneContextStatus checks a list of pane IDs and returns a map indicating which are context panes.
 func (r *PaneRepository) FindPaneContextStatus(_ string, paneIDs []string) (map[string]bool, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	if len(paneIDs) == 0 {
 		return make(map[string]bool), nil
 	}
@@ -712,7 +755,7 @@ func (r *PaneRepository) FindPaneContextStatus(_ string, paneIDs []string) (map[
 	}
 
 	query := `SELECT id, is_context_pane FROM panes WHERE id IN (` + strings.Join(placeholders, ",") + `)`
-	rows, err := r.db.Query(query, args...)
+	rows, err := r.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query pane context status: %w", err)
 	}
@@ -738,11 +781,14 @@ func (r *PaneRepository) FindPaneContextStatus(_ string, paneIDs []string) (map[
 // place them on pages, their file relationships and search rows, the panes, and then
 // the markdown the panes pointed at. A pane that is on a page leaves that page.
 func (r *PaneRepository) DeleteMany(tenantID string, ids []string) error {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	if len(ids) == 0 {
 		return nil
 	}
 
-	tx, err := r.db.Begin()
+	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("failed to begin transaction: %w", err)
 	}
@@ -760,29 +806,27 @@ func (r *PaneRepository) DeleteMany(tenantID string, ids []string) error {
 	}
 	inClause := strings.Join(placeholders, ",")
 
-	markdownIDs, err := paneMarkdownIDs(tx, inClause, args)
+	markdownIDs, err := paneMarkdownIDs(ctx, tx, inClause, args)
 	if err != nil {
 		return err
 	}
 
 	query := fmt.Sprintf("DELETE FROM storyfragment_panes WHERE pane_id IN (%s)", inClause)
-	if _, err := tx.Exec(query, args...); err != nil {
+	if _, err := tx.ExecContext(ctx, query, args...); err != nil {
 		return fmt.Errorf("failed to delete page relationships: %w", err)
 	}
 
 	query = fmt.Sprintf("DELETE FROM file_panes WHERE pane_id IN (%s)", inClause)
-	if _, err := tx.Exec(query, args...); err != nil {
+	if _, err := tx.ExecContext(ctx, query, args...); err != nil {
 		return fmt.Errorf("failed to delete file relationships: %w", err)
 	}
 
-	for _, id := range ids {
-		if err := r.ftsService.DeletePaneContent(tx, id); err != nil {
-			r.logger.System().Warn("Failed to delete pane FTS content", "error", err, "paneId", id)
-		}
+	if err := r.ftsService.DeletePaneContents(ctx, tx, ids); err != nil {
+		r.logger.System().Warn("Failed to delete pane FTS content", "error", err, "paneIds", ids)
 	}
 
 	query = fmt.Sprintf("DELETE FROM panes WHERE id IN (%s)", inClause)
-	if _, err := tx.Exec(query, args...); err != nil {
+	if _, err := tx.ExecContext(ctx, query, args...); err != nil {
 		return fmt.Errorf("failed to delete panes: %w", err)
 	}
 
@@ -794,25 +838,25 @@ func (r *PaneRepository) DeleteMany(tenantID string, ids []string) error {
 			markdownArgs[i] = id
 		}
 		query = fmt.Sprintf("DELETE FROM markdowns WHERE id IN (%s)", strings.Join(markdownPlaceholders, ","))
-		if _, err := tx.Exec(query, markdownArgs...); err != nil {
+		if _, err := tx.ExecContext(ctx, query, markdownArgs...); err != nil {
 			return fmt.Errorf("failed to delete markdowns: %w", err)
 		}
 	}
 
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("failed to commit transaction: %w", err)
-	}
-
+	err = tx.Commit()
+	// Also when the commit failed: it may have landed.
 	for _, id := range ids {
 		r.cache.InvalidatePane(tenantID, id)
 	}
-
+	if err != nil {
+		return fmt.Errorf("failed to commit transaction: %w", err)
+	}
 	return nil
 }
 
 // paneMarkdownIDs reads the markdown ids of the panes named by inClause.
-func paneMarkdownIDs(tx *sql.Tx, inClause string, args []any) ([]string, error) {
-	rows, err := tx.Query(fmt.Sprintf("SELECT markdown_id FROM panes WHERE id IN (%s) AND markdown_id IS NOT NULL", inClause), args...)
+func paneMarkdownIDs(ctx context.Context, tx *sql.Tx, inClause string, args []any) ([]string, error) {
+	rows, err := tx.QueryContext(ctx, fmt.Sprintf("SELECT markdown_id FROM panes WHERE id IN (%s) AND markdown_id IS NOT NULL", inClause), args...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read markdown ids: %w", err)
 	}

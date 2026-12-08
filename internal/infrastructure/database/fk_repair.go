@@ -1,6 +1,7 @@
 package database
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 
@@ -45,9 +46,9 @@ var contentTables = []string{
 // reference is set to NULL and a dangling junction row is deleted. It runs at every
 // start; a clean database costs one check per table. A page whose tractstack is missing
 // cannot be repaired: it is logged at Error and left.
-func RepairContentForeignKeys(db *sql.DB, tenantID string, logger *logging.ChanneledLogger) error {
+func RepairContentForeignKeys(ctx context.Context, db *sql.DB, tenantID string, logger *logging.ChanneledLogger) error {
 	for _, table := range contentTables {
-		parents, err := danglingParents(db, table)
+		parents, err := danglingParents(ctx, db, table)
 		if err != nil {
 			return fmt.Errorf("foreign key check of %s: %w", table, err)
 		}
@@ -60,7 +61,7 @@ func RepairContentForeignKeys(db *sql.DB, tenantID string, logger *logging.Chann
 			if repair.table != table || !parents[repair.parent] {
 				continue
 			}
-			result, err := db.Exec(repair.query)
+			result, err := db.ExecContext(ctx, repair.query)
 			if err != nil {
 				return fmt.Errorf("foreign key repair of %s (%s): %w", table, repair.parent, err)
 			}
@@ -75,7 +76,7 @@ func RepairContentForeignKeys(db *sql.DB, tenantID string, logger *logging.Chann
 		}
 
 		if table == "storyfragments" && parents["tractstacks"] {
-			ids, err := storyFragmentsWithoutTractStack(db)
+			ids, err := storyFragmentsWithoutTractStack(ctx, db)
 			if err != nil {
 				return fmt.Errorf("foreign key check of storyfragments: %w", err)
 			}
@@ -87,9 +88,9 @@ func RepairContentForeignKeys(db *sql.DB, tenantID string, logger *logging.Chann
 
 // danglingParents returns the parent tables that rows of table point at without a
 // matching row.
-func danglingParents(db *sql.DB, table string) (map[string]bool, error) {
+func danglingParents(ctx context.Context, db *sql.DB, table string) (map[string]bool, error) {
 	// The table name comes from contentTables, never from a request.
-	rows, err := db.Query(`PRAGMA foreign_key_check(` + table + `)`)
+	rows, err := db.QueryContext(ctx, `PRAGMA foreign_key_check(`+table+`)`)
 	if err != nil {
 		return nil, err
 	}
@@ -108,8 +109,8 @@ func danglingParents(db *sql.DB, table string) (map[string]bool, error) {
 	return parents, rows.Err()
 }
 
-func storyFragmentsWithoutTractStack(db *sql.DB) ([]string, error) {
-	rows, err := db.Query(`SELECT id FROM storyfragments WHERE tractstack_id NOT IN (SELECT id FROM tractstacks)`)
+func storyFragmentsWithoutTractStack(ctx context.Context, db *sql.DB) ([]string, error) {
+	rows, err := db.QueryContext(ctx, `SELECT id FROM storyfragments WHERE tractstack_id NOT IN (SELECT id FROM tractstacks)`)
 	if err != nil {
 		return nil, err
 	}

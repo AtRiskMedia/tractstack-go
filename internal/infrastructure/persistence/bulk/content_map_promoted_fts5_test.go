@@ -24,7 +24,7 @@ func TestContentMapCarriesEpinetPromoted(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
-	if err := schema.NewTableCreator().CreateSchema(db); err != nil {
+	if err := schema.NewTableCreator().CreateSchema(t.Context(), db); err != nil {
 		t.Fatal(err)
 	}
 	for _, statement := range []string{

@@ -3,6 +3,7 @@
 package fts
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -226,7 +227,7 @@ type item struct{ id, content string }
 const insertBatch = 100
 
 // insert writes one row per item that has a word to index, and returns how many it wrote.
-func (t searchTable) insert(tx *sql.Tx, items ...item) (int, error) {
+func (t searchTable) insert(ctx context.Context, tx *sql.Tx, items ...item) (int, error) {
 	var args []any
 	for _, i := range items {
 		if text := SearchText(i.content); text != "" {
@@ -235,7 +236,7 @@ func (t searchTable) insert(tx *sql.Tx, items ...item) (int, error) {
 	}
 	for batch := range slices.Chunk(args, 2*insertBatch) {
 		query := `INSERT INTO ` + t.name + ` (` + t.idColumn + `, content) VALUES (?, ?)` + strings.Repeat(`, (?, ?)`, len(batch)/2-1)
-		if _, err := tx.Exec(query, batch...); err != nil {
+		if _, err := tx.ExecContext(ctx, query, batch...); err != nil {
 			return 0, fmt.Errorf("failed to insert into %s: %w", t.name, err)
 		}
 	}
@@ -244,10 +245,10 @@ func (t searchTable) insert(tx *sql.Tx, items ...item) (int, error) {
 
 // replaceRow makes content the only row of id, or removes the row when no word of content
 // is indexed. FTS5 has no unique ids, so the old row is deleted first.
-func (s *Service) replaceRow(tx *sql.Tx, table searchTable, id, content string) error {
-	_, err := tx.Exec(`DELETE FROM `+table.name+` WHERE `+table.idColumn+` = ?`, id)
+func (s *Service) replaceRow(ctx context.Context, tx *sql.Tx, table searchTable, id, content string) error {
+	_, err := tx.ExecContext(ctx, `DELETE FROM `+table.name+` WHERE `+table.idColumn+` = ?`, id)
 	if err == nil {
-		_, err = table.insert(tx, item{id, content})
+		_, err = table.insert(ctx, tx, item{id, content})
 	}
 	if err != nil {
 		s.logger.Database().Error("Failed to replace a search row", "error", err, "table", table.name, "id", id)
@@ -257,28 +258,39 @@ func (s *Service) replaceRow(tx *sql.Tx, table searchTable, id, content string) 
 }
 
 // IndexPaneContent makes content the search row of a pane.
-func (s *Service) IndexPaneContent(tx *sql.Tx, paneID, content string) error {
-	return s.replaceRow(tx, paneTable, paneID, content)
+func (s *Service) IndexPaneContent(ctx context.Context, tx *sql.Tx, paneID, content string) error {
+	return s.replaceRow(ctx, tx, paneTable, paneID, content)
 }
 
-// DeletePaneContent removes a pane's search row.
-func (s *Service) DeletePaneContent(tx *sql.Tx, paneID string) error {
-	return s.replaceRow(tx, paneTable, paneID, "")
+// DeletePaneContents removes the search rows of panes.
+func (s *Service) DeletePaneContents(ctx context.Context, tx *sql.Tx, paneIDs []string) error {
+	if len(paneIDs) == 0 {
+		return nil
+	}
+	args := make([]any, len(paneIDs))
+	for i, id := range paneIDs {
+		args[i] = id
+	}
+	query := `DELETE FROM ` + paneTable.name + ` WHERE ` + paneTable.idColumn + ` IN (?` + strings.Repeat(`, ?`, len(args)-1) + `)`
+	if _, err := tx.ExecContext(ctx, query, args...); err != nil {
+		return fmt.Errorf("failed to delete from %s: %w", paneTable.name, err)
+	}
+	return nil
 }
 
 // IndexStoryFragmentMetadata makes the title and description the search row of a page.
-func (s *Service) IndexStoryFragmentMetadata(tx *sql.Tx, sfID, title, description string) error {
-	return s.replaceRow(tx, pageTable, sfID, pageText(title, description))
+func (s *Service) IndexStoryFragmentMetadata(ctx context.Context, tx *sql.Tx, sfID, title, description string) error {
+	return s.replaceRow(ctx, tx, pageTable, sfID, pageText(title, description))
 }
 
 func pageText(title, description string) string { return title + " " + description }
 
 // IndexResourceBody makes the body the search row of a resource.
-func (s *Service) IndexResourceBody(tx *sql.Tx, resourceID, bodyContent string) error {
-	return s.replaceRow(tx, resourceTable, resourceID, bodyContent)
+func (s *Service) IndexResourceBody(ctx context.Context, tx *sql.Tx, resourceID, bodyContent string) error {
+	return s.replaceRow(ctx, tx, resourceTable, resourceID, bodyContent)
 }
 
 // DeleteResourceBody removes a resource's search row.
-func (s *Service) DeleteResourceBody(tx *sql.Tx, resourceID string) error {
-	return s.replaceRow(tx, resourceTable, resourceID, "")
+func (s *Service) DeleteResourceBody(ctx context.Context, tx *sql.Tx, resourceID string) error {
+	return s.replaceRow(ctx, tx, resourceTable, resourceID, "")
 }

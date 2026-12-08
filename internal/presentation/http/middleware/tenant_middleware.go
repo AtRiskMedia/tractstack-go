@@ -142,7 +142,8 @@ func TenantMiddleware(tenantManager *tenant.Manager) gin.HandlerFunc {
 
 		if cookieFingerprint != "" && cookieSessionID != "" {
 			if _, sessionExists := tenantCtx.CacheManager.GetSession(tenantCtx.TenantID, cookieSessionID); !sessionExists {
-				services.RestoreVisitorSession(c.Request.Context(), tenantCtx, logger, cookieSessionID, cookieFingerprint)
+				// A failed lookup is logged there; the request goes on without a session.
+				_, _ = services.RestoreVisitorSession(tenantCtx, logger, cookieSessionID, cookieFingerprint)
 			}
 		}
 

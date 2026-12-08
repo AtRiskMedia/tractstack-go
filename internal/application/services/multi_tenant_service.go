@@ -16,6 +16,7 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/database"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/email"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
+	persistence "github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/database"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/security"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/utilities"
@@ -434,6 +435,8 @@ func isInfrastructureParent(host string, hosts []string) bool {
 
 // ActivateTenant finalizes tenant setup by creating the database schema.
 func (s *MultiTenantService) ActivateTenant(tenantID string) error {
+	dbCtx, cancel := persistence.QueryContext()
+	defer cancel()
 
 	ctx, err := s.tenantManager.NewContextFromID(tenantID)
 	if err != nil {
@@ -446,10 +449,10 @@ func (s *MultiTenantService) ActivateTenant(tenantID string) error {
 	}()
 
 	tableCreator := database.NewTableCreator()
-	if err := tableCreator.CreateSchema(ctx.Database.Conn); err != nil {
+	if err := tableCreator.CreateSchema(dbCtx, ctx.Database.Conn); err != nil {
 		return fmt.Errorf("database schema creation failed: %w", err)
 	}
-	if err := tableCreator.SeedInitialContent(ctx.Database.Conn); err != nil {
+	if err := tableCreator.SeedInitialContent(dbCtx, ctx.Database.Conn); err != nil {
 		return fmt.Errorf("database seeding failed: %w", err)
 	}
 
@@ -457,7 +460,7 @@ func (s *MultiTenantService) ActivateTenant(tenantID string) error {
 	if ctx.Config != nil && ctx.Config.BrandConfig != nil {
 		adminEmail = ctx.Config.BrandConfig.AdminEmail
 	}
-	if err := database.EnsureMainAdmin(ctx.Database.Conn, adminEmail); err != nil {
+	if err := database.EnsureMainAdmin(dbCtx, ctx.Database.Conn, adminEmail); err != nil {
 		return fmt.Errorf("main admin seed failed: %w", err)
 	}
 

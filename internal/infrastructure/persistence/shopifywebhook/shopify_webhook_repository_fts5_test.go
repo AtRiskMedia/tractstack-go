@@ -22,7 +22,7 @@ func setupWebhookRepo(t *testing.T) *SQLShopifyWebhookRepository {
 	}
 	db.SetMaxOpenConns(1)
 	t.Cleanup(func() { _ = db.Close() })
-	if err := database.NewTableCreator().CreateSchema(db); err != nil {
+	if err := database.NewTableCreator().CreateSchema(t.Context(), db); err != nil {
 		t.Fatalf("schema creation failed: %v", err)
 	}
 	logger, err := logging.NewChanneledLogger(&logging.LoggerConfig{

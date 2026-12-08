@@ -10,6 +10,7 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/entities/content"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/interfaces"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/database"
 	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 )
 
@@ -101,12 +102,15 @@ func (r *ImageFileRepository) FindByIDs(tenantID string, ids []string) ([]*conte
 
 // Store saves a new image file record into the persistence layer.
 func (r *ImageFileRepository) Store(tenantID string, imageFile *content.ImageFileNode) error {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	query := `INSERT INTO files (id, filename, alt_description, url, src_set) VALUES (?, ?, ?, ?, ?)`
 
 	start := time.Now()
 	r.logger.Database().Debug("Executing file insert", "id", imageFile.ID)
 
-	_, err := r.db.Exec(query, imageFile.ID, imageFile.Filename,
+	_, err := r.db.ExecContext(ctx, query, imageFile.ID, imageFile.Filename,
 		imageFile.AltDescription, imageFile.Src, imageFile.SrcSet)
 	if err != nil {
 		r.logger.Database().Error("File insert failed", "error", err.Error(), "id", imageFile.ID)
@@ -136,6 +140,7 @@ func (r *ImageFileRepository) Delete(tenantID, id string) error {
 	}, nil)
 	if err != nil {
 		r.logger.Database().Error("File delete failed", "error", err.Error(), "id", id)
+		r.cache.InvalidateFile(tenantID, id) // the write may have landed
 		return fmt.Errorf("failed to delete file: %w", err)
 	}
 
@@ -148,12 +153,15 @@ func (r *ImageFileRepository) Delete(tenantID, id string) error {
 }
 
 func (r *ImageFileRepository) loadAllIDsFromDB() ([]string, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	query := `SELECT id FROM files ORDER BY filename`
 
 	start := time.Now()
 	r.logger.Database().Debug("Loading all file IDs from database")
 
-	rows, err := r.db.Query(query)
+	rows, err := r.db.QueryContext(ctx, query)
 	if err != nil {
 		r.logger.Database().Error("Failed to query file IDs", "error", err.Error())
 		return nil, fmt.Errorf("failed to query files: %w", err)
@@ -182,12 +190,15 @@ func (r *ImageFileRepository) loadAllIDsFromDB() ([]string, error) {
 }
 
 func (r *ImageFileRepository) loadFromDB(id string) (*content.ImageFileNode, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	query := `SELECT id, filename, alt_description, url, src_set FROM files WHERE id = ?`
 
 	start := time.Now()
 	r.logger.Database().Debug("Loading file from database", "id", id)
 
-	row := r.db.QueryRow(query, id)
+	row := r.db.QueryRowContext(ctx, query, id)
 
 	var imageFile content.ImageFileNode
 	var srcSet sql.NullString
@@ -218,6 +229,9 @@ func (r *ImageFileRepository) loadFromDB(id string) (*content.ImageFileNode, err
 }
 
 func (r *ImageFileRepository) loadMultipleFromDB(ids []string) ([]*content.ImageFileNode, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	if len(ids) == 0 {
 		return []*content.ImageFileNode{}, nil
 	}
@@ -235,7 +249,7 @@ func (r *ImageFileRepository) loadMultipleFromDB(ids []string) ([]*content.Image
 	start := time.Now()
 	r.logger.Database().Debug("Loading multiple files from database", "count", len(ids))
 
-	rows, err := r.db.Query(query, args...)
+	rows, err := r.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		r.logger.Database().Error("Failed to query multiple files", "error", err.Error(), "count", len(ids))
 		return nil, fmt.Errorf("failed to query files: %w", err)

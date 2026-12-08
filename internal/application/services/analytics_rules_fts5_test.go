@@ -44,7 +44,7 @@ func TestBeliefEventsFilteredByBelief(t *testing.T) {
 	analysis := f.warming.analyzeEpinets([]types.EpinetConfig{{ID: "E", Steps: []types.EpinetStep{
 		{GateType: "belief", BeliefSlug: "pricingClear", Values: []string{"BELIEVES_YES"}},
 	}}})
-	events, err := f.warming.getBeliefEventsForRange(f.tenantCtx, at.Add(-time.Hour), at.Add(time.Hour), analysis)
+	events, err := f.warming.getBeliefEventsForRange(t.Context(), f.tenantCtx, at.Add(-time.Hour), at.Add(time.Hour), analysis)
 	if err != nil {
 		t.Fatal(err)
 	}

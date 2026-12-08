@@ -1,16 +1,18 @@
 package content
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"strings"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/repositories"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/database"
 )
 
 // usageRefs runs a query that selects the id and title of every user of an item.
-func usageRefs(tx *sql.Tx, query string, args ...any) ([]repositories.UsageRef, error) {
-	rows, err := tx.Query(query, args...)
+func usageRefs(ctx context.Context, tx *sql.Tx, query string, args ...any) ([]repositories.UsageRef, error) {
+	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -29,7 +31,7 @@ func usageRefs(tx *sql.Tx, query string, args ...any) ([]repositories.UsageRef, 
 
 // requireRows returns a MissingReferenceError naming the ids that have no row in
 // table. The table name is a constant at every call site.
-func requireRows(tx *sql.Tx, table, kind string, ids []string) error {
+func requireRows(ctx context.Context, tx *sql.Tx, table, kind string, ids []string) error {
 	wanted := make(map[string]bool, len(ids))
 	var distinct []string
 	for _, id := range ids {
@@ -48,7 +50,7 @@ func requireRows(tx *sql.Tx, table, kind string, ids []string) error {
 		placeholders[i] = "?"
 		args[i] = id
 	}
-	rows, err := tx.Query(fmt.Sprintf("SELECT id FROM %s WHERE id IN (%s)", table, strings.Join(placeholders, ",")), args...)
+	rows, err := tx.QueryContext(ctx, fmt.Sprintf("SELECT id FROM %s WHERE id IN (%s)", table, strings.Join(placeholders, ",")), args...)
 	if err != nil {
 		return fmt.Errorf("failed to check %s ids: %w", kind, err)
 	}
@@ -80,8 +82,11 @@ func requireRows(tx *sql.Tx, table, kind string, ids []string) error {
 // deleteUnlessUsed deletes one row of table inside a transaction, unless usedByQuery
 // finds users of it: then nothing is deleted and an InUseError lists them. before runs
 // in the same transaction after the check and ahead of the delete.
-func deleteUnlessUsed(db *sql.DB, table, kind, id string, usedByQueries []string, before func(tx *sql.Tx) error) error {
-	tx, err := db.Begin()
+func deleteUnlessUsed(db *sql.DB, table, kind, id string, usedByQueries []string, before func(ctx context.Context, tx *sql.Tx) error) error {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
+	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("failed to begin transaction: %w", err)
 	}
@@ -89,7 +94,7 @@ func deleteUnlessUsed(db *sql.DB, table, kind, id string, usedByQueries []string
 
 	var users []repositories.UsageRef
 	for _, query := range usedByQueries {
-		found, err := usageRefs(tx, query, id)
+		found, err := usageRefs(ctx, tx, query, id)
 		if err != nil {
 			return fmt.Errorf("failed to check what uses %s %s: %w", kind, id, err)
 		}
@@ -100,11 +105,11 @@ func deleteUnlessUsed(db *sql.DB, table, kind, id string, usedByQueries []string
 	}
 
 	if before != nil {
-		if err := before(tx); err != nil {
+		if err := before(ctx, tx); err != nil {
 			return err
 		}
 	}
-	if _, err := tx.Exec(fmt.Sprintf("DELETE FROM %s WHERE id = ?", table), id); err != nil {
+	if _, err := tx.ExecContext(ctx, fmt.Sprintf("DELETE FROM %s WHERE id = ?", table), id); err != nil {
 		return err
 	}
 	return tx.Commit()

@@ -30,11 +30,11 @@ func setupTranscriptRepo(t *testing.T) (*SQLTranscriptRepository, *sql.DB) {
 	db.SetMaxOpenConns(1)
 	t.Cleanup(func() { _ = db.Close() })
 
-	if err := database.NewTableCreator().CreateSchema(db); err != nil {
+	if err := database.NewTableCreator().CreateSchema(t.Context(), db); err != nil {
 		t.Fatalf("schema creation failed: %v", err)
 	}
 	// Running it again must be harmless: every statement is IF NOT EXISTS.
-	if err := database.NewTableCreator().CreateSchema(db); err != nil {
+	if err := database.NewTableCreator().CreateSchema(t.Context(), db); err != nil {
 		t.Fatalf("second schema creation failed: %v", err)
 	}
 

@@ -50,7 +50,7 @@ func newAnalyticsFixture(t *testing.T, now time.Time) *analyticsFixture {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
-	if err := database.NewTableCreator().CreateSchema(db); err != nil {
+	if err := database.NewTableCreator().CreateSchema(t.Context(), db); err != nil {
 		t.Fatal(err)
 	}
 	logger := workerTestLogger(t)

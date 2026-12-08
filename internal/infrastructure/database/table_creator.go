@@ -2,8 +2,11 @@
 package database
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/security"
@@ -17,30 +20,25 @@ func NewTableCreator() *TableCreator {
 	return &TableCreator{}
 }
 
-// CreateSchema executes all necessary queries to build the tenant's database tables and indexes.
-func (tc *TableCreator) CreateSchema(db *sql.DB) error {
-	for _, tableSQL := range tables {
-		if _, err := db.Exec(tableSQL); err != nil {
-			return fmt.Errorf("failed to create table for query [%s]: %w", tableSQL, err)
-		}
-	}
-
-	for _, indexSQL := range indexes {
-		if _, err := db.Exec(indexSQL); err != nil {
-			return fmt.Errorf("failed to create index for query [%s]: %w", indexSQL, err)
-		}
+// CreateSchema creates the tables and indexes that do not exist yet. They go out as one
+// request: on Turso every request is a network round trip. A failure keeps what was made
+// before it, and the next run makes the rest.
+func (tc *TableCreator) CreateSchema(ctx context.Context, db *sql.DB) error {
+	statements := strings.Join(slices.Concat(tables, indexes), ";\n")
+	if _, err := db.ExecContext(ctx, statements); err != nil {
+		return fmt.Errorf("schema batch: %w", err)
 	}
 	return nil
 }
 
 // SeedInitialContent adds the default content required for a new tenant to function.
-func (tc *TableCreator) SeedInitialContent(db *sql.DB) error {
+func (tc *TableCreator) SeedInitialContent(ctx context.Context, db *sql.DB) error {
 	// Idempotently create the default "HELLO" TractStack.
 	var tractStackID string
-	err := db.QueryRow("SELECT id FROM tractstacks WHERE slug = 'HELLO'").Scan(&tractStackID)
+	err := db.QueryRowContext(ctx, "SELECT id FROM tractstacks WHERE slug = 'HELLO'").Scan(&tractStackID)
 	if err == sql.ErrNoRows {
 		tractStackID = security.GenerateULID()
-		_, err = db.Exec(`INSERT INTO tractstacks (id, title, slug) VALUES (?, ?, ?)`, tractStackID, "Tract Stack", "HELLO")
+		_, err = db.ExecContext(ctx, `INSERT INTO tractstacks (id, title, slug) VALUES (?, ?, ?)`, tractStackID, "Tract Stack", "HELLO")
 		if err != nil {
 			return fmt.Errorf("failed to insert default tractstack: %w", err)
 		}
@@ -50,7 +48,7 @@ func (tc *TableCreator) SeedInitialContent(db *sql.DB) error {
 
 	// Idempotently create the default "hello" StoryFragment.
 	var storyFragmentExists bool
-	err = db.QueryRow("SELECT EXISTS(SELECT 1 FROM storyfragments WHERE slug = 'hello')").Scan(&storyFragmentExists)
+	err = db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM storyfragments WHERE slug = 'hello')").Scan(&storyFragmentExists)
 	if err != nil {
 		return fmt.Errorf("failed to check for storyfragment existence: %w", err)
 	}
@@ -58,7 +56,7 @@ func (tc *TableCreator) SeedInitialContent(db *sql.DB) error {
 	if !storyFragmentExists {
 		storyFragmentID := security.GenerateULID()
 		now := time.Now().UTC()
-		_, err = db.Exec(`INSERT INTO storyfragments (id, title, slug, tractstack_id, created, changed) VALUES (?, ?, ?, ?, ?, ?)`,
+		_, err = db.ExecContext(ctx, `INSERT INTO storyfragments (id, title, slug, tractstack_id, created, changed) VALUES (?, ?, ?, ?, ?, ?)`,
 			storyFragmentID, "", "hello", tractStackID, now, now)
 		if err != nil {
 			return fmt.Errorf("failed to insert default storyfragment: %w", err)
@@ -67,7 +65,7 @@ func (tc *TableCreator) SeedInitialContent(db *sql.DB) error {
 
 	// Idempotently create the default epinet.
 	var epinetExists bool
-	err = db.QueryRow("SELECT EXISTS(SELECT 1 FROM epinets WHERE title = 'My Tract Stack')").Scan(&epinetExists)
+	err = db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM epinets WHERE title = 'My Tract Stack')").Scan(&epinetExists)
 	if err != nil {
 		return fmt.Errorf("failed to check for epinet existence: %w", err)
 	}
@@ -75,7 +73,7 @@ func (tc *TableCreator) SeedInitialContent(db *sql.DB) error {
 	if !epinetExists {
 		epinetID := security.GenerateULID()
 		optionsPayload := `{"promoted":true,"steps":[{"title":"Entered Site","gateType":"commitmentAction","objectType":"StoryFragment","values":["ENTERED"]},{"title":"Experienced Site","gateType":"commitmentAction","objectType":"StoryFragment","values":["PAGEVIEWED"]},{"title":"Experienced Content","gateType":"commitmentAction","objectType":"Pane","values":["READ","GLOSSED","CLICKED","WATCHED"]}]}`
-		_, err = db.Exec(`INSERT INTO epinets (id, title, options_payload) VALUES (?, ?, ?)`, epinetID, "My Tract Stack", optionsPayload)
+		_, err = db.ExecContext(ctx, `INSERT INTO epinets (id, title, options_payload) VALUES (?, ?, ?)`, epinetID, "My Tract Stack", optionsPayload)
 		if err != nil {
 			return fmt.Errorf("failed to insert default epinet: %w", err)
 		}
