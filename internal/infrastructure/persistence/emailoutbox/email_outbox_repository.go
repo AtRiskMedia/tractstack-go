@@ -2,6 +2,7 @@
 package emailoutbox
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -87,11 +88,21 @@ func nullable(value string) any {
 	return value
 }
 
+// execer is a database or an open transaction.
+type execer interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
 // Create inserts a new message.
 func (r *SQLEmailOutboxRepository) Create(tenantID string, message *entity.Message) error {
 	ctx, cancel := database.QueryContext()
 	defer cancel()
+	return Insert(ctx, r.db, message)
+}
 
+// Insert stores a message, on its own or in the transaction of the write it reports, so
+// that both land or neither does. A message whose id is stored already is left as it is.
+func Insert(ctx context.Context, db execer, message *entity.Message) error {
 	recipients, err := json.Marshal(message.Recipients)
 	if err != nil {
 		return fmt.Errorf("failed to encode email recipients: %w", err)
@@ -107,9 +118,10 @@ func (r *SQLEmailOutboxRepository) Create(tenantID string, message *entity.Messa
 
 	query := `
 		INSERT INTO email_outbox (` + messageColumns + `)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(id) DO NOTHING`
 
-	if _, err := r.db.ExecContext(ctx,
+	if _, err := db.ExecContext(ctx,
 		query,
 		message.ID,
 		message.Category,

@@ -2,14 +2,17 @@
 package booking
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
 	"time"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/entities/booking"
+	outbox "github.com/AtRiskMedia/tractstack-go/internal/domain/entities/emailoutbox"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/database"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/emailoutbox"
 )
 
 // SQLBookingRepository implements the booking repository interface using SQLite.
@@ -281,8 +284,9 @@ func (r *SQLBookingRepository) FindHoldSecretHash(tenantID, bookingID string) (s
 
 // ConfirmPending moves a booking from PENDING (or, for a paid order, IN_CHECKOUT) to
 // CONFIRMED, saving the Shopify order id when one is given, and removes its hold secret.
-// It returns false when the booking was in neither state.
-func (r *SQLBookingRepository) ConfirmPending(tenantID, id string, shopifyOrderID *string) (bool, error) {
+// The confirmation email, when one is given, is queued and flagged as sent in the same
+// transaction. It returns false, and queues nothing, when the booking was in neither state.
+func (r *SQLBookingRepository) ConfirmPending(tenantID, id string, shopifyOrderID *string, confirmation ...*outbox.Message) (bool, error) {
 	ctx, cancel := database.QueryContext()
 	defer cancel()
 
@@ -314,6 +318,14 @@ func (r *SQLBookingRepository) ConfirmPending(tenantID, id string, shopifyOrderI
 	if _, err := tx.ExecContext(ctx, `DELETE FROM booking_holds WHERE booking_id = ?`, id); err != nil {
 		return false, fmt.Errorf("failed to remove hold secret: %w", err)
 	}
+	for _, message := range confirmation {
+		if _, err := tx.ExecContext(ctx, `UPDATE bookings SET confirmation_email_sent = 1 WHERE id = ?`, id); err != nil {
+			return false, fmt.Errorf("failed to flag the confirmation email: %w", err)
+		}
+		if err := emailoutbox.Insert(ctx, tx, message); err != nil {
+			return false, err
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return false, fmt.Errorf("failed to commit confirm: %w", err)
 	}
@@ -344,37 +356,57 @@ func (r *SQLBookingRepository) rollback(tx *sql.Tx) {
 	}
 }
 
-// UpdateStatus transitions a booking's state (e.g., from PENDING to CONFIRMED) and optionally saves the Shopify Order ID.
-func (r *SQLBookingRepository) UpdateStatus(tenantID, id string, status booking.BookingStatus, shopifyOrderID *string) error {
+// Cancel moves a booking to CANCELLED and queues its emails in the same transaction. It
+// returns false, and queues nothing, when the booking was cancelled already.
+func (r *SQLBookingRepository) Cancel(tenantID, id string, emails ...*outbox.Message) (bool, error) {
 	ctx, cancel := database.QueryContext()
 	defer cancel()
 
+	return r.changeAndQueue(ctx, emails,
+		`UPDATE bookings SET status = ? WHERE id = ? AND status != ?`,
+		string(booking.StatusCancelled), id, string(booking.StatusCancelled))
+}
+
+// QueueConfirmation queues a confirmed booking's confirmation email and flags it as sent,
+// in one transaction. It returns false when the booking has one or is not confirmed.
+func (r *SQLBookingRepository) QueueConfirmation(tenantID, id string, message *outbox.Message) (bool, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
+	return r.changeAndQueue(ctx, []*outbox.Message{message},
+		`UPDATE bookings SET confirmation_email_sent = 1 WHERE id = ? AND status = ? AND confirmation_email_sent = 0`,
+		id, string(booking.StatusConfirmed))
+}
+
+// changeAndQueue runs an update of one booking and, when it changed the row, queues the
+// emails that tell about it: both land or neither does.
+func (r *SQLBookingRepository) changeAndQueue(ctx context.Context, emails []*outbox.Message, update string, args ...any) (bool, error) {
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
-		return fmt.Errorf("failed to begin transaction for update: %w", err)
+		return false, fmt.Errorf("failed to begin transaction for booking update: %w", err)
 	}
-	defer func() {
-		if rollbackErr := tx.Rollback(); rollbackErr != nil && rollbackErr != sql.ErrTxDone {
-			r.logger.System().Warn("Failed to rollback transaction", "error", rollbackErr)
-		}
-	}()
+	defer r.rollback(tx)
 
-	query := `
-		UPDATE bookings
-		SET status = ?, shopify_order_id = COALESCE(?, shopify_order_id)
-		WHERE id = ?`
-
-	var shopifyOrderIDNull sql.NullString
-	if shopifyOrderID != nil {
-		shopifyOrderIDNull = sql.NullString{String: *shopifyOrderID, Valid: true}
-	}
-
-	_, err = tx.ExecContext(ctx, query, string(status), shopifyOrderIDNull, id)
+	res, err := tx.ExecContext(ctx, update, args...)
 	if err != nil {
-		return fmt.Errorf("failed to update booking status: %w", err)
+		return false, fmt.Errorf("failed to update booking: %w", err)
 	}
-
-	return tx.Commit()
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("failed to read updated booking count: %w", err)
+	}
+	if affected != 1 {
+		return false, nil
+	}
+	for _, message := range emails {
+		if err := emailoutbox.Insert(ctx, tx, message); err != nil {
+			return false, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("failed to commit booking update: %w", err)
+	}
+	return true, nil
 }
 
 // ClaimGoogleCreate marks a confirmed booking with no calendar event as having its
@@ -420,14 +452,14 @@ func (r *SQLBookingRepository) UpdateGoogleSyncSuccess(tenantID, id string, goog
 	return nil
 }
 
-// UpdateGoogleDeletePending marks cancellation-side delete as pending.
+// UpdateGoogleDeletePending marks cancellation-side delete as pending, unless it is done.
 func (r *SQLBookingRepository) UpdateGoogleDeletePending(tenantID, id string) error {
 	ctx, cancel := database.QueryContext()
 	defer cancel()
 
 	_, err := r.db.ExecContext(ctx,
-		`UPDATE bookings SET google_sync_status = ? WHERE id = ?`,
-		string(booking.GoogleSyncDeletePend), id,
+		`UPDATE bookings SET google_sync_status = ? WHERE id = ? AND google_sync_status != ?`,
+		string(booking.GoogleSyncDeletePend), id, string(booking.GoogleSyncDeleteSynced),
 	)
 	if err != nil {
 		return fmt.Errorf("failed to update google delete pending: %w", err)
@@ -465,18 +497,6 @@ func (r *SQLBookingRepository) UpdateGoogleSyncFailure(tenantID, id string, sync
 	return nil
 }
 
-// MarkConfirmationEmailSent sets initial confirmation email sent flag.
-func (r *SQLBookingRepository) MarkConfirmationEmailSent(tenantID, id string) error {
-	ctx, cancel := database.QueryContext()
-	defer cancel()
-
-	_, err := r.db.ExecContext(ctx, `UPDATE bookings SET confirmation_email_sent = 1 WHERE id = ?`, id)
-	if err != nil {
-		return fmt.Errorf("failed to mark confirmation email sent: %w", err)
-	}
-	return nil
-}
-
 // MarkLinkAddedEmailSent sets follow-up link-added email sent flag.
 func (r *SQLBookingRepository) MarkLinkAddedEmailSent(tenantID, id string) error {
 	ctx, cancel := database.QueryContext()
@@ -489,7 +509,8 @@ func (r *SQLBookingRepository) MarkLinkAddedEmailSent(tenantID, id string) error
 	return nil
 }
 
-// DeleteExpiredPending frees up abandoned slots by deleting PENDING rows older than the provided expiration boundary.
+// FindUnsentRemoteConfirmations lists the confirmed remote bookings whose confirmation was
+// never queued and for which no Google sync can still be running.
 func (r *SQLBookingRepository) FindUnsentRemoteConfirmations(tenantID string, now, syncLostBefore time.Time) ([]string, error) {
 	ctx, cancel := database.QueryContext()
 	defer cancel()
@@ -533,6 +554,61 @@ func (r *SQLBookingRepository) FindUnsentRemoteConfirmations(tenantID string, no
 	return ids, nil
 }
 
+// ResetLostGoogleCreates makes the calendar create of coming bookings claimable again when
+// it was claimed but never finished: the booking was made before lostBefore.
+func (r *SQLBookingRepository) ResetLostGoogleCreates(tenantID string, now, lostBefore time.Time) error {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
+	_, err := r.db.ExecContext(ctx,
+		`UPDATE bookings SET google_sync_status = ?
+		 WHERE status = ? AND google_sync_status = ? AND google_event_id IS NULL AND start_time > ? AND created_at < ?`,
+		string(booking.GoogleSyncNotSynced),
+		string(booking.StatusConfirmed), string(booking.GoogleSyncPending), now.UTC(), lostBefore.UTC())
+	if err != nil {
+		return fmt.Errorf("failed to reset lost google creates: %w", err)
+	}
+	return nil
+}
+
+// FindUnfinishedGoogleSyncs lists the coming bookings whose calendar work never started or
+// never finished: confirmed ones without a claimed create, and cancelled ones whose event
+// was not removed. A sync that Google refused (FAILED) is not among them.
+func (r *SQLBookingRepository) FindUnfinishedGoogleSyncs(tenantID string, now time.Time) (creates, deletes []string, err error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
+	rows, err := r.db.QueryContext(ctx,
+		`SELECT id, status FROM bookings
+		 WHERE start_time > ? AND ((status = ? AND google_sync_status = ? AND google_event_id IS NULL)
+		    OR (status = ? AND google_sync_status IN (?, ?, ?)))
+		 ORDER BY start_time ASC`,
+		now.UTC(),
+		string(booking.StatusConfirmed), string(booking.GoogleSyncNotSynced),
+		string(booking.StatusCancelled), string(booking.GoogleSyncPending), string(booking.GoogleSyncSynced), string(booking.GoogleSyncDeletePend))
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to query unfinished google syncs: %w", err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var id, status string
+		if err := rows.Scan(&id, &status); err != nil {
+			return nil, nil, fmt.Errorf("failed to scan unfinished google sync: %w", err)
+		}
+		if status == string(booking.StatusConfirmed) {
+			creates = append(creates, id)
+		} else {
+			deletes = append(deletes, id)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, fmt.Errorf("row iteration error in unfinished google syncs: %w", err)
+	}
+	return creates, deletes, nil
+}
+
+// DeleteExpiredPending frees up abandoned slots by deleting PENDING rows older than the provided expiration boundary.
 func (r *SQLBookingRepository) DeleteExpiredPending(tenantID string, pendingBefore, checkoutBefore time.Time) (int, error) {
 	ctx, cancel := database.QueryContext()
 	defer cancel()
@@ -605,6 +681,40 @@ func (r *SQLBookingRepository) DeletePendingByTraceID(tenantID string, traceID s
 		return fmt.Errorf("failed to commit hold release: %w", err)
 	}
 	r.logger.Database().Info("Proactive hold release successful", "traceId", traceID)
+	return nil
+}
+
+// DeleteHold removes a hold and its secret, if it is still pending and holds this secret.
+// It returns no error when there is no such hold.
+func (r *SQLBookingRepository) DeleteHold(tenantID, id, secretHash string) error {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("failed to begin transaction for hold removal: %w", err)
+	}
+	defer r.rollback(tx)
+
+	res, err := tx.ExecContext(ctx,
+		`DELETE FROM bookings WHERE id = ? AND status = ? AND id IN (SELECT booking_id FROM booking_holds WHERE secret_hash = ?)`,
+		id, string(booking.StatusPending), secretHash)
+	if err != nil {
+		return fmt.Errorf("failed to remove hold: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("failed to read removed hold count: %w", err)
+	}
+	if affected == 0 {
+		return nil
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM booking_holds WHERE booking_id = ?`, id); err != nil {
+		return fmt.Errorf("failed to remove hold secret: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("failed to commit hold removal: %w", err)
+	}
 	return nil
 }
 

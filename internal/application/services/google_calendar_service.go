@@ -348,7 +348,12 @@ func (s *GoogleCalendarService) DeleteEvent(ctx context.Context, tenantCtx *tena
 		url.PathEscape(tenantCtx.Config.GoogleCalendarID),
 		url.PathEscape(eventID),
 	)
-	return s.doJSON(ctx, tenantCtx, http.MethodDelete, endpoint, nil, nil)
+	err := s.doJSON(ctx, tenantCtx, http.MethodDelete, endpoint, nil, nil)
+	var apiErr *googleAPIError
+	if errors.As(err, &apiErr) && (apiErr.StatusCode == http.StatusNotFound || apiErr.StatusCode == http.StatusGone) {
+		return nil // removed already
+	}
+	return err
 }
 
 // FindEventIDByBookingID resolves google event via booking id extended property.

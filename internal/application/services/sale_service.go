@@ -11,6 +11,7 @@ import (
 
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/entities/booking"
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/entities/content"
+	"github.com/AtRiskMedia/tractstack-go/internal/domain/entities/emailoutbox"
 	saleEntity "github.com/AtRiskMedia/tractstack-go/internal/domain/entities/sale"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
@@ -112,16 +113,9 @@ func (s *SaleService) ProcessOrdersPaid(tenantCtx *tenant.Context, order Shopify
 		attrs["Appointment Mode"] != ""
 	orderID := strconv.FormatInt(order.ID, 10)
 
-	// A sale already stored means this order was handled before: a redelivery, or the
-	// same event through a second subscription. The admin is told only the first time.
-	existing, err := tenantCtx.SaleRepo().FindByShopifyOrderID(tenantCtx.TenantID, orderID)
-	if err != nil {
-		return fmt.Errorf("failed to look up the sale of the paid order: %w", err)
-	}
-	firstTime := existing == nil
-
 	var b *booking.Booking
 	if traceID != "" {
+		var err error
 		b, err = tenantCtx.BookingRepo().FindByID(tenantCtx.TenantID, traceID)
 		if err != nil {
 			return fmt.Errorf("failed to retrieve booking for paid order: %w", err)
@@ -154,43 +148,56 @@ func (s *SaleService) ProcessOrdersPaid(tenantCtx *tenant.Context, order Shopify
 		Products:          lines,
 		AppointmentIntent: hasAppointmentIntent,
 	}
-	if err := tenantCtx.SaleRepo().UpsertByShopifyOrderID(tenantCtx.TenantID, sale); err != nil {
+	// What the admin must know about the order is queued with its sale: both land or
+	// neither does. The email's id is the order's, so a redelivery, a retry or the same
+	// event through a second subscription adds none.
+	var notice *emailoutbox.Message
+	handled := b != nil && b.ShopifyOrderID != nil && *b.ShopifyOrderID == orderID // confirmed by this order before
+	switch {
+	case handled:
+	case b == nil:
+		if hasAppointmentIntent {
+			notice = s.orphanedPaymentEmail(tenantCtx, traceID, orderID)
+		}
+	default:
+		covered, err := s.bookingService.bookingPaidBy(tenantCtx, b.ResourceIDs, products, lines)
+		if err != nil {
+			return err
+		}
+		if !covered {
+			s.logger.System().Warn("Paid order does not cover its booking; the booking was not confirmed", "tenantId", tenantCtx.TenantID, "traceId", traceID, "shopifyOrderId", orderID)
+			notice = s.paymentReviewEmail(tenantCtx, traceID, orderID, "The order's items do not cover the booked services, so the booking was not confirmed. The hold will expire unless you confirm or rebook the customer.")
+			handled = true
+		} else if b.Status != booking.StatusPending && b.Status != booking.StatusInCheckout {
+			s.logger.System().Warn("Paid order for a booking it cannot confirm", "tenantId", tenantCtx.TenantID, "traceId", traceID, "shopifyOrderId", orderID, "bookingStatus", b.Status)
+			notice = s.paymentReviewEmail(tenantCtx, traceID, orderID, notConfirmableReason(b))
+			handled = true
+		}
+	}
+
+	var emails []*emailoutbox.Message
+	if notice != nil {
+		emails = append(emails, notice)
+	}
+	if err := tenantCtx.SaleRepo().UpsertByShopifyOrderID(tenantCtx.TenantID, sale, emails...); err != nil {
 		return fmt.Errorf("failed to upsert paid sale: %w", err)
 	}
-
-	if b == nil {
-		if hasAppointmentIntent && firstTime {
-			s.enqueueOrphanedPaymentEmail(tenantCtx, traceID, orderID)
-		}
-		return nil
+	if notice != nil {
+		s.emailWorker.Wake(tenantCtx.TenantID)
 	}
-
-	covered, err := s.bookingService.bookingPaidBy(tenantCtx, b.ResourceIDs, products, lines)
-	if err != nil {
-		return err
-	}
-	if !covered {
-		s.logger.System().Warn("Paid order does not cover its booking; the booking was not confirmed", "tenantId", tenantCtx.TenantID, "traceId", traceID, "shopifyOrderId", orderID)
-		if firstTime {
-			s.enqueuePaymentReviewEmail(tenantCtx, traceID, orderID, "The order's items do not cover the booked services, so the booking was not confirmed. The hold will expire unless you confirm or rebook the customer.")
-		}
+	if b == nil || handled {
 		return nil
 	}
 
 	err = s.bookingService.ConfirmPaidBooking(tenantCtx, traceID, orderID)
 	switch {
 	case errors.Is(err, ErrBookingNotConfirmable):
-		s.logger.System().Warn("Paid order for a booking it cannot confirm", "tenantId", tenantCtx.TenantID, "traceId", traceID, "shopifyOrderId", orderID, "bookingStatus", b.Status)
-		if firstTime {
-			s.enqueuePaymentReviewEmail(tenantCtx, traceID, orderID, notConfirmableReason(b))
-		}
-		return nil
+		// It changed after it was read.
+		s.logger.System().Warn("Paid order for a booking it cannot confirm", "tenantId", tenantCtx.TenantID, "traceId", traceID, "shopifyOrderId", orderID)
+		return s.queueNotice(tenantCtx, s.paymentReviewEmail(tenantCtx, traceID, orderID, "The booking is no longer waiting for payment, so this payment did not confirm it."))
 	case errors.Is(err, ErrBookingNotFound):
 		// The hold was removed after it was read: the same as an expired hold.
-		if firstTime {
-			s.enqueueOrphanedPaymentEmail(tenantCtx, traceID, orderID)
-		}
-		return nil
+		return s.queueNotice(tenantCtx, s.orphanedPaymentEmail(tenantCtx, traceID, orderID))
 	case err != nil:
 		return fmt.Errorf("failed to confirm booking from paid order: %w", err)
 	}
@@ -432,14 +439,49 @@ func buildSaleTags(item *saleEntity.SaleListItem) []string {
 	return tags
 }
 
-// enqueuePaymentReviewEmail tells the admin a paid order did not confirm its booking,
-// and why.
-func (s *SaleService) enqueuePaymentReviewEmail(tenantCtx *tenant.Context, traceID, orderID, reason string) {
-	s.enqueueAdminEmail(tenantCtx, "payment-review", map[string]any{
+// orderNotice is the one email that tells the admin about a paid order; nil when the tenant
+// has no admin email.
+func (s *SaleService) orderNotice(tenantCtx *tenant.Context, orderID, templateName string, data map[string]any) *emailoutbox.Message {
+	if s.emailWorker == nil || tenantCtx.Config.BrandConfig == nil || tenantCtx.Config.BrandConfig.AdminEmail == "" {
+		return nil
+	}
+	message := s.emailWorker.Message(EmailJob{
+		To:           []string{tenantCtx.Config.BrandConfig.AdminEmail},
+		Category:     "shopify",
+		TemplateName: templateName,
+		Data:         data,
+	})
+	message.ID = "paid-order-" + orderID
+	return message
+}
+
+// paymentReviewEmail tells the admin a paid order did not confirm its booking, and why.
+func (s *SaleService) paymentReviewEmail(tenantCtx *tenant.Context, traceID, orderID, reason string) *emailoutbox.Message {
+	return s.orderNotice(tenantCtx, orderID, "payment-review", map[string]any{
 		"TraceID":        traceID,
 		"ShopifyOrderID": orderID,
 		"Reason":         reason,
 	})
+}
+
+func (s *SaleService) orphanedPaymentEmail(tenantCtx *tenant.Context, traceID, orderID string) *emailoutbox.Message {
+	s.logger.System().Error("ORPHANED PAYMENT: User paid for an expired booking hold", "traceId", traceID, "shopifyOrderId", orderID)
+	return s.orderNotice(tenantCtx, orderID, "orphaned-payment", map[string]any{
+		"TraceID":        traceID,
+		"ShopifyOrderID": orderID,
+	})
+}
+
+// queueNotice queues a notice on its own. Its error makes the webhook worker try again.
+func (s *SaleService) queueNotice(tenantCtx *tenant.Context, notice *emailoutbox.Message) error {
+	if notice == nil {
+		return nil
+	}
+	if err := tenantCtx.EmailOutboxRepo().Create(tenantCtx.TenantID, notice); err != nil {
+		return fmt.Errorf("failed to queue the notice of the paid order: %w", err)
+	}
+	s.emailWorker.Wake(tenantCtx.TenantID)
+	return nil
 }
 
 // enqueueAdminEmail queues a shopify-category email to the tenant's admin, when there is
@@ -456,12 +498,4 @@ func (s *SaleService) enqueueAdminEmail(tenantCtx *tenant.Context, templateName 
 	}); err != nil {
 		s.logger.System().Error("Failed to queue admin email", "tenantId", tenantCtx.TenantID, "template", templateName, "error", err)
 	}
-}
-
-func (s *SaleService) enqueueOrphanedPaymentEmail(tenantCtx *tenant.Context, traceID, orderID string) {
-	s.logger.System().Error("ORPHANED PAYMENT: User paid for an expired booking hold", "traceId", traceID, "shopifyOrderId", orderID)
-	s.enqueueAdminEmail(tenantCtx, "orphaned-payment", map[string]any{
-		"TraceID":        traceID,
-		"ShopifyOrderID": orderID,
-	})
 }

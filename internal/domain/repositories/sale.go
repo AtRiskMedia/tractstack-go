@@ -4,12 +4,15 @@ package repositories
 import (
 	"time"
 
+	"github.com/AtRiskMedia/tractstack-go/internal/domain/entities/emailoutbox"
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/entities/sale"
 )
 
 // SaleRepository defines persistence operations for Shopify receipt logs.
 type SaleRepository interface {
-	UpsertByShopifyOrderID(tenantID string, s *sale.Sale) error
+	// UpsertByShopifyOrderID creates or refreshes the order's sale and queues the emails in
+	// the same transaction.
+	UpsertByShopifyOrderID(tenantID string, s *sale.Sale, emails ...*emailoutbox.Message) error
 	// FindByBookingID returns the newest sale linked to the booking, or nil.
 	FindByBookingID(tenantID, bookingID string) (*sale.Sale, error)
 	// FindByShopifyOrderID returns the sale of the order, or nil.

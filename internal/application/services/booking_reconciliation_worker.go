@@ -89,9 +89,9 @@ func (w *BookingReconciliationWorker) runPass(ctx context.Context) {
 	}
 }
 
-// performCleanup deletes a tenant's expired pending bookings and sends its lost remote
-// confirmations. A tenant without Bookings is skipped before any database query. The
-// two steps recover their own panics, and a failed delete does not skip the sweep.
+// performCleanup deletes a tenant's expired pending bookings, finishes its calendar work and
+// sends its lost remote confirmations. A tenant without Bookings is skipped before any
+// database query. Each step recovers its own panic, and a failed one does not skip the next.
 func (w *BookingReconciliationWorker) performCleanup(tenantID string) {
 	if !tenantFeatureEnabled(w.tenantManager, tenantID, tenant.FeatureBookings, w.logger) {
 		return
@@ -104,7 +104,21 @@ func (w *BookingReconciliationWorker) performCleanup(tenantID string) {
 	}
 
 	w.deleteExpiredHolds(tenantCtx)
+	w.finishGoogleSyncs(tenantCtx) // first, so that a lost remote confirmation has its link
 	w.sendLostRemoteConfirmations(tenantCtx)
+}
+
+// finishGoogleSyncs does the calendar work a restart or a lost answer left undone.
+func (w *BookingReconciliationWorker) finishGoogleSyncs(tenantCtx *tenant.Context) {
+	defer utilities.Recover("google calendar sweep "+tenantCtx.TenantID, w.logger.System(), nil)
+	found, err := w.bookingService.FinishGoogleSyncs(tenantCtx, time.Now().UTC())
+	if err != nil {
+		w.logger.System().Error("Google calendar sweep failed", "tenantId", tenantCtx.TenantID, "error", err)
+		return
+	}
+	if found > 0 {
+		w.logger.System().Info("Google calendar sweep took up unfinished bookings", "tenantId", tenantCtx.TenantID, "count", found)
+	}
 }
 
 // deleteExpiredHolds deletes pending bookings older than the hold timeout and bookings in

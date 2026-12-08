@@ -18,6 +18,7 @@ import (
 
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/entities/booking"
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/entities/content"
+	"github.com/AtRiskMedia/tractstack-go/internal/domain/entities/emailoutbox"
 	saleEntity "github.com/AtRiskMedia/tractstack-go/internal/domain/entities/sale"
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/user"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
@@ -162,25 +163,26 @@ func (s *BookingService) sendRemoteBookingConfirmationOnce(tenantCtx *tenant.Con
 	}
 
 	data := s.buildBookingEmailData(tenantCtx, b, lead.FirstName, b.ShopifyOrderID, nil)
-	if err := s.emailWorker.Enqueue(tenantCtx, EmailJob{
+	queued, err := repo.QueueConfirmation(tenantCtx.TenantID, traceID, s.emailWorker.Message(EmailJob{
 		To:           []string{lead.Email},
 		Category:     "bookings",
 		TemplateName: "booking-remote-confirmed",
 		Data:         data,
-	}); err != nil {
+	}))
+	if err != nil {
 		s.logger.System().Error("Failed to queue remote booking confirmation", "tenantId", tenantCtx.TenantID, "traceId", traceID, "error", err)
 		return
 	}
-	// The flag means durably queued: the outbox sends it, across restarts.
-	_ = repo.MarkConfirmationEmailSent(tenantCtx.TenantID, traceID)
+	if queued {
+		s.emailWorker.Wake(tenantCtx.TenantID)
+	}
 }
 
 // SendUnsentRemoteConfirmations sends the remote confirmations whose deferred send was
 // lost (a restart during the wait, or a Google sync that never finished). It is run by
 // BookingReconciliationWorker; each booking is re-checked under the tenant lock.
 func (s *BookingService) SendUnsentRemoteConfirmations(tenantCtx *tenant.Context, now time.Time) (int, error) {
-	syncLostBefore := now.Add(-(config.BookingHoldTimeout + 2*remoteConfirmationEmailMaxWait))
-	traceIDs, err := tenantCtx.BookingRepo().FindUnsentRemoteConfirmations(tenantCtx.TenantID, now, syncLostBefore)
+	traceIDs, err := tenantCtx.BookingRepo().FindUnsentRemoteConfirmations(tenantCtx.TenantID, now, googleSyncLostBefore(now))
 	if err != nil {
 		return 0, fmt.Errorf("failed to find unsent remote confirmations: %w", err)
 	}
@@ -212,6 +214,26 @@ func (s *BookingService) GetAvailability(ctx context.Context, tenantCtx *tenant.
 		out = append(out, TimeRange{Start: busy.Start.UTC(), End: busy.End.UTC()})
 	}
 	return out, nil
+}
+
+// lostHoldRetries is when removeLostHold tries: at once, and again while the database may
+// still not answer. After that the hold ends with BookingHoldTimeout, as an abandoned one.
+// A variable only for tests.
+var lostHoldRetries = []time.Duration{0, 5 * time.Second, 30 * time.Second, 2 * time.Minute}
+
+// removeLostHold removes, in the background, a hold that may have been stored although its
+// store failed. The secret makes sure it is that hold and no other.
+func (s *BookingService) removeLostHold(tenantCtx *tenant.Context, traceID, secretHash string) {
+	utilities.Go("remove lost hold "+traceID, s.logger.System(), func() {
+		var err error
+		for _, wait := range lostHoldRetries {
+			time.Sleep(wait)
+			if err = tenantCtx.BookingRepo().DeleteHold(tenantCtx.TenantID, traceID, secretHash); err == nil {
+				return
+			}
+		}
+		s.logger.System().Warn("A booking hold that may have been stored could not be removed; it expires by itself", "tenantId", tenantCtx.TenantID, "traceId", traceID, "error", err)
+	})
 }
 
 // HoldSlot holds a time slot for a lead as a PENDING booking. The slot must fit the
@@ -342,6 +364,9 @@ func (s *BookingService) HoldSlot(ctx context.Context, tenantCtx *tenant.Context
 	// The guarded insert also covers another process writing the same database.
 	stored, err := repo.StoreHold(tenantCtx.TenantID, newBooking, blockUntil, secretHash)
 	if err != nil {
+		// It may have landed. Without its secret nobody could use it, and it would keep
+		// this visitor, too, from the time.
+		s.removeLostHold(tenantCtx, traceID, secretHash)
 		return nil, fmt.Errorf("failed to store booking hold: %w", err)
 	}
 	if !stored {
@@ -552,9 +577,25 @@ func (s *BookingService) ConfirmPaidBooking(tenantCtx *tenant.Context, traceID s
 // confirmPending moves the PENDING booking b to CONFIRMED, then starts the calendar
 // event and queues the confirmation. The caller holds the tenant lock.
 func (s *BookingService) confirmPending(tenantCtx *tenant.Context, b *booking.Booking, shopifyOrderID *string, validatedResources []*content.ResourceNode) error {
-	repo := tenantCtx.BookingRepo()
 	traceID := b.ID
-	confirmed, err := repo.ConfirmPending(tenantCtx.TenantID, traceID, shopifyOrderID)
+	lead, err := tenantCtx.LeadRepo().FindByID(b.LeadID)
+	if err != nil {
+		return fmt.Errorf("failed to load the lead of the booking: %w", err)
+	}
+	mailed := s.emailWorker != nil && lead != nil && lead.Email != ""
+
+	// An in-person confirmation is queued with the confirmation itself. A remote one
+	// carries the Meet link, so it waits for the Google sync.
+	var confirmation []*emailoutbox.Message
+	if mailed && b.AppointmentMode != booking.AppointmentModeRemote && !b.ConfirmationEmailSent {
+		confirmation = append(confirmation, s.emailWorker.Message(EmailJob{
+			To:           []string{lead.Email},
+			Category:     "bookings",
+			TemplateName: "booking-confirmed",
+			Data:         s.buildBookingEmailData(tenantCtx, b, lead.FirstName, shopifyOrderID, validatedResources),
+		}))
+	}
+	confirmed, err := tenantCtx.BookingRepo().ConfirmPending(tenantCtx.TenantID, traceID, shopifyOrderID, confirmation...)
 	if err != nil {
 		return fmt.Errorf("failed to confirm booking: %w", err)
 	}
@@ -563,36 +604,22 @@ func (s *BookingService) confirmPending(tenantCtx *tenant.Context, b *booking.Bo
 	}
 
 	s.logger.System().Info("Booking confirmed", "traceId", traceID, "tenantId", tenantCtx.TenantID)
+	if len(confirmation) > 0 {
+		s.emailWorker.Wake(tenantCtx.TenantID)
+	}
 
-	lead, _ := tenantCtx.LeadRepo().FindByID(b.LeadID)
-
+	// If a restart or a lost answer keeps this from running, FinishGoogleSyncs does it.
 	utilities.Go("google calendar create "+traceID, s.logger.System(), func() {
 		s.syncConfirmedBookingToGoogle(tenantCtx, traceID)
 	})
 
-	if s.emailWorker != nil && lead != nil && lead.Email != "" {
-		if b.AppointmentMode == booking.AppointmentModeRemote {
-			// A remote confirmation carries the Meet link, so it is sent by the Google
-			// sync once the event exists, or here once the wait is over. If a restart
-			// loses both, BookingReconciliationWorker's sweep sends it.
-			time.AfterFunc(remoteConfirmationEmailMaxWait, func() {
-				defer utilities.Recover("remote booking confirmation "+traceID, s.logger.System(), nil)
-				s.sendRemoteBookingConfirmationOnce(tenantCtx, traceID)
-			})
-		} else if !b.ConfirmationEmailSent {
-			data := s.buildBookingEmailData(tenantCtx, b, lead.FirstName, shopifyOrderID, validatedResources)
-			if err := s.emailWorker.Enqueue(tenantCtx, EmailJob{
-				To:           []string{lead.Email},
-				Category:     "bookings",
-				TemplateName: "booking-confirmed",
-				Data:         data,
-			}); err != nil {
-				s.logger.System().Error("Failed to queue booking confirmation", "tenantId", tenantCtx.TenantID, "traceId", traceID, "error", err)
-			} else {
-				// The flag means durably queued: the outbox sends it, across restarts.
-				_ = repo.MarkConfirmationEmailSent(tenantCtx.TenantID, traceID)
-			}
-		}
+	if mailed && b.AppointmentMode == booking.AppointmentModeRemote {
+		// Sent by the Google sync once the event exists, or here once the wait is over. If
+		// a restart loses both, BookingReconciliationWorker's sweep sends it.
+		time.AfterFunc(remoteConfirmationEmailMaxWait, func() {
+			defer utilities.Recover("remote booking confirmation "+traceID, s.logger.System(), nil)
+			s.sendRemoteBookingConfirmationOnce(tenantCtx, traceID)
+		})
 	}
 
 	return nil
@@ -735,12 +762,12 @@ func (s *BookingService) CancelOrderBooking(tenantCtx *tenant.Context, traceID, 
 // Shopify order, or no order for a free booking.
 func (s *BookingService) cancel(tenantCtx *tenant.Context, b *booking.Booking) error {
 	traceID := b.ID
-	if err := tenantCtx.BookingRepo().UpdateStatus(tenantCtx.TenantID, traceID, booking.StatusCancelled, nil); err != nil {
-		return fmt.Errorf("failed to cancel booking: %w", err)
-	}
-
+	var emails []*emailoutbox.Message
 	if s.emailWorker != nil {
-		lead, _ := tenantCtx.LeadRepo().FindByID(b.LeadID)
+		lead, err := tenantCtx.LeadRepo().FindByID(b.LeadID)
+		if err != nil {
+			return fmt.Errorf("failed to load the lead of the booking: %w", err)
+		}
 		if lead != nil {
 			data := buildBookingTemplateData(tenantCtx, b, lead.FirstName, b.ShopifyOrderID)
 			// Always present, empty for a free booking, so a template that names it
@@ -748,21 +775,58 @@ func (s *BookingService) cancel(tenantCtx *tenant.Context, b *booking.Booking) e
 			if _, ok := data["ShopifyOrderID"]; !ok {
 				data["ShopifyOrderID"] = ""
 			}
-			if err := s.emailWorker.Enqueue(tenantCtx, EmailJob{
+			emails = append(emails, s.emailWorker.Message(EmailJob{
 				To:           []string{lead.Email},
 				Category:     "bookings",
 				TemplateName: "booking-cancelled",
 				Data:         data,
-			}); err != nil {
-				s.logger.System().Error("Failed to queue booking cancellation email", "tenantId", tenantCtx.TenantID, "traceId", traceID, "error", err)
-			}
+			}))
 		}
 	}
+	cancelled, err := tenantCtx.BookingRepo().Cancel(tenantCtx.TenantID, traceID, emails...)
+	if err != nil {
+		return fmt.Errorf("failed to cancel booking: %w", err)
+	}
+	if !cancelled {
+		return nil // cancelled before, with its email
+	}
+	if len(emails) > 0 {
+		s.emailWorker.Wake(tenantCtx.TenantID)
+	}
 
+	// If a restart or a lost answer keeps this from running, FinishGoogleSyncs does it.
 	utilities.Go("google calendar delete "+traceID, s.logger.System(), func() {
 		s.syncCancelledBookingToGoogle(tenantCtx, traceID)
 	})
 	return nil
+}
+
+// FinishGoogleSyncs does the calendar work of coming bookings that a restart or a lost
+// database answer left undone, and returns how many bookings it took up. Doing it twice is
+// harmless: a booking's event has one fixed id. A booking made before lostBefore whose
+// create was claimed and never finished is taken up again.
+func (s *BookingService) FinishGoogleSyncs(tenantCtx *tenant.Context, now time.Time) (int, error) {
+	repo := tenantCtx.BookingRepo()
+	if err := repo.ResetLostGoogleCreates(tenantCtx.TenantID, now, googleSyncLostBefore(now)); err != nil {
+		return 0, err
+	}
+	creates, deletes, err := repo.FindUnfinishedGoogleSyncs(tenantCtx.TenantID, now)
+	if err != nil {
+		return 0, err
+	}
+	for _, traceID := range creates {
+		s.syncConfirmedBookingToGoogle(tenantCtx, traceID)
+	}
+	for _, traceID := range deletes {
+		s.syncCancelledBookingToGoogle(tenantCtx, traceID)
+	}
+	return len(creates) + len(deletes), nil
+}
+
+// googleSyncLostBefore is the creation time before which a booking's Google sync can no
+// longer be the one its confirmation started.
+func googleSyncLostBefore(now time.Time) time.Time {
+	return now.Add(-(config.BookingHoldTimeout + 2*remoteConfirmationEmailMaxWait))
 }
 
 func (s *BookingService) syncConfirmedBookingToGoogle(tenantCtx *tenant.Context, traceID string) {
@@ -819,7 +883,7 @@ func (s *BookingService) syncCancelledBookingToGoogle(tenantCtx *tenant.Context,
 	}
 
 	b, err := repo.FindByID(tenantCtx.TenantID, traceID)
-	if err != nil || b == nil {
+	if err != nil || b == nil || b.GoogleSyncStatus == booking.GoogleSyncDeleteSynced {
 		return
 	}
 

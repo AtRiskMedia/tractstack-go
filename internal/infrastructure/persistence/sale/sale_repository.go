@@ -10,9 +10,11 @@ import (
 	"time"
 
 	bookingEntity "github.com/AtRiskMedia/tractstack-go/internal/domain/entities/booking"
+	outbox "github.com/AtRiskMedia/tractstack-go/internal/domain/entities/emailoutbox"
 	saleEntity "github.com/AtRiskMedia/tractstack-go/internal/domain/entities/sale"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/database"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/emailoutbox"
 )
 
 // SQLSaleRepository implements the sale repository interface using SQLite.
@@ -32,8 +34,8 @@ func NewSaleRepository(db *sql.DB, logger *logging.ChanneledLogger) *SQLSaleRepo
 // UpsertByShopifyOrderID creates or refreshes a receipt row for a Shopify order. The id
 // is written only by the insert: an older row (id = trace id) redelivered under the
 // order-id scheme keeps its id and is updated in place. A refunded or cancelled sale
-// keeps its status.
-func (r *SQLSaleRepository) UpsertByShopifyOrderID(tenantID string, s *saleEntity.Sale) error {
+// keeps its status. The emails are queued in the same transaction.
+func (r *SQLSaleRepository) UpsertByShopifyOrderID(tenantID string, s *saleEntity.Sale, emails ...*outbox.Message) error {
 	ctx, cancel := database.QueryContext()
 	defer cancel()
 
@@ -63,7 +65,13 @@ func (r *SQLSaleRepository) UpsertByShopifyOrderID(tenantID string, s *saleEntit
 			products = excluded.products,
 			appointment_intent = excluded.appointment_intent`
 
-	if _, err := r.db.ExecContext(ctx,
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("failed to begin transaction for sale: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx,
 		query,
 		s.ID,
 		traceID,
@@ -77,7 +85,14 @@ func (r *SQLSaleRepository) UpsertByShopifyOrderID(tenantID string, s *saleEntit
 	); err != nil {
 		return fmt.Errorf("failed to upsert sale: %w", err)
 	}
-
+	for _, message := range emails {
+		if err := emailoutbox.Insert(ctx, tx, message); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("failed to commit sale: %w", err)
+	}
 	return nil
 }
 

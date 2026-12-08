@@ -86,11 +86,11 @@ func NewEmailWorker(
 	}
 }
 
-// Enqueue stores the email in the tenant's outbox and wakes the worker for that tenant.
-// A nil error means the email is durably queued.
-func (w *EmailWorker) Enqueue(tenantCtx *tenant.Context, job EmailJob) error {
+// Message makes the outbox row of an email that a repository stores in the transaction of
+// the write it reports. Call Wake once that write has landed.
+func (w *EmailWorker) Message(job EmailJob) *emailoutbox.Message {
 	now := w.now()
-	message := &emailoutbox.Message{
+	return &emailoutbox.Message{
 		ID:           security.GenerateULID(),
 		Category:     job.Category,
 		TemplateName: job.TemplateName,
@@ -101,16 +101,27 @@ func (w *EmailWorker) Enqueue(tenantCtx *tenant.Context, job EmailJob) error {
 		CreatedAt:    now,
 		UpdatedAt:    now,
 	}
+}
+
+// Wake sends a tenant's new rows at once; without it the sweep sends them within
+// emailOutboxSweepInterval.
+func (w *EmailWorker) Wake(tenantID string) {
+	select {
+	case w.wake <- tenantID:
+	default:
+		// Wakes are pending already; the sweep sends this row.
+	}
+}
+
+// Enqueue stores the email in the tenant's outbox and wakes the worker for that tenant.
+// A nil error means the email is durably queued.
+func (w *EmailWorker) Enqueue(tenantCtx *tenant.Context, job EmailJob) error {
+	message := w.Message(job)
 	if err := tenantCtx.EmailOutboxRepo().Create(tenantCtx.TenantID, message); err != nil {
 		return fmt.Errorf("failed to queue %s email: %w", job.TemplateName, err)
 	}
 	w.logger.System().Debug("Email queued", "tenantId", tenantCtx.TenantID, "template", job.TemplateName, "emailId", message.ID)
-
-	select {
-	case w.wake <- tenantCtx.TenantID:
-	default:
-		// Wakes are pending already; the sweep sends this row.
-	}
+	w.Wake(tenantCtx.TenantID)
 	return nil
 }
 
