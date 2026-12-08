@@ -530,6 +530,9 @@ func (s *ExtendHistoryService) resolveLiveAbs(tenantID, nsPath string) (string, 
 		if IsDeniedSourcePath(nsPath) {
 			return "", ErrHistoryInvalidPath
 		}
+		if IsCoreCodehookBladePath(nsPath) {
+			return "", fmt.Errorf("%w: core blade", ErrHistoryInvalidPath)
+		}
 		root := SourceRoot(config.BackendPath)
 		return ResolveUnderRoot(root, nsPath)
 	default:
@@ -1054,6 +1057,10 @@ func (s *ExtendHistoryService) restoreSiteFiles(tenantID, jobID string, mark boo
 	var changes []change
 	sealed := make(map[string]struct{}, len(manifest.Files))
 	for _, entry := range manifest.Files {
+		if IsCoreCodehookBladePath(entry.Path) {
+			// The package's file: a point sealed before its id was core still lists it.
+			continue
+		}
 		sealed[entry.Path] = struct{}{}
 		abs, ok := liveSet[entry.Path]
 		if ok {

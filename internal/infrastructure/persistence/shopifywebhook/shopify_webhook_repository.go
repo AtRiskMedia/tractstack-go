@@ -226,6 +226,18 @@ func (r *SQLShopifyWebhookRepository) ResetStuck(tenantID string, claimedBefore 
 	ctx, cancel := database.QueryContext()
 	defer cancel()
 
+	// Almost always there is none. A look first means a sweep sends no write then, and the
+	// look is repeated by itself when Turso has closed the connection meanwhile.
+	var found bool
+	if err := r.db.QueryRowContext(ctx,
+		`SELECT EXISTS(SELECT 1 FROM shopify_webhooks WHERE status = 'processing' AND claimed_at < ?)`, claimedBefore.UTC(),
+	).Scan(&found); err != nil {
+		return 0, fmt.Errorf("failed to look for stuck shopify webhooks: %w", err)
+	}
+	if !found {
+		return 0, nil
+	}
+
 	query := `
 		UPDATE shopify_webhooks
 		SET status = CASE WHEN attempts >= ? THEN 'failed' ELSE 'retry' END,

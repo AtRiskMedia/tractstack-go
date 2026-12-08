@@ -325,7 +325,9 @@ func registerTenantRoutes(
 	{
 		extendSource.GET("/tree", extendSourceHandlers.GetTree)
 		extendSource.GET("/file", extendSourceHandlers.GetFile)
+		extendSource.POST("/file", extendSourceHandlers.CreateFile)
 		extendSource.PUT("/file", extendSourceHandlers.PutFile)
+		extendSource.DELETE("/file", extendSourceHandlers.DeleteFile)
 		extendSource.GET("/registry", extendSourceHandlers.GetRegistry)
 		extendSource.POST("/hooks", extendSourceHandlers.CreateHook)
 		extendSource.DELETE("/hooks/:id", extendSourceHandlers.DeleteHook)

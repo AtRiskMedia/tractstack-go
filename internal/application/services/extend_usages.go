@@ -2,6 +2,7 @@ package services
 
 import (
 	"encoding/json"
+	"regexp"
 	"strings"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/lisp"
@@ -69,12 +70,15 @@ func (s *ExtendUsageService) tenantIDsForScan(requestTenantID string) ([]string,
 	return []string{requestTenantID}, nil
 }
 
-// FindHookUsages returns panes targeting id across the §7 tenant set.
+// FindHookUsages returns the panes that use hook id across the §7 tenant set: a pane that
+// shows the hook, and a pane with an action that opens it in a window, stored as
+// (modal (codehook <id>)).
 func (s *ExtendUsageService) FindHookUsages(requestTenantID, id string) ([]HookUsageRow, error) {
 	tenantIDs, err := s.tenantIDsForScan(requestTenantID)
 	if err != nil {
 		return nil, err
 	}
+	opensHook := regexp.MustCompile(`\(codehook\s+` + regexp.QuoteMeta(id) + `\s*\)`)
 	var rows []HookUsageRow
 	for _, tid := range tenantIDs {
 		ctx, err := s.tenantManager.NewContextFromID(tid)
@@ -90,8 +94,17 @@ func (s *ExtendUsageService) FindHookUsages(requestTenantID, id string) ([]HookU
 			return nil, err
 		}
 		for _, pane := range panes {
-			if pane == nil || pane.CodeHookTarget == nil || *pane.CodeHookTarget != id {
+			if pane == nil {
 				continue
+			}
+			if pane.CodeHookTarget == nil || *pane.CodeHookTarget != id {
+				payload, err := json.Marshal(pane.OptionsPayload)
+				if err != nil {
+					return nil, err
+				}
+				if !opensHook.Match(payload) {
+					continue
+				}
 			}
 			row := HookUsageRow{
 				PaneID:        pane.ID,

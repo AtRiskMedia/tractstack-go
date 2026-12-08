@@ -2,7 +2,6 @@ package services
 
 import (
 	"encoding/json"
-	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -13,24 +12,15 @@ import (
 )
 
 var (
-	codehooksManagedRe = regexp.MustCompile(`(?s)^\s*export\s+const\s+availableCodeHookIds\s*:\s*string\[\]\s*=\s*\[(.*?)\];\s*$`)
-	stringLiteralRe    = regexp.MustCompile(`['"]([^'"]+)['"]`)
-	importFromRe       = regexp.MustCompile(`(?m)^\s*import\s+(?:[\w*{}\s,]+\s+from\s+)?['"]([^'"]+)['"]\s*;?\s*$`)
-	clientDirectiveRe  = regexp.MustCompile(`client:(?:load|only|idle|visible)`)
+	importFromRe      = regexp.MustCompile(`(?m)^\s*import\s+(?:[\w*{}\s,]+\s+from\s+)?['"]([^'"]+)['"]\s*;?\s*$`)
+	clientDirectiveRe = regexp.MustCompile(`client:(?:load|only|idle|visible)`)
 )
 
 // ExtendRegistry is the on-disk / in-memory extend.json shape (version 1).
 type ExtendRegistry struct {
-	Version  int                 `json:"version"`
-	Manifest ExtendManifestEntry `json:"manifest"`
-	Hooks    []ExtendHookEntry   `json:"hooks"`
-	Routes   []ExtendRouteEntry  `json:"routes"`
-}
-
-// ExtendManifestEntry describes codehooks.ts mode.
-type ExtendManifestEntry struct {
-	File string `json:"file"`
-	Mode string `json:"mode"` // managed | manual
+	Version int                `json:"version"`
+	Hooks   []ExtendHookEntry  `json:"hooks"`
+	Routes  []ExtendRouteEntry `json:"routes"`
 }
 
 // ExtendHookEntry is one discovered or registered hook.
@@ -85,35 +75,15 @@ func (s *ExtendRegistryService) sourceRoot() (string, error) {
 	return root, nil
 }
 
-// GetRegistry returns the registry. If config/<tenant>/extend.json is absent, runs discovery and writes it.
-// Core blade ids are never returned (invariant 3), even if present in an older extend.json.
-// Old src/custom/extend.json is ignored.
+// GetRegistry returns the registry: the hooks are the site's own blades on disk now, the
+// routes come from config/<tenant>/extend.json, which is discovered and written when absent.
 func (s *ExtendRegistryService) GetRegistry(tenantID string) (*ExtendRegistry, error) {
 	root, err := s.sourceRoot()
 	if err != nil {
 		return nil, err
 	}
-	path := RegistryJSONPath(tenantID)
-	if b, err := os.ReadFile(path); err == nil {
-		var reg ExtendRegistry
-		if err := json.Unmarshal(b, &reg); err != nil {
-			return nil, fmt.Errorf("parse extend.json: %w", err)
-		}
-		stripCoreHooks(&reg)
-		return &reg, nil
-	} else if !os.IsNotExist(err) {
-		return nil, err
-	}
-
-	reg, err := s.discover(root)
-	if err != nil {
-		return nil, err
-	}
-	if err := writeExtendJSON(path, reg); err != nil {
-		return nil, err
-	}
-	stripCoreHooks(reg)
-	return reg, nil
+	reg, _, err := s.loadOrDiscover(root, tenantID)
+	return reg, err
 }
 
 // RegenerateAll discovers SourceRoot once and overwrites config/<tenant>/extend.json
@@ -138,20 +108,6 @@ func (s *ExtendRegistryService) RegenerateAll(tenantIDs []string) error {
 	return nil
 }
 
-func stripCoreHooks(reg *ExtendRegistry) {
-	if reg == nil {
-		return
-	}
-	out := make([]ExtendHookEntry, 0, len(reg.Hooks))
-	for _, h := range reg.Hooks {
-		if IsCoreBladeID(h.ID) {
-			continue
-		}
-		out = append(out, h)
-	}
-	reg.Hooks = out
-}
-
 func writeExtendJSON(path string, reg *ExtendRegistry) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
@@ -164,46 +120,33 @@ func writeExtendJSON(path string, reg *ExtendRegistry) error {
 	return os.WriteFile(path, b, 0o644)
 }
 
-func (s *ExtendRegistryService) discover(root string) (*ExtendRegistry, error) {
-	reg := &ExtendRegistry{
-		Version: 1,
-		Manifest: ExtendManifestEntry{
-			File: "src/custom/codehooks.ts",
-			Mode: "manual",
-		},
-		Hooks:  []ExtendHookEntry{},
-		Routes: []ExtendRouteEntry{},
+// discoverHooks lists the site's own hooks: a blade directly in src/pages/codehooks that
+// is not the package's is a hook, and its file name is the id.
+func discoverHooks(root string) ([]ExtendHookEntry, error) {
+	hooks := []ExtendHookEntry{}
+	dir := filepath.Join(root, "src", "pages", "codehooks")
+	entries, err := os.ReadDir(dir)
+	if err != nil && !os.IsNotExist(err) {
+		return nil, err
 	}
-
-	// codehooks.ts + blades
-	codehooksPath := filepath.Join(root, "src", "custom", "codehooks.ts")
-	if b, err := os.ReadFile(codehooksPath); err == nil {
-		mode, ids := parseCodehooksTS(string(b))
-		reg.Manifest.Mode = mode
-		for _, id := range ids {
-			if IsCoreBladeID(id) {
-				continue
-			}
-			hook := ExtendHookEntry{
-				ID:     id,
-				Kind:   "astro",
-				Files:  []string{},
-				Origin: "discovered",
-			}
-			bladeRel := "src/pages/codehooks/" + id + ".astro"
-			bladeAbs := filepath.Join(root, filepath.FromSlash(bladeRel))
-			if _, err := os.Stat(bladeAbs); err != nil {
-				hook.Blade = nil
-				hook.Files = []string{}
-			} else {
-				hook.Blade = &bladeRel
-				files, kind := analyzeBlade(root, bladeAbs)
-				hook.Files = files
-				hook.Kind = kind
-			}
-			reg.Hooks = append(reg.Hooks, hook)
+	for _, e := range entries {
+		id, isBlade := strings.CutSuffix(e.Name(), ".astro")
+		if !isBlade || !e.Type().IsRegular() || strings.HasPrefix(id, ".") || IsCoreBladeID(id) {
+			continue
 		}
+		blade := "src/pages/codehooks/" + e.Name()
+		files, kind := analyzeBlade(root, filepath.Join(dir, e.Name()))
+		hooks = append(hooks, ExtendHookEntry{ID: id, Kind: kind, Blade: &blade, Files: files, Origin: "discovered"})
 	}
+	return hooks, nil
+}
+
+func (s *ExtendRegistryService) discover(root string) (*ExtendRegistry, error) {
+	hooks, err := discoverHooks(root)
+	if err != nil {
+		return nil, err
+	}
+	reg := &ExtendRegistry{Version: 1, Hooks: hooks, Routes: []ExtendRouteEntry{}}
 
 	// src/pages/<dir>/[param1].astro minus PlatformDirectories
 	pagesRoot := filepath.Join(root, "src", "pages")
@@ -244,75 +187,6 @@ func (s *ExtendRegistryService) discover(root string) (*ExtendRegistry, error) {
 	}
 
 	return reg, nil
-}
-
-// parseCodehooksTS returns mode and ids. managed only if the file is exactly the
-// export const availableCodeHookIds: string[] = [ …string literals… ]; form.
-func parseCodehooksTS(src string) (mode string, ids []string) {
-	trimmed := stripTSComments(src)
-	trimmed = strings.TrimSpace(trimmed)
-	m := codehooksManagedRe.FindStringSubmatch(trimmed)
-	if m == nil {
-		// Conservative manual: still extract string literals from any array-looking content.
-		ids = extractStringLiteralsInArray(src)
-		return "manual", ids
-	}
-	inner := m[1]
-	// Reject non-literal content (identifiers, expressions) inside the array.
-	withoutLiterals := stringLiteralRe.ReplaceAllString(inner, "")
-	withoutLiterals = strings.ReplaceAll(withoutLiterals, ",", "")
-	withoutLiterals = strings.TrimSpace(withoutLiterals)
-	if withoutLiterals != "" {
-		return "manual", extractStringLiteralsInArray(src)
-	}
-	for _, sm := range stringLiteralRe.FindAllStringSubmatch(inner, -1) {
-		ids = append(ids, sm[1])
-	}
-	return "managed", ids
-}
-
-func extractStringLiteralsInArray(src string) []string {
-	// Prefer content inside availableCodeHookIds = [ ... ]
-	idx := strings.Index(src, "availableCodeHookIds")
-	if idx < 0 {
-		return nil
-	}
-	rest := src[idx:]
-	lb := strings.Index(rest, "[")
-	rb := strings.Index(rest, "]")
-	if lb < 0 || rb < 0 || rb <= lb {
-		return nil
-	}
-	inner := rest[lb+1 : rb]
-	var ids []string
-	for _, sm := range stringLiteralRe.FindAllStringSubmatch(inner, -1) {
-		ids = append(ids, sm[1])
-	}
-	return ids
-}
-
-func stripTSComments(src string) string {
-	var b strings.Builder
-	i := 0
-	for i < len(src) {
-		if i+1 < len(src) && src[i] == '/' && src[i+1] == '/' {
-			for i < len(src) && src[i] != '\n' {
-				i++
-			}
-			continue
-		}
-		if i+1 < len(src) && src[i] == '/' && src[i+1] == '*' {
-			i += 2
-			for i+1 < len(src) && !(src[i] == '*' && src[i+1] == '/') {
-				i++
-			}
-			i += 2
-			continue
-		}
-		b.WriteByte(src[i])
-		i++
-	}
-	return b.String()
 }
 
 // analyzeBlade computes hooks[].files and kind from first-level local imports under src/custom/.

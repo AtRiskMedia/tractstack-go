@@ -24,7 +24,7 @@ func TestSSEWriterSubmitsSynchronously(t *testing.T) {
 	if got := len(b.broadcast); got != 1 {
 		t.Errorf("queued lines = %d, want 1 (queued at once; the second dropped)", got)
 	}
-	if after := runtime.NumGoroutine(); after != before {
+	if after := runtime.NumGoroutine(); after > before {
 		t.Errorf("goroutines %d -> %d, want no new goroutine", before, after)
 	}
 }

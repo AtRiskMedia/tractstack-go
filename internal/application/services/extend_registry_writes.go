@@ -23,8 +23,7 @@ var (
 
 // HookCreateResult is the POST /hooks response body.
 type HookCreateResult struct {
-	Hook           ExtendHookEntry `json:"hook"`
-	ManifestManual bool            `json:"manifestManual,omitempty"`
+	Hook ExtendHookEntry `json:"hook"`
 }
 
 // RouteCreateResult is the POST /routes response body.
@@ -34,9 +33,8 @@ type RouteCreateResult struct {
 
 // RegistryRemoveResult is the DELETE response for hooks/routes.
 type RegistryRemoveResult struct {
-	Removed        []string `json:"removed"`
-	Leftovers      []string `json:"leftovers"`
-	ManifestManual bool     `json:"manifestManual,omitempty"`
+	Removed   []string `json:"removed"`
+	Leftovers []string `json:"leftovers"`
 }
 
 // SetUsageService attaches the §7 usage scanner.
@@ -44,12 +42,17 @@ func (s *ExtendRegistryService) SetUsageService(u *ExtendUsageService) {
 	s.usage = u
 }
 
+// loadOrDiscover reads extend.json, or discovers and writes it when absent. The hooks are
+// always the blades on disk, so a blade added or removed in any way is seen at once.
 func (s *ExtendRegistryService) loadOrDiscover(root, tenantID string) (*ExtendRegistry, string, error) {
 	path := RegistryJSONPath(tenantID)
 	if b, err := os.ReadFile(path); err == nil {
 		var reg ExtendRegistry
 		if err := json.Unmarshal(b, &reg); err != nil {
 			return nil, path, fmt.Errorf("parse extend.json: %w", err)
+		}
+		if reg.Hooks, err = discoverHooks(root); err != nil {
+			return nil, path, err
 		}
 		return &reg, path, nil
 	} else if !os.IsNotExist(err) {
@@ -93,11 +96,6 @@ func (s *ExtendRegistryService) CreateHook(tenantID, id, kind string) (*HookCrea
 	if err != nil {
 		return nil, err
 	}
-	for _, h := range reg.Hooks {
-		if h.ID == id {
-			return nil, ErrExtendCollision
-		}
-	}
 	for _, r := range reg.Routes {
 		if r.Name == id {
 			return nil, ErrExtendCollision
@@ -130,16 +128,10 @@ func (s *ExtendRegistryService) CreateHook(tenantID, id, kind string) (*HookCrea
 	}
 	reg.Hooks = append(reg.Hooks, hook)
 
-	manifestManual := reg.Manifest.Mode != "managed"
-	if !manifestManual {
-		if err := s.writeManagedManifest(root, tenantID, reg); err != nil {
-			return nil, err
-		}
-	}
 	if err := writeExtendJSON(regPath, reg); err != nil {
 		return nil, err
 	}
-	return &HookCreateResult{Hook: hook, ManifestManual: manifestManual}, nil
+	return &HookCreateResult{Hook: hook}, nil
 }
 
 // DeleteHook implements DELETE /source/hooks/:id.
@@ -173,17 +165,12 @@ func (s *ExtendRegistryService) DeleteHook(requestTenantID, id string) (*Registr
 	for i, h := range reg.Hooks {
 		if h.ID == id {
 			idx = i
-			if h.Blade != nil {
-				blade = *h.Blade
-			}
+			blade = *h.Blade
 			break
 		}
 	}
 	if idx < 0 {
 		return nil, ErrExtendNotFound
-	}
-	if blade == "" {
-		blade = "src/pages/codehooks/" + id + ".astro"
 	}
 	bladeAbs := filepath.Join(root, filepath.FromSlash(blade))
 	if err := snapshotSourceFile(s.history, requestTenantID, blade, bladeAbs); err != nil {
@@ -192,20 +179,12 @@ func (s *ExtendRegistryService) DeleteHook(requestTenantID, id string) (*Registr
 	_ = os.Remove(bladeAbs)
 
 	reg.Hooks = append(reg.Hooks[:idx], reg.Hooks[idx+1:]...)
-
-	manifestManual := reg.Manifest.Mode != "managed"
-	if !manifestManual {
-		if err := s.writeManagedManifest(root, requestTenantID, reg); err != nil {
-			return nil, err
-		}
-	}
 	if err := writeExtendJSON(regPath, reg); err != nil {
 		return nil, err
 	}
 	return &RegistryRemoveResult{
-		Removed:        []string{blade},
-		Leftovers:      []string{},
-		ManifestManual: manifestManual,
+		Removed:   []string{blade},
+		Leftovers: []string{},
 	}, nil
 }
 
@@ -392,17 +371,4 @@ func listLeftovers(dirAbs, sourceRoot string) []string {
 		out = append(out, filepath.ToSlash(rel))
 	}
 	return out
-}
-
-func (s *ExtendRegistryService) writeManagedManifest(root, tenantID string, reg *ExtendRegistry) error {
-	ids := make([]string, 0, len(reg.Hooks))
-	for _, h := range reg.Hooks {
-		ids = append(ids, h.ID)
-	}
-	rel := "src/custom/codehooks.ts"
-	abs := filepath.Join(root, filepath.FromSlash(rel))
-	if err := snapshotSourceFile(s.history, tenantID, rel, abs); err != nil {
-		return err
-	}
-	return utilities.WriteFileAtomic(abs, []byte(GenerateManagedManifest(ids)), 0o644)
 }

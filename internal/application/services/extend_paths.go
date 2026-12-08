@@ -187,38 +187,28 @@ func IsPlatformDirectory(name string) bool {
 	return ok
 }
 
-// CoreBladeIDs are refused for create/edit/delete (invariant 3).
+// CoreBladeIDs are the codehook blades the package ships and overwrites on every build,
+// so Extend never lists, writes, deletes, seals or restores them (invariant 3). They are
+// the unprotected src/pages/codehooks/ entries of astro-tractstack's inject-files.ts.
 var CoreBladeIDs = map[string]struct{}{
-	"featured-article": {},
-	"list-content":     {},
-	"search-widget":    {},
-	"epinet":           {},
-	"[...hookId]":      {},
+	"featured-article":     {},
+	"list-content":         {},
+	"search-widget":        {},
+	"epinet":               {},
+	"service-list":         {},
+	"shopify-product-grid": {},
+	"youtube-latest":       {},
+	"youtube-live":         {},
+	"youtube-playlist":     {},
+	"youtube-single":       {},
+	"youtube-video-grid":   {},
+	"[...hookId]":          {},
 }
 
 // IsCoreBladeID reports whether id is a core (inject-overwritten) codehook blade.
 func IsCoreBladeID(id string) bool {
 	_, ok := CoreBladeIDs[id]
 	return ok
-}
-
-// SourcePathFlag is the tree flag for a relative source path.
-// Values: "", "protected", "platform".
-func SourcePathFlag(relPath string) string {
-	p := filepath.ToSlash(filepath.Clean(relPath))
-	switch p {
-	case "src/custom/codehooks.ts",
-		"src/custom/HeaderWidget.astro",
-		"src/custom/customHelpers.ts":
-		return "protected"
-	}
-	if p == "src/pages/codehooks/shopify-product-grid.astro" ||
-		p == "src/pages/codehooks/service-list.astro" ||
-		p == "src/custom/shopify" ||
-		strings.HasPrefix(p, "src/custom/shopify/") {
-		return "platform"
-	}
-	return ""
 }
 
 // IsCoreCodehookBladePath reports whether rel is a core blade under src/pages/codehooks/.
