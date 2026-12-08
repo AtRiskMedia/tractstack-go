@@ -38,6 +38,7 @@ func (r *BeliefRepository) FindByID(tenantID, id string) (*content.BeliefNode, e
 		return belief, nil
 	}
 
+	since := r.cache.ContentVersion(tenantID)
 	belief, err := r.loadFromDB(id)
 	if err != nil {
 		return nil, err
@@ -46,7 +47,7 @@ func (r *BeliefRepository) FindByID(tenantID, id string) (*content.BeliefNode, e
 		return nil, nil
 	}
 
-	r.cache.SetBelief(tenantID, belief)
+	r.cache.SetBelief(tenantID, belief, since)
 	return belief, nil
 }
 
@@ -72,6 +73,7 @@ func (r *BeliefRepository) FindAll(tenantID string) ([]*content.BeliefNode, erro
 
 	// --- CACHE MISS FALLBACK ---
 	// 2. Load all IDs from the database.
+	since := r.cache.ContentVersion(tenantID)
 	ids, err := r.loadAllIDsFromDB()
 	if err != nil {
 		return nil, err
@@ -81,7 +83,7 @@ func (r *BeliefRepository) FindAll(tenantID string) ([]*content.BeliefNode, erro
 	}
 
 	// 3. Set the master ID list in the cache immediately.
-	r.cache.SetAllBeliefIDs(tenantID, ids)
+	r.cache.SetAllBeliefIDs(tenantID, ids, since)
 
 	// 4. Use the robust FindByIDs method to load the actual objects.
 	return r.FindByIDs(tenantID, ids)
@@ -101,13 +103,14 @@ func (r *BeliefRepository) FindByIDs(tenantID string, ids []string) ([]*content.
 	}
 
 	if len(missingIDs) > 0 {
+		since := r.cache.ContentVersion(tenantID)
 		missingBeliefs, err := r.loadMultipleFromDB(missingIDs)
 		if err != nil {
 			return nil, err
 		}
 
 		for _, belief := range missingBeliefs {
-			r.cache.SetBelief(tenantID, belief)
+			r.cache.SetBelief(tenantID, belief, since)
 			result = append(result, belief)
 		}
 	}
@@ -145,6 +148,7 @@ func (r *BeliefRepository) Store(tenantID string, belief *content.BeliefNode) er
 	r.logger.Database().Debug("Executing belief insert", "id", belief.ID)
 
 	_, err := r.db.ExecContext(ctx, query, belief.ID, belief.Title, belief.Slug, belief.Scale, string(customValuesJSON))
+	r.cache.InvalidateBelief(tenantID, belief.ID) // whatever the answer: a write may land unanswered
 	if err != nil {
 		r.logger.Database().Error("Belief insert failed", "error", err.Error(), "id", belief.ID)
 		return fmt.Errorf("failed to insert belief: %w", err)
@@ -155,7 +159,6 @@ func (r *BeliefRepository) Store(tenantID string, belief *content.BeliefNode) er
 	if duration > config.SlowQueryThreshold {
 		r.logger.LogSlowQuery(query, duration, tenantID)
 	}
-	r.cache.SetBelief(tenantID, belief)
 	return nil
 }
 
@@ -172,9 +175,9 @@ func (r *BeliefRepository) Update(tenantID string, belief *content.BeliefNode) e
 	r.logger.Database().Debug("Executing belief update", "id", belief.ID)
 
 	_, err := r.db.ExecContext(ctx, query, belief.Title, belief.Slug, belief.Scale, string(customValuesJSON), belief.ID)
+	r.cache.InvalidateBelief(tenantID, belief.ID) // whatever the answer: a write may land unanswered
 	if err != nil {
 		r.logger.Database().Error("Belief update failed", "error", err.Error(), "id", belief.ID)
-		r.cache.InvalidateBelief(tenantID, belief.ID) // the write may have landed
 		return fmt.Errorf("failed to update belief: %w", err)
 	}
 
@@ -183,7 +186,6 @@ func (r *BeliefRepository) Update(tenantID string, belief *content.BeliefNode) e
 	if duration > config.SlowQueryThreshold {
 		r.logger.LogSlowQuery(query, duration, tenantID)
 	}
-	r.cache.SetBelief(tenantID, belief)
 	return nil
 }
 
@@ -199,9 +201,9 @@ func (r *BeliefRepository) Delete(tenantID, id string) error {
 		_, err := tx.ExecContext(ctx, `DELETE FROM heldbeliefs WHERE belief_id = ?`, id)
 		return err
 	})
+	r.cache.InvalidateBelief(tenantID, id) // whatever the answer: a write may land unanswered
 	if err != nil {
 		r.logger.Database().Error("Belief delete failed", "error", err.Error(), "id", id)
-		r.cache.InvalidateBelief(tenantID, id) // the write may have landed
 		return fmt.Errorf("failed to delete belief: %w", err)
 	}
 

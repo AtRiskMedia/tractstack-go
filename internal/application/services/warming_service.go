@@ -15,8 +15,6 @@ import (
 	"time"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/analytics"
-	"github.com/AtRiskMedia/tractstack-go/internal/domain/entities/content"
-	"github.com/AtRiskMedia/tractstack-go/internal/domain/entities/rendering"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/cleanup"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/interfaces"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/types"
@@ -24,7 +22,6 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/database"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/utilities"
-	"github.com/AtRiskMedia/tractstack-go/internal/presentation/templates"
 )
 
 const (
@@ -49,9 +46,8 @@ type EpinetAnalysis struct {
 
 // WarmingService handles the pre-computation and caching of expensive data structures.
 type WarmingService struct {
-	logger                  *logging.ChanneledLogger
-	beliefEvaluationService *BeliefEvaluationService
-	sessionBeliefService    *SessionBeliefService
+	logger               *logging.ChanneledLogger
+	sessionBeliefService *SessionBeliefService
 
 	// Dependencies injected for proper DI pattern
 	tractStackService    *TractStackService
@@ -78,7 +74,6 @@ type WarmingService struct {
 // NewWarmingService creates a new instance of WarmingService with required dependencies.
 func NewWarmingService(
 	logger *logging.ChanneledLogger,
-	beliefEvaluationService *BeliefEvaluationService,
 	sessionBeliefService *SessionBeliefService,
 	tractStackService *TractStackService,
 	storyFragmentService *StoryFragmentService,
@@ -91,19 +86,18 @@ func NewWarmingService(
 	contentMapService *ContentMapService,
 ) *WarmingService {
 	return &WarmingService{
-		logger:                  logger,
-		beliefEvaluationService: beliefEvaluationService,
-		sessionBeliefService:    sessionBeliefService,
-		tractStackService:       tractStackService,
-		storyFragmentService:    storyFragmentService,
-		paneService:             paneService,
-		menuService:             menuService,
-		resourceService:         resourceService,
-		beliefService:           beliefService,
-		epinetService:           epinetService,
-		imageFileService:        imageFileService,
-		contentMapService:       contentMapService,
-		eventCountThreshold:     defaultEventCountThreshold,
+		logger:               logger,
+		sessionBeliefService: sessionBeliefService,
+		tractStackService:    tractStackService,
+		storyFragmentService: storyFragmentService,
+		paneService:          paneService,
+		menuService:          menuService,
+		resourceService:      resourceService,
+		beliefService:        beliefService,
+		epinetService:        epinetService,
+		imageFileService:     imageFileService,
+		contentMapService:    contentMapService,
+		eventCountThreshold:  defaultEventCountThreshold,
 	}
 }
 
@@ -205,23 +199,9 @@ func (ws *WarmingService) WarmTenant(tenantCtx *tenant.Context, tenantID string,
 		ws.logger.Cache().Warn("Could not retrieve StoryFragment IDs for belief registry warming", "tenantId", tenantID, "error", err)
 	} else {
 		for _, sfID := range storyFragmentIDs {
-			sf, err := ws.storyFragmentService.GetByID(tenantCtx, sfID)
-			if err != nil || sf == nil {
-				continue
-			}
-			// Load only the panes required for this specific storyfragment.
-			if len(sf.PaneIDs) > 0 {
-				panes, err := ws.paneService.GetByIDs(tenantCtx, sf.PaneIDs)
-				if err != nil {
-					log.Printf("Warning: Failed to load panes for storyfragment %s during warming: %v", sfID, err)
-					ws.logger.Cache().Warn("Failed to load panes for storyfragment during warming", "tenantId", tenantID, "storyFragmentId", sfID, "error", err)
-					continue
-				}
-				// Build and cache the registry.
-				if _, err := beliefRegistrySvc.BuildRegistryFromLoadedPanes(tenantCtx, sfID, panes); err != nil {
-					log.Printf("Warning: Failed to build belief registry for storyfragment %s: %v", sfID, err)
-					ws.logger.Cache().Warn("Failed to build belief registry for storyfragment", "tenantId", tenantID, "storyFragmentId", sfID, "error", err)
-				}
+			if _, err := beliefRegistrySvc.Refresh(tenantCtx, sfID); err != nil {
+				log.Printf("Warning: Failed to build belief registry for storyfragment %s: %v", sfID, err)
+				ws.logger.Cache().Warn("Failed to build belief registry for storyfragment", "tenantId", tenantID, "storyFragmentId", sfID, "error", err)
 			}
 		}
 		reporter.LogStepSuccess("%d StoryFragment<>Beliefs registries cached", len(storyFragmentIDs))
@@ -445,120 +425,6 @@ func (ws *WarmingService) eventMatchesStep(event analytics.ActionEvent, step typ
 		return slices.Contains(step.ObjectIDs, event.ObjectID)
 	}
 	return true
-}
-
-// WarmHTMLFragmentWithBeliefEvaluation generates and caches HTML with belief evaluation
-func (ws *WarmingService) WarmHTMLFragmentWithBeliefEvaluation(
-	tenantCtx *tenant.Context,
-	paneNode *content.PaneNode,
-	storyFragmentID string,
-	beliefRegistry *types.StoryfragmentBeliefRegistry,
-) {
-	start := time.Now()
-
-	// Generate base HTML (same as legacy warmHTMLFragmentForPane)
-	nodesData, parentChildMap, treeCuts, err := templates.ExtractNodesFromPane(paneNode)
-	if err != nil {
-		ws.logger.Cache().Warn("Failed to parse pane nodes during warming", "paneId", paneNode.ID, "error", err)
-		return
-	}
-
-	paneNodeData := &rendering.NodeRenderData{
-		ID:       paneNode.ID,
-		NodeType: "Pane",
-		PaneData: &rendering.PaneRenderData{
-			Title:           paneNode.Title,
-			Slug:            paneNode.Slug,
-			IsDecorative:    paneNode.IsDecorative,
-			BgColour:        paneNode.BgColour,
-			HeldBeliefs:     ws.convertStringMapToInterface(paneNode.HeldBeliefs),
-			WithheldBeliefs: ws.convertStringMapToInterface(paneNode.WithheldBeliefs),
-			CodeHookTarget:  paneNode.CodeHookTarget,
-			CodeHookPayload: ws.convertStringMapToInterfaceMap(paneNode.CodeHookPayload),
-		},
-	}
-	nodesData[paneNode.ID] = paneNodeData
-
-	renderCtx := &rendering.RenderContext{
-		AllNodes:         nodesData,
-		ParentNodes:      parentChildMap,
-		TenantID:         tenantCtx.TenantID,
-		SessionID:        "", // No session during warming
-		StoryfragmentID:  storyFragmentID,
-		ContainingPaneID: paneNode.ID,
-		WidgetContext:    nil,
-	}
-
-	generator := templates.NewGenerator(renderCtx)
-	htmlContent := generator.RenderPaneFragment(paneNode.ID)
-	logTreeCuts(ws.logger, paneNode.ID, treeCuts, generator.Cuts())
-
-	if beliefRegistry != nil {
-		if paneBeliefs, exists := beliefRegistry.PaneBeliefPayloads[paneNode.ID]; exists {
-			emptyUserBeliefs := make(map[string][]string) // Anonymous user = empty beliefs
-			visibility := ws.beliefEvaluationService.EvaluatePaneVisibility(paneBeliefs, emptyUserBeliefs)
-			htmlContent = ws.applyVisibilityWrapper(htmlContent, visibility)
-
-			ws.logger.Cache().Debug("Applied belief evaluation during warming",
-				"paneId", paneNode.ID,
-				"visibility", visibility,
-				"heldRequirements", len(paneBeliefs.HeldBeliefs),
-				"withheldRequirements", len(paneBeliefs.WithheldBeliefs))
-		}
-	}
-
-	// Cache the properly evaluated HTML
-	variant := types.PaneVariant{
-		BeliefMode:      "default",
-		HeldBeliefs:     []string{},
-		WithheldBeliefs: []string{},
-	}
-
-	dependencies := []string{paneNode.ID}
-	tenantCtx.CacheManager.SetHTMLChunk(tenantCtx.TenantID, paneNode.ID, variant, htmlContent, dependencies)
-
-	ws.logger.Cache().Debug("HTML fragment warmed with belief evaluation",
-		"paneId", paneNode.ID,
-		"duration", time.Since(start),
-		"htmlLength", len(htmlContent))
-}
-
-// Helper methods for new warming method
-func (ws *WarmingService) convertStringMapToInterface(input map[string][]string) map[string]any {
-	if input == nil {
-		return nil
-	}
-	result := make(map[string]any)
-	for k, v := range input {
-		result[k] = v
-	}
-	return result
-}
-
-func (ws *WarmingService) convertStringMapToInterfaceMap(input map[string]string) map[string]any {
-	if input == nil {
-		return nil
-	}
-	result := make(map[string]any)
-	for k, v := range input {
-		result[k] = v
-	}
-	return result
-}
-
-// applyVisibilityWrapper wraps content based on visibility state
-func (ws *WarmingService) applyVisibilityWrapper(htmlContent, visibility string) string {
-	switch visibility {
-	case "visible":
-		return htmlContent
-	case "hidden":
-		return fmt.Sprintf(`<div style="display:none !important;">%s</div>`, htmlContent)
-	case "empty":
-		// Support for future heldBadges feature
-		return `<div style="display:none !important;"></div>`
-	default:
-		return htmlContent
-	}
 }
 
 func (ws *WarmingService) getBeliefEventsForRange(ctx context.Context, tenantCtx *tenant.Context, startTime, endTime time.Time, analysis *EpinetAnalysis) ([]analytics.BeliefEvent, error) {

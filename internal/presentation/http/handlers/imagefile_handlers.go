@@ -204,9 +204,6 @@ func (h *ImageFileHandlers) CreateFile(c *gin.Context) {
 		return
 	}
 
-	// Invalidate relevant caches
-	tenantCtx.CacheManager.InvalidateFullContentMap(tenantCtx.TenantID)
-
 	h.logger.Content().Info("Create imagefile request completed", "fileId", imageFile.ID, "filename", imageFile.Filename, "src", src, "duration", time.Since(start))
 	h.logger.Perf().Info("Performance for CreateFile request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "fileId", imageFile.ID)
 
@@ -316,7 +313,6 @@ func (h *ImageFileHandlers) UploadOGImage(c *gin.Context) {
 	// Invalidate StoryFragment cache if this is for a specific story fragment
 	if nodeID != "" {
 		tenantCtx.CacheManager.InvalidateStoryFragment(tenantCtx.TenantID, nodeID)
-		tenantCtx.CacheManager.InvalidateFullContentMap(tenantCtx.TenantID)
 	}
 
 	h.logger.Content().Info("Upload OG image request completed", "nodeID", nodeID, "originalPath", originalPath, "thumbnailCount", len(thumbnailPaths), "duration", time.Since(start))

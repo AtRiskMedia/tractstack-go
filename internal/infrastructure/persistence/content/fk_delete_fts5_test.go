@@ -78,6 +78,15 @@ func (f *fkFixture) panes() *content.PaneRepository {
 	return content.NewPaneRepository(f.db, f.cache, f.logger, f.fts)
 }
 
+func (f *fkFixture) savePaneNode(pane *entity.PaneNode, body string) error {
+	return f.panes().SaveMany(fkTenant, []repositories.PaneWrite{{Pane: pane, MarkdownBody: body}})
+}
+
+// placePanes saves the fixture's page with these panes and nothing else changed.
+func (f *fkFixture) placePanes(paneIDs []string) error {
+	return f.pages().UpdateComplete(fkTenant, &entity.StoryFragmentNode{ID: "sf", Title: "Page", Slug: "page", TractStackID: "ts", PaneIDs: paneIDs}, nil, nil)
+}
+
 func (f *fkFixture) expect(t *testing.T, counts map[string]int) {
 	t.Helper()
 	for query, want := range counts {
@@ -96,7 +105,7 @@ func (f *fkFixture) expect(t *testing.T, counts map[string]int) {
 func TestPaneUpdateRemovingMarkdown(t *testing.T) {
 	f := newFKFixture(t)
 	pane := &entity.PaneNode{ID: "p2", Title: "P2", Slug: "p2", OptionsPayload: map[string]any{}}
-	if err := f.panes().Update(fkTenant, pane, ""); err != nil {
+	if err := f.savePaneNode(pane, ""); err != nil {
 		t.Fatalf("update removing markdown: %v", err)
 	}
 	f.expect(t, map[string]int{
@@ -110,7 +119,7 @@ func TestPaneUpdateRemovingMarkdown(t *testing.T) {
 // Deleting an unplaced pane removes its file relationships, search row and markdown.
 func TestPaneDeleteWithMarkdownAndFiles(t *testing.T) {
 	f := newFKFixture(t)
-	if err := f.panes().Delete(fkTenant, "p2"); err != nil {
+	if err := f.panes().DeleteMany(fkTenant, []string{"p2"}); err != nil {
 		t.Fatalf("delete: %v", err)
 	}
 	f.expect(t, map[string]int{
@@ -146,7 +155,7 @@ func TestPaneDeleteManyWithMarkdown(t *testing.T) {
 // Deleting a pane that is on a page takes it off the page; the page stays.
 func TestPaneDeleteOnPage(t *testing.T) {
 	f := newFKFixture(t)
-	if err := f.panes().Delete(fkTenant, "p"); err != nil {
+	if err := f.panes().DeleteMany(fkTenant, []string{"p"}); err != nil {
 		t.Fatalf("delete a placed pane: %v", err)
 	}
 	f.expect(t, map[string]int{
@@ -299,14 +308,14 @@ func TestImageFileRepositoryDeleteInUse(t *testing.T) {
 // panes it had.
 func TestUpdatePaneRelationshipsRejectsUnknownPane(t *testing.T) {
 	f := newFKFixture(t)
-	err := f.pages().UpdatePaneRelationships(fkTenant, "sf", []string{"p2", "gone-1", "p", "gone-2"})
+	err := f.placePanes([]string{"p2", "gone-1", "p", "gone-2"})
 	wantMissing(t, err, "pane", "gone-1", "gone-2")
 	f.expect(t, map[string]int{
 		`SELECT COUNT(*) FROM storyfragment_panes`:                 1,
 		`SELECT COUNT(*) FROM storyfragment_panes WHERE id = 'sp'`: 1,
 	})
 
-	if err := f.pages().UpdatePaneRelationships(fkTenant, "sf", []string{"p2", "p"}); err != nil {
+	if err := f.placePanes([]string{"p2", "p"}); err != nil {
 		t.Fatalf("placing existing panes: %v", err)
 	}
 	f.expect(t, map[string]int{
@@ -340,23 +349,23 @@ func TestStoryFragmentRejectsUnknownMenuAndTractStack(t *testing.T) {
 	goneMenu, menu := "gone-menu", "m"
 	now := time.Now().UTC()
 
-	err := f.pages().Store(fkTenant, &entity.StoryFragmentNode{ID: "new", Title: "New", Slug: "new", TractStackID: "ts", MenuID: &goneMenu, Created: now})
+	err := f.pages().StoreWithPanes(fkTenant, &entity.StoryFragmentNode{ID: "new", Title: "New", Slug: "new", TractStackID: "ts", MenuID: &goneMenu, Created: now})
 	wantMissing(t, err, "menu", "gone-menu")
-	err = f.pages().Store(fkTenant, &entity.StoryFragmentNode{ID: "new", Title: "New", Slug: "new", TractStackID: "gone-ts", Created: now})
+	err = f.pages().StoreWithPanes(fkTenant, &entity.StoryFragmentNode{ID: "new", Title: "New", Slug: "new", TractStackID: "gone-ts", Created: now})
 	wantMissing(t, err, "tractstack", "gone-ts")
-	err = f.pages().Update(fkTenant, &entity.StoryFragmentNode{ID: "sf", Title: "Changed", Slug: "page", TractStackID: "ts", MenuID: &goneMenu})
+	err = f.pages().UpdateComplete(fkTenant, &entity.StoryFragmentNode{ID: "sf", Title: "Changed", Slug: "page", TractStackID: "ts", MenuID: &goneMenu}, nil, nil)
 	wantMissing(t, err, "menu", "gone-menu")
-	err = f.pages().Update(fkTenant, &entity.StoryFragmentNode{ID: "sf", Title: "Changed", Slug: "page", TractStackID: "gone-ts"})
+	err = f.pages().UpdateComplete(fkTenant, &entity.StoryFragmentNode{ID: "sf", Title: "Changed", Slug: "page", TractStackID: "gone-ts"}, nil, nil)
 	wantMissing(t, err, "tractstack", "gone-ts")
 	f.expect(t, map[string]int{
 		`SELECT COUNT(*) FROM storyfragments`:                                    1,
 		`SELECT COUNT(*) FROM storyfragments WHERE id = 'sf' AND title = 'Page'`: 1,
 	})
 
-	if err := f.pages().Store(fkTenant, &entity.StoryFragmentNode{ID: "new", Title: "New", Slug: "new", TractStackID: "ts", MenuID: &menu, Created: now}); err != nil {
+	if err := f.pages().StoreWithPanes(fkTenant, &entity.StoryFragmentNode{ID: "new", Title: "New", Slug: "new", TractStackID: "ts", MenuID: &menu, Created: now}); err != nil {
 		t.Fatalf("store a page with an existing menu: %v", err)
 	}
-	if err := f.pages().Update(fkTenant, &entity.StoryFragmentNode{ID: "sf", Title: "Changed", Slug: "page", TractStackID: "ts", MenuID: &menu}); err != nil {
+	if err := f.pages().UpdateComplete(fkTenant, &entity.StoryFragmentNode{ID: "sf", Title: "Changed", Slug: "page", TractStackID: "ts", MenuID: &menu}, nil, nil); err != nil {
 		t.Fatalf("update a page with an existing menu: %v", err)
 	}
 	f.expect(t, map[string]int{`SELECT COUNT(*) FROM storyfragments WHERE menu_id = 'm'`: 2})

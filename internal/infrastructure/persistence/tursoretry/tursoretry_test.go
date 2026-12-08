@@ -127,12 +127,12 @@ func TestBeginIsRetried(t *testing.T) {
 	if err := tx.Commit(); err != nil {
 		t.Fatal(err)
 	}
-	wantSeen(t, srv, "BEGIN", "BEGIN", "COMMIT")
+	wantSeen(t, srv, "BEGIN IMMEDIATE", "BEGIN IMMEDIATE", "COMMIT")
 
 	srv.Drop(3)
 	_, err = db.Begin()
 	wantGivenUp(t, err)
-	wantSeen(t, srv, "BEGIN", "BEGIN", "BEGIN")
+	wantSeen(t, srv, "BEGIN IMMEDIATE", "BEGIN IMMEDIATE", "BEGIN IMMEDIATE")
 }
 
 func TestExecOutsideTransactionIsNotRetried(t *testing.T) {
@@ -189,7 +189,7 @@ func TestStatementsInsideTransactionAreNotRetried(t *testing.T) {
 			if err := tx.Rollback(); err != nil {
 				t.Fatal(err)
 			}
-			wantSeen(t, srv, "BEGIN", statement, "ROLLBACK")
+			wantSeen(t, srv, "BEGIN IMMEDIATE", statement, "ROLLBACK")
 		})
 	}
 }
@@ -215,7 +215,7 @@ func TestRetryResumesAfterTransactionEnds(t *testing.T) {
 			if err := selectOne(db); err != nil {
 				t.Fatalf("query after %s: %v", name, err)
 			}
-			wantSeen(t, srv, "BEGIN", name, "SELECT 1", "SELECT 1")
+			wantSeen(t, srv, "BEGIN IMMEDIATE", name, "SELECT 1", "SELECT 1")
 		})
 	}
 }
@@ -253,7 +253,7 @@ func TestErrorStatusIsNotRetried(t *testing.T) {
 	srv.Fail(http.StatusInternalServerError)
 	_, err := db.Begin()
 	wantUnchanged(t, err)
-	wantSeen(t, srv, "BEGIN")
+	wantSeen(t, srv, "BEGIN IMMEDIATE")
 }
 
 func TestCancelledContextIsNotRetried(t *testing.T) {

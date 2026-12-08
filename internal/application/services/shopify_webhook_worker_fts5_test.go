@@ -27,7 +27,7 @@ func newWebhookTestSite(t *testing.T) *webhookTestSite {
 	o := newOutboxTestSite(t)
 	logger := workerTestLogger(t)
 	emailWorker := NewEmailWorker(nil, nil, nil, logger)
-	resourceService := NewResourceService(logger, NewContentMapService(logger), nil)
+	resourceService := NewResourceService(logger, nil)
 	bookingService := NewBookingService(logger, resourceService, emailWorker, NewGoogleCalendarService(logger, nil, nil))
 	sales := NewSaleService(resourceService, bookingService, emailWorker, logger)
 	w := NewShopifyWebhookWorker(o.site.manager, sales, nil, resourceService, emailWorker, logger)

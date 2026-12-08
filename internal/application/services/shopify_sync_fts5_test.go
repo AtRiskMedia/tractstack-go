@@ -164,8 +164,7 @@ func newSyncTestSite(t *testing.T) *syncTestSite {
 	t.Helper()
 	o := newOutboxTestSite(t)
 	logger := workerTestLogger(t)
-	contentMap := NewContentMapService(logger)
-	resources := NewResourceService(logger, contentMap, NewImageFileService(logger, contentMap))
+	resources := NewResourceService(logger, NewImageFileService(logger))
 	shopify := NewShopifyService(logger, o.site.manager, resources)
 	store := newStubStorefront(t)
 	o.tenantCtx.Config.ShopifyStoreDomain = store.server.URL

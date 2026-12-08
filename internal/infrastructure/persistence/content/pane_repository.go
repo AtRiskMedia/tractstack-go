@@ -45,6 +45,7 @@ func (r *PaneRepository) FindByID(tenantID, id string) (*content.PaneNode, error
 		return pane, nil
 	}
 
+	since := r.cache.ContentVersion(tenantID)
 	pane, err := r.loadFromDB(id)
 	if err != nil {
 		return nil, err
@@ -53,7 +54,7 @@ func (r *PaneRepository) FindByID(tenantID, id string) (*content.PaneNode, error
 		return nil, nil
 	}
 
-	r.cache.SetPane(tenantID, pane)
+	r.cache.SetPane(tenantID, pane, since)
 	return pane, nil
 }
 
@@ -76,6 +77,7 @@ func (r *PaneRepository) FindAll(tenantID string) ([]*content.PaneNode, error) {
 		return r.FindByIDs(tenantID, ids)
 	}
 
+	since := r.cache.ContentVersion(tenantID)
 	ids, err := r.loadAllIDsFromDB()
 	if err != nil {
 		return nil, err
@@ -84,7 +86,7 @@ func (r *PaneRepository) FindAll(tenantID string) ([]*content.PaneNode, error) {
 		return []*content.PaneNode{}, nil
 	}
 
-	r.cache.SetAllPaneIDs(tenantID, ids)
+	r.cache.SetAllPaneIDs(tenantID, ids, since)
 
 	return r.FindByIDs(tenantID, ids)
 }
@@ -103,13 +105,14 @@ func (r *PaneRepository) FindByIDs(tenantID string, ids []string) ([]*content.Pa
 	}
 
 	if len(missingIDs) > 0 {
+		since := r.cache.ContentVersion(tenantID)
 		missingPanes, err := r.loadMultipleFromDB(missingIDs)
 		if err != nil {
 			return nil, err
 		}
 
 		for _, pane := range missingPanes {
-			r.cache.SetPane(tenantID, pane)
+			r.cache.SetPane(tenantID, pane, since)
 			result = append(result, pane)
 		}
 	}
@@ -117,8 +120,9 @@ func (r *PaneRepository) FindByIDs(tenantID string, ids []string) ([]*content.Pa
 	return result, nil
 }
 
-// Store creates a pane and its associated markdown content within a single transaction.
-func (r *PaneRepository) Store(tenantID string, pane *content.PaneNode, markdownBody string) error {
+// SaveMany stores new panes and updates stored ones, with their markdown and search rows in one
+// transaction: all of them land or none does.
+func (r *PaneRepository) SaveMany(tenantID string, writes []repositories.PaneWrite) error {
 	ctx, cancel := database.QueryContext()
 	defer cancel()
 
@@ -126,113 +130,136 @@ func (r *PaneRepository) Store(tenantID string, pane *content.PaneNode, markdown
 	if err != nil {
 		return fmt.Errorf("failed to begin transaction: %w", err)
 	}
+	defer func() { // after the transaction, however it ended: a commit may land unanswered
+		for _, write := range writes {
+			r.cache.InvalidatePane(tenantID, write.Pane.ID)
+		}
+	}()
 	defer func() {
 		if err := tx.Rollback(); err != nil && err != sql.ErrTxDone {
-			r.logger.Database().Error("Failed to rollback Store transaction", "error", err)
+			r.logger.Database().Error("Failed to rollback pane save", "error", err)
 		}
 	}()
 
-	if markdownBody != "" {
-		markdownID := security.GenerateULID()
-		pane.MarkdownID = &markdownID
-		if _, err := tx.ExecContext(ctx, `INSERT INTO markdowns (id, body) VALUES (?, ?)`, markdownID, markdownBody); err != nil {
-			return fmt.Errorf("failed to insert markdown: %w", err)
+	markdownIDs, err := settlePanes(ctx, tx, writes)
+	if err != nil {
+		return err
+	}
+	for _, write := range writes {
+		if err := r.savePane(ctx, tx, write, markdownIDs); err != nil {
+			return fmt.Errorf("pane %s: %w", write.Pane.ID, err)
 		}
-	} else {
-		pane.MarkdownID = nil
-	}
-
-	optionsJSON, _ := json.Marshal(pane.OptionsPayload)
-	query := `INSERT INTO panes (id, title, slug, pane_type, created, changed, options_payload, is_context_pane, markdown_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-	if _, err := tx.ExecContext(ctx, query, pane.ID, pane.Title, pane.Slug, "component", pane.Created, pane.Changed, string(optionsJSON), pane.IsContextPane, pane.MarkdownID); err != nil {
-		return fmt.Errorf("failed to insert pane: %w", err)
-	}
-
-	// A failed search row does not fail the save.
-	if err := r.ftsService.IndexPaneContent(ctx, tx, pane.ID, fts.PaneText(pane.OptionsPayload, markdownBody)); err != nil {
-		r.logger.System().Warn("Failed to index new pane content", "error", err, "paneId", pane.ID)
 	}
 
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("failed to commit transaction: %w", err)
 	}
-	// Derive in-memory fields (CodeHookTarget/CodeHookPayload/BgColour/HTMLAST)
-	// from OptionsPayload so the cached pane matches a DB-loaded pane.
-	r.extractPaneDataFromOptions(pane)
-	r.cache.SetPane(tenantID, pane)
 	return nil
 }
 
-// Update modifies a pane and its associated markdown within a single transaction.
-// It handles creating, updating, or deleting the markdown record as needed.
-func (r *PaneRepository) Update(tenantID string, pane *content.PaneNode, markdownBody string) error {
-	ctx, cancel := database.QueryContext()
-	defer cancel()
-
-	tx, err := r.db.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("failed to begin transaction: %w", err)
+// settlePanes returns the markdown id, or "", of every pane that is stored. It also gives a pane whose slug
+// another pane has, stored or in this save, the first free of slug-2, slug-3 and so on. The
+// transaction holds the write lock, so the slugs stay free until it ends.
+func settlePanes(ctx context.Context, tx *sql.Tx, writes []repositories.PaneWrite) (map[string]string, error) {
+	markdownIDs := make(map[string]string, len(writes))
+	owners := make(map[string]string, len(writes))
+	open := make(map[*content.PaneNode]string, len(writes)) // the slug asked for
+	for _, write := range writes {
+		open[write.Pane] = write.Pane.Slug
 	}
-	defer func() {
-		if err := tx.Rollback(); err != nil && err != sql.ErrTxDone {
-			r.logger.Database().Error("Failed to rollback Update transaction", "error", err)
+	for try := 2; len(open) > 0; try++ {
+		var args []any
+		for _, write := range writes {
+			if _, waiting := open[write.Pane]; waiting {
+				args = append(args, write.Pane.ID, write.Pane.Slug)
+			}
 		}
-	}()
+		marks := "?" + strings.Repeat(", ?", len(args)-1)
+		rows, err := tx.QueryContext(ctx, "SELECT id, slug, markdown_id FROM panes WHERE id IN ("+marks+") OR slug IN ("+marks+")", append(args, args...)...)
+		if err != nil {
+			return nil, fmt.Errorf("failed to read the stored panes: %w", err)
+		}
+		for rows.Next() {
+			var id, slug string
+			var markdownID sql.NullString
+			if err := rows.Scan(&id, &slug, &markdownID); err != nil {
+				_ = rows.Close()
+				return nil, fmt.Errorf("failed to scan a stored pane: %w", err)
+			}
+			markdownIDs[id] = markdownID.String
+			if owners[slug] == "" {
+				owners[slug] = id
+			}
+		}
+		_ = rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, fmt.Errorf("failed to read the stored panes: %w", err)
+		}
+		for _, write := range writes {
+			asked, waiting := open[write.Pane]
+			if !waiting {
+				continue
+			}
+			if owner := owners[write.Pane.Slug]; owner != "" && owner != write.Pane.ID {
+				write.Pane.Slug = fmt.Sprintf("%s-%d", asked, try)
+				continue
+			}
+			owners[write.Pane.Slug] = write.Pane.ID
+			delete(open, write.Pane)
+		}
+	}
+	return markdownIDs, nil
+}
 
-	var existingMarkdownID sql.NullString
-	if err := tx.QueryRowContext(ctx, `SELECT markdown_id FROM panes WHERE id = ?`, pane.ID).Scan(&existingMarkdownID); err != nil && err != sql.ErrNoRows {
-		return fmt.Errorf("failed to query existing markdown_id: %w", err)
+// savePane writes one pane, its markdown and its search row. markdownIDs is what settlePanes
+// returned.
+func (r *PaneRepository) savePane(ctx context.Context, tx *sql.Tx, write repositories.PaneWrite, markdownIDs map[string]string) error {
+	pane := write.Pane
+	storedMarkdownID, stored := markdownIDs[pane.ID]
+	var markdownID *string
+	switch {
+	case write.MarkdownBody == "":
+	case storedMarkdownID != "":
+		markdownID = &storedMarkdownID
+		if _, err := tx.ExecContext(ctx, `UPDATE markdowns SET body = ? WHERE id = ?`, write.MarkdownBody, storedMarkdownID); err != nil {
+			return fmt.Errorf("failed to update markdown: %w", err)
+		}
+	default:
+		id := security.GenerateULID()
+		markdownID = &id
+		if _, err := tx.ExecContext(ctx, `INSERT INTO markdowns (id, body) VALUES (?, ?)`, id, write.MarkdownBody); err != nil {
+			return fmt.Errorf("failed to insert markdown: %w", err)
+		}
 	}
 
-	if markdownBody != "" {
-		if existingMarkdownID.Valid {
-			pane.MarkdownID = &existingMarkdownID.String
-			if _, err := tx.ExecContext(ctx, `UPDATE markdowns SET body = ? WHERE id = ?`, markdownBody, *pane.MarkdownID); err != nil {
-				return fmt.Errorf("failed to update markdown: %w", err)
-			}
-		} else {
-			markdownID := security.GenerateULID()
-			pane.MarkdownID = &markdownID
-			if _, err := tx.ExecContext(ctx, `INSERT INTO markdowns (id, body) VALUES (?, ?)`, markdownID, markdownBody); err != nil {
-				return fmt.Errorf("failed to insert markdown: %w", err)
-			}
+	options, err := json.Marshal(pane.OptionsPayload)
+	if err != nil {
+		return fmt.Errorf("failed to encode pane options: %w", err)
+	}
+	if !stored {
+		query := `INSERT INTO panes (id, title, slug, pane_type, created, changed, options_payload, is_context_pane, markdown_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+		if _, err := tx.ExecContext(ctx, query, pane.ID, pane.Title, pane.Slug, "component", pane.Created, pane.Changed, string(options), pane.IsContextPane, markdownID); err != nil {
+			return fmt.Errorf("failed to insert pane: %w", err)
 		}
 	} else {
-		pane.MarkdownID = nil
-	}
-
-	optionsJSON, _ := json.Marshal(pane.OptionsPayload)
-	query := `UPDATE panes SET title = ?, slug = ?, changed = ?, options_payload = ?, is_context_pane = ?, markdown_id = ? WHERE id = ?`
-	if _, err := tx.ExecContext(ctx, query, pane.Title, pane.Slug, pane.Changed, string(optionsJSON), pane.IsContextPane, pane.MarkdownID, pane.ID); err != nil {
-		return fmt.Errorf("failed to update pane: %w", err)
+		query := `UPDATE panes SET title = ?, slug = ?, changed = ?, options_payload = ?, is_context_pane = ?, markdown_id = ? WHERE id = ?`
+		if _, err := tx.ExecContext(ctx, query, pane.Title, pane.Slug, pane.Changed, string(options), pane.IsContextPane, markdownID, pane.ID); err != nil {
+			return fmt.Errorf("failed to update pane: %w", err)
+		}
 	}
 
 	// The pane no longer points at its old markdown, so the row can go.
-	if markdownBody == "" && existingMarkdownID.Valid {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM markdowns WHERE id = ?`, existingMarkdownID.String); err != nil {
+	if write.MarkdownBody == "" && storedMarkdownID != "" {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM markdowns WHERE id = ?`, storedMarkdownID); err != nil {
 			return fmt.Errorf("failed to delete unused markdown: %w", err)
 		}
 	}
 
 	// A failed search row does not fail the save.
-	if err := r.ftsService.IndexPaneContent(ctx, tx, pane.ID, fts.PaneText(pane.OptionsPayload, markdownBody)); err != nil {
-		r.logger.System().Warn("Failed to index updated pane content", "error", err, "paneId", pane.ID)
+	if err := r.ftsService.IndexPaneContent(ctx, tx, pane.ID, fts.PaneText(pane.OptionsPayload, write.MarkdownBody)); err != nil {
+		r.logger.System().Warn("Failed to index pane content", "error", err, "paneId", pane.ID)
 	}
-
-	if err := tx.Commit(); err != nil {
-		r.cache.InvalidatePane(tenantID, pane.ID) // the commit may have landed
-		return fmt.Errorf("failed to commit transaction: %w", err)
-	}
-	// Derive in-memory fields (CodeHookTarget/CodeHookPayload/BgColour/HTMLAST)
-	// from OptionsPayload so the cached pane matches a DB-loaded pane.
-	r.extractPaneDataFromOptions(pane)
-	r.cache.SetPane(tenantID, pane)
 	return nil
-}
-
-// Delete removes a pane as DeleteMany does.
-func (r *PaneRepository) Delete(tenantID, id string) error {
-	return r.DeleteMany(tenantID, []string{id})
 }
 
 func (r *PaneRepository) loadAllIDsFromDB() ([]string, error) {
@@ -613,7 +640,12 @@ func (r *PaneRepository) UpdateFilePaneRelationships(tenantID string, relationsh
 		return fmt.Errorf("failed to insert file-pane relationships: %w", err)
 	}
 
-	if err = tx.Commit(); err != nil {
+	err = tx.Commit()
+	// What uses which file has changed. Whatever the answer: a write may land unanswered.
+	for _, paneID := range paneIDs {
+		r.cache.InvalidatePane(tenantID, paneID)
+	}
+	if err != nil {
 		return fmt.Errorf("failed to commit transaction: %w", err)
 	}
 
@@ -844,10 +876,7 @@ func (r *PaneRepository) DeleteMany(tenantID string, ids []string) error {
 	}
 
 	err = tx.Commit()
-	// Also when the commit failed: it may have landed.
-	for _, id := range ids {
-		r.cache.InvalidatePane(tenantID, id)
-	}
+	r.cache.InvalidateDeletedPanes(tenantID, ids) // whatever the answer: a write may land unanswered
 	if err != nil {
 		return fmt.Errorf("failed to commit transaction: %w", err)
 	}

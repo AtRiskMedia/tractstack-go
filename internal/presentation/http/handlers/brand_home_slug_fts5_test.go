@@ -75,7 +75,7 @@ func TestUpdateBrandConfig_HomeSlugChange_InvalidatesHTMLChunks(t *testing.T) {
 		_, ok := cm.GetHTMLChunk("default", "01JPANE", variant)
 		return ok
 	}
-	cm.SetHTMLChunk("default", "01JPANE", variant, "<a href=\"/home\">", nil)
+	cm.SetHTMLChunk("default", "01JPANE", variant, "<a href=\"/home\">", nil, 0)
 	if !cached() {
 		t.Fatal("chunk not cached")
 	}

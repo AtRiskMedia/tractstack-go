@@ -22,7 +22,7 @@ func (f *fkFixture) resources() *content.ResourceRepository {
 
 func (f *fkFixture) savePane(t *testing.T, id, body string, options map[string]any) {
 	t.Helper()
-	if err := f.panes().Update(fkTenant, &entity.PaneNode{ID: id, Title: id, Slug: id, OptionsPayload: options}, body); err != nil {
+	if err := f.savePaneNode(&entity.PaneNode{ID: id, Title: id, Slug: id, OptionsPayload: options}, body); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -64,7 +64,7 @@ func TestSavesReplaceTheSearchRow(t *testing.T) {
 	now := time.Now()
 	for _, word := range []string{"alpha", "bravo", "charlie"} {
 		f.savePane(t, "p", word, map[string]any{})
-		if err := f.pages().Update(fkTenant, &entity.StoryFragmentNode{ID: "sf", Title: word, Slug: "page", TractStackID: "ts", Changed: &now}); err != nil {
+		if err := f.pages().UpdateComplete(fkTenant, &entity.StoryFragmentNode{ID: "sf", Title: word, Slug: "page", TractStackID: "ts", PaneIDs: []string{"p"}, Changed: &now}, nil, nil); err != nil {
 			t.Fatal(err)
 		}
 		if err := f.resources().Update(fkTenant, resourceNode("r", "people", word), nil); err != nil {
@@ -93,7 +93,7 @@ func TestConcurrentPaneSavesLeaveOneSearchRow(t *testing.T) {
 	for i := range 8 {
 		wg.Go(func() {
 			word := fmt.Sprintf("word%dx", i)
-			if err := f.panes().Update(fkTenant, &entity.PaneNode{ID: "p", Title: "P", Slug: "p", OptionsPayload: map[string]any{}}, word); err != nil {
+			if err := f.savePaneNode(&entity.PaneNode{ID: "p", Title: "P", Slug: "p", OptionsPayload: map[string]any{}}, word); err != nil {
 				t.Error(err)
 			}
 		})
@@ -115,7 +115,7 @@ func TestCreativePaneIsSearchable(t *testing.T) {
 	}
 	f.savePane(t, "p", "", creative("Creative giraffe"))
 	wantFound(t, f.panes().SearchContent, "giraffe", "p")
-	if err := f.panes().Store(fkTenant, &entity.PaneNode{ID: "c", Title: "C", Slug: "c", IsContextPane: true, OptionsPayload: creative("Creative zebra")}, ""); err != nil {
+	if err := f.savePaneNode(&entity.PaneNode{ID: "c", Title: "C", Slug: "c", IsContextPane: true, OptionsPayload: creative("Creative zebra")}, ""); err != nil {
 		t.Fatal(err)
 	}
 	wantFound(t, f.panes().SearchContent, "zebra", "c")
@@ -128,11 +128,11 @@ func TestSearchLeavesOutPanesOnNoPage(t *testing.T) {
 	f := newFKFixture(t)
 	for i := range 12 {
 		id := fmt.Sprintf("loose%d", i)
-		if err := f.panes().Store(fkTenant, &entity.PaneNode{ID: id, Title: id, Slug: id, OptionsPayload: map[string]any{}}, "zebra"); err != nil {
+		if err := f.savePaneNode(&entity.PaneNode{ID: id, Title: id, Slug: id, OptionsPayload: map[string]any{}}, "zebra"); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := f.panes().Store(fkTenant, &entity.PaneNode{ID: "ctx", Title: "Ctx", Slug: "ctx", IsContextPane: true, OptionsPayload: map[string]any{}}, "zebra crossing rules"); err != nil {
+	if err := f.savePaneNode(&entity.PaneNode{ID: "ctx", Title: "Ctx", Slug: "ctx", IsContextPane: true, OptionsPayload: map[string]any{}}, "zebra crossing rules"); err != nil {
 		t.Fatal(err)
 	}
 	f.savePane(t, "p", "zebra with many more words that rank this pane below the short ones", map[string]any{})

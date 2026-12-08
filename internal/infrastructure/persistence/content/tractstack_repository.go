@@ -36,6 +36,7 @@ func (r *TractStackRepository) FindByID(tenantID, id string) (*content.TractStac
 		return tractStack, nil
 	}
 
+	since := r.cache.ContentVersion(tenantID)
 	tractStack, err := r.loadFromDB(id)
 	if err != nil {
 		return nil, err
@@ -44,7 +45,7 @@ func (r *TractStackRepository) FindByID(tenantID, id string) (*content.TractStac
 		return nil, nil
 	}
 
-	r.cache.SetTractStack(tenantID, tractStack)
+	r.cache.SetTractStack(tenantID, tractStack, since)
 	return tractStack, nil
 }
 
@@ -70,6 +71,7 @@ func (r *TractStackRepository) FindAll(tenantID string) ([]*content.TractStackNo
 
 	// --- CACHE MISS FALLBACK ---
 	// 2. Load all IDs from the database.
+	since := r.cache.ContentVersion(tenantID)
 	ids, err := r.loadAllIDsFromDB()
 	if err != nil {
 		return nil, err
@@ -79,7 +81,7 @@ func (r *TractStackRepository) FindAll(tenantID string) ([]*content.TractStackNo
 	}
 
 	// 3. Set the master ID list in the cache immediately.
-	r.cache.SetAllTractStackIDs(tenantID, ids)
+	r.cache.SetAllTractStackIDs(tenantID, ids, since)
 
 	// 4. Use the robust FindByIDs method to load the actual objects.
 	return r.FindByIDs(tenantID, ids)
@@ -99,13 +101,14 @@ func (r *TractStackRepository) FindByIDs(tenantID string, ids []string) ([]*cont
 	}
 
 	if len(missingIDs) > 0 {
+		since := r.cache.ContentVersion(tenantID)
 		missingTractStacks, err := r.loadMultipleFromDB(missingIDs)
 		if err != nil {
 			return nil, err
 		}
 
 		for _, tractStack := range missingTractStacks {
-			r.cache.SetTractStack(tenantID, tractStack)
+			r.cache.SetTractStack(tenantID, tractStack, since)
 			result = append(result, tractStack)
 		}
 	}
@@ -124,6 +127,7 @@ func (r *TractStackRepository) Store(tenantID string, tractStack *content.TractS
 	r.logger.Database().Debug("Executing tractstack insert", "id", tractStack.ID)
 
 	_, err := r.db.ExecContext(ctx, query, tractStack.ID, tractStack.Title, tractStack.Slug, tractStack.SocialImagePath)
+	r.cache.InvalidateTractStack(tenantID, tractStack.ID) // whatever the answer: a write may land unanswered
 	if err != nil {
 		r.logger.Database().Error("Tractstack insert failed", "error", err.Error(), "id", tractStack.ID)
 		return fmt.Errorf("failed to insert tractstack: %w", err)
@@ -134,7 +138,6 @@ func (r *TractStackRepository) Store(tenantID string, tractStack *content.TractS
 	if duration > config.SlowQueryThreshold {
 		r.logger.LogSlowQuery(query, duration, tenantID)
 	}
-	r.cache.SetTractStack(tenantID, tractStack)
 	return nil
 }
 
@@ -149,9 +152,9 @@ func (r *TractStackRepository) Update(tenantID string, tractStack *content.Tract
 	r.logger.Database().Debug("Executing tractstack update", "id", tractStack.ID)
 
 	_, err := r.db.ExecContext(ctx, query, tractStack.Title, tractStack.Slug, tractStack.SocialImagePath, tractStack.ID)
+	r.cache.InvalidateTractStack(tenantID, tractStack.ID) // whatever the answer: a write may land unanswered
 	if err != nil {
 		r.logger.Database().Error("Tractstack update failed", "error", err.Error(), "id", tractStack.ID)
-		r.cache.InvalidateTractStack(tenantID, tractStack.ID) // the write may have landed
 		return fmt.Errorf("failed to update tractstack: %w", err)
 	}
 
@@ -160,7 +163,6 @@ func (r *TractStackRepository) Update(tenantID string, tractStack *content.Tract
 	if duration > config.SlowQueryThreshold {
 		r.logger.LogSlowQuery(query, duration, tenantID)
 	}
-	r.cache.SetTractStack(tenantID, tractStack)
 	return nil
 }
 
@@ -174,9 +176,9 @@ func (r *TractStackRepository) Delete(tenantID, id string) error {
 
 	err := deleteUnlessUsed(r.db, "tractstacks", "tractstack", id,
 		[]string{`SELECT id, title FROM storyfragments WHERE tractstack_id = ? ORDER BY title`}, nil)
+	r.cache.InvalidateTractStack(tenantID, id) // whatever the answer: a write may land unanswered
 	if err != nil {
 		r.logger.Database().Error("Tractstack delete failed", "error", err.Error(), "id", id)
-		r.cache.InvalidateTractStack(tenantID, id) // the write may have landed
 		return fmt.Errorf("failed to delete tractstack: %w", err)
 	}
 

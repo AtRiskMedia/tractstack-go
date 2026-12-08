@@ -542,9 +542,6 @@ func registerTenantRoutes(
 
 			// Pane - Write
 			protectedNodes.POST("/panes/bulk", paneHandlers.BulkProcessPanes)
-			protectedNodes.POST("/panes/create", paneHandlers.CreatePane)
-			protectedNodes.PUT("/panes/:id", paneHandlers.UpdatePane)
-			protectedNodes.DELETE("/panes/:id", paneHandlers.DeletePane)
 			protectedNodes.DELETE("/panes/bulk", paneHandlers.BulkDeletePanes)
 			protectedNodes.POST("/panes/files/bulk", paneHandlers.BulkUpdateFilePaneRelationships)
 
@@ -555,7 +552,6 @@ func registerTenantRoutes(
 
 			// Story fragment - Write
 			protectedNodes.POST("/storyfragments/create", storyFragmentHandlers.CreateStoryFragment)
-			protectedNodes.PUT("/storyfragments/:id", storyFragmentHandlers.UpdateStoryFragment)
 			protectedNodes.DELETE("/storyfragments/:id", storyFragmentHandlers.DeleteStoryFragment)
 			protectedNodes.PUT("/storyfragments/:id/complete", storyFragmentHandlers.UpdateStoryFragmentComplete)
 

@@ -154,8 +154,8 @@ func NewContainer(tenantManager *tenant.Manager, cacheManager *manager.Manager) 
 
 	// --- Core Content Services (Ordered by Dependency) ---
 	contentMapService := services.NewContentMapService(logger)
-	imageFileService := services.NewImageFileService(logger, contentMapService)
-	resourceService := services.NewResourceService(logger, contentMapService, imageFileService)
+	imageFileService := services.NewImageFileService(logger)
+	resourceService := services.NewResourceService(logger, imageFileService)
 
 	// Shopify integration with now-defined ResourceService
 	shopifyService := services.NewShopifyService(logger, tenantManager, resourceService)
@@ -189,7 +189,6 @@ func NewContainer(tenantManager *tenant.Manager, cacheManager *manager.Manager) 
 	youtubeService := services.NewYouTubeService(logger, googleOAuthService, configService, resourceService)
 	youtubeWorker := services.NewYouTubeWorker(youtubeService, tenantManager, logger)
 
-	// Create the orchestrator first, omitting the PaneService to break the dependency cycle.
 	registryRebuildOrchestrator := services.NewRegistryRebuildOrchestrator(
 		logger,
 		tenantManager,
@@ -199,20 +198,16 @@ func NewContainer(tenantManager *tenant.Manager, cacheManager *manager.Manager) 
 	// Create PaneService, injecting the orchestrator and other dependencies.
 	paneService := services.NewPaneService(
 		logger,
-		contentMapService,
 		registryRebuildOrchestrator,
 		aaiService,
 		resourceService,
 	)
 
-	// Now that PaneService is created, inject it back into the orchestrator.
-	registryRebuildOrchestrator.SetPaneService(paneService)
-
-	storyFragmentService := services.NewStoryFragmentService(logger, contentMapService, sessionBeliefService, beliefRegistryService)
-	tractStackService := services.NewTractStackService(logger, contentMapService)
-	menuService := services.NewMenuService(logger, contentMapService)
-	beliefService := services.NewBeliefService(logger, contentMapService)
-	epinetService := services.NewEpinetService(logger, contentMapService)
+	storyFragmentService := services.NewStoryFragmentService(logger, sessionBeliefService, beliefRegistryService)
+	tractStackService := services.NewTractStackService(logger)
+	menuService := services.NewMenuService(logger)
+	beliefService := services.NewBeliefService(logger)
+	epinetService := services.NewEpinetService(logger)
 	searchService := services.NewSearchService(logger, paneService, storyFragmentService, resourceService, contentMapService)
 	bookingService := services.NewBookingService(logger, resourceService, emailWorker, googleCalendarService)
 	saleService := services.NewSaleService(resourceService, bookingService, emailWorker, logger)
@@ -222,7 +217,6 @@ func NewContainer(tenantManager *tenant.Manager, cacheManager *manager.Manager) 
 	// Create WarmingService, now injecting all its required content service dependencies.
 	warmingService := services.NewWarmingService(
 		logger,
-		beliefEvaluationService,
 		sessionBeliefService,
 		tractStackService,
 		storyFragmentService,

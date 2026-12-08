@@ -28,6 +28,7 @@ type Server struct {
 	stall      string
 	stallAfter string
 	latency    time.Duration
+	hold       *hold
 	sqlite     *sqlite
 }
 
@@ -66,6 +67,21 @@ func (s *Server) StallAfter(match string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.stallAfter = match
+}
+
+type hold struct {
+	match     string
+	ran, free chan struct{}
+}
+
+// Hold runs the next request whose SQL contains match and keeps its answer back. ran is
+// closed once the request has run; release lets the answer go.
+func (s *Server) Hold(match string) (ran <-chan struct{}, release func()) {
+	h := &hold{match: match, ran: make(chan struct{}), free: make(chan struct{})}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.hold = h
+	return h.ran, func() { close(h.free) }
 }
 
 // Latency delays every later answer.
@@ -147,6 +163,10 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	status, latency := s.status, s.latency
 	stall, stallAfter := matches(s.stall, statement), matches(s.stallAfter, statement)
+	var held *hold
+	if s.hold != nil && matches(s.hold.match, statement) {
+		held, s.hold = s.hold, nil
+	}
 	s.mu.Unlock()
 
 	time.Sleep(latency)
@@ -181,6 +201,14 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	if stallAfter {
 		<-r.Context().Done()
 		return
+	}
+	if held != nil {
+		close(held.ran)
+		select {
+		case <-held.free:
+		case <-r.Context().Done():
+			return
+		}
 	}
 	fmt.Fprintf(w, `{"baton":%q,"base_url":null,"results":[%s]}`, baton, strings.Join(results, ","))
 }

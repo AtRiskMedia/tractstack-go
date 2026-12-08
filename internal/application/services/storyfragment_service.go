@@ -24,7 +24,6 @@ type StoryFragmentFullPayload struct {
 // StoryFragmentService orchestrates storyfragment operations with cache-first repository pattern
 type StoryFragmentService struct {
 	logger                *logging.ChanneledLogger
-	contentMapService     *ContentMapService
 	sessionBeliefService  *SessionBeliefService
 	beliefRegistryService *BeliefRegistryService
 }
@@ -32,13 +31,11 @@ type StoryFragmentService struct {
 // NewStoryFragmentService creates a new storyfragment service singleton
 func NewStoryFragmentService(
 	logger *logging.ChanneledLogger,
-	contentMapService *ContentMapService,
 	sessionBeliefService *SessionBeliefService,
 	beliefRegistryService *BeliefRegistryService,
 ) *StoryFragmentService {
 	return &StoryFragmentService{
 		logger:                logger,
-		contentMapService:     contentMapService,
 		sessionBeliefService:  sessionBeliefService,
 		beliefRegistryService: beliefRegistryService,
 	}
@@ -202,9 +199,8 @@ func (s *StoryFragmentService) GetHome(tenantCtx *tenant.Context, sessionID stri
 	}
 
 	// Enrich with metadata (menu, isHome flag, etc.)
-	err = s.EnrichWithMetadata(tenantCtx, storyFragment, sessionID)
-	if err != nil {
-		s.logger.Content().Debug("Failed to enrich home storyfragment metadata", "error", err)
+	if storyFragment != nil {
+		storyFragment = s.EnrichWithMetadata(tenantCtx, storyFragment, sessionID)
 	}
 
 	s.logger.Content().Info("Successfully retrieved home storyfragment", "tenantId", tenantCtx.TenantID, "homeSlug", homeSlug, "found", storyFragment != nil, "duration", time.Since(start))
@@ -232,89 +228,13 @@ func (s *StoryFragmentService) Create(tenantCtx *tenant.Context, sf *content.Sto
 		return fmt.Errorf("tractstack ID cannot be empty")
 	}
 
-	storyFragmentRepo := tenantCtx.StoryFragmentRepo()
-	err := storyFragmentRepo.Store(tenantCtx.TenantID, sf)
-	if err != nil {
+	if err := tenantCtx.StoryFragmentRepo().StoreWithPanes(tenantCtx.TenantID, sf); err != nil {
 		return fmt.Errorf("failed to create storyfragment %s: %w", sf.ID, err)
 	}
-
-	s.logger.Content().Debug("About to call UpdatePaneRelationships",
-		"storyFragmentId", sf.ID,
-		"paneIDsCount", len(sf.PaneIDs),
-		"paneIDs", sf.PaneIDs)
-
-	// Update pane relationships
-	if err := storyFragmentRepo.UpdatePaneRelationships(tenantCtx.TenantID, sf.ID, sf.PaneIDs); err != nil {
-		return fmt.Errorf("failed to update pane relationships for storyfragment %s: %w", sf.ID, err)
-	}
-
-	if err := s.beliefRegistryService.RebuildForStoryFragment(tenantCtx, sf.ID, sf.PaneIDs); err != nil {
-		s.logger.Content().Error("Failed to rebuild belief registry after storyfragment create",
-			"error", err, "storyFragmentId", sf.ID, "tenantId", tenantCtx.TenantID)
-	}
-
-	// Surgically add the new item to the item cache and the master ID list
-	tenantCtx.CacheManager.SetStoryFragment(tenantCtx.TenantID, sf)
-	tenantCtx.CacheManager.AddStoryFragmentID(tenantCtx.TenantID, sf.ID)
-	if err := s.contentMapService.RefreshContentMap(tenantCtx, tenantCtx.GetCacheManager()); err != nil {
-		s.logger.Content().Error("Failed to refresh content map after storyfragment creation",
-			"error", err, "storyFragmentId", sf.ID, "tenantId", tenantCtx.TenantID)
-	}
+	s.refreshRegistry(tenantCtx, sf.ID)
 
 	s.logger.Content().Info("Successfully created storyfragment", "tenantId", tenantCtx.TenantID, "storyfragmentId", sf.ID, "title", sf.Title, "slug", sf.Slug, "duration", time.Since(start))
 	s.logger.Perf().Info("Performance for CreateStoryFragment", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "storyFragmentId", sf.ID)
-
-	return nil
-}
-
-// Update updates an existing storyfragment
-func (s *StoryFragmentService) Update(tenantCtx *tenant.Context, sf *content.StoryFragmentNode) error {
-	start := time.Now()
-	if sf == nil {
-		return fmt.Errorf("storyfragment cannot be nil")
-	}
-	if sf.ID == "" {
-		return fmt.Errorf("storyfragment ID cannot be empty")
-	}
-	if sf.Title == "" {
-		return fmt.Errorf("storyfragment title cannot be empty")
-	}
-	if sf.Slug == "" {
-		return fmt.Errorf("storyfragment slug cannot be empty")
-	}
-	if sf.TractStackID == "" {
-		return fmt.Errorf("tractstack ID cannot be empty")
-	}
-
-	storyFragmentRepo := tenantCtx.StoryFragmentRepo()
-
-	existing, err := storyFragmentRepo.FindByID(tenantCtx.TenantID, sf.ID)
-	if err != nil {
-		return fmt.Errorf("failed to verify storyfragment %s exists: %w", sf.ID, err)
-	}
-	if existing == nil {
-		return fmt.Errorf("storyfragment %s not found", sf.ID)
-	}
-
-	err = storyFragmentRepo.Update(tenantCtx.TenantID, sf)
-	if err != nil {
-		return fmt.Errorf("failed to update storyfragment %s: %w", sf.ID, err)
-	}
-
-	// Surgically update the item in the item cache. The ID list is not affected.
-	tenantCtx.CacheManager.SetStoryFragment(tenantCtx.TenantID, sf)
-	if err := s.contentMapService.RefreshContentMap(tenantCtx, tenantCtx.GetCacheManager()); err != nil {
-		s.logger.Content().Error("Failed to refresh content map after storyfragment update",
-			"error", err, "storyFragmentId", sf.ID, "tenantId", tenantCtx.TenantID)
-	}
-
-	s.logger.Content().Info("Successfully updated storyfragment", "tenantId", tenantCtx.TenantID, "storyfragmentId", sf.ID, "title", sf.Title, "slug", sf.Slug, "duration", time.Since(start))
-	s.logger.Perf().Info("Performance for UpdateStoryFragment", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "storyFragmentId", sf.ID)
-
-	s.logger.Content().Debug("Update service called",
-		"storyFragmentId", sf.ID,
-		"paneIDsCount", len(sf.PaneIDs),
-		"paneIDs", sf.PaneIDs)
 
 	return nil
 }
@@ -340,15 +260,7 @@ func (s *StoryFragmentService) Delete(tenantCtx *tenant.Context, id string) erro
 	if err != nil {
 		return fmt.Errorf("failed to delete storyfragment %s: %w", id, err)
 	}
-
-	// Surgically remove the single item from the item cache.
-	tenantCtx.CacheManager.InvalidateStoryFragment(tenantCtx.TenantID, id)
-	// Surgically remove the ID from the master ID list.
-	tenantCtx.CacheManager.RemoveStoryFragmentID(tenantCtx.TenantID, id)
-	if err := s.contentMapService.RefreshContentMap(tenantCtx, tenantCtx.GetCacheManager()); err != nil {
-		s.logger.Content().Error("Failed to refresh content map after storyfragment deletion",
-			"error", err, "storyFragmentId", id, "tenantId", tenantCtx.TenantID)
-	}
+	tenantCtx.CacheManager.InvalidateStoryfragmentBeliefRegistry(tenantCtx.TenantID, id)
 
 	s.logger.Content().Info("Successfully deleted storyfragment", "tenantId", tenantCtx.TenantID, "storyfragmentId", id, "duration", time.Since(start))
 	s.logger.Perf().Info("Performance for DeleteStoryFragment", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "storyFragmentId", id)
@@ -356,11 +268,11 @@ func (s *StoryFragmentService) Delete(tenantCtx *tenant.Context, id string) erro
 	return nil
 }
 
-// EnrichWithMetadata populates a story fragment node with session-specific context and SEO metadata.
-func (s *StoryFragmentService) EnrichWithMetadata(tenantCtx *tenant.Context, storyFragment *content.StoryFragmentNode, sessionID string) error {
-	if storyFragment == nil {
-		return fmt.Errorf("storyFragment cannot be nil")
-	}
+// EnrichWithMetadata returns a copy of a page with its menu, home flag and code hooks as they
+// are now. The page it is given is the cached one, which all requests share.
+func (s *StoryFragmentService) EnrichWithMetadata(tenantCtx *tenant.Context, cached *content.StoryFragmentNode, sessionID string) *content.StoryFragmentNode {
+	enriched := *cached
+	storyFragment := &enriched
 
 	// 1. Set IsHome flag
 	homeSlug := ""
@@ -373,7 +285,7 @@ func (s *StoryFragmentService) EnrichWithMetadata(tenantCtx *tenant.Context, sto
 	storyFragment.IsHome = (storyFragment.Slug == homeSlug)
 
 	// 2. Load and attach Menu
-	if storyFragment.MenuID != nil && storyFragment.Menu == nil {
+	if storyFragment.MenuID != nil {
 		menuRepo := tenantCtx.MenuRepo()
 		menu, err := menuRepo.FindByID(tenantCtx.TenantID, *storyFragment.MenuID)
 		if err != nil {
@@ -420,7 +332,7 @@ func (s *StoryFragmentService) EnrichWithMetadata(tenantCtx *tenant.Context, sto
 		}
 	}
 
-	return nil
+	return storyFragment
 }
 
 // impressionFromNode reads one stored pane node as an impression for the visitor. A
@@ -525,6 +437,13 @@ func (s *StoryFragmentService) GetImpressionsByPaneIDs(tenantCtx *tenant.Context
 	return impressions, nil
 }
 
+// refreshRegistry rebuilds a saved page's belief registry.
+func (s *StoryFragmentService) refreshRegistry(tenantCtx *tenant.Context, id string) {
+	if _, err := s.beliefRegistryService.Refresh(tenantCtx, id); err != nil {
+		s.logger.Content().Error("Failed to rebuild belief registry after a page save", "error", err, "storyFragmentId", id, "tenantId", tenantCtx.TenantID)
+	}
+}
+
 // UpdateComplete updates a storyfragment with complete payload including topics and description
 func (s *StoryFragmentService) UpdateComplete(tenantCtx *tenant.Context, payload *content.StoryFragmentCompletePayload) error {
 	start := time.Now()
@@ -556,45 +475,10 @@ func (s *StoryFragmentService) UpdateComplete(tenantCtx *tenant.Context, payload
 		return fmt.Errorf("storyfragment %s not found", payload.ID)
 	}
 
-	// Update base storyfragment first
-	err = storyFragmentRepo.Update(tenantCtx.TenantID, &payload.StoryFragmentNode)
-	if err != nil {
-		return fmt.Errorf("failed to update base storyfragment %s: %w", payload.ID, err)
+	if err := storyFragmentRepo.UpdateComplete(tenantCtx.TenantID, &payload.StoryFragmentNode, payload.Topics, payload.Description); err != nil {
+		return fmt.Errorf("failed to update storyfragment %s: %w", payload.ID, err)
 	}
-
-	// Update pane relationships
-	err = storyFragmentRepo.UpdatePaneRelationships(tenantCtx.TenantID, payload.ID, payload.PaneIDs)
-	if err != nil {
-		return fmt.Errorf("failed to update pane relationships for storyfragment %s: %w", payload.ID, err)
-	}
-
-	if err := s.beliefRegistryService.RebuildForStoryFragment(tenantCtx, payload.ID, payload.PaneIDs); err != nil {
-		s.logger.Content().Error("Failed to rebuild belief registry after storyfragment complete update",
-			"error", err, "storyFragmentId", payload.ID, "tenantId", tenantCtx.TenantID)
-	}
-
-	// Update topics if provided
-	if payload.Topics != nil {
-		err = storyFragmentRepo.UpdateTopics(tenantCtx.TenantID, payload.ID, payload.Topics)
-		if err != nil {
-			return fmt.Errorf("failed to update topics for storyfragment %s: %w", payload.ID, err)
-		}
-	}
-
-	// Update description if provided
-	if payload.Description != nil {
-		err = storyFragmentRepo.UpdateDescription(tenantCtx.TenantID, payload.ID, payload.Description)
-		if err != nil {
-			return fmt.Errorf("failed to update description for storyfragment %s: %w", payload.ID, err)
-		}
-	}
-
-	// Update cache and refresh content map
-	tenantCtx.CacheManager.SetStoryFragment(tenantCtx.TenantID, &payload.StoryFragmentNode)
-	if err := s.contentMapService.RefreshContentMap(tenantCtx, tenantCtx.GetCacheManager()); err != nil {
-		s.logger.Content().Error("Failed to refresh content map after storyfragment complete update",
-			"error", err, "storyFragmentId", payload.ID, "tenantId", tenantCtx.TenantID)
-	}
+	s.refreshRegistry(tenantCtx, payload.ID)
 
 	s.logger.Content().Info("Successfully updated storyfragment complete", "tenantId", tenantCtx.TenantID, "storyfragmentId", payload.ID, "title", payload.Title, "slug", payload.Slug, "duration", time.Since(start))
 	s.logger.Perf().Info("Performance for UpdateStoryFragmentComplete", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "storyFragmentId", payload.ID)

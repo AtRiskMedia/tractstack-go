@@ -3,6 +3,8 @@ package manager
 
 import (
 	"fmt"
+	"maps"
+	"strings"
 	"sync"
 	"time"
 
@@ -24,7 +26,6 @@ var (
 // Manager provides centralized cache operations with proper tenant isolation by delegating to specialized stores.
 type Manager struct {
 	Mu             sync.RWMutex
-	LastAccessed   map[string]time.Time
 	genericStore   map[string]types.GenericCacheItem
 	contentStore   *stores.ContentStore
 	analyticsStore *stores.AnalyticsStore
@@ -41,7 +42,6 @@ func NewManager(logger *logging.ChanneledLogger) *Manager {
 	}
 
 	return &Manager{
-		LastAccessed:   make(map[string]time.Time),
 		contentStore:   stores.NewContentStore(logger),
 		analyticsStore: stores.NewAnalyticsStore(logger),
 		configStore:    stores.NewConfigStore(logger),
@@ -87,12 +87,6 @@ func (m *Manager) GetTenantAnalyticsCache(tenantID string) (*types.TenantAnalyti
 	return cache, nil
 }
 
-func (m *Manager) updateTenantAccessTime(tenantID string) {
-	m.Mu.Lock()
-	defer m.Mu.Unlock()
-	m.LastAccessed[tenantID] = time.Now().UTC()
-}
-
 // InitializeTenant sets up all necessary cache stores for a specific tenant.
 func (m *Manager) InitializeTenant(tenantID string) {
 	start := time.Now()
@@ -105,7 +99,6 @@ func (m *Manager) InitializeTenant(tenantID string) {
 	m.configStore.InitializeTenant(tenantID)
 	m.sessionsStore.InitializeTenant(tenantID)
 	m.fragmentsStore.InitializeTenant(tenantID)
-	m.updateTenantAccessTime(tenantID)
 
 	if m.logger != nil {
 		m.logger.Cache().Info("Tenant cache initialized", "tenantId", tenantID, "duration", time.Since(start))
@@ -219,7 +212,6 @@ func (m *Manager) GetHourlyEpinetBin(tenantID, epinetID, hourKey string) (*types
 // SetHourlyEpinetBin stores an hourly bin for an Epinet in the cache.
 func (m *Manager) SetHourlyEpinetBin(tenantID, epinetID, hourKey string, bin *types.HourlyEpinetBin) {
 	m.analyticsStore.SetHourlyEpinetBin(tenantID, epinetID, hourKey, bin)
-	m.updateTenantAccessTime(tenantID)
 }
 
 // GetLeadMetrics retrieves the cached lead metrics for a tenant.
@@ -230,7 +222,6 @@ func (m *Manager) GetLeadMetrics(tenantID string) (*types.LeadMetricsCache, bool
 // SetLeadMetrics stores the lead metrics for a tenant in the cache.
 func (m *Manager) SetLeadMetrics(tenantID string, metrics *types.LeadMetricsCache) {
 	m.analyticsStore.SetLeadMetrics(tenantID, metrics)
-	m.updateTenantAccessTime(tenantID)
 }
 
 // GetLeadMetricsWithETag retrieves cached lead metrics along with an ETag for validation.
@@ -249,7 +240,6 @@ func (m *Manager) SetLeadMetricsWithETag(tenantID, _ string, data *types.LeadMet
 		LastComputed: time.Now().UTC(),
 	}
 	m.analyticsStore.SetLeadMetrics(tenantID, cacheEntry)
-	m.updateTenantAccessTime(tenantID)
 }
 
 // GetDashboardData retrieves the cached dashboard data for a tenant.
@@ -260,7 +250,6 @@ func (m *Manager) GetDashboardData(tenantID string) (*types.DashboardCache, bool
 // SetDashboardData stores the dashboard data for a tenant in the cache.
 func (m *Manager) SetDashboardData(tenantID string, data *types.DashboardCache) {
 	m.analyticsStore.SetDashboardData(tenantID, data)
-	m.updateTenantAccessTime(tenantID)
 }
 
 // GetDashboardDataWithETag retrieves cached dashboard data along with an ETag.
@@ -279,7 +268,6 @@ func (m *Manager) SetDashboardDataWithETag(tenantID, _ string, data *types.Dashb
 		LastComputed: time.Now().UTC(),
 	}
 	m.analyticsStore.SetDashboardData(tenantID, cacheEntry)
-	m.updateTenantAccessTime(tenantID)
 }
 
 // GetHourlyEpinetRange retrieves a map of hourly bins for an Epinet over a specified sequence of hours.
@@ -290,13 +278,11 @@ func (m *Manager) GetHourlyEpinetRange(tenantID, epinetID string, hourKeys []str
 // PurgeExpiredBins removes analytics bins from the cache that have exceeded their retention period.
 func (m *Manager) PurgeExpiredBins(tenantID string, olderThan string) {
 	m.analyticsStore.PurgeExpiredBins(tenantID, olderThan)
-	m.updateTenantAccessTime(tenantID)
 }
 
 // InvalidateAnalyticsCache clears all analytics-related data from the cache for a specific tenant.
 func (m *Manager) InvalidateAnalyticsCache(tenantID string) {
 	m.analyticsStore.InvalidateAnalyticsCache(tenantID)
-	m.updateTenantAccessTime(tenantID)
 }
 
 // DeleteEpinetBins removes every hourly analytics bin of one epinet.
@@ -315,15 +301,30 @@ func (m *Manager) SetKnownVisitors(tenantID string, known map[string]struct{}, r
 	m.analyticsStore.SetKnownVisitors(tenantID, known, readAt)
 }
 
+// ContentVersion is taken before a read asks the database; see types.ContentVersion.
+func (m *Manager) ContentVersion(tenantID string) types.ContentVersion {
+	return m.contentStore.ContentVersion(tenantID)
+}
+
+// InvalidateResourceFields drops one resource after a write to fields that neither the
+// content map nor a list of resources shows.
+func (m *Manager) InvalidateResourceFields(tenantID, id string) {
+	m.contentStore.InvalidateResourceFields(tenantID, id)
+}
+
+// SetPageSlug remembers which page a slug names, until a page is written.
+func (m *Manager) SetPageSlug(tenantID, slug, id string, since types.ContentVersion) {
+	m.contentStore.SetPageSlug(tenantID, slug, id, since)
+}
+
 // GetTractStack retrieves a TractStack node from the tenant's content cache.
 func (m *Manager) GetTractStack(tenantID, id string) (*content.TractStackNode, bool) {
 	return m.contentStore.GetTractStack(tenantID, id)
 }
 
 // SetTractStack stores a TractStack node in the tenant's content cache.
-func (m *Manager) SetTractStack(tenantID string, node *content.TractStackNode) {
-	m.contentStore.SetTractStack(tenantID, node)
-	m.updateTenantAccessTime(tenantID)
+func (m *Manager) SetTractStack(tenantID string, node *content.TractStackNode, since types.ContentVersion) {
+	m.contentStore.SetTractStack(tenantID, node, since)
 }
 
 // GetAllTractStackIDs returns a list of all TractStack IDs currently cached for a tenant.
@@ -345,14 +346,8 @@ func (m *Manager) GetAllTractStackIDs(tenantID string) ([]string, bool) {
 }
 
 // SetAllTractStackIDs stores the complete list of TractStack IDs for a tenant in the cache.
-func (m *Manager) SetAllTractStackIDs(tenantID string, ids []string) {
-	cache, err := m.GetTenantContentCache(tenantID)
-	if err != nil {
-		return
-	}
-	cache.Mu.Lock()
-	defer cache.Mu.Unlock()
-	cache.AllTractStackIDs = ids
+func (m *Manager) SetAllTractStackIDs(tenantID string, ids []string, since types.ContentVersion) {
+	m.contentStore.SetAllIDs(tenantID, ids, since, func(c *types.TenantContentCache) *[]string { return &c.AllTractStackIDs })
 }
 
 // GetStoryFragment retrieves a StoryFragment node from the tenant's content cache.
@@ -361,9 +356,8 @@ func (m *Manager) GetStoryFragment(tenantID, id string) (*content.StoryFragmentN
 }
 
 // SetStoryFragment stores a StoryFragment node in the tenant's content cache.
-func (m *Manager) SetStoryFragment(tenantID string, node *content.StoryFragmentNode) {
-	m.contentStore.SetStoryFragment(tenantID, node)
-	m.updateTenantAccessTime(tenantID)
+func (m *Manager) SetStoryFragment(tenantID string, node *content.StoryFragmentNode, since types.ContentVersion) {
+	m.contentStore.SetStoryFragment(tenantID, node, since)
 }
 
 // GetAllStoryFragmentIDs returns a list of all StoryFragment IDs currently cached for a tenant.
@@ -383,14 +377,8 @@ func (m *Manager) GetAllStoryFragmentIDs(tenantID string) ([]string, bool) {
 }
 
 // SetAllStoryFragmentIDs stores the complete list of StoryFragment IDs for a tenant in the cache.
-func (m *Manager) SetAllStoryFragmentIDs(tenantID string, ids []string) {
-	cache, err := m.GetTenantContentCache(tenantID)
-	if err != nil {
-		return
-	}
-	cache.Mu.Lock()
-	defer cache.Mu.Unlock()
-	cache.AllStoryFragmentIDs = ids
+func (m *Manager) SetAllStoryFragmentIDs(tenantID string, ids []string, since types.ContentVersion) {
+	m.contentStore.SetAllIDs(tenantID, ids, since, func(c *types.TenantContentCache) *[]string { return &c.AllStoryFragmentIDs })
 }
 
 // GetPane retrieves a Pane node from the tenant's content cache.
@@ -399,9 +387,8 @@ func (m *Manager) GetPane(tenantID, id string) (*content.PaneNode, bool) {
 }
 
 // SetPane stores a Pane node in the tenant's content cache.
-func (m *Manager) SetPane(tenantID string, node *content.PaneNode) {
-	m.contentStore.SetPane(tenantID, node)
-	m.updateTenantAccessTime(tenantID)
+func (m *Manager) SetPane(tenantID string, node *content.PaneNode, since types.ContentVersion) {
+	m.contentStore.SetPane(tenantID, node, since)
 }
 
 // GetAllPaneIDs returns a list of all Pane IDs currently cached for a tenant.
@@ -421,14 +408,8 @@ func (m *Manager) GetAllPaneIDs(tenantID string) ([]string, bool) {
 }
 
 // SetAllPaneIDs stores the complete list of Pane IDs for a tenant in the cache.
-func (m *Manager) SetAllPaneIDs(tenantID string, ids []string) {
-	cache, err := m.GetTenantContentCache(tenantID)
-	if err != nil {
-		return
-	}
-	cache.Mu.Lock()
-	defer cache.Mu.Unlock()
-	cache.AllPaneIDs = ids
+func (m *Manager) SetAllPaneIDs(tenantID string, ids []string, since types.ContentVersion) {
+	m.contentStore.SetAllIDs(tenantID, ids, since, func(c *types.TenantContentCache) *[]string { return &c.AllPaneIDs })
 }
 
 // GetMenu retrieves a Menu node from the tenant's content cache.
@@ -437,8 +418,8 @@ func (m *Manager) GetMenu(tenantID, id string) (*content.MenuNode, bool) {
 }
 
 // SetMenu stores a Menu node in the tenant's content cache.
-func (m *Manager) SetMenu(tenantID string, node *content.MenuNode) {
-	m.contentStore.SetMenu(tenantID, node)
+func (m *Manager) SetMenu(tenantID string, node *content.MenuNode, since types.ContentVersion) {
+	m.contentStore.SetMenu(tenantID, node, since)
 }
 
 // GetAllMenuIDs returns a list of all Menu IDs currently cached for a tenant.
@@ -458,14 +439,8 @@ func (m *Manager) GetAllMenuIDs(tenantID string) ([]string, bool) {
 }
 
 // SetAllMenuIDs stores the complete list of Menu IDs for a tenant in the cache.
-func (m *Manager) SetAllMenuIDs(tenantID string, ids []string) {
-	cache, err := m.GetTenantContentCache(tenantID)
-	if err != nil {
-		return
-	}
-	cache.Mu.Lock()
-	defer cache.Mu.Unlock()
-	cache.AllMenuIDs = ids
+func (m *Manager) SetAllMenuIDs(tenantID string, ids []string, since types.ContentVersion) {
+	m.contentStore.SetAllIDs(tenantID, ids, since, func(c *types.TenantContentCache) *[]string { return &c.AllMenuIDs })
 }
 
 // GetResource retrieves a Resource node from the tenant's content cache.
@@ -474,8 +449,8 @@ func (m *Manager) GetResource(tenantID, id string) (*content.ResourceNode, bool)
 }
 
 // SetResource stores a Resource node in the tenant's content cache.
-func (m *Manager) SetResource(tenantID string, node *content.ResourceNode) {
-	m.contentStore.SetResource(tenantID, node)
+func (m *Manager) SetResource(tenantID string, node *content.ResourceNode, since types.ContentVersion) {
+	m.contentStore.SetResource(tenantID, node, since)
 }
 
 // GetAllResourceIDs returns a list of all Resource IDs currently cached for a tenant.
@@ -495,14 +470,8 @@ func (m *Manager) GetAllResourceIDs(tenantID string) ([]string, bool) {
 }
 
 // SetAllResourceIDs stores the complete list of Resource IDs for a tenant in the cache.
-func (m *Manager) SetAllResourceIDs(tenantID string, ids []string) {
-	cache, err := m.GetTenantContentCache(tenantID)
-	if err != nil {
-		return
-	}
-	cache.Mu.Lock()
-	defer cache.Mu.Unlock()
-	cache.AllResourceIDs = ids
+func (m *Manager) SetAllResourceIDs(tenantID string, ids []string, since types.ContentVersion) {
+	m.contentStore.SetAllIDs(tenantID, ids, since, func(c *types.TenantContentCache) *[]string { return &c.AllResourceIDs })
 }
 
 // GetBelief retrieves a Belief node from the tenant's content cache.
@@ -511,8 +480,8 @@ func (m *Manager) GetBelief(tenantID, id string) (*content.BeliefNode, bool) {
 }
 
 // SetBelief stores a Belief node in the tenant's content cache.
-func (m *Manager) SetBelief(tenantID string, node *content.BeliefNode) {
-	m.contentStore.SetBelief(tenantID, node)
+func (m *Manager) SetBelief(tenantID string, node *content.BeliefNode, since types.ContentVersion) {
+	m.contentStore.SetBelief(tenantID, node, since)
 }
 
 // GetAllBeliefIDs returns a list of all Belief IDs currently cached for a tenant.
@@ -532,14 +501,8 @@ func (m *Manager) GetAllBeliefIDs(tenantID string) ([]string, bool) {
 }
 
 // SetAllBeliefIDs stores the complete list of Belief IDs for a tenant in the cache.
-func (m *Manager) SetAllBeliefIDs(tenantID string, ids []string) {
-	cache, err := m.GetTenantContentCache(tenantID)
-	if err != nil {
-		return
-	}
-	cache.Mu.Lock()
-	defer cache.Mu.Unlock()
-	cache.AllBeliefIDs = ids
+func (m *Manager) SetAllBeliefIDs(tenantID string, ids []string, since types.ContentVersion) {
+	m.contentStore.SetAllIDs(tenantID, ids, since, func(c *types.TenantContentCache) *[]string { return &c.AllBeliefIDs })
 }
 
 // GetEpinet retrieves an Epinet node from the tenant's content cache.
@@ -548,8 +511,8 @@ func (m *Manager) GetEpinet(tenantID, id string) (*content.EpinetNode, bool) {
 }
 
 // SetEpinet stores an Epinet node in the tenant's content cache.
-func (m *Manager) SetEpinet(tenantID string, node *content.EpinetNode) {
-	m.contentStore.SetEpinet(tenantID, node)
+func (m *Manager) SetEpinet(tenantID string, node *content.EpinetNode, since types.ContentVersion) {
+	m.contentStore.SetEpinet(tenantID, node, since)
 }
 
 // GetAllEpinetIDs returns a list of all Epinet IDs currently cached for a tenant.
@@ -569,14 +532,8 @@ func (m *Manager) GetAllEpinetIDs(tenantID string) ([]string, bool) {
 }
 
 // SetAllEpinetIDs stores the complete list of Epinet IDs for a tenant in the cache.
-func (m *Manager) SetAllEpinetIDs(tenantID string, ids []string) {
-	cache, err := m.GetTenantContentCache(tenantID)
-	if err != nil {
-		return
-	}
-	cache.Mu.Lock()
-	defer cache.Mu.Unlock()
-	cache.AllEpinetIDs = ids
+func (m *Manager) SetAllEpinetIDs(tenantID string, ids []string, since types.ContentVersion) {
+	m.contentStore.SetAllIDs(tenantID, ids, since, func(c *types.TenantContentCache) *[]string { return &c.AllEpinetIDs })
 }
 
 // GetFile retrieves an ImageFile node from the tenant's content cache.
@@ -585,8 +542,8 @@ func (m *Manager) GetFile(tenantID, id string) (*content.ImageFileNode, bool) {
 }
 
 // SetFile stores an ImageFile node in the tenant's content cache.
-func (m *Manager) SetFile(tenantID string, node *content.ImageFileNode) {
-	m.contentStore.SetImageFile(tenantID, node)
+func (m *Manager) SetFile(tenantID string, node *content.ImageFileNode, since types.ContentVersion) {
+	m.contentStore.SetImageFile(tenantID, node, since)
 }
 
 // GetAllFileIDs returns a list of all ImageFile IDs currently cached for a tenant.
@@ -606,14 +563,8 @@ func (m *Manager) GetAllFileIDs(tenantID string) ([]string, bool) {
 }
 
 // SetAllFileIDs stores the complete list of ImageFile IDs for a tenant in the cache.
-func (m *Manager) SetAllFileIDs(tenantID string, ids []string) {
-	cache, err := m.GetTenantContentCache(tenantID)
-	if err != nil {
-		return
-	}
-	cache.Mu.Lock()
-	defer cache.Mu.Unlock()
-	cache.AllFileIDs = ids
+func (m *Manager) SetAllFileIDs(tenantID string, ids []string, since types.ContentVersion) {
+	m.contentStore.SetAllIDs(tenantID, ids, since, func(c *types.TenantContentCache) *[]string { return &c.AllFileIDs })
 }
 
 // GetContentBySlug resolves a content slug to its unique identifier for a specific tenant.
@@ -634,18 +585,8 @@ func (m *Manager) GetResourcesByCategory(tenantID, category string) ([]string, b
 }
 
 // SetCategoryIDs stores the ordered resource ID list for a category.
-func (m *Manager) SetCategoryIDs(tenantID, category string, ids []string) {
-	m.contentStore.SetCategoryIDs(tenantID, category, ids)
-}
-
-// InvalidateCategoryIndex clears the category-to-IDs index for a tenant.
-func (m *Manager) InvalidateCategoryIndex(tenantID string) {
-	m.contentStore.InvalidateCategoryIndex(tenantID)
-}
-
-// TouchResourcesVersion bumps the per-tenant resources version.
-func (m *Manager) TouchResourcesVersion(tenantID string) {
-	m.contentStore.TouchResourcesVersion(tenantID)
+func (m *Manager) SetCategoryIDs(tenantID, category string, ids []string, since types.ContentVersion) {
+	m.contentStore.SetCategoryIDs(tenantID, category, ids, since)
 }
 
 // GetResourcesVersion returns the per-tenant resources version.
@@ -659,8 +600,8 @@ func (m *Manager) GetFullContentMap(tenantID string) ([]types.FullContentMapItem
 }
 
 // SetFullContentMap stores the complete hierarchical content map for a tenant in the cache.
-func (m *Manager) SetFullContentMap(tenantID string, contentMap []types.FullContentMapItem) {
-	m.contentStore.SetFullContentMap(tenantID, contentMap)
+func (m *Manager) SetFullContentMap(tenantID string, contentMap []types.FullContentMapItem, since types.ContentVersion) {
+	m.contentStore.SetFullContentMap(tenantID, contentMap, since)
 }
 
 // GetOrphanAnalysis retrieves the results of an orphan analysis for a specific tenant.
@@ -669,8 +610,8 @@ func (m *Manager) GetOrphanAnalysis(tenantID string) (*types.OrphanAnalysisPaylo
 }
 
 // SetOrphanAnalysis stores the results of an orphan analysis in the cache with an ETag.
-func (m *Manager) SetOrphanAnalysis(tenantID string, payload *types.OrphanAnalysisPayload, etag string) {
-	m.contentStore.SetOrphanAnalysis(tenantID, payload, etag)
+func (m *Manager) SetOrphanAnalysis(tenantID string, payload *types.OrphanAnalysisPayload, etag string, since types.ContentVersion) {
+	m.contentStore.SetOrphanAnalysis(tenantID, payload, etag, since)
 }
 
 // InvalidateContentCache clears all cached content nodes for a specific tenant.
@@ -769,9 +710,14 @@ func (m *Manager) GetHTMLChunk(tenantID, paneID string, variant types.PaneVarian
 	return m.fragmentsStore.GetHTMLChunk(tenantID, paneID, variant)
 }
 
+// HTMLChunkVersion is taken before a render loads its pane, and handed to SetHTMLChunk.
+func (m *Manager) HTMLChunkVersion(tenantID string) uint64 {
+	return m.fragmentsStore.HTMLChunkVersion(tenantID)
+}
+
 // SetHTMLChunk stores a rendered HTML fragment and its dependencies in the cache.
-func (m *Manager) SetHTMLChunk(tenantID, paneID string, variant types.PaneVariant, html string, dependsOn []string) {
-	m.fragmentsStore.SetHTMLChunk(tenantID, paneID, variant, html, dependsOn)
+func (m *Manager) SetHTMLChunk(tenantID, paneID string, variant types.PaneVariant, html string, dependsOn []string, since uint64) {
+	m.fragmentsStore.SetHTMLChunk(tenantID, paneID, variant, html, dependsOn, since)
 }
 
 // GetChunkDependencies returns the list of content nodes that a cached HTML chunk depends on.
@@ -796,11 +742,6 @@ func (m *Manager) InvalidateHTMLChunkCache(tenantID string) {
 	m.fragmentsStore.InvalidateHTMLChunkCache(tenantID)
 }
 
-// InvalidateHTMLChunk removes a specific rendered HTML fragment from the cache.
-func (m *Manager) InvalidateHTMLChunk(tenantID, paneID string, variant types.PaneVariant) {
-	m.fragmentsStore.InvalidateByPattern(tenantID, m.fragmentsStore.BuildChunkKey(paneID, variant))
-}
-
 // InvalidateTenant clears all cache stores (content, user state, analytics, and HTML) for a specific tenant.
 func (m *Manager) InvalidateTenant(tenantID string) {
 	start := time.Now()
@@ -812,7 +753,6 @@ func (m *Manager) InvalidateTenant(tenantID string) {
 	m.sessionsStore.InvalidateUserStateCache(tenantID)
 	m.fragmentsStore.InvalidateHTMLChunkCache(tenantID)
 	m.analyticsStore.InvalidateAnalyticsCache(tenantID)
-	m.updateTenantAccessTime(tenantID)
 
 	if m.logger != nil {
 		m.logger.Cache().Info("Tenant cache invalidated", "tenantId", tenantID, "duration", time.Since(start))
@@ -919,173 +859,55 @@ func (m *Manager) GetAllStoryfragmentBeliefRegistryIDs(tenantID string) []string
 	return storyfragmentIDs
 }
 
-// InvalidateFullContentMap clears the content map with thundering herd protection
-func (m *Manager) InvalidateFullContentMap(tenantID string) {
-	start := time.Now()
-
-	cache, err := m.GetTenantContentCache(tenantID)
-	if err != nil {
-		if m.logger != nil {
-			m.logger.Cache().Error("Failed to get tenant cache for content map invalidation",
-				"tenantId", tenantID, "error", err, "duration", time.Since(start))
-		}
-		return
-	}
-
-	cache.Mu.Lock()
-	defer cache.Mu.Unlock()
-
-	cache.FullContentMap = make([]types.FullContentMapItem, 0)
-	cache.ContentMapLastUpdated = time.Time{}
-	cache.LastUpdated = time.Now().UTC()
-
-	if m.logger != nil {
-		m.logger.Cache().Info("Content map invalidated", "tenantId", tenantID, "duration", time.Since(start))
-	}
-}
-
 // InvalidateResource removes a specific resource and its dependencies from the tenant's cache.
 func (m *Manager) InvalidateResource(tenantID, id string) {
 	m.contentStore.InvalidateResource(tenantID, id)
-	m.updateTenantAccessTime(tenantID)
-}
-
-// AddResourceID tracks a new resource identifier in the tenant's index.
-func (m *Manager) AddResourceID(tenantID, id string) {
-	m.contentStore.AddResourceID(tenantID, id)
-	m.updateTenantAccessTime(tenantID)
-}
-
-// RemoveResourceID removes a resource identifier from the tenant's index.
-func (m *Manager) RemoveResourceID(tenantID, id string) {
-	m.contentStore.RemoveResourceID(tenantID, id)
-	m.updateTenantAccessTime(tenantID)
 }
 
 // InvalidateTractStack removes a specific TractStack and its dependencies from the tenant's cache.
 func (m *Manager) InvalidateTractStack(tenantID, id string) {
 	m.contentStore.InvalidateTractStack(tenantID, id)
-	m.updateTenantAccessTime(tenantID)
-}
-
-// AddTractStackID tracks a new TractStack identifier in the tenant's index.
-func (m *Manager) AddTractStackID(tenantID, id string) {
-	m.contentStore.AddTractStackID(tenantID, id)
-	m.updateTenantAccessTime(tenantID)
-}
-
-// RemoveTractStackID removes a TractStack identifier from the tenant's index.
-func (m *Manager) RemoveTractStackID(tenantID, id string) {
-	m.contentStore.RemoveTractStackID(tenantID, id)
-	m.updateTenantAccessTime(tenantID)
 }
 
 // InvalidateStoryFragment removes a specific StoryFragment and its dependencies from the tenant's cache.
 func (m *Manager) InvalidateStoryFragment(tenantID, id string) {
 	m.contentStore.InvalidateStoryFragment(tenantID, id)
-	m.updateTenantAccessTime(tenantID)
 }
 
-// AddStoryFragmentID tracks a new StoryFragment identifier in the tenant's index.
-func (m *Manager) AddStoryFragmentID(tenantID, id string) {
-	m.contentStore.AddStoryFragmentID(tenantID, id)
-	m.updateTenantAccessTime(tenantID)
+// InvalidateDeletedPanes drops deleted panes, every page that lists one of them, and what
+// was rendered from them.
+func (m *Manager) InvalidateDeletedPanes(tenantID string, ids []string) {
+	m.contentStore.InvalidateDeletedPanes(tenantID, ids)
+	for _, id := range ids {
+		m.fragmentsStore.InvalidateByDependency(tenantID, id)
+	}
 }
 
-// RemoveStoryFragmentID removes a StoryFragment identifier from the tenant's index.
-func (m *Manager) RemoveStoryFragmentID(tenantID, id string) {
-	m.contentStore.RemoveStoryFragmentID(tenantID, id)
-	m.updateTenantAccessTime(tenantID)
-}
-
-// InvalidatePane removes a specific Pane and its dependencies from the tenant's cache.
+// InvalidatePane drops a pane, then what was rendered from it: in the other order a render
+// could start from the old pane after its HTML was dropped.
 func (m *Manager) InvalidatePane(tenantID, id string) {
 	m.contentStore.InvalidatePane(tenantID, id)
-	m.updateTenantAccessTime(tenantID)
-}
-
-// AddPaneID tracks a new Pane identifier in the tenant's index.
-func (m *Manager) AddPaneID(tenantID, id string) {
-	m.contentStore.AddPaneID(tenantID, id)
-	m.updateTenantAccessTime(tenantID)
-}
-
-// RemovePaneID removes a Pane identifier from the tenant's index.
-func (m *Manager) RemovePaneID(tenantID, id string) {
-	m.contentStore.RemovePaneID(tenantID, id)
-	m.updateTenantAccessTime(tenantID)
+	m.fragmentsStore.InvalidateByDependency(tenantID, id)
 }
 
 // InvalidateMenu removes a specific Menu and its dependencies from the tenant's cache.
 func (m *Manager) InvalidateMenu(tenantID, id string) {
 	m.contentStore.InvalidateMenu(tenantID, id)
-	m.updateTenantAccessTime(tenantID)
-}
-
-// AddMenuID tracks a new Menu identifier in the tenant's index.
-func (m *Manager) AddMenuID(tenantID, id string) {
-	m.contentStore.AddMenuID(tenantID, id)
-	m.updateTenantAccessTime(tenantID)
-}
-
-// RemoveMenuID removes a Menu identifier from the tenant's index.
-func (m *Manager) RemoveMenuID(tenantID, id string) {
-	m.contentStore.RemoveMenuID(tenantID, id)
-	m.updateTenantAccessTime(tenantID)
 }
 
 // InvalidateBelief removes a specific Belief and its dependencies from the tenant's cache.
 func (m *Manager) InvalidateBelief(tenantID, id string) {
 	m.contentStore.InvalidateBelief(tenantID, id)
-	m.updateTenantAccessTime(tenantID)
-}
-
-// AddBeliefID tracks a new Belief identifier in the tenant's index.
-func (m *Manager) AddBeliefID(tenantID, id string) {
-	m.contentStore.AddBeliefID(tenantID, id)
-	m.updateTenantAccessTime(tenantID)
-}
-
-// RemoveBeliefID removes a Belief identifier from the tenant's index.
-func (m *Manager) RemoveBeliefID(tenantID, id string) {
-	m.contentStore.RemoveBeliefID(tenantID, id)
-	m.updateTenantAccessTime(tenantID)
 }
 
 // InvalidateEpinet removes a specific Epinet and its dependencies from the tenant's cache.
 func (m *Manager) InvalidateEpinet(tenantID, id string) {
 	m.contentStore.InvalidateEpinet(tenantID, id)
-	m.updateTenantAccessTime(tenantID)
-}
-
-// AddEpinetID tracks a new Epinet identifier in the tenant's index.
-func (m *Manager) AddEpinetID(tenantID, id string) {
-	m.contentStore.AddEpinetID(tenantID, id)
-	m.updateTenantAccessTime(tenantID)
-}
-
-// RemoveEpinetID removes an Epinet identifier from the tenant's index.
-func (m *Manager) RemoveEpinetID(tenantID, id string) {
-	m.contentStore.RemoveEpinetID(tenantID, id)
-	m.updateTenantAccessTime(tenantID)
 }
 
 // InvalidateFile removes a specific File and its dependencies from the tenant's cache.
 func (m *Manager) InvalidateFile(tenantID, id string) {
 	m.contentStore.InvalidateFile(tenantID, id)
-	m.updateTenantAccessTime(tenantID)
-}
-
-// AddFileID tracks a new File identifier in the tenant's index.
-func (m *Manager) AddFileID(tenantID, id string) {
-	m.contentStore.AddFileID(tenantID, id)
-	m.updateTenantAccessTime(tenantID)
-}
-
-// RemoveFileID removes a File identifier from the tenant's index.
-func (m *Manager) RemoveFileID(tenantID, id string) {
-	m.contentStore.RemoveFileID(tenantID, id)
-	m.updateTenantAccessTime(tenantID)
 }
 
 // GetSessionsByFingerprint returns all session IDs for a given fingerprint
@@ -1100,7 +922,6 @@ func (m *Manager) GetSessionsByFingerprint(tenantID, fingerprintID string) []str
 // RemoveSession deletes all cached data associated with a specific user session.
 func (m *Manager) RemoveSession(tenantID, sessionID string) {
 	m.sessionsStore.RemoveSession(tenantID, sessionID)
-	m.updateTenantAccessTime(tenantID)
 }
 
 // BatchInvalidateSessionBeliefContexts removes multiple session belief contexts from the cache in a single operation.
@@ -1143,4 +964,15 @@ func (m *Manager) SetGenericWithTTL(tenantID, key string, value any, ttl time.Du
 		ExpiresAt: time.Now().UTC().Add(ttl),
 	}
 	m.genericStore[fmt.Sprintf("%s:%s", tenantID, key)] = item
+}
+
+// PurgeExpiredGeneric removes a tenant's expired values from the generic cache.
+func (m *Manager) PurgeExpiredGeneric(tenantID string) int {
+	m.Mu.Lock()
+	defer m.Mu.Unlock()
+	before, now := len(m.genericStore), time.Now().UTC()
+	maps.DeleteFunc(m.genericStore, func(key string, item types.GenericCacheItem) bool {
+		return strings.HasPrefix(key, tenantID+":") && now.After(item.ExpiresAt)
+	})
+	return before - len(m.genericStore)
 }

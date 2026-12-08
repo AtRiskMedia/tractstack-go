@@ -97,7 +97,7 @@ func TestBookingHandlersConfirmStatusCodes(t *testing.T) {
 	}
 
 	logger := site.tenantCtx.Logger
-	bookingService := services.NewBookingService(logger, services.NewResourceService(logger, nil, nil), nil, services.NewGoogleCalendarService(logger, nil, nil))
+	bookingService := services.NewBookingService(logger, services.NewResourceService(logger, nil), nil, services.NewGoogleCalendarService(logger, nil, nil))
 	h := NewBookingHandlers(bookingService, logger)
 	router := gin.New()
 	router.Use(func(c *gin.Context) { c.Set("tenant", site.tenantCtx); c.Next() })

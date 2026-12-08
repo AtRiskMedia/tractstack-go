@@ -13,7 +13,7 @@ func TestSetBeliefSlugKey(t *testing.T) {
 	cm := manager.NewManager(nil)
 	cm.InitializeTenant(contentTestTenant)
 
-	cm.SetBelief(contentTestTenant, &content.BeliefNode{ID: "b1", Slug: "likes", Title: "Likes", Scale: "yn"})
+	cm.SetBelief(contentTestTenant, &content.BeliefNode{ID: "b1", Slug: "likes", Title: "Likes", Scale: "yn"}, cm.ContentVersion(contentTestTenant))
 
 	id, found := cm.GetContentBySlug(contentTestTenant, "belief:likes")
 	if !found || id != "b1" {
@@ -34,8 +34,8 @@ func TestSetBeliefRenameDropsOldSlug(t *testing.T) {
 	cm := manager.NewManager(nil)
 	cm.InitializeTenant(contentTestTenant)
 
-	cm.SetBelief(contentTestTenant, &content.BeliefNode{ID: "b1", Slug: "likes", Title: "Likes", Scale: "yn"})
-	cm.SetBelief(contentTestTenant, &content.BeliefNode{ID: "b1", Slug: "loves", Title: "Loves", Scale: "yn"})
+	cm.SetBelief(contentTestTenant, &content.BeliefNode{ID: "b1", Slug: "likes", Title: "Likes", Scale: "yn"}, cm.ContentVersion(contentTestTenant))
+	cm.SetBelief(contentTestTenant, &content.BeliefNode{ID: "b1", Slug: "loves", Title: "Loves", Scale: "yn"}, cm.ContentVersion(contentTestTenant))
 
 	if _, found := cm.GetContentBySlug(contentTestTenant, "belief:likes"); found {
 		t.Error("old slug still resolves after rename")

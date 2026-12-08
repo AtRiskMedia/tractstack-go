@@ -20,15 +20,13 @@ import (
 
 // ImageFileService orchestrates imagefile operations with cache-first repository pattern
 type ImageFileService struct {
-	logger            *logging.ChanneledLogger
-	contentMapService *ContentMapService
+	logger *logging.ChanneledLogger
 }
 
 // NewImageFileService creates a new imagefile service singleton
-func NewImageFileService(logger *logging.ChanneledLogger, contentMapService *ContentMapService) *ImageFileService {
+func NewImageFileService(logger *logging.ChanneledLogger) *ImageFileService {
 	return &ImageFileService{
-		logger:            logger,
-		contentMapService: contentMapService,
+		logger: logger,
 	}
 }
 
@@ -115,14 +113,6 @@ func (s *ImageFileService) Create(tenantCtx *tenant.Context, imageFile *content.
 		return fmt.Errorf("failed to create imagefile %s: %w", imageFile.ID, err)
 	}
 
-	// Surgically add the new item to the item cache and the master ID list
-	tenantCtx.CacheManager.SetFile(tenantCtx.TenantID, imageFile)
-	tenantCtx.CacheManager.AddFileID(tenantCtx.TenantID, imageFile.ID)
-	if err := s.contentMapService.RefreshContentMap(tenantCtx, tenantCtx.GetCacheManager()); err != nil {
-		s.logger.Content().Error("Failed to refresh content map after imagefile creation",
-			"error", err, "imageFileId", imageFile.ID, "tenantId", tenantCtx.TenantID)
-	}
-
 	s.logger.Content().Info("Successfully created imagefile", "tenantId", tenantCtx.TenantID, "imagefileId", imageFile.ID, "filename", imageFile.Filename, "duration", time.Since(start))
 	s.logger.Perf().Info("Performance for CreateImageFile", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "imageFileId", imageFile.ID)
 
@@ -157,14 +147,6 @@ func (s *ImageFileService) Delete(tenantCtx *tenant.Context, id string) error {
 
 	// Step 3: The row is gone, so the physical files can go.
 	s.removeDiskFiles(tenantCtx.TenantID, id, imageFileToDelete.Src, imageFileToDelete.SrcSet)
-
-	// Step 4: Invalidate caches.
-	tenantCtx.CacheManager.InvalidateFile(tenantCtx.TenantID, id)
-	tenantCtx.CacheManager.RemoveFileID(tenantCtx.TenantID, id)
-	if err := s.contentMapService.RefreshContentMap(tenantCtx, tenantCtx.GetCacheManager()); err != nil {
-		s.logger.Content().Error("Failed to refresh content map after imagefile deletion",
-			"error", err, "imageFileId", id, "tenantId", tenantCtx.TenantID)
-	}
 
 	s.logger.Content().Info("Successfully deleted imagefile", "tenantId", tenantCtx.TenantID, "imagefileId", id, "duration", time.Since(start))
 	s.logger.Perf().Info("Performance for DeleteImageFile", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "imageFileId", id)

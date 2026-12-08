@@ -15,7 +15,7 @@ func TestGetHTMLChunkUsesConfiguredTTL(t *testing.T) {
 	const tenantID = "ttl-tenant"
 	variant := types.PaneVariant{BeliefMode: "default"}
 	fs := NewFragmentsStore(nil)
-	fs.SetHTMLChunk(tenantID, "pane1", variant, "<p>x</p>", nil)
+	fs.SetHTMLChunk(tenantID, "pane1", variant, "<p>x</p>", nil, 0)
 	cache, _ := fs.GetTenantCache(tenantID)
 	cache.Chunks[fs.BuildChunkKey("pane1", variant)].LastUpdated = time.Now().UTC().Add(-90 * time.Minute)
 

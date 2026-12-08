@@ -42,6 +42,7 @@ func (r *StoryFragmentRepository) FindByID(tenantID, id string) (*content.StoryF
 		return storyFragment, nil
 	}
 
+	since := r.cache.ContentVersion(tenantID)
 	storyFragment, err := r.loadFromDB(id)
 	if err != nil {
 		return nil, err
@@ -50,12 +51,16 @@ func (r *StoryFragmentRepository) FindByID(tenantID, id string) (*content.StoryF
 		return nil, nil
 	}
 
-	r.cache.SetStoryFragment(tenantID, storyFragment)
+	r.cache.SetStoryFragment(tenantID, storyFragment, since)
 	return storyFragment, nil
 }
 
 // FindBySlug retrieves a story fragment by its URL-friendly slug.
 func (r *StoryFragmentRepository) FindBySlug(tenantID, slug string) (*content.StoryFragmentNode, error) {
+	if id, found := r.cache.GetContentBySlug(tenantID, "page:"+slug); found {
+		return r.FindByID(tenantID, id)
+	}
+	since := r.cache.ContentVersion(tenantID)
 	id, err := r.getIDBySlugFromDB(slug)
 	if err != nil {
 		return nil, err
@@ -63,6 +68,7 @@ func (r *StoryFragmentRepository) FindBySlug(tenantID, slug string) (*content.St
 	if id == "" {
 		return nil, nil
 	}
+	r.cache.SetPageSlug(tenantID, slug, id, since)
 
 	return r.FindByID(tenantID, id)
 }
@@ -88,6 +94,7 @@ func (r *StoryFragmentRepository) FindAll(tenantID string) ([]*content.StoryFrag
 
 	// --- CACHE MISS FALLBACK ---
 	// 2. Load all IDs from the database.
+	since := r.cache.ContentVersion(tenantID)
 	ids, err := r.loadAllIDsFromDB()
 	if err != nil {
 		return nil, err
@@ -97,7 +104,7 @@ func (r *StoryFragmentRepository) FindAll(tenantID string) ([]*content.StoryFrag
 	}
 
 	// 3. Set the master ID list in the cache immediately.
-	r.cache.SetAllStoryFragmentIDs(tenantID, ids)
+	r.cache.SetAllStoryFragmentIDs(tenantID, ids, since)
 
 	// 4. Use the robust FindByIDs method to load the actual objects.
 	return r.FindByIDs(tenantID, ids)
@@ -117,13 +124,14 @@ func (r *StoryFragmentRepository) FindByIDs(tenantID string, ids []string) ([]*c
 	}
 
 	if len(missingIDs) > 0 {
+		since := r.cache.ContentVersion(tenantID)
 		missingStoryFragments, err := r.loadMultipleFromDB(missingIDs)
 		if err != nil {
 			return nil, err
 		}
 
 		for _, storyFragment := range missingStoryFragments {
-			r.cache.SetStoryFragment(tenantID, storyFragment)
+			r.cache.SetStoryFragment(tenantID, storyFragment, since)
 			result = append(result, storyFragment)
 		}
 	}
@@ -131,85 +139,86 @@ func (r *StoryFragmentRepository) FindByIDs(tenantID string, ids []string) ([]*c
 	return result, nil
 }
 
-// Store saves a new story fragment and updates the search index.
-func (r *StoryFragmentRepository) Store(tenantID string, storyFragment *content.StoryFragmentNode) error {
+// StoreWithPanes creates a page with its panes in one transaction.
+func (r *StoryFragmentRepository) StoreWithPanes(tenantID string, page *content.StoryFragmentNode) error {
+	return r.savePage(tenantID, page.ID, func(ctx context.Context, tx *sql.Tx) error {
+		if err := requirePageParents(ctx, tx, page); err != nil {
+			return err
+		}
+		query := `INSERT INTO storyfragments (id, title, slug, tractstack_id, menu_id, tailwind_background_colour, social_image_path, created, changed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+		if _, err := tx.ExecContext(ctx, query, page.ID, page.Title, page.Slug, page.TractStackID, page.MenuID, page.TailwindBgColour, page.SocialImagePath, page.Created, page.Changed); err != nil {
+			return fmt.Errorf("failed to insert storyfragment: %w", err)
+		}
+		r.indexPage(ctx, tx, page, "")
+		return replacePanes(ctx, tx, page.ID, page.PaneIDs)
+	})
+}
+
+// UpdateComplete updates a page, its panes and, where they are given, its topics and
+// description, in one transaction.
+func (r *StoryFragmentRepository) UpdateComplete(tenantID string, page *content.StoryFragmentNode, topics []string, description *string) error {
+	return r.savePage(tenantID, page.ID, func(ctx context.Context, tx *sql.Tx) error {
+		if err := requirePageParents(ctx, tx, page); err != nil {
+			return err
+		}
+		query := `UPDATE storyfragments SET title = ?, slug = ?, tractstack_id = ?, menu_id = ?, tailwind_background_colour = ?, social_image_path = ?, changed = ? WHERE id = ?`
+		if _, err := tx.ExecContext(ctx, query, page.Title, page.Slug, page.TractStackID, page.MenuID, page.TailwindBgColour, page.SocialImagePath, page.Changed, page.ID); err != nil {
+			return fmt.Errorf("failed to update storyfragment: %w", err)
+		}
+		if err := replacePanes(ctx, tx, page.ID, page.PaneIDs); err != nil {
+			return err
+		}
+		if topics != nil {
+			if err := replaceTopics(ctx, tx, page.ID, topics); err != nil {
+				return err
+			}
+		}
+
+		var indexed string
+		if description != nil {
+			indexed = *description
+			if _, err := tx.ExecContext(ctx, `INSERT INTO storyfragment_details (storyfragment_id, description) VALUES (?, ?) ON CONFLICT(storyfragment_id) DO UPDATE SET description = excluded.description`, page.ID, indexed); err != nil {
+				return fmt.Errorf("failed to upsert description: %w", err)
+			}
+		} else if err := tx.QueryRowContext(ctx, `SELECT description FROM storyfragment_details WHERE storyfragment_id = ?`, page.ID).Scan(&indexed); err != nil && err != sql.ErrNoRows {
+			return fmt.Errorf("failed to query existing description for fts update: %w", err)
+		}
+		r.indexPage(ctx, tx, page, indexed)
+		return nil
+	})
+}
+
+// savePage runs write in one transaction and drops the cached page once it is committed.
+func (r *StoryFragmentRepository) savePage(tenantID, id string, write func(ctx context.Context, tx *sql.Tx) error) error {
 	ctx, cancel := database.QueryContext()
 	defer cancel()
 
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
-		return fmt.Errorf("failed to begin transaction for storyfragment store: %w", err)
+		return fmt.Errorf("failed to begin transaction for storyfragment %s: %w", id, err)
 	}
 	defer func() {
 		if err := tx.Rollback(); err != nil && err != sql.ErrTxDone {
-			r.logger.Database().Error("failed to rollback transaction for storyfragment store", "error", err)
+			r.logger.Database().Error("failed to rollback transaction for storyfragment", "error", err, "storyFragmentId", id)
 		}
 	}()
 
-	if err := requirePageParents(ctx, tx, storyFragment); err != nil {
+	if err := write(ctx, tx); err != nil {
 		return err
 	}
-
-	query := `INSERT INTO storyfragments (id, title, slug, tractstack_id, menu_id, tailwind_background_colour, social_image_path, created, changed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-	if _, err := tx.ExecContext(ctx, query, storyFragment.ID, storyFragment.Title, storyFragment.Slug, storyFragment.TractStackID, storyFragment.MenuID, storyFragment.TailwindBgColour, storyFragment.SocialImagePath, storyFragment.Created, storyFragment.Changed); err != nil {
-		return fmt.Errorf("failed to insert storyfragment: %w", err)
+	err = tx.Commit()
+	r.cache.InvalidateStoryFragment(tenantID, id) // whatever the answer: a write may land unanswered
+	if err != nil {
+		return fmt.Errorf("failed to commit transaction for storyfragment %s: %w", id, err)
 	}
-
-	// Index title (description is not available on initial store)
-	if err := r.ftsService.IndexStoryFragmentMetadata(ctx, tx, storyFragment.ID, storyFragment.Title, ""); err != nil {
-		r.logger.System().Warn("Failed to index new storyfragment metadata", "error", err, "storyFragmentId", storyFragment.ID)
-	}
-
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("failed to commit transaction for storyfragment store: %w", err)
-	}
-
-	r.cache.SetStoryFragment(tenantID, storyFragment)
 	return nil
 }
 
-// Update modifies an existing story fragment and refreshes the search index.
-func (r *StoryFragmentRepository) Update(tenantID string, storyFragment *content.StoryFragmentNode) error {
-	ctx, cancel := database.QueryContext()
-	defer cancel()
-
-	tx, err := r.db.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("failed to begin transaction for storyfragment update: %w", err)
+// indexPage replaces the page's search row. A failed search row does not fail the save.
+func (r *StoryFragmentRepository) indexPage(ctx context.Context, tx *sql.Tx, page *content.StoryFragmentNode, description string) {
+	if err := r.ftsService.IndexStoryFragmentMetadata(ctx, tx, page.ID, page.Title, description); err != nil {
+		r.logger.System().Warn("Failed to index storyfragment metadata", "error", err, "storyFragmentId", page.ID)
 	}
-	defer func() {
-		if err := tx.Rollback(); err != nil && err != sql.ErrTxDone {
-			r.logger.Database().Error("failed to rollback transaction for storyfragment update", "error", err)
-		}
-	}()
-
-	if err := requirePageParents(ctx, tx, storyFragment); err != nil {
-		return err
-	}
-
-	query := `UPDATE storyfragments SET title = ?, slug = ?, tractstack_id = ?, menu_id = ?, tailwind_background_colour = ?, social_image_path = ?, changed = ? WHERE id = ?`
-	if _, err := tx.ExecContext(ctx, query, storyFragment.Title, storyFragment.Slug, storyFragment.TractStackID, storyFragment.MenuID, storyFragment.TailwindBgColour, storyFragment.SocialImagePath, storyFragment.Changed, storyFragment.ID); err != nil {
-		return fmt.Errorf("failed to update storyfragment: %w", err)
-	}
-
-	// For FTS, get existing description to re-index with new title
-	var existingDesc string
-	descQuery := `SELECT description FROM storyfragment_details WHERE storyfragment_id = ?`
-	if err := tx.QueryRowContext(ctx, descQuery, storyFragment.ID).Scan(&existingDesc); err != nil && err != sql.ErrNoRows {
-		return fmt.Errorf("failed to query existing description for fts update: %w", err)
-	}
-
-	if err := r.ftsService.IndexStoryFragmentMetadata(ctx, tx, storyFragment.ID, storyFragment.Title, existingDesc); err != nil {
-		r.logger.System().Warn("Failed to index updated storyfragment metadata", "error", err, "storyFragmentId", storyFragment.ID)
-	}
-
-	if err := tx.Commit(); err != nil {
-		r.cache.InvalidateStoryFragment(tenantID, storyFragment.ID) // the commit may have landed
-		return fmt.Errorf("failed to commit transaction for storyfragment update: %w", err)
-	}
-
-	r.cache.SetStoryFragment(tenantID, storyFragment)
-	return nil
 }
 
 // requirePageParents checks that the tractstack and the menu a page names exist.
@@ -275,8 +284,9 @@ func (r *StoryFragmentRepository) Delete(tenantID, id string) error {
 		return fmt.Errorf("failed to delete storyfragment fts metadata: %w", err)
 	}
 
-	if err = tx.Commit(); err != nil {
-		r.cache.InvalidateStoryFragment(tenantID, id) // the commit may have landed
+	err = tx.Commit()
+	r.cache.InvalidateStoryFragment(tenantID, id) // whatever the answer: a write may land unanswered
+	if err != nil {
 		return fmt.Errorf("failed to commit delete transaction: %w", err)
 	}
 
@@ -643,32 +653,14 @@ func (r *StoryFragmentRepository) getAllPaneRelationships(storyFragmentIDs []str
 	return relationships, rows.Err()
 }
 
-// UpdatePaneRelationships updates the storyfragment_panes relationships
-func (r *StoryFragmentRepository) UpdatePaneRelationships(tenantID, storyFragmentID string, paneIDs []string) error {
-	ctx, cancel := database.QueryContext()
-	defer cancel()
-
-	tx, err := r.db.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("failed to begin transaction: %w", err)
-	}
-	defer func() {
-		if err := tx.Rollback(); err != nil && err != sql.ErrTxDone {
-			r.logger.Database().Error("Failed to rollback transaction", "error", err)
-		}
-	}()
-
+// replacePanes places exactly paneIDs on a page, in their order.
+func replacePanes(ctx context.Context, tx *sql.Tx, storyFragmentID string, paneIDs []string) error {
 	if err := requireRows(ctx, tx, "panes", "pane", paneIDs); err != nil {
 		return err
 	}
-
-	// Delete existing relationships
-	_, err = tx.ExecContext(ctx, "DELETE FROM storyfragment_panes WHERE storyfragment_id = ?", storyFragmentID)
-	if err != nil {
+	if _, err := tx.ExecContext(ctx, "DELETE FROM storyfragment_panes WHERE storyfragment_id = ?", storyFragmentID); err != nil {
 		return fmt.Errorf("failed to delete existing pane relationships: %w", err)
 	}
-
-	// Insert new relationships with weight
 	links := make([][]any, 0, len(paneIDs))
 	for i, paneID := range paneIDs {
 		links = append(links, []any{security.GenerateULID(), storyFragmentID, paneID, i})
@@ -676,36 +668,14 @@ func (r *StoryFragmentRepository) UpdatePaneRelationships(tenantID, storyFragmen
 	if err := database.InsertRows(ctx, tx, "storyfragment_panes", []string{"id", "storyfragment_id", "pane_id", "weight"}, links); err != nil {
 		return fmt.Errorf("failed to insert pane relationships: %w", err)
 	}
-
-	if err = tx.Commit(); err != nil {
-		r.cache.InvalidateStoryFragment(tenantID, storyFragmentID) // the commit may have landed
-		return fmt.Errorf("failed to commit transaction for pane relationships: %w", err)
-	}
-
 	return nil
 }
 
-// UpdateTopics updates the topics for a storyfragment
-func (r *StoryFragmentRepository) UpdateTopics(_, storyFragmentID string, topics []string) error {
-	ctx, cancel := database.QueryContext()
-	defer cancel()
-
-	tx, err := r.db.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("failed to begin transaction: %w", err)
-	}
-	defer func() {
-		if err := tx.Rollback(); err != nil && err != sql.ErrTxDone {
-			r.logger.Database().Error("Failed to rollback transaction", "error", err)
-		}
-	}()
-
-	// Delete existing topic relationships
-	_, err = tx.ExecContext(ctx, "DELETE FROM storyfragment_has_topic WHERE storyfragment_id = ?", storyFragmentID)
-	if err != nil {
+// replaceTopics gives a page exactly these topics.
+func replaceTopics(ctx context.Context, tx *sql.Tx, storyFragmentID string, topics []string) error {
+	if _, err := tx.ExecContext(ctx, "DELETE FROM storyfragment_has_topic WHERE storyfragment_id = ?", storyFragmentID); err != nil {
 		return fmt.Errorf("failed to delete existing topic relationships: %w", err)
 	}
-
 	topicIDs, err := ensureTopics(ctx, tx, topics)
 	if err != nil {
 		return err
@@ -716,10 +686,6 @@ func (r *StoryFragmentRepository) UpdateTopics(_, storyFragmentID string, topics
 	}
 	if err := database.InsertRows(ctx, tx, "storyfragment_has_topic", []string{"storyfragment_id", "topic_id"}, links); err != nil {
 		return fmt.Errorf("failed to create topic relationships: %w", err)
-	}
-
-	if err = tx.Commit(); err != nil {
-		return fmt.Errorf("failed to commit transaction: %w", err)
 	}
 	return nil
 }
@@ -780,61 +746,26 @@ func ensureTopics(ctx context.Context, tx *sql.Tx, titles []string) (map[string]
 	return ids, nil
 }
 
-// UpdateDescription updates the description for a storyfragment
-func (r *StoryFragmentRepository) UpdateDescription(_, storyFragmentID string, description *string) error {
+// FindIDsByPaneIDs returns the pages that hold any of the panes.
+func (r *StoryFragmentRepository) FindIDsByPaneIDs(paneIDs []string) ([]string, error) {
+	if len(paneIDs) == 0 {
+		return nil, nil
+	}
 	ctx, cancel := database.QueryContext()
 	defer cancel()
 
-	tx, err := r.db.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("failed to begin transaction for description update: %w", err)
+	args := make([]any, len(paneIDs))
+	for i, id := range paneIDs {
+		args[i] = id
 	}
-	defer func() {
-		if err := tx.Rollback(); err != nil && err != sql.ErrTxDone {
-			r.logger.Database().Error("failed to rollback transaction for description update", "error", err)
-		}
-	}()
-
-	var currentTitle string
-	titleQuery := `SELECT title FROM storyfragments WHERE id = ?`
-	if err := tx.QueryRowContext(ctx, titleQuery, storyFragmentID).Scan(&currentTitle); err != nil {
-		return fmt.Errorf("failed to get current title for fts update: %w", err)
-	}
-
-	descText := ""
-	if description != nil {
-		descText = *description
-		_, err = tx.ExecContext(ctx, `INSERT INTO storyfragment_details (storyfragment_id, description) VALUES (?, ?) ON CONFLICT(storyfragment_id) DO UPDATE SET description = excluded.description`, storyFragmentID, descText)
-		if err != nil {
-			return fmt.Errorf("failed to upsert description: %w", err)
-		}
-	} else {
-		_, err = tx.ExecContext(ctx, "DELETE FROM storyfragment_details WHERE storyfragment_id = ?", storyFragmentID)
-		if err != nil {
-			return fmt.Errorf("failed to delete description: %w", err)
-		}
-	}
-
-	if err := r.ftsService.IndexStoryFragmentMetadata(ctx, tx, storyFragmentID, currentTitle, descText); err != nil {
-		r.logger.System().Warn("Failed to index updated storyfragment metadata via description", "error", err, "storyFragmentId", storyFragmentID)
-	}
-
-	return tx.Commit()
-}
-
-// FindIDsByPaneID retrieves all storyfragment IDs that contain a specific pane ID.
-func (r *StoryFragmentRepository) FindIDsByPaneID(paneID string) ([]string, error) {
-	ctx, cancel := database.QueryContext()
-	defer cancel()
-
-	query := `SELECT DISTINCT storyfragment_id FROM storyfragment_panes WHERE pane_id = ?`
+	query := `SELECT DISTINCT storyfragment_id FROM storyfragment_panes WHERE pane_id IN (?` + strings.Repeat(", ?", len(args)-1) + `)`
 
 	start := time.Now()
-	r.logger.Database().Debug("Loading storyfragment IDs by pane ID from database", "paneId", paneID)
+	r.logger.Database().Debug("Loading storyfragment IDs by pane ID from database", "paneIds", paneIDs)
 
-	rows, err := r.db.QueryContext(ctx, query, paneID)
+	rows, err := r.db.QueryContext(ctx, query, args...)
 	if err != nil {
-		r.logger.Database().Error("Failed to query storyfragment IDs by pane ID", "error", err.Error(), "paneId", paneID)
+		r.logger.Database().Error("Failed to query storyfragment IDs by pane ID", "error", err.Error(), "paneIds", paneIDs)
 		return nil, fmt.Errorf("failed to query storyfragments by pane ID: %w", err)
 	}
 	defer func() {
@@ -856,7 +787,7 @@ func (r *StoryFragmentRepository) FindIDsByPaneID(paneID string) ([]string, erro
 		return nil, fmt.Errorf("row iteration error while finding storyfragments by pane ID: %w", err)
 	}
 
-	r.logger.Database().Info("Loaded storyfragment IDs by pane ID", "paneId", paneID, "count", len(storyFragmentIDs), "duration", time.Since(start))
+	r.logger.Database().Info("Loaded storyfragment IDs by pane ID", "paneIds", paneIDs, "count", len(storyFragmentIDs), "duration", time.Since(start))
 	duration := time.Since(start)
 	if duration > config.SlowQueryThreshold {
 		r.logger.LogSlowQuery(query, duration, "system")

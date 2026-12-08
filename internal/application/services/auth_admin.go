@@ -210,8 +210,7 @@ func (a *AuthService) InvalidateAdminPrincipalCache(tenantCtx *tenant.Context, a
 	if tenantCtx.CacheManager == nil {
 		return
 	}
-	// Overwrite with expired empty by setting zero TTL entry via short TTL nil — use Set with past by storing sentinel
-	tenantCtx.CacheManager.SetGenericWithTTL(tenantCtx.TenantID, "admin_principal:"+adminID, (*domainUser.Admin)(nil), time.Nanosecond)
+	tenantCtx.CacheManager.DeleteGeneric(tenantCtx.TenantID, "admin_principal:"+adminID)
 }
 
 // MintTokenForPrincipal re-mints a JWT for an existing principal (refresh / after password change).

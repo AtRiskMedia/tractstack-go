@@ -381,7 +381,9 @@ func (ss *SessionsStore) SetStoryfragmentBeliefRegistry(tenantID string, registr
 	}
 
 	cache.BeliefRegistriesMu.Lock()
-	cache.StoryfragmentBeliefRegistries[registry.StoryfragmentID] = registry
+	if old := cache.StoryfragmentBeliefRegistries[registry.StoryfragmentID]; old == nil || old.Ticket <= registry.Ticket {
+		cache.StoryfragmentBeliefRegistries[registry.StoryfragmentID] = registry // a build that began later is kept
+	}
 	cache.BeliefRegistriesMu.Unlock()
 
 	cache.MetadataMu.Lock()

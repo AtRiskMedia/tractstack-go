@@ -18,7 +18,7 @@ func TestGetTailwindClassesIncludesJustSavedPane(t *testing.T) {
 		t.Fatalf("schema creation failed: %v", err)
 	}
 	logger := tenantCtx.Logger
-	panes := NewPaneService(logger, NewContentMapService(logger), nil, nil, nil)
+	panes := NewPaneService(logger, nil, nil, nil)
 	tailwind := NewTailwindService(panes, NewConfigService(logger), logger)
 
 	pane := func(css string) map[string]any {

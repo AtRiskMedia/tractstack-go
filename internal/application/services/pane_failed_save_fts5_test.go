@@ -5,7 +5,6 @@ package services
 import (
 	"testing"
 
-	"github.com/AtRiskMedia/tractstack-go/internal/domain/entities/content"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/types"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/database"
 )
@@ -18,7 +17,7 @@ func TestFailedPaneSaveDropsTheRenderedPane(t *testing.T) {
 	if err := database.NewTableCreator().CreateSchema(t.Context(), db); err != nil {
 		t.Fatal(err)
 	}
-	panes := NewPaneService(tenantCtx.Logger, NewContentMapService(tenantCtx.Logger), nil, nil, nil)
+	panes := NewPaneService(tenantCtx.Logger, nil, nil, nil)
 	for _, statement := range []string{
 		`INSERT INTO panes (id, title, slug, options_payload, pane_type) VALUES ('pane', 'Old', 'pane', '{}', 'component')`,
 		`CREATE TRIGGER refuse BEFORE UPDATE ON panes BEGIN SELECT RAISE(ABORT, 'refused'); END`,
@@ -28,11 +27,11 @@ func TestFailedPaneSaveDropsTheRenderedPane(t *testing.T) {
 		}
 	}
 	variant := types.PaneVariant{}
-	tenantCtx.CacheManager.SetHTMLChunk(tenantCtx.TenantID, "pane", variant, "<p>Old</p>", []string{"pane"})
+	tenantCtx.CacheManager.SetHTMLChunk(tenantCtx.TenantID, "pane", variant, "<p>Old</p>", []string{"pane"}, 0)
 	if _, cached := tenantCtx.CacheManager.GetHTMLChunk(tenantCtx.TenantID, "pane", variant); !cached {
 		t.Fatal("setup: the rendered pane is not cached")
 	}
-	if err := panes.Update(tenantCtx, &content.PaneNode{ID: "pane", Title: "New", Slug: "pane", OptionsPayload: map[string]any{}}); err == nil {
+	if _, err := panes.BulkProcessPanes(tenantCtx, []map[string]any{{"id": "pane", "title": "New", "slug": "pane", "optionsPayload": map[string]any{}}}, nil); err == nil {
 		t.Fatal("the refused save succeeded")
 	}
 	if _, cached := tenantCtx.CacheManager.GetHTMLChunk(tenantCtx.TenantID, "pane", variant); cached {

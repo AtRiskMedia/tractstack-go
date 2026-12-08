@@ -137,6 +137,8 @@ func (w *Worker) cleanupTenant(tenantID string) int {
 		return 0
 	}
 
+	totalCleaned += manager.PurgeExpiredGeneric(tenantID)
+
 	// 1. Content Cache Cleanup (24 hour TTL)
 	contentCache, err := manager.GetTenantContentCache(tenantID)
 	if err == nil && contentCache != nil {

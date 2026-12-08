@@ -130,6 +130,7 @@ func (s *OrphanAnalysisService) GetOrphanAnalysis(
 
 // computeOrphanAnalysisParallel performs the analysis computation with parallel execution
 func (s *OrphanAnalysisService) computeOrphanAnalysisParallel(tenantCtx *tenant.Context, cacheManager interfaces.Cache) {
+	since := cacheManager.ContentVersion(tenantCtx.TenantID) // before the scans
 	start := time.Now()
 	s.logger.Content().Debug("Starting parallel dependency scans", "tenantId", tenantCtx.TenantID)
 
@@ -255,7 +256,7 @@ func (s *OrphanAnalysisService) computeOrphanAnalysisParallel(tenantCtx *tenant.
 	}
 
 	etag := s.payloadETag(tenantCtx.TenantID, payload)
-	cacheManager.SetOrphanAnalysis(tenantCtx.TenantID, payload, etag)
+	cacheManager.SetOrphanAnalysis(tenantCtx.TenantID, payload, etag, since)
 
 	s.logger.Content().Debug("Orphan analysis cached with complete status", "tenantId", tenantCtx.TenantID, "etag", etag, "duration", time.Since(start))
 }
@@ -355,8 +356,9 @@ func (s *OrphanAnalysisService) scanFileDependenciesOptimized(tenantCtx *tenant.
 	return dependencies, nil
 }
 
-// scanBeliefDependenciesFromCache uses cached belief registries instead of JSON parsing
-func (s *OrphanAnalysisService) scanBeliefDependenciesFromCache(tenantCtx *tenant.Context, cacheManager interfaces.Cache) (map[string][]string, error) {
+// scanBeliefDependenciesFromCache finds what uses each belief in the belief registries, which
+// are built from the cached pages and panes
+func (s *OrphanAnalysisService) scanBeliefDependenciesFromCache(tenantCtx *tenant.Context, _ interfaces.Cache) (map[string][]string, error) {
 	ctx, cancel := database.QueryContext()
 	defer cancel()
 
@@ -391,10 +393,6 @@ func (s *OrphanAnalysisService) scanBeliefDependenciesFromCache(tenantCtx *tenan
 	}
 	s.logger.Content().Debug("Belief IDs loaded", "beliefCount", beliefCount, "tenantId", tenantCtx.TenantID)
 
-	// Get all storyfragment belief registry IDs
-	registryIDs := cacheManager.GetAllStoryfragmentBeliefRegistryIDs(tenantCtx.TenantID)
-	s.logger.Content().Debug("Retrieved belief registry IDs", "registryCount", len(registryIDs), "tenantId", tenantCtx.TenantID)
-
 	// Build belief slug to ID mapping
 	beliefSlugToID := make(map[string]string)
 	slugRows, err := db.QueryContext(ctx, "SELECT id, slug FROM beliefs")
@@ -420,10 +418,18 @@ func (s *OrphanAnalysisService) scanBeliefDependenciesFromCache(tenantCtx *tenan
 	s.logger.Content().Debug("Belief slug mapping created", "mappingCount", len(beliefSlugToID), "tenantId", tenantCtx.TenantID)
 
 	depCount := 0
-	// Process each belief registry
-	for _, sfID := range registryIDs {
-		registry, found := cacheManager.GetStoryfragmentBeliefRegistry(tenantCtx.TenantID, sfID)
-		if !found || registry == nil {
+	// Each page's registry is built here: a missing or an old one would list a belief as unused.
+	pages, err := tenantCtx.StoryFragmentRepo().FindAll(tenantCtx.TenantID)
+	if err != nil {
+		return nil, err
+	}
+	registries := NewBeliefRegistryService(s.logger)
+	for _, page := range pages {
+		registry, err := registries.Refresh(tenantCtx, page.ID)
+		if err != nil {
+			return nil, err
+		}
+		if registry == nil {
 			continue
 		}
 
@@ -466,7 +472,7 @@ func (s *OrphanAnalysisService) scanBeliefDependenciesFromCache(tenantCtx *tenan
 	}
 
 	s.logger.Content().Debug("Belief dependencies scan from cache completed", "tenantId", tenantCtx.TenantID,
-		"beliefCount", beliefCount, "depCount", depCount, "registryCount", len(registryIDs), "duration", time.Since(start))
+		"beliefCount", beliefCount, "depCount", depCount, "registryCount", len(pages), "duration", time.Since(start))
 	return dependencies, nil
 }
 

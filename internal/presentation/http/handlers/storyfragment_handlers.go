@@ -164,10 +164,7 @@ func (h *StoryFragmentHandlers) GetStoryFragmentBySlug(c *gin.Context) {
 	}
 
 	sessionID := c.GetHeader("X-TractStack-Session-ID")
-	err = h.storyFragmentService.EnrichWithMetadata(tenantCtx, storyFragmentNode, sessionID)
-	if err != nil {
-		h.logger.Content().Warn("Failed to enrich storyfragment metadata", "error", err)
-	}
+	storyFragmentNode = h.storyFragmentService.EnrichWithMetadata(tenantCtx, storyFragmentNode, sessionID)
 
 	h.logger.Content().Info("Get story fragment by slug request completed", "slug", slug, "found", storyFragmentNode != nil, "duration", time.Since(start))
 	h.logger.Perf().Info("Performance for GetStoryFragmentBySlug request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "slug", slug)
@@ -318,64 +315,6 @@ func (h *StoryFragmentHandlers) CreateStoryFragment(c *gin.Context) {
 	})
 }
 
-// UpdateStoryFragment updates an existing storyfragment
-func (h *StoryFragmentHandlers) UpdateStoryFragment(c *gin.Context) {
-	tenantCtx, exists := middleware.GetTenantContext(c)
-	start := time.Now()
-	h.logger.Content().Debug("Received update story fragment request", "method", c.Request.Method, "path", c.Request.URL.Path, "storyFragmentId", c.Param("id"))
-	if !exists {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
-		return
-	}
-
-	storyFragmentID := c.Param("id")
-	if storyFragmentID == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "storyfragment ID is required"})
-		return
-	}
-
-	var sf content.StoryFragmentNode
-	if err := c.ShouldBindJSON(&sf); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body", "details": err.Error()})
-		return
-	}
-
-	sf.ID = storyFragmentID
-
-	existingFragment, err := h.storyFragmentService.GetByID(tenantCtx, storyFragmentID)
-	if err != nil {
-		h.logger.Content().Error("Failed to get existing storyfragment", "error", err, "storyFragmentId", storyFragmentID)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to get existing storyfragment"})
-		return
-	}
-	// A copy of the stored value: the fragment may be the cached node.
-	var storedSocialImagePath *string
-	if existingFragment != nil && existingFragment.SocialImagePath != nil {
-		stored := *existingFragment.SocialImagePath
-		storedSocialImagePath = &stored
-	}
-	if err := checkSocialImagePath(tenantCtx.TenantID, sf.SocialImagePath, storedSocialImagePath); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-		return
-	}
-
-	if err := h.storyFragmentService.Update(tenantCtx, &sf); err != nil {
-		if respondReferenceError(c, err) {
-			return
-		}
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-		return
-	}
-
-	h.logger.Content().Info("Update story fragment request completed", "storyFragmentId", storyFragmentID, "title", sf.Title, "duration", time.Since(start))
-	h.logger.Perf().Info("Performance for UpdateStoryFragment request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "storyFragmentId", storyFragmentID)
-
-	c.JSON(http.StatusOK, gin.H{
-		"message":         "storyfragment updated successfully",
-		"storyFragmentId": storyFragmentID,
-	})
-}
-
 // DeleteStoryFragment deletes a storyfragment
 func (h *StoryFragmentHandlers) DeleteStoryFragment(c *gin.Context) {
 	tenantCtx, exists := middleware.GetTenantContext(c)
@@ -427,7 +366,7 @@ func (h *StoryFragmentHandlers) GetStoryFragmentPersonalizedPayloadBySlug(c *gin
 	} else {
 		storyFragment, err = h.storyFragmentService.GetBySlug(tenantCtx, slug)
 		if err == nil && storyFragment != nil {
-			err = h.storyFragmentService.EnrichWithMetadata(tenantCtx, storyFragment, sessionID)
+			storyFragment = h.storyFragmentService.EnrichWithMetadata(tenantCtx, storyFragment, sessionID)
 		}
 	}
 

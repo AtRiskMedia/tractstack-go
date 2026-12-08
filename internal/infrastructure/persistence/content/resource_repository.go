@@ -44,6 +44,7 @@ func (r *ResourceRepository) FindByID(tenantID, id string) (*content.ResourceNod
 		return resource, nil
 	}
 
+	since := r.cache.ContentVersion(tenantID)
 	resource, err := r.loadFromDB(id)
 	if err != nil {
 		return nil, err
@@ -52,7 +53,7 @@ func (r *ResourceRepository) FindByID(tenantID, id string) (*content.ResourceNod
 		return nil, nil
 	}
 
-	r.cache.SetResource(tenantID, resource)
+	r.cache.SetResource(tenantID, resource, since)
 	return resource, nil
 }
 
@@ -95,6 +96,7 @@ func (r *ResourceRepository) FindAll(tenantID string) ([]*content.ResourceNode, 
 
 	// --- CACHE MISS FALLBACK ---
 	// 2. Load all IDs from the database.
+	since := r.cache.ContentVersion(tenantID)
 	ids, err := r.loadAllIDsFromDB()
 	if err != nil {
 		return nil, err
@@ -104,7 +106,7 @@ func (r *ResourceRepository) FindAll(tenantID string) ([]*content.ResourceNode, 
 	}
 
 	// 3. Set the master ID list in the cache immediately.
-	r.cache.SetAllResourceIDs(tenantID, ids)
+	r.cache.SetAllResourceIDs(tenantID, ids, since)
 
 	// 4. Use the robust FindByIDs method to load the actual objects.
 	return r.FindByIDs(tenantID, ids)
@@ -124,13 +126,14 @@ func (r *ResourceRepository) FindByIDs(tenantID string, ids []string) ([]*conten
 	}
 
 	if len(missingIDs) > 0 {
+		since := r.cache.ContentVersion(tenantID)
 		missingResources, err := r.loadMultipleFromDB(missingIDs)
 		if err != nil {
 			return nil, err
 		}
 
 		for _, resource := range missingResources {
-			r.cache.SetResource(tenantID, resource)
+			r.cache.SetResource(tenantID, resource, since)
 			result = append(result, resource)
 		}
 	}
@@ -170,13 +173,11 @@ func (r *ResourceRepository) Store(tenantID string, resource *content.ResourceNo
 		r.logger.System().Warn("Failed to index new resource body", "error", err, "resourceId", resource.ID)
 	}
 
-	if err := tx.Commit(); err != nil {
+	err = tx.Commit()
+	r.cache.InvalidateResource(tenantID, resource.ID) // whatever the answer: a write may land unanswered
+	if err != nil {
 		return fmt.Errorf("failed to commit transaction for resource store: %w", err)
 	}
-
-	r.cache.SetResource(tenantID, resource)
-	r.cache.InvalidateCategoryIndex(tenantID)
-	r.cache.TouchResourcesVersion(tenantID)
 	return nil
 }
 
@@ -212,14 +213,11 @@ func (r *ResourceRepository) Update(tenantID string, resource *content.ResourceN
 		r.logger.System().Warn("Failed to index updated resource body", "error", err, "resourceId", resource.ID)
 	}
 
-	if err := tx.Commit(); err != nil {
-		r.dropResource(tenantID, resource.ID) // the commit may have landed
+	err = tx.Commit()
+	r.cache.InvalidateResource(tenantID, resource.ID) // whatever the answer: a write may land unanswered
+	if err != nil {
 		return fmt.Errorf("failed to commit transaction for resource update: %w", err)
 	}
-
-	r.cache.SetResource(tenantID, resource)
-	r.cache.InvalidateCategoryIndex(tenantID)
-	r.cache.TouchResourcesVersion(tenantID)
 	return nil
 }
 
@@ -254,20 +252,12 @@ func (r *ResourceRepository) Delete(tenantID, id string) error {
 		return fmt.Errorf("failed to delete resource: %w", err)
 	}
 
-	if err := tx.Commit(); err != nil {
-		r.dropResource(tenantID, id) // the commit may have landed
+	err = tx.Commit()
+	r.cache.InvalidateResource(tenantID, id) // whatever the answer: a write may land unanswered
+	if err != nil {
 		return fmt.Errorf("failed to commit transaction for resource delete: %w", err)
 	}
-
-	r.dropResource(tenantID, id)
 	return nil
-}
-
-// dropResource takes a resource out of the cache, so that the next read asks the database.
-func (r *ResourceRepository) dropResource(tenantID, id string) {
-	r.cache.InvalidateResource(tenantID, id)
-	r.cache.InvalidateCategoryIndex(tenantID)
-	r.cache.TouchResourcesVersion(tenantID)
 }
 
 func (r *ResourceRepository) bulkUpdateFileResourceRelationships(ctx context.Context, tx *sql.Tx, resourceID string, fileIDs []string) error {
@@ -477,6 +467,7 @@ func (r *ResourceRepository) getIDsByCategoryFromDB(tenantID, category string) (
 	start := time.Now()
 	r.logger.Database().Debug("Loading resource IDs by category from database", "category", category)
 
+	since := r.cache.ContentVersion(tenantID)
 	rows, err := r.db.QueryContext(ctx, query, category)
 	if err != nil {
 		r.logger.Database().Error("Failed to query resources by category", "error", err.Error(), "category", category)
@@ -501,7 +492,7 @@ func (r *ResourceRepository) getIDsByCategoryFromDB(tenantID, category string) (
 		return nil, err
 	}
 
-	r.cache.SetCategoryIDs(tenantID, category, resourceIDs)
+	r.cache.SetCategoryIDs(tenantID, category, resourceIDs, since)
 
 	r.logger.Database().Info("Resource IDs loaded by category", "category", category, "count", len(resourceIDs), "duration", time.Since(start))
 	duration := time.Since(start)
@@ -589,6 +580,7 @@ func (r *ResourceRepository) FindByFilters(tenantID string, queryIDs []string, c
 			"slugs":      slugs,
 		})
 
+		since := r.cache.ContentVersion(tenantID)
 		rows, err := r.db.QueryContext(ctx, queryBuilder.String(), args...)
 		if err != nil {
 			r.logger.Database().Error("Failed to query resources by filters", "error", err.Error())
@@ -632,7 +624,7 @@ func (r *ResourceRepository) FindByFilters(tenantID string, queryIDs []string, c
 			if _, exists := seen[resource.ID]; !exists {
 				seen[resource.ID] = struct{}{}
 				finalResources = append(finalResources, &resource)
-				r.cache.SetResource(tenantID, &resource)
+				r.cache.SetResource(tenantID, &resource, since)
 			}
 			if categorySlug.Valid {
 				if _, tracked := categoryIDs[categorySlug.String]; tracked {
@@ -647,7 +639,7 @@ func (r *ResourceRepository) FindByFilters(tenantID string, queryIDs []string, c
 		// Populate category index after a categories-only SQL run (including empty).
 		if len(queryIDs) == 0 && len(slugs) == 0 && len(categories) > 0 {
 			for category, ids := range categoryIDs {
-				r.cache.SetCategoryIDs(tenantID, category, ids)
+				r.cache.SetCategoryIDs(tenantID, category, ids, since)
 			}
 		}
 
@@ -759,9 +751,8 @@ func (r *ResourceRepository) ExistsByShopifyGID(_ string, gid string) (bool, err
 // its file links are left untouched. Field names must be validated by the caller: they
 // are written into the JSON path.
 //
-// The cached resource is a shared pointer, so it is replaced by an updated copy rather
-// than mutated. The resources version is touched so that bulk reads carrying
-// If-None-Match stop returning 304.
+// The resources version moves, so that bulk reads carrying If-None-Match stop returning 304.
+// The content map shows none of these fields and stays.
 func (r *ResourceRepository) MergeOptionsPayloadFields(tenantID, id string, fields map[string]any) error {
 	ctx, cancel := database.QueryContext()
 	defer cancel()
@@ -813,29 +804,12 @@ func (r *ResourceRepository) MergeOptionsPayloadFields(tenantID, id string, fiel
 
 	query := `UPDATE resources SET options_payload = json_set(options_payload` + setClause.String() + `) WHERE id = ?`
 	result, err := r.db.ExecContext(ctx, query, args...)
+	r.cache.InvalidateResourceFields(tenantID, id) // whatever the answer: a write may land unanswered
 	if err != nil {
-		r.dropResource(tenantID, id) // the write may have landed
 		return fmt.Errorf("failed to merge options payload fields for resource %s: %w", id, err)
 	}
 	if affected, err := result.RowsAffected(); err == nil && affected == 0 {
 		return fmt.Errorf("resource %s not found", id)
 	}
-
-	if cached, found := r.cache.GetResource(tenantID, id); found && cached != nil {
-		updated := *cached
-		if cached.CategorySlug != nil {
-			category := *cached.CategorySlug
-			updated.CategorySlug = &category
-		}
-		updated.OptionsPayload = make(map[string]any, len(cached.OptionsPayload)+len(normalised))
-		for k, v := range cached.OptionsPayload {
-			updated.OptionsPayload[k] = v
-		}
-		for k, v := range normalised {
-			updated.OptionsPayload[k] = v
-		}
-		r.cache.SetResource(tenantID, &updated)
-	}
-	r.cache.TouchResourcesVersion(tenantID)
 	return nil
 }

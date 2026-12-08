@@ -58,8 +58,7 @@ func setupBunnyResourceTest(t *testing.T) (*ResourceService, *tenant.Context) {
 		Logger:       logger,
 	}
 
-	contentMapService := NewContentMapService(logger)
-	resourceService := NewResourceService(logger, contentMapService, nil)
+	resourceService := NewResourceService(logger, nil)
 	return resourceService, tenantCtx
 }
 
@@ -114,9 +113,8 @@ func TestMergeSystemFields(t *testing.T) {
 
 	// A sentinel content map: any refresh would rebuild it from the database and drop it.
 	sentinel := []types.FullContentMapItem{{ID: "sentinel", Title: "sentinel", Slug: "sentinel", Type: "Sentinel"}}
-	tenantCtx.CacheManager.SetFullContentMap(bunnyTestTenant, sentinel)
+	tenantCtx.CacheManager.SetFullContentMap(bunnyTestTenant, sentinel, tenantCtx.CacheManager.ContentVersion(bunnyTestTenant))
 
-	tenantCtx.CacheManager.TouchResourcesVersion(bunnyTestTenant)
 	versionBefore, ok := tenantCtx.CacheManager.GetResourcesVersion(bunnyTestTenant)
 	if !ok {
 		t.Fatal("resources version not set")

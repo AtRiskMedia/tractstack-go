@@ -38,7 +38,7 @@ func TestBookingWorkerFinishesCalendarWorkFirst(t *testing.T) {
 	}
 
 	logger := workerTestLogger(t)
-	resources := NewResourceService(logger, NewContentMapService(logger), nil)
+	resources := NewResourceService(logger, nil)
 	service := NewBookingService(logger, resources, o.worker(t, &fakeSender{}), NewGoogleCalendarService(logger, nil, nil))
 	NewBookingReconciliationWorker(o.site.manager, service, logger).performCleanup(workerTestTenant)
 

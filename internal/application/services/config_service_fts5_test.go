@@ -64,8 +64,7 @@ func TestDisconnectYouTubeNotUndoneByStaleWrite(t *testing.T) {
 	logger := workerTestLogger(t)
 	site, stale := siteWithSchema(t, nil)
 	configService := NewConfigService(logger)
-	contentMap := NewContentMapService(logger)
-	resources := NewResourceService(logger, contentMap, NewImageFileService(logger, contentMap))
+	resources := NewResourceService(logger, NewImageFileService(logger))
 	youtube := NewYouTubeService(logger, NewGoogleOAuthService(logger), configService, resources)
 
 	// The calendar slot is in use (workerTestEnv), so Disconnect makes no revoke call.
@@ -101,8 +100,7 @@ func TestDisconnectYouTubeUnsubscribesTheSubscribedCallback(t *testing.T) {
 		t.Fatal(err)
 	}
 	logger := workerTestLogger(t)
-	contentMap := NewContentMapService(logger)
-	site.youtube.resourceService = NewResourceService(logger, contentMap, NewImageFileService(logger, contentMap))
+	site.youtube.resourceService = NewResourceService(logger, NewImageFileService(logger))
 
 	if err := site.subscribe(hubTestBase); err != nil {
 		t.Fatal(err)

@@ -7,16 +7,17 @@ import (
 	"time"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/entities/content"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/interfaces"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/types"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
+	"golang.org/x/sync/singleflight"
 )
 
 // ContentMapService orchestrates content map building and caching
 type ContentMapService struct {
 	logger *logging.ChanneledLogger
+	builds singleflight.Group
 }
 
 // NewContentMapService creates a new content map service singleton
@@ -36,136 +37,14 @@ type ContentMapResponse struct {
 func (cms *ContentMapService) GetContentMap(tenantCtx *tenant.Context, clientLastUpdated string, cache interfaces.ContentCache) (*ContentMapResponse, bool, error) {
 	start := time.Now()
 
-	// Check cache first
-	if cachedItems, exists := cache.GetFullContentMap(tenantCtx.TenantID); exists {
-		convertedItems := make([]*content.MapItem, len(cachedItems))
-
-		// Convert cached items with type-specific fields
-		for i, item := range cachedItems {
-			switch item.Type {
-			case "Resource":
-				convertedItems[i] = &content.MapItem{
-					ID:           item.ID,
-					Title:        item.Title,
-					Slug:         item.Slug,
-					Type:         item.Type,
-					CategorySlug: item.CategorySlug,
-				}
-			case "Menu":
-				convertedItems[i] = &content.MapItem{
-					ID:    item.ID,
-					Title: item.Title,
-					Slug:  item.Slug,
-					Type:  item.Type,
-					Theme: item.Theme,
-				}
-			case "Pane":
-				convertedItems[i] = &content.MapItem{
-					ID:        item.ID,
-					Title:     item.Title,
-					Slug:      item.Slug,
-					Type:      item.Type,
-					IsContext: item.IsContext,
-				}
-			case "StoryFragment":
-				convertedItems[i] = &content.MapItem{
-					ID:              item.ID,
-					Title:           item.Title,
-					Slug:            item.Slug,
-					Type:            item.Type,
-					ParentID:        item.ParentID,
-					ParentTitle:     item.ParentTitle,
-					ParentSlug:      item.ParentSlug,
-					Panes:           item.Panes,
-					Description:     item.Description,
-					Topics:          item.Topics,
-					Changed:         item.Changed,
-					SocialImagePath: item.SocialImagePath,
-					ThumbSrc:        item.ThumbSrc,
-					ThumbSrcSet:     item.ThumbSrcSet,
-				}
-			case "TractStack":
-				convertedItems[i] = &content.MapItem{
-					ID:              item.ID,
-					Title:           item.Title,
-					Slug:            item.Slug,
-					Type:            item.Type,
-					SocialImagePath: item.SocialImagePath,
-				}
-			case "Belief":
-				convertedItems[i] = &content.MapItem{
-					ID:    item.ID,
-					Title: item.Title,
-					Slug:  item.Slug,
-					Type:  item.Type,
-					Scale: item.Scale,
-				}
-			case "Epinet":
-				convertedItems[i] = &content.MapItem{
-					ID:       item.ID,
-					Title:    item.Title,
-					Slug:     item.Slug,
-					Type:     item.Type,
-					Promoted: item.Promoted,
-				}
-			case "Topic":
-				// Special case for Topic items (all-topics)
-				convertedItems[i] = &content.MapItem{
-					ID:     item.ID,
-					Title:  item.Title,
-					Slug:   item.Slug,
-					Type:   item.Type,
-					Topics: item.Topics,
-				}
-			default:
-				// Fallback for unknown types
-				convertedItems[i] = &content.MapItem{
-					ID:    item.ID,
-					Title: item.Title,
-					Slug:  item.Slug,
-					Type:  item.Type,
-				}
-			}
-		}
-
-		// Use current time as timestamp since we don't have cache metadata timestamp yet
-		timestamp := time.Now().Unix()
-
-		// Compare timestamps if client provided one
-		if clientLastUpdated != "" {
-			if clientTimestamp, err := strconv.ParseInt(clientLastUpdated, 10, 64); err == nil {
-				if clientTimestamp == timestamp {
-					// Client has current version - return not modified
-					cms.logger.Perf().Info("Performance for GetContentMap", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
-					return nil, true, nil
-				}
-			}
-		}
-		// Return cached data
-		cms.logger.Perf().Info("Performance for GetContentMap", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
-		return &ContentMapResponse{
-			Data:        convertedItems,
-			LastUpdated: timestamp,
-		}, false, nil
-	}
-
-	// Cache miss - build content map from database using bulk repository
-	bulkRepo := tenantCtx.BulkRepo()
-	contentMap, err := bulkRepo.BuildContentMap(tenantCtx.TenantID)
+	cachedItems, err := cms.current(tenantCtx, cache)
 	if err != nil {
-		return nil, false, fmt.Errorf("failed to build content map: %w", err)
+		return nil, false, err
 	}
+	convertedItems := make([]*content.MapItem, len(cachedItems))
 
-	// Current timestamp for the response
-	timestamp := time.Now().Unix()
-
-	// Convert domain entities to cache types before storing
-	cacheItems := cms.convertToFullContentMapItems(contentMap)
-	cache.SetFullContentMap(tenantCtx.TenantID, cacheItems)
-
-	// Convert to response format with type-specific fields
-	convertedItems := make([]*content.MapItem, len(contentMap))
-	for i, item := range contentMap {
+	// Convert cached items with type-specific fields
+	for i, item := range cachedItems {
 		switch item.Type {
 		case "Resource":
 			convertedItems[i] = &content.MapItem{
@@ -232,6 +111,15 @@ func (cms *ContentMapService) GetContentMap(tenantCtx *tenant.Context, clientLas
 				Type:     item.Type,
 				Promoted: item.Promoted,
 			}
+		case "Topic":
+			// Special case for Topic items (all-topics)
+			convertedItems[i] = &content.MapItem{
+				ID:     item.ID,
+				Title:  item.Title,
+				Slug:   item.Slug,
+				Type:   item.Type,
+				Topics: item.Topics,
+			}
 		default:
 			// Fallback for unknown types
 			convertedItems[i] = &content.MapItem{
@@ -243,8 +131,20 @@ func (cms *ContentMapService) GetContentMap(tenantCtx *tenant.Context, clientLas
 		}
 	}
 
-	cms.logger.Content().Info("Successfully retrieved content map", "tenantId", tenantCtx.TenantID, "itemCount", len(convertedItems), "fromCache", false, "notModified", false, "duration", time.Since(start))
+	// Use current time as timestamp since we don't have cache metadata timestamp yet
+	timestamp := time.Now().Unix()
 
+	// Compare timestamps if client provided one
+	if clientLastUpdated != "" {
+		if clientTimestamp, err := strconv.ParseInt(clientLastUpdated, 10, 64); err == nil {
+			if clientTimestamp == timestamp {
+				// Client has current version - return not modified
+				cms.logger.Perf().Info("Performance for GetContentMap", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
+				return nil, true, nil
+			}
+		}
+	}
+	// Return cached data
 	cms.logger.Perf().Info("Performance for GetContentMap", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
 	return &ContentMapResponse{
 		Data:        convertedItems,
@@ -285,61 +185,32 @@ func (cms *ContentMapService) convertToFullContentMapItems(contentMap []*content
 	return cacheItems
 }
 
-// RefreshContentMap forces a refresh of the content map cache with thundering herd protection
-func (cms *ContentMapService) RefreshContentMap(tenantCtx *tenant.Context, cache interfaces.ContentCache) error {
-	lockKey := fmt.Sprintf("contentmap:%s", tenantCtx.TenantID)
-
-	// Try to acquire warming lock to prevent thundering herd
-	warmingLock := caching.GetGlobalWarmingLock()
-	if !warmingLock.TryLock(lockKey) {
-		// Another thread is already rebuilding, just return success
-		if cms.logger != nil {
-			cms.logger.Content().Debug("Content map rebuild already in progress",
-				"tenantId", tenantCtx.TenantID, "lockKey", lockKey)
+// current returns a content map that holds every write made before the call. Callers that
+// find the cached one stale share one build; a write made meanwhile starts another.
+func (cms *ContentMapService) current(tenantCtx *tenant.Context, cache interfaces.ContentCache) ([]types.FullContentMapItem, error) {
+	tenantID := tenantCtx.TenantID
+	since := cache.ContentVersion(tenantID)
+	if items, fresh := cache.GetFullContentMap(tenantID); fresh {
+		return items, nil
+	}
+	built, err, _ := cms.builds.Do(fmt.Sprintf("%s:%d", tenantID, since.Listed), func() (any, error) {
+		start := time.Now()
+		contentMap, err := tenantCtx.BulkRepo().BuildContentMap(tenantID)
+		if err != nil {
+			return nil, fmt.Errorf("failed to build content map: %w", err)
 		}
-		return nil
-	}
-	defer warmingLock.Unlock(lockKey)
-
-	start := time.Now()
-
-	// Invalidate existing cache
-	cache.InvalidateContentCache(tenantCtx.TenantID)
-
-	// Rebuild from database
-	bulkRepo := tenantCtx.BulkRepo()
-	contentMap, err := bulkRepo.BuildContentMap(tenantCtx.TenantID)
+		items := cms.convertToFullContentMapItems(contentMap)
+		cache.SetFullContentMap(tenantID, items, since)
+		cms.logger.Content().Info("Successfully refreshed content map", "tenantId", tenantID, "itemCount", len(items), "duration", time.Since(start))
+		return items, nil
+	})
 	if err != nil {
-		return fmt.Errorf("failed to rebuild content map: %w", err)
-	}
-
-	// Store in cache with type conversion
-	cacheItems := cms.convertToFullContentMapItems(contentMap)
-	cache.SetFullContentMap(tenantCtx.TenantID, cacheItems)
-
-	cms.logger.Content().Info("Successfully refreshed content map",
-		"tenantId", tenantCtx.TenantID, "itemCount", len(contentMap),
-		"lockKey", lockKey, "duration", time.Since(start))
-
-	return nil
-}
-
-// GetCachedContentMap provides a cache-first way for internal services to get the content map.
-func (cms *ContentMapService) GetCachedContentMap(tenantCtx *tenant.Context) ([]types.FullContentMapItem, error) {
-	cache := tenantCtx.GetCacheManager()
-	if cachedItems, exists := cache.GetFullContentMap(tenantCtx.TenantID); exists {
-		return cachedItems, nil
-	}
-
-	// Cache miss, which is rare post-startup but should be handled.
-	cms.logger.Content().Warn("Cache miss for full content map, rebuilding...", "tenantId", tenantCtx.TenantID)
-	if err := cms.RefreshContentMap(tenantCtx, cache); err != nil {
 		return nil, err
 	}
+	return built.([]types.FullContentMapItem), nil
+}
 
-	if refreshedItems, exists := cache.GetFullContentMap(tenantCtx.TenantID); exists {
-		return refreshedItems, nil
-	}
-
-	return nil, fmt.Errorf("failed to retrieve content map even after refresh for tenant %s", tenantCtx.TenantID)
+// GetCachedContentMap gives internal services the content map.
+func (cms *ContentMapService) GetCachedContentMap(tenantCtx *tenant.Context) ([]types.FullContentMapItem, error) {
+	return cms.current(tenantCtx, tenantCtx.GetCacheManager())
 }

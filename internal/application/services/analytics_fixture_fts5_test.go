@@ -68,12 +68,12 @@ func newAnalyticsFixture(t *testing.T, now time.Time) *analyticsFixture {
 		},
 		now: now,
 	}
-	f.warming = NewWarmingService(logger, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, NewContentMapService(logger))
+	f.warming = NewWarmingService(logger, nil, nil, nil, nil, nil, nil, nil, nil, nil, NewContentMapService(logger))
 	f.warming.clock = f.clock
 	cm.SetFullContentMap(fixtureTenant, []types.FullContentMapItem{
 		{ID: "A", Title: "A", Type: "StoryFragment"}, {ID: "B", Title: "B", Type: "StoryFragment"},
 		{ID: "C", Title: "C", Type: "StoryFragment"}, {ID: "P1", Title: "P1", Type: "Pane"},
-	})
+	}, types.ContentVersion{})
 	return f
 }
 

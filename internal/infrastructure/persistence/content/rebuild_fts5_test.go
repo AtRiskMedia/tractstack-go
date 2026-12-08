@@ -32,7 +32,7 @@ func (f *fkFixture) storeTextPane(t *testing.T, id string, options map[string]an
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := f.panes().Store(fkTenant, &entity.PaneNode{ID: id, Title: id, Slug: id, OptionsPayload: options}, body); err != nil {
+	if err := f.savePaneNode(&entity.PaneNode{ID: id, Title: id, Slug: id, OptionsPayload: options}, body); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -71,7 +71,7 @@ func TestRebuildStoresWhatSavesStore(t *testing.T) {
 	f.storeTextPane(t, "creative", map[string]any{"nodes": []any{}, "htmlAst": map[string]any{"tree": []any{map[string]any{"tag": "text", "text": "Giraffe"}}}})
 	f.storeTextPane(t, "empty", map[string]any{"nodes": []any{}})
 	description := "When the doors open"
-	if err := f.pages().UpdateDescription(fkTenant, "sf", &description); err != nil {
+	if err := f.pages().UpdateComplete(fkTenant, &entity.StoryFragmentNode{ID: "sf", Title: "Page", Slug: "page", TractStackID: "ts"}, nil, &description); err != nil {
 		t.Fatal(err)
 	}
 	for id, body := range map[string]any{"one": "walrus", "two": []any{"first", "second"}, "none": nil} {

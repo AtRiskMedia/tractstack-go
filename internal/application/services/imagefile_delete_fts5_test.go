@@ -71,7 +71,7 @@ func setupImageDeleteTest(t *testing.T) (*ImageFileService, *tenant.Context, []s
 		CacheManager: cacheManager,
 		Logger:       logger,
 	}
-	return NewImageFileService(logger, NewContentMapService(logger)), tenantCtx, diskPaths
+	return NewImageFileService(logger), tenantCtx, diskPaths
 }
 
 func imageRowCount(t *testing.T, tenantCtx *tenant.Context) int {
@@ -165,7 +165,7 @@ func TestBeliefDeleteInPaneUse(t *testing.T) {
 			t.Fatalf("%s: %v", statement, err)
 		}
 	}
-	service := NewBeliefService(tenantCtx.Logger, NewContentMapService(tenantCtx.Logger))
+	service := NewBeliefService(tenantCtx.Logger)
 
 	err := service.Delete(tenantCtx, "b")
 	var inUse *repositories.InUseError

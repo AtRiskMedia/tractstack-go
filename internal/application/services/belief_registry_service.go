@@ -3,7 +3,9 @@ package services
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/entities/content"
@@ -28,18 +30,34 @@ func NewBeliefRegistryService(logger *logging.ChanneledLogger) *BeliefRegistrySe
 	}
 }
 
-// BuildRegistryFromLoadedPanes constructs a belief registry using already-loaded pane nodes.
-// This is the primary entry point, designed to be called after a storyfragment's panes have been fetched.
-// It avoids redundant database calls and populates the cache with the resulting registry.
-func (brs *BeliefRegistryService) BuildRegistryFromLoadedPanes(tenantCtx *tenant.Context, storyfragmentID string, loadedPanes []*content.PaneNode) (*types.StoryfragmentBeliefRegistry, error) {
+// registryBuilds numbers the builds in the order they began.
+var registryBuilds atomic.Uint64
+
+// Refresh builds a page's registry from the page and its panes as they are now and puts it in
+// place of the cached one, which serves until then. When that fails the old one is dropped, and
+// the next page view builds it. It returns nil for a page that is gone.
+func (brs *BeliefRegistryService) Refresh(tenantCtx *tenant.Context, storyfragmentID string) (registry *types.StoryfragmentBeliefRegistry, err error) {
+	defer func() {
+		if registry == nil {
+			tenantCtx.CacheManager.InvalidateStoryfragmentBeliefRegistry(tenantCtx.TenantID, storyfragmentID)
+		}
+	}()
 	start := time.Now()
-	// First, check if a valid registry already exists in the cache.
-	if registry, found := tenantCtx.CacheManager.GetStoryfragmentBeliefRegistry(tenantCtx.TenantID, storyfragmentID); found {
-		return registry, nil
+	ticket := registryBuilds.Add(1) // before the reads: a later build read at least as much
+	page, err := tenantCtx.StoryFragmentRepo().FindByID(tenantCtx.TenantID, storyfragmentID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to load page %s for its belief registry: %w", storyfragmentID, err)
+	}
+	if page == nil {
+		return nil, nil
+	}
+	loadedPanes, err := tenantCtx.PaneRepo().FindByIDs(tenantCtx.TenantID, page.PaneIDs)
+	if err != nil {
+		return nil, fmt.Errorf("failed to load the panes of page %s for its belief registry: %w", storyfragmentID, err)
 	}
 
 	// Create a new, empty registry structure.
-	registry := &types.StoryfragmentBeliefRegistry{
+	registry = &types.StoryfragmentBeliefRegistry{
 		StoryfragmentID:    storyfragmentID,
 		PaneBeliefPayloads: make(map[string]types.PaneBeliefData),
 		RequiredBeliefs:    make(map[string]bool),
@@ -48,6 +66,7 @@ func (brs *BeliefRegistryService) BuildRegistryFromLoadedPanes(tenantCtx *tenant
 		AllWidgetBeliefs:   make(map[string]bool),
 		PaneBeliefControls: make(map[string][]types.BeliefControl),
 		LastUpdated:        time.Now().UTC(),
+		Ticket:             ticket,
 	}
 
 	// Iterate through each pane that belongs to the storyfragment.
@@ -96,22 +115,16 @@ func (brs *BeliefRegistryService) BuildRegistryFromLoadedPanes(tenantCtx *tenant
 	return registry, nil
 }
 
-// RebuildForStoryFragment invalidates and synchronously rebuilds the belief registry
-// for a storyfragment from its current pane IDs.
-func (brs *BeliefRegistryService) RebuildForStoryFragment(tenantCtx *tenant.Context, storyFragmentID string, paneIDs []string) error {
-	tenantCtx.CacheManager.InvalidateStoryfragmentBeliefRegistry(tenantCtx.TenantID, storyFragmentID)
-
-	var loadedPanes []*content.PaneNode
-	if len(paneIDs) > 0 {
-		panes, err := tenantCtx.PaneRepo().FindByIDs(tenantCtx.TenantID, paneIDs)
-		if err != nil {
-			return err
-		}
-		loadedPanes = panes
+// Of returns a page's registry, building it when it is not cached: without it every section
+// that waits for an answer would be shown.
+func (brs *BeliefRegistryService) Of(tenantCtx *tenant.Context, storyfragmentID string) (*types.StoryfragmentBeliefRegistry, error) {
+	if storyfragmentID == "" {
+		return nil, nil
 	}
-
-	_, err := brs.BuildRegistryFromLoadedPanes(tenantCtx, storyFragmentID, loadedPanes)
-	return err
+	if registry, found := tenantCtx.CacheManager.GetStoryfragmentBeliefRegistry(tenantCtx.TenantID, storyfragmentID); found {
+		return registry, nil
+	}
+	return brs.Refresh(tenantCtx, storyfragmentID)
 }
 
 // ComputeCodeHookVisibility returns initial codehook pane visibility for page load or SSE.
@@ -140,14 +153,13 @@ func (brs *BeliefRegistryService) ComputeCodeHookVisibility(
 		return codeHookVisibility
 	}
 
-	if _, found := tenantCtx.CacheManager.GetStoryfragmentBeliefRegistry(tenantCtx.TenantID, storyFragment.ID); !found {
-		if err := brs.RebuildForStoryFragment(tenantCtx, storyFragment.ID, storyFragment.PaneIDs); err != nil {
-			brs.logger.Content().Error("Failed to rebuild belief registry for codehook visibility",
-				"error", err, "storyFragmentId", storyFragment.ID, "tenantId", tenantCtx.TenantID)
-		}
+	beliefRegistry, err := brs.Of(tenantCtx, storyFragment.ID)
+	if err != nil {
+		brs.logger.Content().Error("Failed to build belief registry for codehook visibility",
+			"error", err, "storyFragmentId", storyFragment.ID, "tenantId", tenantCtx.TenantID)
+		return codeHookVisibility // nothing is known, so nothing is shown
 	}
-
-	beliefRegistry, found := tenantCtx.CacheManager.GetStoryfragmentBeliefRegistry(tenantCtx.TenantID, storyFragment.ID)
+	found := beliefRegistry != nil
 	userBeliefs := brs.loadUserBeliefs(tenantCtx, sessionID)
 	beliefEngine := NewBeliefEvaluationService()
 

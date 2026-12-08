@@ -90,7 +90,7 @@ func TestStalledTursoFailsAtTheDeadline(t *testing.T) {
 	panes := f.addPanes(t, 2)
 	shortQueries(t, 300*time.Millisecond)
 	read := func() error { _, err := f.panes().FindByID(fkTenant, "p"); return err }
-	save := func() error { return f.pages().UpdatePaneRelationships(fkTenant, "sf", panes) }
+	save := func() error { return f.placePanes(panes) }
 	for _, c := range []struct {
 		stall string
 		call  func() error
@@ -127,11 +127,11 @@ func TestFullPoolFailsAtTheDeadline(t *testing.T) {
 	f := newTursoFixture(t)
 	f.db.SetMaxOpenConns(2)
 	for range 2 {
-		tx, err := f.db.BeginTx(t.Context(), nil)
+		conn, err := f.db.Conn(t.Context())
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer tx.Rollback()
+		defer conn.Close()
 	}
 	shortQueries(t, 200*time.Millisecond)
 	start := time.Now()
@@ -163,13 +163,13 @@ func TestTransactionsTakeAFewRequests(t *testing.T) {
 		}
 	}
 
-	// BEGIN, check, DELETE, INSERT, COMMIT
-	count("30 panes on a page", 5, func() error { return f.pages().UpdatePaneRelationships(fkTenant, "sf", panes[:30]) })
-	count("600 panes on a page", 6, func() error { return f.pages().UpdatePaneRelationships(fkTenant, "sf", panes) })
+	// BEGIN, tractstack, page, check, DELETE, INSERT, description, search row out and in, COMMIT
+	count("30 panes on a page", 10, func() error { return f.placePanes(panes[:30]) })
+	count("600 panes on a page", 11, func() error { return f.placePanes(panes) })
 	if got := f.strings(t, `SELECT pane_id FROM storyfragment_panes WHERE storyfragment_id = 'sf' ORDER BY weight`); !slices.Equal(got, panes) {
 		t.Errorf("%d panes on the page, or in another order", len(got))
 	}
-	count("no panes on a page", 3, func() error { return f.pages().UpdatePaneRelationships(fkTenant, "sf", nil) })
+	count("no panes on a page", 8, func() error { return f.placePanes(nil) })
 
 	// BEGIN, two checks, DELETE, INSERT, COMMIT
 	links := map[string][]string{"p": {}, "p2": {"f"}}
@@ -200,6 +200,7 @@ func TestUpdateTopics(t *testing.T) {
 	if _, err := f.local.Exec(`INSERT INTO storyfragment_topics (id, title) VALUES (3, 'known'), (7, 'known'), (5, 'other')`); err != nil {
 		t.Fatal(err)
 	}
+	page := &entity.StoryFragmentNode{ID: "sf", Title: "Page", Slug: "page", TractStackID: "ts"}
 	stored := func() []string {
 		return f.strings(t, `SELECT t.id || ' ' || t.title FROM storyfragment_has_topic h JOIN storyfragment_topics t ON t.id = h.topic_id WHERE h.storyfragment_id = 'sf' ORDER BY t.id`)
 	}
@@ -208,13 +209,13 @@ func TestUpdateTopics(t *testing.T) {
 		requests int
 		want     []string
 	}{
-		// BEGIN, DELETE, find, highest id, INSERT topics, INSERT links, COMMIT
-		{[]string{"new b", "known", "new a"}, 7, []string{"3 known", "8 new b", "9 new a"}},
-		{[]string{"new a", "other"}, 5, []string{"5 other", "9 new a"}},
-		{nil, 3, nil},
+		// the page without panes (8), then DELETE, find, highest id, INSERT topics, INSERT links
+		{[]string{"new b", "known", "new a"}, 13, []string{"3 known", "8 new b", "9 new a"}},
+		{[]string{"new a", "other"}, 11, []string{"5 other", "9 new a"}},
+		{[]string{}, 9, nil},
 	} {
 		f.srv.Forget()
-		if err := f.pages().UpdateTopics(fkTenant, "sf", c.topics); err != nil {
+		if err := f.pages().UpdateComplete(fkTenant, page, c.topics, nil); err != nil {
 			t.Fatalf("%v: %v", c.topics, err)
 		}
 		if got := stored(); !slices.Equal(got, c.want) {
@@ -224,7 +225,7 @@ func TestUpdateTopics(t *testing.T) {
 			t.Errorf("%v: %d requests, want %d", c.topics, n, c.requests)
 		}
 	}
-	if err := f.pages().UpdateTopics(fkTenant, "sf", []string{"twice", "twice"}); err == nil || !strings.Contains(err.Error(), "UNIQUE") {
+	if err := f.pages().UpdateComplete(fkTenant, page, []string{"twice", "twice"}, nil); err == nil || !strings.Contains(err.Error(), "UNIQUE") {
 		t.Errorf("a title given twice = %v, want the unique index to refuse it", err)
 	}
 	if got := f.strings(t, `SELECT title FROM storyfragment_topics WHERE title = 'twice'`); len(got) != 0 {
@@ -266,14 +267,14 @@ func TestLostAnswerDropsTheCachedCopy(t *testing.T) {
 		want  string
 	}{
 		{"pane update", "COMMIT", func(f *tursoFixture) error {
-			return f.panes().Update(fkTenant, &entity.PaneNode{ID: "p2", Title: "New", Slug: "p2", OptionsPayload: map[string]any{}}, "two")
+			return f.savePaneNode(&entity.PaneNode{ID: "p2", Title: "New", Slug: "p2", OptionsPayload: map[string]any{}}, "two")
 		}, readPane, "New"},
-		{"pane delete", "COMMIT", func(f *tursoFixture) error { return f.panes().Delete(fkTenant, "p2") }, readPane, gone},
+		{"pane delete", "COMMIT", func(f *tursoFixture) error { return f.panes().DeleteMany(fkTenant, []string{"p2"}) }, readPane, gone},
 		{"page update", "COMMIT", func(f *tursoFixture) error {
-			return f.pages().Update(fkTenant, &entity.StoryFragmentNode{ID: "sf", Title: "New", Slug: "page", TractStackID: "ts"})
+			return f.pages().UpdateComplete(fkTenant, &entity.StoryFragmentNode{ID: "sf", Title: "New", Slug: "page", TractStackID: "ts", PaneIDs: []string{"p"}}, nil, nil)
 		}, readPage, "New [p]"},
 		{"page panes", "COMMIT", func(f *tursoFixture) error {
-			return f.pages().UpdatePaneRelationships(fkTenant, "sf", []string{"p2", "p"})
+			return f.placePanes([]string{"p2", "p"})
 		}, readPage, "Page [p2 p]"},
 		{"page delete", "COMMIT", func(f *tursoFixture) error { return f.pages().Delete(fkTenant, "sf") }, readPage, gone},
 		{"resource update", "COMMIT", func(f *tursoFixture) error {

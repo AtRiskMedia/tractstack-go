@@ -14,15 +14,13 @@ import (
 
 // TractStackService orchestrates tractstack operations with cache-first repository pattern
 type TractStackService struct {
-	logger            *logging.ChanneledLogger
-	contentMapService *ContentMapService
+	logger *logging.ChanneledLogger
 }
 
 // NewTractStackService creates a new tractstack service singleton
-func NewTractStackService(logger *logging.ChanneledLogger, contentMapService *ContentMapService) *TractStackService {
+func NewTractStackService(logger *logging.ChanneledLogger) *TractStackService {
 	return &TractStackService{
-		logger:            logger,
-		contentMapService: contentMapService,
+		logger: logger,
 	}
 }
 
@@ -128,14 +126,6 @@ func (s *TractStackService) Create(tenantCtx *tenant.Context, ts *content.TractS
 		return fmt.Errorf("failed to create tractstack %s: %w", ts.ID, err)
 	}
 
-	// Surgically add the new item to the item cache and the master ID list
-	tenantCtx.CacheManager.SetTractStack(tenantCtx.TenantID, ts)
-	tenantCtx.CacheManager.AddTractStackID(tenantCtx.TenantID, ts.ID)
-	if err := s.contentMapService.RefreshContentMap(tenantCtx, tenantCtx.GetCacheManager()); err != nil {
-		s.logger.Content().Error("Failed to refresh content map after tractstack creation",
-			"error", err, "tractStackId", ts.ID, "tenantId", tenantCtx.TenantID)
-	}
-
 	s.logger.Content().Info("Successfully created tractstack", "tenantId", tenantCtx.TenantID, "tractstackId", ts.ID, "title", ts.Title, "slug", ts.Slug, "duration", time.Since(start))
 	s.logger.Perf().Info("Performance for CreateTractStack", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "tractStackId", ts.ID)
 
@@ -173,13 +163,6 @@ func (s *TractStackService) Update(tenantCtx *tenant.Context, ts *content.TractS
 		return fmt.Errorf("failed to update tractstack %s: %w", ts.ID, err)
 	}
 
-	// Surgically update the item in the item cache. The ID list is not affected.
-	tenantCtx.CacheManager.SetTractStack(tenantCtx.TenantID, ts)
-	if err := s.contentMapService.RefreshContentMap(tenantCtx, tenantCtx.GetCacheManager()); err != nil {
-		s.logger.Content().Error("Failed to refresh content map after tractstack update",
-			"error", err, "tractStackId", ts.ID, "tenantId", tenantCtx.TenantID)
-	}
-
 	s.logger.Content().Info("Successfully updated tractstack", "tenantId", tenantCtx.TenantID, "tractstackId", ts.ID, "title", ts.Title, "slug", ts.Slug, "duration", time.Since(start))
 	s.logger.Perf().Info("Performance for UpdateTractStack", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "tractStackId", ts.ID)
 
@@ -206,15 +189,6 @@ func (s *TractStackService) Delete(tenantCtx *tenant.Context, id string) error {
 	err = tractStackRepo.Delete(tenantCtx.TenantID, id)
 	if err != nil {
 		return fmt.Errorf("failed to delete tractstack %s: %w", id, err)
-	}
-
-	// Surgically remove the single item from the item cache.
-	tenantCtx.CacheManager.InvalidateTractStack(tenantCtx.TenantID, id)
-	// Surgically remove the ID from the master ID list.
-	tenantCtx.CacheManager.RemoveTractStackID(tenantCtx.TenantID, id)
-	if err := s.contentMapService.RefreshContentMap(tenantCtx, tenantCtx.GetCacheManager()); err != nil {
-		s.logger.Content().Error("Failed to refresh content map after tractstack deletion",
-			"error", err, "tractStackId", id, "tenantId", tenantCtx.TenantID)
 	}
 
 	s.logger.Content().Info("Successfully deleted tractstack", "tenantId", tenantCtx.TenantID, "tractstackId", id, "duration", time.Since(start))

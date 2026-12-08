@@ -26,7 +26,7 @@ func TestOrphanAnalysisNotModifiedOnMatchingETag(t *testing.T) {
 	}
 	cm := manager.NewManager(logger)
 	cm.InitializeTenant("default")
-	cm.SetOrphanAnalysis("default", &types.OrphanAnalysisPayload{Status: "complete"}, `"v1"`)
+	cm.SetOrphanAnalysis("default", &types.OrphanAnalysisPayload{Status: "complete"}, `"v1"`, types.ContentVersion{})
 
 	h := NewOrphanAnalysisHandlers(services.NewOrphanAnalysisService(logger), logger)
 	router := gin.New()

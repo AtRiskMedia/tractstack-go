@@ -14,15 +14,13 @@ import (
 
 // EpinetService orchestrates epinet operations with cache-first repository pattern
 type EpinetService struct {
-	logger            *logging.ChanneledLogger
-	contentMapService *ContentMapService
+	logger *logging.ChanneledLogger
 }
 
 // NewEpinetService creates a new epinet service singleton
-func NewEpinetService(logger *logging.ChanneledLogger, contentMapService *ContentMapService) *EpinetService {
+func NewEpinetService(logger *logging.ChanneledLogger) *EpinetService {
 	return &EpinetService{
-		logger:            logger,
-		contentMapService: contentMapService,
+		logger: logger,
 	}
 }
 
@@ -106,14 +104,6 @@ func (s *EpinetService) Create(tenantCtx *tenant.Context, epinet *content.Epinet
 		return fmt.Errorf("failed to create epinet %s: %w", epinet.ID, err)
 	}
 
-	// Surgically add the new item to the item cache and the master ID list
-	tenantCtx.CacheManager.SetEpinet(tenantCtx.TenantID, epinet)
-	tenantCtx.CacheManager.AddEpinetID(tenantCtx.TenantID, epinet.ID)
-	if err := s.contentMapService.RefreshContentMap(tenantCtx, tenantCtx.GetCacheManager()); err != nil {
-		s.logger.Content().Error("Failed to refresh content map after epinet creation",
-			"error", err, "epinetId", epinet.ID, "tenantId", tenantCtx.TenantID)
-	}
-
 	s.logger.Content().Info("Successfully created epinet", "tenantId", tenantCtx.TenantID, "epinetId", epinet.ID, "title", epinet.Title, "duration", time.Since(start))
 	s.logger.Perf().Info("Performance for CreateEpinet", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "epinetId", epinet.ID)
 
@@ -148,15 +138,9 @@ func (s *EpinetService) Update(tenantCtx *tenant.Context, epinet *content.Epinet
 		return fmt.Errorf("failed to update epinet %s: %w", epinet.ID, err)
 	}
 
-	// Surgically update the item in the item cache. The ID list is not affected.
-	tenantCtx.CacheManager.SetEpinet(tenantCtx.TenantID, epinet)
 	// The bins were computed from the old steps; the next analytics request finds
 	// them missing and warms them from the new ones.
 	tenantCtx.CacheManager.DeleteEpinetBins(tenantCtx.TenantID, epinet.ID)
-	if err := s.contentMapService.RefreshContentMap(tenantCtx, tenantCtx.GetCacheManager()); err != nil {
-		s.logger.Content().Error("Failed to refresh content map after epinet update",
-			"error", err, "epinetId", epinet.ID, "tenantId", tenantCtx.TenantID)
-	}
 
 	s.logger.Content().Info("Successfully updated epinet", "tenantId", tenantCtx.TenantID, "epinetId", epinet.ID, "title", epinet.Title, "duration", time.Since(start))
 	s.logger.Perf().Info("Performance for UpdateEpinet", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "epinetId", epinet.ID)
@@ -186,16 +170,8 @@ func (s *EpinetService) Delete(tenantCtx *tenant.Context, id string) error {
 		return fmt.Errorf("failed to delete epinet %s: %w", id, err)
 	}
 
-	// Surgically remove the single item from the item cache.
-	tenantCtx.CacheManager.InvalidateEpinet(tenantCtx.TenantID, id)
-	// Surgically remove the ID from the master ID list.
-	tenantCtx.CacheManager.RemoveEpinetID(tenantCtx.TenantID, id)
 	// A deleted epinet's analytics bins are never read again.
 	tenantCtx.CacheManager.DeleteEpinetBins(tenantCtx.TenantID, id)
-	if err := s.contentMapService.RefreshContentMap(tenantCtx, tenantCtx.GetCacheManager()); err != nil {
-		s.logger.Content().Error("Failed to refresh content map after epinet deletion",
-			"error", err, "epinetId", id, "tenantId", tenantCtx.TenantID)
-	}
 
 	s.logger.Content().Info("Successfully deleted epinet", "tenantId", tenantCtx.TenantID, "epinetId", id, "duration", time.Since(start))
 	s.logger.Perf().Info("Performance for DeleteEpinet", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "epinetId", id)

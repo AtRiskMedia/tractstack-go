@@ -105,7 +105,7 @@ func TestGoBackScrollsToThePaneThatOpenedTheSection(t *testing.T) {
 	}
 
 	registry := services.NewBeliefRegistryService(logger)
-	if err := registry.RebuildForStoryFragment(tenantCtx, "page", order); err != nil {
+	if _, err := registry.Refresh(tenantCtx, "page"); err != nil {
 		t.Fatal(err)
 	}
 	evaluator := services.NewBeliefEvaluationService()

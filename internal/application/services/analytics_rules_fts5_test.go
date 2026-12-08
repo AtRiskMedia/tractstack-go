@@ -214,7 +214,7 @@ func TestEpinetUpdateClearsBins(t *testing.T) {
 		t.Fatal("the fixture's bins are missing")
 	}
 
-	svc := NewEpinetService(f.tenantCtx.Logger, NewContentMapService(f.tenantCtx.Logger))
+	svc := NewEpinetService(f.tenantCtx.Logger)
 	if err := svc.Update(f.tenantCtx, &content.EpinetNode{ID: "E1", Title: "E1 edited", NodeType: "Epinet"}); err != nil {
 		t.Fatal(err)
 	}
@@ -275,7 +275,7 @@ func TestHotContentListsEveryPage(t *testing.T) {
 	for i := range 12 {
 		pages = append(pages, types.FullContentMapItem{ID: fmt.Sprintf("page%02d", i), Title: "Page", Type: "StoryFragment"})
 	}
-	f.tenantCtx.CacheManager.SetFullContentMap(fixtureTenant, pages)
+	f.tenantCtx.CacheManager.SetFullContentMap(fixtureTenant, pages, f.tenantCtx.CacheManager.ContentVersion(fixtureTenant))
 	f.visitor("V1", nil)
 	f.visitor("V2", nil)
 	for _, page := range pages {

@@ -21,9 +21,8 @@ import (
 
 // ResourceService orchestrates resource operations with cache-first repository pattern
 type ResourceService struct {
-	logger            *logging.ChanneledLogger
-	contentMapService *ContentMapService
-	imageFileService  *ImageFileService
+	logger           *logging.ChanneledLogger
+	imageFileService *ImageFileService
 }
 
 // shopifyStatusField is the optionsPayload key that says whether Shopify still offers a
@@ -38,11 +37,10 @@ const (
 )
 
 // NewResourceService creates a new resource service singleton
-func NewResourceService(logger *logging.ChanneledLogger, contentMapService *ContentMapService, imageFileService *ImageFileService) *ResourceService {
+func NewResourceService(logger *logging.ChanneledLogger, imageFileService *ImageFileService) *ResourceService {
 	return &ResourceService{
-		logger:            logger,
-		contentMapService: contentMapService,
-		imageFileService:  imageFileService,
+		logger:           logger,
+		imageFileService: imageFileService,
 	}
 }
 
@@ -188,13 +186,6 @@ func (s *ResourceService) Create(tenantCtx *tenant.Context, resource *content.Re
 		return fmt.Errorf("failed to create resource %s: %w", resource.ID, err)
 	}
 
-	tenantCtx.CacheManager.SetResource(tenantCtx.TenantID, resource)
-	tenantCtx.CacheManager.AddResourceID(tenantCtx.TenantID, resource.ID)
-	if err := s.contentMapService.RefreshContentMap(tenantCtx, tenantCtx.GetCacheManager()); err != nil {
-		s.logger.Content().Error("Failed to refresh content map after resource creation",
-			"error", err, "resourceId", resource.ID, "tenantId", tenantCtx.TenantID)
-	}
-
 	s.logger.Content().Info("Successfully created resource", "tenantId", tenantCtx.TenantID, "resourceId", resource.ID, "title", resource.Title, "slug", resource.Slug, "duration", time.Since(start))
 	s.logger.Perf().Info("Performance for CreateResource", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "resourceId", resource.ID)
 
@@ -230,12 +221,6 @@ func (s *ResourceService) Update(tenantCtx *tenant.Context, resource *content.Re
 	err = resourceRepo.Update(tenantCtx.TenantID, resource, fileIDs)
 	if err != nil {
 		return fmt.Errorf("failed to update resource %s: %w", resource.ID, err)
-	}
-
-	tenantCtx.CacheManager.SetResource(tenantCtx.TenantID, resource)
-	if err := s.contentMapService.RefreshContentMap(tenantCtx, tenantCtx.GetCacheManager()); err != nil {
-		s.logger.Content().Error("Failed to refresh content map after resource update",
-			"error", err, "resourceId", resource.ID, "tenantId", tenantCtx.TenantID)
 	}
 
 	s.logger.Content().Info("Successfully updated resource", "tenantId", tenantCtx.TenantID, "resourceId", resource.ID, "title", resource.Title, "slug", resource.Slug, "duration", time.Since(start))
@@ -366,14 +351,6 @@ func (s *ResourceService) deleteResourceByID(tenantCtx *tenant.Context, id strin
 				s.logger.Content().Error("Failed to delete associated image file", "error", err, "fileId", fileID, "resourceId", id)
 			}
 		}
-	}
-
-	// Step 4: Invalidate caches.
-	tenantCtx.CacheManager.InvalidateResource(tenantCtx.TenantID, id)
-	tenantCtx.CacheManager.RemoveResourceID(tenantCtx.TenantID, id)
-	if err := s.contentMapService.RefreshContentMap(tenantCtx, tenantCtx.GetCacheManager()); err != nil {
-		s.logger.Content().Error("Failed to refresh content map after resource deletion",
-			"error", err, "resourceId", id, "tenantId", tenantCtx.TenantID)
 	}
 
 	s.logger.Content().Info("Successfully deleted resource", "tenantId", tenantCtx.TenantID, "resourceId", id, "duration", time.Since(start))
@@ -701,10 +678,6 @@ func (s *ResourceService) UpsertShopifyResource(tenantCtx *tenant.Context, resou
 			if err := s.imageFileService.DeleteIfUnused(tenantCtx, fileID); err != nil {
 				s.logger.Content().Warn("Failed to cleanup replaced shopify image", "error", err, "fileId", fileID)
 			}
-		}
-		tenantCtx.CacheManager.SetResource(tenantCtx.TenantID, resource)
-		if err := s.contentMapService.RefreshContentMap(tenantCtx, tenantCtx.GetCacheManager()); err != nil {
-			s.logger.Content().Error("Failed to refresh content map after shopify upsert", "error", err)
 		}
 	}
 

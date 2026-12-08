@@ -57,13 +57,12 @@ func TestDeleteHandlersReturn409OnErrInUse(t *testing.T) {
 		CacheManager: cm,
 		Logger:       logger,
 	}
-	contentMap := services.NewContentMapService(logger)
 	setTenant := func(c *gin.Context) { c.Set("tenant", tenantCtx) }
 	router := gin.New()
-	router.DELETE("/menus/:id", setTenant, NewMenuHandlers(services.NewMenuService(logger, contentMap), logger).DeleteMenu)
-	router.DELETE("/tractstacks/:id", setTenant, NewTractStackHandlers(services.NewTractStackService(logger, contentMap), logger).DeleteTractStack)
-	router.DELETE("/beliefs/:id", setTenant, NewBeliefHandlers(services.NewBeliefService(logger, contentMap), logger).DeleteBelief)
-	router.DELETE("/files/:id", setTenant, NewImageFileHandlers(services.NewImageFileService(logger, contentMap), logger).DeleteFile)
+	router.DELETE("/menus/:id", setTenant, NewMenuHandlers(services.NewMenuService(logger), logger).DeleteMenu)
+	router.DELETE("/tractstacks/:id", setTenant, NewTractStackHandlers(services.NewTractStackService(logger), logger).DeleteTractStack)
+	router.DELETE("/beliefs/:id", setTenant, NewBeliefHandlers(services.NewBeliefService(logger), logger).DeleteBelief)
+	router.DELETE("/files/:id", setTenant, NewImageFileHandlers(services.NewImageFileService(logger), logger).DeleteFile)
 	router.GET("/other", func(c *gin.Context) {
 		if !respondReferenceError(c, fmt.Errorf("failed to delete: %w", sql.ErrConnDone)) {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "kept"})

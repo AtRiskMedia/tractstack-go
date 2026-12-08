@@ -138,7 +138,7 @@ func TestFanOutPanicReturnsError(t *testing.T) {
 	logger := workerTestLogger(t)
 	cacheManager := manager.NewManager(logger)
 	cacheManager.InitializeTenant(workerTestTenant)
-	cacheManager.SetFullContentMap(workerTestTenant, []types.FullContentMapItem{{ID: "sf-1", Type: "StoryFragment"}})
+	cacheManager.SetFullContentMap(workerTestTenant, []types.FullContentMapItem{{ID: "sf-1", Type: "StoryFragment"}}, types.ContentVersion{})
 	tenantCtx := &tenant.Context{TenantID: workerTestTenant, CacheManager: cacheManager, Logger: logger}
 	search := NewSearchService(logger, nil, nil, nil, NewContentMapService(logger))
 

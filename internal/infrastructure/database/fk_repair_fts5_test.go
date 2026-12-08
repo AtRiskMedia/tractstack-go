@@ -133,7 +133,7 @@ func TestRepairContentForeignKeys(t *testing.T) {
 	pages := content.NewStoryFragmentRepository(db, cache, logger, fts.NewService(logger))
 	goneMenu := "gone-menu"
 	page := &entity.StoryFragmentNode{ID: "sf", Title: "Page", Slug: "page", TractStackID: "ts", MenuID: &goneMenu}
-	if err := pages.Update("default", page); err == nil {
+	if err := pages.UpdateComplete("default", page, nil, nil); err == nil {
 		t.Fatal("a save naming a deleted menu passed before the repair")
 	}
 
@@ -167,7 +167,7 @@ func TestRepairContentForeignKeys(t *testing.T) {
 	}
 
 	page.MenuID = nil
-	if err := pages.Update("default", page); err != nil {
+	if err := pages.UpdateComplete("default", page, nil, nil); err != nil {
 		t.Fatalf("page save after the repair: %v", err)
 	}
 }

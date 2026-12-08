@@ -36,6 +36,7 @@ func (r *ImageFileRepository) FindByID(tenantID, id string) (*content.ImageFileN
 		return imageFile, nil
 	}
 
+	since := r.cache.ContentVersion(tenantID)
 	imageFile, err := r.loadFromDB(id)
 	if err != nil {
 		return nil, err
@@ -44,7 +45,7 @@ func (r *ImageFileRepository) FindByID(tenantID, id string) (*content.ImageFileN
 		return nil, nil
 	}
 
-	r.cache.SetFile(tenantID, imageFile)
+	r.cache.SetFile(tenantID, imageFile, since)
 	return imageFile, nil
 }
 
@@ -57,6 +58,7 @@ func (r *ImageFileRepository) FindAll(tenantID string) ([]*content.ImageFileNode
 
 	// --- CACHE MISS FALLBACK ---
 	// 2. Load all IDs from the database.
+	since := r.cache.ContentVersion(tenantID)
 	ids, err := r.loadAllIDsFromDB()
 	if err != nil {
 		return nil, err
@@ -66,7 +68,7 @@ func (r *ImageFileRepository) FindAll(tenantID string) ([]*content.ImageFileNode
 	}
 
 	// 3. Set the master ID list in the cache immediately.
-	r.cache.SetAllFileIDs(tenantID, ids)
+	r.cache.SetAllFileIDs(tenantID, ids, since)
 
 	// 4. Use the robust FindByIDs method to load the actual objects.
 	return r.FindByIDs(tenantID, ids)
@@ -86,13 +88,14 @@ func (r *ImageFileRepository) FindByIDs(tenantID string, ids []string) ([]*conte
 	}
 
 	if len(missingIDs) > 0 {
+		since := r.cache.ContentVersion(tenantID)
 		missingFiles, err := r.loadMultipleFromDB(missingIDs)
 		if err != nil {
 			return nil, err
 		}
 
 		for _, imageFile := range missingFiles {
-			r.cache.SetFile(tenantID, imageFile)
+			r.cache.SetFile(tenantID, imageFile, since)
 			result = append(result, imageFile)
 		}
 	}
@@ -112,6 +115,7 @@ func (r *ImageFileRepository) Store(tenantID string, imageFile *content.ImageFil
 
 	_, err := r.db.ExecContext(ctx, query, imageFile.ID, imageFile.Filename,
 		imageFile.AltDescription, imageFile.Src, imageFile.SrcSet)
+	r.cache.InvalidateFile(tenantID, imageFile.ID) // whatever the answer: a write may land unanswered
 	if err != nil {
 		r.logger.Database().Error("File insert failed", "error", err.Error(), "id", imageFile.ID)
 		return fmt.Errorf("failed to insert file: %w", err)
@@ -122,7 +126,6 @@ func (r *ImageFileRepository) Store(tenantID string, imageFile *content.ImageFil
 	if duration > config.SlowQueryThreshold {
 		r.logger.LogSlowQuery(query, duration, tenantID)
 	}
-	r.cache.SetFile(tenantID, imageFile)
 	return nil
 }
 
@@ -138,9 +141,9 @@ func (r *ImageFileRepository) Delete(tenantID, id string) error {
 		`SELECT p.id, p.title FROM file_panes fp JOIN panes p ON p.id = fp.pane_id WHERE fp.file_id = ? ORDER BY p.title`,
 		`SELECT r.id, r.title FROM file_resources fr JOIN resources r ON r.id = fr.resource_id WHERE fr.file_id = ? ORDER BY r.title`,
 	}, nil)
+	r.cache.InvalidateFile(tenantID, id) // whatever the answer: a write may land unanswered
 	if err != nil {
 		r.logger.Database().Error("File delete failed", "error", err.Error(), "id", id)
-		r.cache.InvalidateFile(tenantID, id) // the write may have landed
 		return fmt.Errorf("failed to delete file: %w", err)
 	}
 

@@ -25,14 +25,17 @@ type StoryFragmentRepository interface {
 	FindByTractStackID(tenantID, tractStackID string) ([]*content.StoryFragmentNode, error)
 	FindAll(tenantID string) ([]*content.StoryFragmentNode, error)
 	FindByIDs(tenantID string, ids []string) ([]*content.StoryFragmentNode, error)
-	Store(tenantID string, storyFragment *content.StoryFragmentNode) error
-	Update(tenantID string, storyFragment *content.StoryFragmentNode) error
+	StoreWithPanes(tenantID string, storyFragment *content.StoryFragmentNode) error
+	UpdateComplete(tenantID string, storyFragment *content.StoryFragmentNode, topics []string, description *string) error
 	Delete(tenantID, id string) error
-	UpdatePaneRelationships(tenantID, storyFragmentID string, paneIDs []string) error
-	UpdateTopics(tenantID, storyFragmentID string, topics []string) error
-	UpdateDescription(tenantID, storyFragmentID string, description *string) error
-	FindIDsByPaneID(paneID string) ([]string, error)
+	FindIDsByPaneIDs(paneIDs []string) ([]string, error)
 	SearchMetadata(tenantID, term string) ([]FTSResult, error)
+}
+
+// PaneWrite is one pane to save, with the markdown made from it.
+type PaneWrite struct {
+	Pane         *content.PaneNode
+	MarkdownBody string
 }
 
 // PaneRepository defines the persistence interface for Pane nodes, including content search and markdown handling.
@@ -42,9 +45,7 @@ type PaneRepository interface {
 	FindByIDs(tenantID string, ids []string) ([]*content.PaneNode, error)
 	FindAll(tenantID string) ([]*content.PaneNode, error)
 	FindContext(tenantID string) ([]*content.PaneNode, error)
-	Store(tenantID string, pane *content.PaneNode, markdownBody string) error
-	Update(tenantID string, pane *content.PaneNode, markdownBody string) error
-	Delete(tenantID, id string) error
+	SaveMany(tenantID string, writes []PaneWrite) error
 	DeleteMany(tenantID string, ids []string) error
 	UpdateFilePaneRelationships(tenantID string, relationships map[string][]string) error
 	SearchMarkdownContent(tenantID, searchTerm string) ([]string, error)

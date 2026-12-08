@@ -6,6 +6,7 @@ package tursoretry
 
 import (
 	"context"
+	"database/sql"
 	"database/sql/driver"
 	"errors"
 	"io"
@@ -96,13 +97,18 @@ func (c *conn) Begin() (driver.Tx, error) {
 	return c.BeginTx(context.Background(), driver.TxOptions{})
 }
 
+// BeginTx takes the write lock at once, as SQLiteDSN does. The libsql driver's plain BEGIN
+// takes it at the first write, which fails when another transaction committed since the
+// first read.
 func (c *conn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
-	inner, err := c.httpConn.BeginTx(ctx, opts)
-	if err != nil {
+	if opts.ReadOnly || opts.Isolation != driver.IsolationLevel(sql.LevelDefault) {
+		return nil, errors.New("a Turso transaction takes no options")
+	}
+	if _, err := c.httpConn.ExecContext(ctx, "BEGIN IMMEDIATE", nil); err != nil {
 		return nil, retryable(err)
 	}
 	c.inTx = true
-	return &tx{Tx: inner, conn: c, ctx: ctx}, nil
+	return &tx{conn: c, ctx: ctx}, nil
 }
 
 func (c *conn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
@@ -146,7 +152,6 @@ var rollbackTimeout = 5 * time.Second
 // tx ends a transaction itself, because the libsql transaction sends COMMIT and ROLLBACK
 // without a context.
 type tx struct {
-	driver.Tx
 	conn *conn
 	ctx  context.Context
 }

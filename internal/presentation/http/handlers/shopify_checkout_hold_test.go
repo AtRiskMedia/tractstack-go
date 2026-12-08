@@ -64,7 +64,7 @@ func newCheckoutHoldSite(t *testing.T) *checkoutHoldSite {
 	base.tenantCtx.Config.ShopifyAPIVersion = "2026-10"
 
 	logger := base.tenantCtx.Logger
-	bookingService := services.NewBookingService(logger, services.NewResourceService(logger, nil, nil), nil, services.NewGoogleCalendarService(logger, nil, nil))
+	bookingService := services.NewBookingService(logger, services.NewResourceService(logger, nil), nil, services.NewGoogleCalendarService(logger, nil, nil))
 	h := NewShopifyHandlers(services.NewShopifyService(logger, nil, nil), nil, bookingService, nil, logger)
 	bh := NewBookingHandlers(bookingService, logger)
 	router := gin.New()

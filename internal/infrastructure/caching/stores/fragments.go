@@ -102,8 +102,20 @@ func (fs *FragmentsStore) GetHTMLChunk(tenantID, paneID string, variant types.Pa
 	return chunk, true
 }
 
-// SetHTMLChunk stores an HTML chunk with dependencies
-func (fs *FragmentsStore) SetHTMLChunk(tenantID, paneID string, variant types.PaneVariant, html string, dependsOn []string) {
+// HTMLChunkVersion is taken before a render loads its pane, and handed to SetHTMLChunk.
+func (fs *FragmentsStore) HTMLChunkVersion(tenantID string) uint64 {
+	cache, exists := fs.GetTenantCache(tenantID)
+	if !exists {
+		return 0
+	}
+	cache.Mu.RLock()
+	defer cache.Mu.RUnlock()
+	return cache.Version
+}
+
+// SetHTMLChunk stores an HTML chunk with dependencies, unless a pane was written since the
+// render began.
+func (fs *FragmentsStore) SetHTMLChunk(tenantID, paneID string, variant types.PaneVariant, html string, dependsOn []string, since uint64) {
 	start := time.Now()
 	cache, exists := fs.GetTenantCache(tenantID)
 	if !exists {
@@ -113,6 +125,9 @@ func (fs *FragmentsStore) SetHTMLChunk(tenantID, paneID string, variant types.Pa
 
 	cache.Mu.Lock()
 	defer cache.Mu.Unlock()
+	if cache.Version != since {
+		return
+	}
 
 	chunkKey := fs.BuildChunkKey(paneID, variant)
 
@@ -204,6 +219,8 @@ func (fs *FragmentsStore) InvalidateByDependency(tenantID, dependencyID string) 
 	cache.Mu.Lock()
 	defer cache.Mu.Unlock()
 
+	cache.Version++
+
 	// Get all chunk keys that depend on this dependency
 	dependentKeys, exists := cache.Deps[dependencyID]
 	if !exists {
@@ -263,63 +280,6 @@ func (fs *FragmentsStore) cleanupOrphanedDependencies(cache *types.TenantHTMLChu
 	}
 }
 
-// InvalidateByPattern invalidates HTML chunks matching a pattern
-func (fs *FragmentsStore) InvalidateByPattern(tenantID, pattern string) {
-	start := time.Now()
-	cache, exists := fs.GetTenantCache(tenantID)
-	if !exists {
-		if fs.logger != nil {
-			fs.logger.Cache().Debug("Cache operation", "operation", "invalidate_by_pattern", "tenantId", tenantID, "pattern", pattern, "reason", "tenant_not_initialized", "duration", time.Since(start))
-		}
-		return
-	}
-
-	cache.Mu.Lock()
-	defer cache.Mu.Unlock()
-
-	keysToDelete := make([]string, 0)
-
-	// Find chunks matching pattern
-	for chunkKey := range cache.Chunks {
-		if fs.matchesPattern(chunkKey, pattern) {
-			keysToDelete = append(keysToDelete, chunkKey)
-		}
-	}
-
-	if fs.logger != nil {
-		fs.logger.Cache().Debug("Invalidating chunks by pattern", "tenantId", tenantID, "pattern", pattern, "matchingChunks", len(keysToDelete))
-	}
-
-	// Delete matching chunks
-	for _, chunkKey := range keysToDelete {
-		delete(cache.Chunks, chunkKey)
-	}
-
-	// Clean up dependency mappings
-	fs.cleanupOrphanedDependencies(cache, keysToDelete)
-
-	if fs.logger != nil {
-		fs.logger.Cache().Info("Cache invalidation by pattern completed", "tenantId", tenantID, "pattern", pattern, "invalidated", len(keysToDelete), "duration", time.Since(start))
-	}
-}
-
-// matchesPattern checks if a chunk key matches the given pattern
-func (fs *FragmentsStore) matchesPattern(chunkKey, pattern string) bool {
-	// Simple pattern matching - extend as needed
-	if pattern == "*" {
-		return true
-	}
-
-	// Pattern like "paneID:*" matches all variants of a pane
-	if len(pattern) > 2 && pattern[len(pattern)-2:] == ":*" {
-		panePrefix := pattern[:len(pattern)-1] // Remove the "*"
-		return len(chunkKey) >= len(panePrefix) && chunkKey[:len(panePrefix)] == panePrefix
-	}
-
-	// Exact match
-	return chunkKey == pattern
-}
-
 // =============================================================================
 // Cache Management Operations
 // =============================================================================
@@ -344,6 +304,8 @@ func (fs *FragmentsStore) InvalidateHTMLChunkCache(tenantID string) {
 	if fs.logger != nil {
 		fs.logger.Cache().Debug("Invalidating all HTML chunks", "tenantId", tenantID, "chunks", chunksCount, "dependencies", depsCount)
 	}
+
+	cache.Version++
 
 	// Clear all chunks and dependencies
 	cache.Chunks = make(map[string]*types.HTMLChunk)

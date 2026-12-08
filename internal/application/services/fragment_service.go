@@ -26,6 +26,7 @@ type FragmentService struct {
 	beliefEvaluationService *BeliefEvaluationService
 	logger                  *logging.ChanneledLogger
 	buttonRenderer          *templates.UnsetButtonRenderer
+	registries              *BeliefRegistryService
 }
 
 // NewFragmentService creates a new fragment service
@@ -42,6 +43,7 @@ func NewFragmentService(
 		beliefEvaluationService: beliefEvaluationService,
 		logger:                  logger,
 		buttonRenderer:          buttonRenderer,
+		registries:              NewBeliefRegistryService(logger),
 	}
 }
 
@@ -53,6 +55,7 @@ func (s *FragmentService) GenerateFragment(
 	s.logger.Content().Debug("GENERATE FRAGMENT START", "paneId", paneID, "sessionId", sessionID, "storyfragmentId", storyfragmentID)
 
 	// Step 1: Load the essential static data for the pane.
+	since := tenantCtx.CacheManager.HTMLChunkVersion(tenantCtx.TenantID) // before the pane is read
 	paneRepo := tenantCtx.PaneRepo()
 	pane, err := paneRepo.FindByID(tenantCtx.TenantID, paneID)
 	if err != nil || pane == nil {
@@ -62,18 +65,20 @@ func (s *FragmentService) GenerateFragment(
 	// Early exit for context panes - they never need belief/personalization logic.
 	if pane.IsContextPane {
 		s.logger.Content().Debug("Context pane detected, using static generation", "paneId", paneID)
-		return s.getCachedOrGenerateHTML(tenantCtx, pane)
+		return s.getCachedOrGenerateHTML(tenantCtx, pane, since)
 	}
 
 	// For non-context panes, we need a storyfragmentID to check for widgets.
 	if storyfragmentID == "" {
 		s.logger.Content().Debug("No storyfragmentID provided, using static generation", "paneId", paneID)
-		return s.getCachedOrGenerateHTML(tenantCtx, pane)
+		return s.getCachedOrGenerateHTML(tenantCtx, pane, since)
 	}
 
 	// Get the belief registry to check for widgets.
-	cacheManager := tenantCtx.CacheManager
-	beliefRegistry, hasRegistry := cacheManager.GetStoryfragmentBeliefRegistry(tenantCtx.TenantID, storyfragmentID)
+	beliefRegistry, err := s.registries.Of(tenantCtx, storyfragmentID)
+	if err != nil {
+		return "", err
+	}
 
 	var htmlContent string
 
@@ -87,14 +92,14 @@ func (s *FragmentService) GenerateFragment(
 	} else {
 		// Otherwise, it's safe to use the fast, cached, non-personalized version.
 		s.logger.Content().Debug("No personalization required. Using cached base HTML.", "paneId", paneID)
-		htmlContent, err = s.getCachedOrGenerateHTML(tenantCtx, pane)
+		htmlContent, err = s.getCachedOrGenerateHTML(tenantCtx, pane, since)
 		if err != nil {
 			return "", fmt.Errorf("failed to get cached HTML: %w", err)
 		}
 	}
 
 	// Finally, apply the visibility wrapper.
-	if hasRegistry && beliefRegistry != nil {
+	if beliefRegistry != nil {
 		htmlContent = s.applyBeliefVisibility(tenantCtx, htmlContent, paneID, sessionID, storyfragmentID, beliefRegistry)
 	}
 
@@ -113,8 +118,11 @@ func (s *FragmentService) GenerateFragmentBatch(
 	errors := make(map[string]string)
 
 	// Get belief registry once for all panes
-	cacheManager := tenantCtx.CacheManager
-	beliefRegistry, hasRegistry := cacheManager.GetStoryfragmentBeliefRegistry(tenantCtx.TenantID, storyfragmentID)
+	beliefRegistry, err := s.registries.Of(tenantCtx, storyfragmentID)
+	if err != nil {
+		return nil, nil, err
+	}
+	hasRegistry := beliefRegistry != nil
 
 	s.logger.Content().Debug("🔍 BATCH BELIEF REGISTRY",
 		"hasRegistry", hasRegistry,
@@ -159,6 +167,7 @@ func (s *FragmentService) generateSingleFragment(
 	widgetCtx *widgets.WidgetContext,
 ) (string, error) {
 	// Load pane
+	since := tenantCtx.CacheManager.HTMLChunkVersion(tenantCtx.TenantID) // before the pane is read
 	paneRepo := tenantCtx.PaneRepo()
 	pane, err := paneRepo.FindByID(tenantCtx.TenantID, paneID)
 	if err != nil {
@@ -178,7 +187,7 @@ func (s *FragmentService) generateSingleFragment(
 	} else {
 		s.logger.Content().Debug("🔍 BATCH USING CACHED HTML", "paneId", paneID)
 		// Use the fast, cached, non-personalized version
-		htmlContent, err = s.getCachedOrGenerateHTML(tenantCtx, pane)
+		htmlContent, err = s.getCachedOrGenerateHTML(tenantCtx, pane, since)
 		if err != nil {
 			return "", fmt.Errorf("failed to get cached HTML: %w", err)
 		}
@@ -220,7 +229,7 @@ func (s *FragmentService) shouldBypassCacheForWidgets(
 }
 
 // getCachedOrGenerateHTML handles cache-first HTML generation
-func (s *FragmentService) getCachedOrGenerateHTML(tenantCtx *tenant.Context, pane *content.PaneNode) (string, error) {
+func (s *FragmentService) getCachedOrGenerateHTML(tenantCtx *tenant.Context, pane *content.PaneNode, since uint64) (string, error) {
 	cacheManager := tenantCtx.CacheManager
 	variant := types.PaneVariant{
 		BeliefMode:      "default",
@@ -258,7 +267,7 @@ func (s *FragmentService) getCachedOrGenerateHTML(tenantCtx *tenant.Context, pan
 		}
 	}
 
-	cacheManager.SetHTMLChunk(tenantCtx.TenantID, pane.ID, variant, htmlContent, dependencies)
+	cacheManager.SetHTMLChunk(tenantCtx.TenantID, pane.ID, variant, htmlContent, dependencies, since)
 	s.logger.Content().Debug("🔍 HTML CACHED", "paneId", pane.ID, "dependencies", dependencies)
 
 	return htmlContent, nil
