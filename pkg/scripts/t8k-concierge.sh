@@ -248,6 +248,29 @@ prune_jobs() {
   done
 }
 
+# The build stamp is compiled into the release, so it is written before the build. The
+# file also tells Go which build is live: until the release is swapped in, the previous
+# stamp is kept here and put back when the build fails or the concierge is stopped.
+STAMP_FILE=""
+STAMP_PREVIOUS=""
+
+# Replaced whole (temp file, then rename), so Go never reads half of it.
+write_stamp() {
+  printf '%s\n' "$2" >"$1.tmp.$$" && mv -f "$1.tmp.$$" "$1"
+}
+
+restore_stamp() {
+  if [[ -z "$STAMP_FILE" ]]; then
+    return 0
+  fi
+  if [[ -n "$STAMP_PREVIOUS" ]]; then
+    write_stamp "$STAMP_FILE" "$STAMP_PREVIOUS"
+  else
+    rm -f "$STAMP_FILE"
+  fi
+  STAMP_FILE=""
+}
+
 # Shared out-of-place Astro release build (both rebuild-frontend and build)
 # Usage: build_astro_release <release-name> <stamp-id>
 # Sets BUILD_WHITELIST_FAILED=1 on whitelist extract failure (non-fatal).
@@ -276,11 +299,21 @@ build_astro_release() {
   mkdir -p src/generated releases
   local built_at
   built_at=$(iso_now)
-  # Same ISO for stamp (written only after swap) and job records.
+  # Same ISO for stamp and job records.
   JOB_BUILT_AT="$built_at"
 
+  local stamp_file="$astro_src_dir/src/generated/buildStamp.ts"
+  STAMP_PREVIOUS=$(cat "$stamp_file" 2>/dev/null || true)
+  STAMP_FILE="$stamp_file"
+  if ! write_stamp "$stamp_file" "export const buildStamp = { jobId: '${stamp_id}', builtAt: '${built_at}' };"; then
+    log_error "Could not write the build stamp: $stamp_file"
+    restore_stamp
+    return 1
+  fi
+
   if ! run_logged pnpm build --outDir "releases/${release_name}"; then
-    log_error "Astro build failed (symlink left unchanged; stamp unchanged)"
+    restore_stamp
+    log_error "Astro build failed (symlink left unchanged; stamp put back)"
     return 1
   fi
 
@@ -289,17 +322,15 @@ build_astro_release() {
   fi
 
   if [[ ! -f "$release_dir/server/entry.mjs" ]]; then
-    log_error "Release entry missing: $release_dir/server/entry.mjs (symlink left unchanged; stamp unchanged)"
+    restore_stamp
+    log_error "Release entry missing: $release_dir/server/entry.mjs (symlink left unchanged; stamp put back)"
     return 1
   fi
 
   ln -sfn "releases/${release_name}" dist.tmp && mv -Tf dist.tmp dist
+  # The new release is live, and so is its stamp.
+  STAMP_FILE=""
   log "Swapped dist → releases/${release_name}"
-
-  # Stamp only after a successful swap so failed builds leave prior "current" intact.
-  cat >src/generated/buildStamp.ts <<EOF
-export const buildStamp = { jobId: '${stamp_id}', builtAt: '${built_at}' };
-EOF
 
   log "Extracting Tailwind whitelist from built assets..."
   local astro_dist_dir="$astro_src_dir/dist"
@@ -583,7 +614,7 @@ start_heartbeat() {
     done
   ) &
   HEARTBEAT_PID=$!
-  trap 'kill "$HEARTBEAT_PID" 2>/dev/null || true' EXIT
+  trap 'kill "$HEARTBEAT_PID" 2>/dev/null || true; restore_stamp' EXIT
 }
 
 # Main function
