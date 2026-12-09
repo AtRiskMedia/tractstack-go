@@ -124,6 +124,11 @@ func parseNodeID(nodeID string) (analyticsNode, bool) {
 	return analyticsNode{}, false
 }
 
+// knownVisitorsQuery reads the fingerprints linked to a lead through
+// idx_fingerprints_lead_id. SQLite scans the whole table for lead_id IS NOT NULL; a
+// comparison is never true for NULL, so this finds the same rows.
+const knownVisitorsQuery = `SELECT id FROM fingerprints WHERE lead_id > ''`
+
 // knownVisitors returns the set of fingerprint ids that are linked to a lead now.
 // It is the one source of known status for every analytics answer. The set is read
 // from the database at most once per tenant per current-hour TTL and kept in the
@@ -138,7 +143,7 @@ func knownVisitors(tenantCtx *tenant.Context, now time.Time) (map[string]struct{
 		}
 	}
 
-	rows, err := tenantCtx.Database.Conn.QueryContext(ctx, `SELECT id FROM fingerprints WHERE lead_id IS NOT NULL`)
+	rows, err := tenantCtx.Database.Conn.QueryContext(ctx, knownVisitorsQuery)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read known visitors: %w", err)
 	}
