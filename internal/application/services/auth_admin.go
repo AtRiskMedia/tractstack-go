@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"net/url"
 	"strings"
 	"time"
 
@@ -160,28 +161,14 @@ func (a *AuthService) ValidateTokenWithRolesPrincipal(tokenString string, tenant
 		return nil, false
 	}
 
-	sub, _ := claims["sub"].(string)
-	if sub == "sysop" {
-		return &AdminPrincipal{
-			Sub:      "sysop",
-			Username: "admin",
-			Role:     "admin",
-			IsMain:   true,
-		}, true
+	// Every token this code mints carries exp, sub and tv; the parser checks exp only
+	// when present. These are refused before any account lookup.
+	if _, hasExp := claims["exp"]; !hasExp {
+		return nil, false
 	}
-
-	// Pre-cutover cookies: no sub
-	if sub == "" {
-		if tokenRole == "editor" {
-			return nil, false
-		}
-		if tokenRole == "admin" {
-			main, err := tenantCtx.AdminRepo().FindMain()
-			if err != nil || main == nil {
-				return &AdminPrincipal{Role: "admin", IsMain: true, Username: "admin"}, true
-			}
-			return principalFromAdmin(main, tenantCtx.Config.AdminPasswordHash), true
-		}
+	sub, _ := claims["sub"].(string)
+	claimTV, _ := claims["tv"].(string)
+	if sub == "" || claimTV == "" {
 		return nil, false
 	}
 
@@ -193,8 +180,7 @@ func (a *AuthService) ValidateTokenWithRolesPrincipal(tokenString string, tenant
 		return nil, false
 	}
 	p := principalFromAdmin(admin, tenantCtx.Config.AdminPasswordHash)
-	claimTV, _ := claims["tv"].(string)
-	if claimTV != "" && claimTV != p.TokenVersion {
+	if claimTV != p.TokenVersion {
 		return nil, false
 	}
 	return p, true
@@ -224,20 +210,29 @@ func (a *AuthService) InvalidateAdminPrincipalCache(tenantCtx *tenant.Context, a
 	if tenantCtx.CacheManager == nil {
 		return
 	}
-	// Overwrite with expired empty by setting zero TTL entry via short TTL nil — use Set with past by storing sentinel
-	tenantCtx.CacheManager.SetGenericWithTTL(tenantCtx.TenantID, "admin_principal:"+adminID, (*domainUser.Admin)(nil), time.Nanosecond)
+	tenantCtx.CacheManager.DeleteGeneric(tenantCtx.TenantID, "admin_principal:"+adminID)
 }
 
 // MintTokenForPrincipal re-mints a JWT for an existing principal (refresh / after password change).
 func (a *AuthService) MintTokenForPrincipal(p *AdminPrincipal, tenantCtx *tenant.Context) (string, error) {
 	// Reload row for fresh mcp/tv when sub is a real admin id
-	if p.Sub != "" && p.Sub != "sysop" {
+	if p.Sub != "" {
 		admin, err := tenantCtx.AdminRepo().FindByID(p.Sub)
 		if err == nil && admin != nil {
 			p = principalFromAdmin(admin, tenantCtx.Config.AdminPasswordHash)
 		}
 	}
 	return a.mintAdminToken(p, tenantCtx)
+}
+
+// ownPasswordMatches checks an account's own password: the main admin's against the
+// tenant's stored admin hash, any other account's against its row.
+func ownPasswordMatches(admin *domainUser.Admin, password string, tenantCtx *tenant.Context) bool {
+	hash := admin.PasswordHash
+	if admin.IsMain {
+		hash = tenantCtx.Config.AdminPasswordHash
+	}
+	return bcrypt.CompareHashAndPassword([]byte(hash), []byte(password)) == nil
 }
 
 // ChangeOwnPassword changes the caller's password.
@@ -250,29 +245,26 @@ func (a *AuthService) ChangeOwnPassword(p *AdminPrincipal, current, next string,
 		return "", fmt.Errorf("account not found")
 	}
 
+	if !ownPasswordMatches(admin, current, tenantCtx) {
+		return "", fmt.Errorf("current password is incorrect")
+	}
 	if admin.IsMain {
-		if bcrypt.CompareHashAndPassword([]byte(tenantCtx.Config.AdminPasswordHash), []byte(current)) != nil {
-			return "", fmt.Errorf("current password is incorrect")
-		}
 		if a.configService == nil {
 			return "", fmt.Errorf("config service unavailable")
 		}
-		req := &AdvancedConfigUpdateRequest{AdminPassword: next}
-		if err := a.configService.ProcessAdvancedConfigUpdate(req, tenantCtx); err != nil {
-			return "", err
-		}
-		if err := a.configService.SaveAdvancedConfig(tenantCtx); err != nil {
+		updated, err := a.configService.UpdateAdvanced(tenantCtx, func(cfg *tenant.Config) error {
+			return a.configService.SetMainAdminPassword(cfg, next)
+		})
+		if err != nil {
 			return "", err
 		}
 		a.InvalidateAdminPrincipalCache(tenantCtx, admin.ID)
-		np := principalFromAdmin(admin, tenantCtx.Config.AdminPasswordHash)
+		// The new hash is in the stored config; this request's context keeps the old one.
+		np := principalFromAdmin(admin, updated.AdminPasswordHash)
 		np.MustChangePassword = false
 		return a.mintAdminToken(np, tenantCtx)
 	}
 
-	if bcrypt.CompareHashAndPassword([]byte(admin.PasswordHash), []byte(current)) != nil {
-		return "", fmt.Errorf("current password is incorrect")
-	}
 	hashed, err := bcrypt.GenerateFromPassword([]byte(next), bcrypt.DefaultCost)
 	if err != nil {
 		return "", err
@@ -316,13 +308,12 @@ func (a *AuthService) RequestPasswordReset(email string, tenantCtx *tenant.Conte
 	if err := tenantCtx.AdminTokenRepo().Store(tok); err != nil {
 		return
 	}
-	base := resetLinkBase(tenantCtx)
+	base := TenantSiteBase(tenantCtx)
 	if base == "" {
 		return
 	}
-	resetURL := fmt.Sprintf("%s/storykeep/reset?token=%s", strings.TrimRight(base, "/"), raw)
-	_ = a.emailWorker.Enqueue(EmailJob{
-		TenantID:     tenantCtx.TenantID,
+	resetURL := fmt.Sprintf("%s/storykeep/reset?token=%s", base, raw)
+	if err := a.emailWorker.Enqueue(tenantCtx, EmailJob{
 		To:           []string{admin.Email},
 		Category:     "system",
 		TemplateName: "admin-password-reset",
@@ -331,22 +322,58 @@ func (a *AuthService) RequestPasswordReset(email string, tenantCtx *tenant.Conte
 			"ResetURL":       resetURL,
 			"ExpiresMinutes": int(passwordResetTTL.Minutes()),
 		},
-	})
+	}); err != nil {
+		a.logger.Auth().Error("Failed to queue password reset email", "tenantId", tenantCtx.TenantID, "error", err)
+	}
 }
 
-func resetLinkBase(tenantCtx *tenant.Context) string {
-	if tenantCtx.Config.BrandConfig != nil && tenantCtx.Config.BrandConfig.SiteURL != "" {
-		return tenantCtx.Config.BrandConfig.SiteURL
+// TenantSiteBase is the base of every link the server emails (password reset, lead
+// activation, email templates). When the tenant has registered hosts (not "*", not
+// localhost or 127.0.0.1), SITE_URL is used only if its host is one of them, else
+// https://<first such host>. With no registered host (self-host and dev installs,
+// "*"), SITE_URL as stored, which only the main admin can set. Otherwise "", and
+// callers send no link. It never falls back to a host the tenant does not own.
+func TenantSiteBase(tenantCtx *tenant.Context) string {
+	siteURL := ""
+	if tenantCtx.Config != nil && tenantCtx.Config.BrandConfig != nil {
+		siteURL = strings.TrimRight(strings.TrimSpace(tenantCtx.Config.BrandConfig.SiteURL), "/")
 	}
-	for _, d := range tenantCtx.Domains {
-		if d != "" && d != "*" && !strings.HasPrefix(d, "localhost") && !strings.HasPrefix(d, "127.0.0.1") {
-			if strings.HasPrefix(d, "http://") || strings.HasPrefix(d, "https://") {
-				return d
-			}
-			return "https://" + d
+	hosts := registeredHosts(tenantCtx.Domains)
+	if len(hosts) == 0 {
+		return siteURL
+	}
+	if siteURL != "" {
+		if u, err := url.Parse(siteURL); err == nil && containsString(hosts, strings.ToLower(u.Hostname())) {
+			return siteURL
 		}
 	}
-	return ""
+	return "https://" + hosts[0]
+}
+
+// registeredHosts returns the lower-case host of each registered domain, skipping "*",
+// localhost and 127.0.0.1. An entry may carry a scheme and port
+// ("http://localhost:4321").
+func registeredHosts(domains []string) []string {
+	var hosts []string
+	for _, d := range domains {
+		d = strings.TrimSpace(d)
+		if d == "" || d == "*" {
+			continue
+		}
+		if !strings.Contains(d, "://") {
+			d = "https://" + d
+		}
+		u, err := url.Parse(d)
+		if err != nil {
+			continue
+		}
+		host := strings.ToLower(u.Hostname())
+		if host == "" || host == "localhost" || host == "127.0.0.1" {
+			continue
+		}
+		hosts = append(hosts, host)
+	}
+	return hosts
 }
 
 // PasswordTokenStatus returns whether a raw reset token is valid.
@@ -378,11 +405,9 @@ func (a *AuthService) ConsumePasswordReset(raw, newPassword string, tenantCtx *t
 		if a.configService == nil {
 			return fmt.Errorf("config service unavailable")
 		}
-		req := &AdvancedConfigUpdateRequest{AdminPassword: newPassword}
-		if err := a.configService.ProcessAdvancedConfigUpdate(req, tenantCtx); err != nil {
-			return err
-		}
-		if err := a.configService.SaveAdvancedConfig(tenantCtx); err != nil {
+		if _, err := a.configService.UpdateAdvanced(tenantCtx, func(cfg *tenant.Config) error {
+			return a.configService.SetMainAdminPassword(cfg, newPassword)
+		}); err != nil {
 			return err
 		}
 	} else {

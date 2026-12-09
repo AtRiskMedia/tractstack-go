@@ -2,6 +2,7 @@
 package routes
 
 import (
+	"context"
 	"net/http"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/application/container"
@@ -13,41 +14,31 @@ import (
 )
 
 // SetupRoutes configures all HTTP routes and middleware with dependency injection.
-func SetupRoutes(container *container.Container) *gin.Engine {
+// streamCtx is cancelled when the server shuts down; it ends the open streams.
+func SetupRoutes(container *container.Container, streamCtx context.Context) *gin.Engine {
 	r := gin.Default()
+	// No proxy sits in front of Go, so X-Forwarded-For and X-Real-IP are never trusted
+	// and ClientIP() is the connection's own address.
+	if err := r.SetTrustedProxies(nil); err != nil {
+		container.Logger.System().Error("Failed to clear trusted proxies", "error", err.Error())
+	}
+	r.MaxMultipartMemory = defaultBodyCap
 
 	r.Use(middleware.CORSMiddleware(container.TenantManager))
+	// Registered before any route, so every route gets it; after CORS, so a 413 keeps
+	// the CORS headers and the browser can read it.
+	r.Use(middleware.BodyLimit(container.Logger, defaultBodyCap, bodyCaps))
 
 	// Serve static SysOp dashboard files from the /sysop URL.
 	r.Static("/sysop", "web/sysop")
 	r.StaticFile("/favicon.ico", "web/sysop/favicon.ico")
 
 	sysopHandlers := handlers.NewSysOpHandlers(container)
-	multiTenantHandlers := handlers.NewMultiTenantHandlers(container.MultiTenantService, container.Logger, container.PerfTracker)
+	multiTenantHandlers := handlers.NewMultiTenantHandlers(container.MultiTenantService, container.Logger)
 
 	r.GET("/health", func(c *gin.Context) {
 		c.JSON(200, gin.H{"status": "alive"})
 	})
-
-	sysopAPI := r.Group("/api/sysop")
-	{
-		sysopAPI.GET("/auth", sysopHandlers.AuthCheck)
-		sysopAPI.POST("/login", sysopHandlers.Login)
-
-		// SysOp Authenticated endpoints
-		sysopAPI.Use(sysopHandlers.SysOpAuthMiddleware())
-		{
-			sysopAPI.GET("/tenants", sysopHandlers.GetTenants)
-			sysopAPI.GET("/activity", sysopHandlers.GetActivityMetrics)
-			sysopAPI.POST("/tenant-token", sysopHandlers.GetTenantToken)
-			sysopAPI.GET("/logs/levels", sysopHandlers.GetLogLevels)
-			sysopAPI.POST("/logs/levels", sysopHandlers.SetLogLevel)
-			sysopAPI.GET("/orphan-analysis", sysopHandlers.GetOrphanAnalysis)
-			sysopAPI.GET("/ws/session-map", sysopHandlers.HandleSessionMapStream)
-			sysopAPI.GET("/graph", sysopHandlers.GetActivityGraph)
-		}
-	}
-	r.GET("/sysop-logs/stream", sysopHandlers.StreamLogs)
 
 	// Multi-tenant provisioning routes (conditional)
 	if config.EnableMultiTenant {
@@ -67,14 +58,15 @@ func SetupRoutes(container *container.Container) *gin.Engine {
 	r.GET("/api/v1/resolve-domain", multiTenantHandlers.HandleResolveDomain)
 
 	hooksAPI := r.Group("/api/v1/hooks")
-	hooksAPI.Use(middleware.TenantMiddleware(container.TenantManager, container.PerfTracker))
+	hooksAPI.Use(middleware.TenantMiddleware(container.TenantManager))
 
 	// API routes with tenant middleware
 	api := r.Group("/api/v1")
-	api.Use(middleware.TenantMiddleware(container.TenantManager, container.PerfTracker))
-	api.Use(middleware.DomainValidationMiddleware(container.TenantManager))
+	api.Use(middleware.TenantMiddleware(container.TenantManager))
+	// After the tenant is resolved and before any route's own auth: an Origin must be the tenant's.
+	api.Use(middleware.TenantOriginMiddleware(container.Logger))
 
-	registerTenantRoutes(hooksAPI, api, container, sysopHandlers, multiTenantHandlers)
+	registerTenantRoutes(hooksAPI, api, container, sysopHandlers, multiTenantHandlers, streamCtx)
 
 	// Serve index.html for unmatched routes
 	r.NoRoute(func(c *gin.Context) {
@@ -92,19 +84,20 @@ func registerTenantRoutes(
 	container *container.Container,
 	sysopHandlers *handlers.SysOpHandlers,
 	multiTenantHandlers *handlers.MultiTenantHandlers,
+	streamCtx context.Context,
 ) {
-	menuHandlers := handlers.NewMenuHandlers(container.MenuService, container.Logger, container.PerfTracker)
-	paneHandlers := handlers.NewPaneHandlers(container.PaneService, container.Logger, container.PerfTracker)
-	resourceHandlers := handlers.NewResourceHandlers(container.ResourceService, container.ImageFileService, container.Logger, container.PerfTracker)
-	storyFragmentHandlers := handlers.NewStoryFragmentHandlers(container.StoryFragmentService, container.FragmentService, container.BeliefRegistryService, container.Logger, container.PerfTracker)
-	tractStackHandlers := handlers.NewTractStackHandlers(container.TractStackService, container.Logger, container.PerfTracker)
-	beliefHandlers := handlers.NewBeliefHandlers(container.BeliefService, container.Logger, container.PerfTracker)
-	imageFileHandlers := handlers.NewImageFileHandlers(container.ImageFileService, container.Logger, container.PerfTracker)
-	epinetHandlers := handlers.NewEpinetHandlers(container.EpinetService, container.Logger, container.PerfTracker)
-	contentMapHandlers := handlers.NewContentMapHandlers(container.ContentMapService, container.Logger, container.PerfTracker)
-	orphanHandlers := handlers.NewOrphanAnalysisHandlers(container.OrphanAnalysisService, container.Logger, container.PerfTracker)
-	configHandlers := handlers.NewConfigHandlers(container.ConfigService, container.BunnyService, container.Logger, container.PerfTracker)
-	fragmentHandlers := handlers.NewFragmentHandlers(container.FragmentService, container.Logger, container.PerfTracker)
+	menuHandlers := handlers.NewMenuHandlers(container.MenuService, container.Logger)
+	paneHandlers := handlers.NewPaneHandlers(container.PaneService, container.Logger)
+	resourceHandlers := handlers.NewResourceHandlers(container.ResourceService, container.ImageFileService, container.Logger)
+	storyFragmentHandlers := handlers.NewStoryFragmentHandlers(container.StoryFragmentService, container.FragmentService, container.BeliefRegistryService, container.Logger)
+	tractStackHandlers := handlers.NewTractStackHandlers(container.TractStackService, container.Logger)
+	beliefHandlers := handlers.NewBeliefHandlers(container.BeliefService, container.Logger)
+	imageFileHandlers := handlers.NewImageFileHandlers(container.ImageFileService, container.Logger)
+	epinetHandlers := handlers.NewEpinetHandlers(container.EpinetService, container.Logger)
+	contentMapHandlers := handlers.NewContentMapHandlers(container.ContentMapService, container.Logger)
+	orphanHandlers := handlers.NewOrphanAnalysisHandlers(container.OrphanAnalysisService, container.Logger)
+	configHandlers := handlers.NewConfigHandlers(container.ConfigService, container.BunnyService, container.Logger)
+	fragmentHandlers := handlers.NewFragmentHandlers(container.FragmentService, container.Logger)
 	analyticsHandlers := handlers.NewAnalyticsHandlers(
 		container.AnalyticsService,
 		container.DashboardAnalyticsService,
@@ -114,49 +107,45 @@ func registerTenantRoutes(
 		container.WarmingService,
 		container.TenantManager,
 		container.Logger,
-		container.PerfTracker,
 	)
-	authHandlers := handlers.NewAuthHandlers(container.AuthService, container.Logger, container.PerfTracker)
-	adminAccountHandlers := handlers.NewAdminAccountHandlers(container.AdminAccountService, container.Logger, container.PerfTracker)
-	visitHandlers := handlers.NewVisitHandlers(container.SessionService, container.AuthService, container.Broadcaster, container.Logger, container.PerfTracker)
-	stateHandlers := handlers.NewStateHandlers(container.EventProcessingService, container.Broadcaster, container.Logger, container.PerfTracker)
-	dbHandlers := handlers.NewDBHandlers(container.DBService, container.Logger, container.PerfTracker, container.TenantManager)
-	aaiHandlers := handlers.NewAAIHandlers(container.AAIService, container.Logger, container.PerfTracker)
-	tailwindHandlers := handlers.NewTailwindHandlers(container.TailwindService, container.Logger, container.PerfTracker)
-	searchHandlers := handlers.NewSearchHandlers(container.SearchService, container.Logger, container.PerfTracker)
-	shopifyHandlers := handlers.NewShopifyHandlers(container.ShopifyService, container.ResourceService, container.SaleService, container.Logger, container.PerfTracker)
-	bunnyHandlers := handlers.NewBunnyHandlers(container.BunnyService, container.VideoPipelineService, container.Logger, container.PerfTracker)
-	transcriptHandlers := handlers.NewTranscriptHandlers(container.TranscriptService, container.Logger, container.PerfTracker)
-	bookingHandlers := handlers.NewBookingHandlers(container.BookingService, container.Logger, container.PerfTracker)
-	saleHandlers := handlers.NewSaleHandlers(container.SaleService, container.Logger, container.PerfTracker)
-	emailTemplateHandlers := handlers.NewEmailTemplateHandlers(container.EmailTemplateService, container.Logger, container.PerfTracker)
-	pageRecipeHandlers := handlers.NewPageRecipeHandlers(container.PageRecipeService, container.Logger, container.PerfTracker)
-	youtubeHandlers := handlers.NewYouTubeHandlers(container.YouTubeService, container.Logger, container.PerfTracker)
-	googleHandlers := handlers.NewGoogleHandlers(container.GoogleOAuthService, container.YouTubeService, container.ConfigService, container.Logger, container.PerfTracker)
-	extendAssetHandlers := handlers.NewExtendAssetHandlers(container.ExtendAssetService, container.Logger, container.PerfTracker)
+	authHandlers := handlers.NewAuthHandlers(container.AuthService, container.Logger)
+	adminAccountHandlers := handlers.NewAdminAccountHandlers(container.AdminAccountService, container.Logger)
+	visitHandlers := handlers.NewVisitHandlers(container.SessionService, container.AuthService, container.Broadcaster, container.Logger)
+	stateHandlers := handlers.NewStateHandlers(container.EventProcessingService, container.Broadcaster, container.Logger)
+	dbHandlers := handlers.NewDBHandlers(container.DBService, container.Logger, container.TenantManager)
+	aaiHandlers := handlers.NewAAIHandlers(container.AAIService, container.Logger)
+	tailwindHandlers := handlers.NewTailwindHandlers(container.TailwindService, container.Logger)
+	searchHandlers := handlers.NewSearchHandlers(container.SearchService, container.Logger)
+	shopifyHandlers := handlers.NewShopifyHandlers(container.ShopifyService, container.SaleService, container.BookingService, container.ShopifyWebhookWorker, container.Logger)
+	bunnyHandlers := handlers.NewBunnyHandlers(container.BunnyService, container.VideoPipelineService, container.Logger)
+	transcriptHandlers := handlers.NewTranscriptHandlers(container.TranscriptService, container.Logger)
+	bookingHandlers := handlers.NewBookingHandlers(container.BookingService, container.Logger)
+	saleHandlers := handlers.NewSaleHandlers(container.SaleService, container.Logger)
+	emailTemplateHandlers := handlers.NewEmailTemplateHandlers(container.EmailTemplateService, container.Logger)
+	pageRecipeHandlers := handlers.NewPageRecipeHandlers(container.PageRecipeService, container.Logger)
+	youtubeHandlers := handlers.NewYouTubeHandlers(container.YouTubeService, container.Logger)
+	googleHandlers := handlers.NewGoogleHandlers(container.GoogleOAuthService, container.YouTubeService, container.ConfigService, container.Logger)
+	extendAssetHandlers := handlers.NewExtendAssetHandlers(container.ExtendAssetService, container.Logger)
 	extendSourceHandlers := handlers.NewExtendSourceHandlers(
 		container.ExtendSourceService,
 		container.ExtendRegistryService,
 		container.ExtendUsageService,
 		container.Logger,
-		container.PerfTracker,
 	)
 	extendRebuildHandlers := handlers.NewExtendRebuildHandlers(
 		container.ExtendRebuildService,
 		container.Logger,
-		container.PerfTracker,
 	)
 	extendCustomCSSHandlers := handlers.NewExtendCustomCSSHandlers(
 		container.ExtendCustomCSSService,
 		container.Logger,
-		container.PerfTracker,
 	)
 	extendHistoryHandlers := handlers.NewExtendHistoryHandlers(
 		container.ExtendHistoryService,
 		container.ExtendRegistryService,
+		container.ExtendRebuildService,
 		container.TenantManager,
 		container.Logger,
-		container.PerfTracker,
 	)
 
 	// A route of a feature refuses while the feature is off. On a route that needs a
@@ -165,6 +154,8 @@ func registerTenantRoutes(
 	requireBookings := middleware.RequireFeature(tenant.FeatureBookings)
 	requireVideo := middleware.RequireFeature(tenant.FeatureVideo)
 	requireYouTube := middleware.RequireFeature(tenant.FeatureYouTube)
+	// Routes that wait on long work answer after the server's write timeout would end.
+	noWriteDeadline := middleware.NoWriteDeadline(container.Logger)
 
 	// A refused webhook answers what its vendor takes as "not for me": Shopify deletes a
 	// subscription that keeps failing, so it is acknowledged; Bunny and AssemblyAI do not
@@ -178,8 +169,9 @@ func registerTenantRoutes(
 	hooksAPI.GET("/youtube", youtubeHandlers.HandleWebSubVerify)
 	hooksAPI.POST("/youtube", middleware.RequireFeatureWebhook(tenant.FeatureYouTube, http.StatusNoContent), youtubeHandlers.HandleWebSubNotification)
 
-	api.GET("/setup/suitcase", multiTenantHandlers.HandleFetchSuitcase)
-	api.POST("/setup/complete", multiTenantHandlers.HandleSetupComplete)
+	// Hydration replaces the home page; before it ends the tenant has only its main admin.
+	api.GET("/setup/suitcase", authHandlers.AuthMiddleware(), authHandlers.AdminOnlyMiddleware(), multiTenantHandlers.HandleFetchSuitcase)
+	api.POST("/setup/complete", authHandlers.AuthMiddleware(), authHandlers.AdminOnlyMiddleware(), multiTenantHandlers.HandleSetupComplete)
 
 	api.GET("/shopify/products", authHandlers.AuthMiddleware(), requireStore, shopifyHandlers.HandleGetProducts)
 	api.POST("/shopify/checkout", requireStore, shopifyHandlers.HandleCreateCheckout)
@@ -193,10 +185,10 @@ func registerTenantRoutes(
 	api.GET("/youtube/videos", authHandlers.AuthMiddleware(), requireYouTube, youtubeHandlers.HandleGetVideos)
 	api.GET("/youtube/videos/resolve", authHandlers.AuthMiddleware(), requireYouTube, youtubeHandlers.HandleResolveVideo)
 	api.GET("/youtube/playlists", authHandlers.AuthMiddleware(), requireYouTube, youtubeHandlers.HandleGetPlaylists)
-	api.POST("/youtube/import", authHandlers.AuthMiddleware(), requireYouTube, youtubeHandlers.HandleImport)
+	api.POST("/youtube/import", authHandlers.AuthMiddleware(), requireYouTube, noWriteDeadline, youtubeHandlers.HandleImport)
 	api.POST("/youtube/sync/:videoId", authHandlers.AuthMiddleware(), requireYouTube, youtubeHandlers.HandleSync)
-	api.POST("/youtube/reconcile", authHandlers.AuthMiddleware(), requireYouTube, youtubeHandlers.HandleReconcile)
-	api.POST("/youtube/websub/subscribe", authHandlers.AuthMiddleware(), requireYouTube, youtubeHandlers.HandleSubscribe)
+	api.POST("/youtube/reconcile", authHandlers.AuthMiddleware(), requireYouTube, noWriteDeadline, youtubeHandlers.HandleReconcile)
+	api.POST("/youtube/websub/subscribe", authHandlers.AuthMiddleware(), authHandlers.AdminOnlyMiddleware(), requireYouTube, youtubeHandlers.HandleSubscribe)
 	api.GET("/youtube/settings", authHandlers.AuthMiddleware(), requireYouTube, youtubeHandlers.HandleGetSettings)
 	api.PUT("/youtube/settings", authHandlers.AuthMiddleware(), requireYouTube, youtubeHandlers.HandleUpdateSettings)
 	api.GET("/bunny/libraries", authHandlers.AuthMiddleware(), authHandlers.AdminOnlyMiddleware(), bunnyHandlers.HandleGetLibraries)
@@ -207,8 +199,6 @@ func registerTenantRoutes(
 	api.POST("/bookings/confirm", requireBookings, bookingHandlers.HandleConfirmBooking)
 	api.DELETE("/bookings/hold/:traceId", requireBookings, bookingHandlers.HandleReleaseHold)
 	api.GET("/google/oauth/callback", googleHandlers.HandleOAuthCallback)
-	api.POST("/auth/verify-lead", authHandlers.HandleVerifyLead)
-	api.POST("/auth/lookup-lead", authHandlers.HandleLookupLead)
 
 	// Protected Booking endpoints (Admin/Editor)
 	protectedBookings := api.Group("/bookings")
@@ -266,16 +256,17 @@ func registerTenantRoutes(
 		recipeGroup.GET("/templates/:category/:name", pageRecipeHandlers.HandleGetRecipe)
 		recipeGroup.POST("/templates/:category/:name", pageRecipeHandlers.HandleSaveRecipe)
 		recipeGroup.DELETE("/templates/:category/:name", pageRecipeHandlers.HandleDeleteRecipe)
-		recipeGroup.POST("/preview", pageRecipeHandlers.HandlePreviewSection)
-		recipeGroup.POST("/run-section", pageRecipeHandlers.HandleRunSection)
+		recipeGroup.POST("/preview", noWriteDeadline, pageRecipeHandlers.HandlePreviewSection)
+		recipeGroup.POST("/run-section", noWriteDeadline, pageRecipeHandlers.HandleRunSection)
 	}
 
+	// Connecting and disconnecting Google Calendar or YouTube binds the site to a Google
+	// account, so both are for admins.
 	googleGroup := api.Group("/google")
-	googleGroup.Use(authHandlers.AuthMiddleware())
+	googleGroup.Use(authHandlers.AuthMiddleware(), authHandlers.AdminOnlyMiddleware())
 	{
-		googleGroup.GET("/oauth/start", googleHandlers.HandleOAuthStart)
-		googleGroup.GET("/oauth/status", googleHandlers.HandleOAuthStatus)
-		googleGroup.POST("/oauth/disconnect", authHandlers.AdminOnlyMiddleware(), googleHandlers.HandleOAuthDisconnect)
+		googleGroup.POST("/oauth/start", googleHandlers.HandleOAuthStart)
+		googleGroup.POST("/oauth/disconnect", googleHandlers.HandleOAuthDisconnect)
 	}
 
 	// Config endpoints
@@ -287,15 +278,27 @@ func registerTenantRoutes(
 		// Protected config endpoints
 		configGroup.Use(authHandlers.AuthMiddleware())
 		configGroup.PUT("/brand", configHandlers.UpdateBrandConfig)
+		configGroup.GET("/brand/full", configHandlers.GetFullBrandConfig)
 		configGroup.GET("/advanced", configHandlers.GetAdvancedConfig)
 		configGroup.PUT("/advanced", authHandlers.AdminOnlyMiddleware(), configHandlers.UpdateAdvancedConfig)
 		configGroup.GET("/features", configHandlers.GetFeatures)
 		configGroup.PUT("/features", authHandlers.AdminOnlyMiddleware(), configHandlers.UpdateFeature)
 	}
 
-	// Extend asset endpoints (admin/editor; per-tenant under config/<tenant>/custom)
+	// Extend is for single-tenant installs, where the site owns its server: admins and
+	// editors edit the site's code, assets and custom.css there. A multi-tenant install
+	// has nothing to extend, so there every Extend route is refused after the login.
+	extendAccess := []gin.HandlerFunc{authHandlers.AuthMiddleware()}
+	if config.EnableMultiTenant {
+		extendAccess = append(extendAccess, func(c *gin.Context) {
+			c.JSON(http.StatusForbidden, gin.H{"error": "Extend is not available on multi-tenant installs"})
+			c.Abort()
+		})
+	}
+
+	// Extend assets (config/<tenant>/custom)
 	extendAssets := api.Group("/extend/assets")
-	extendAssets.Use(authHandlers.AuthMiddleware())
+	extendAssets.Use(extendAccess...)
 	{
 		extendAssets.GET("/tree", extendAssetHandlers.GetTree)
 		extendAssets.GET("/file", extendAssetHandlers.GetFile)
@@ -308,25 +311,23 @@ func registerTenantRoutes(
 		extendAssets.GET("/references", extendAssetHandlers.GetReferences)
 	}
 
-	// Extend custom.css (admin/editor; config/<tenant>/media/css/custom.css; bumps STYLES_VER)
+	// Extend custom.css (config/<tenant>/media/css/custom.css; bumps STYLES_VER)
 	extendCustomCSS := api.Group("/extend/custom-css")
-	extendCustomCSS.Use(authHandlers.AuthMiddleware())
+	extendCustomCSS.Use(extendAccess...)
 	{
 		extendCustomCSS.GET("", extendCustomCSSHandlers.Get)
 		extendCustomCSS.PUT("", extendCustomCSSHandlers.Put)
 	}
 
-	// Extend source endpoints: Admin/Editor on prod/dedicated/quick; SysOp on multi (§10/11)
+	// Extend source (<install>/src/my-tractstack)
 	extendSource := api.Group("/extend/source")
-	if config.EnableMultiTenant {
-		extendSource.Use(sysopHandlers.SysOpAuthMiddleware())
-	} else {
-		extendSource.Use(authHandlers.AuthMiddleware())
-	}
+	extendSource.Use(extendAccess...)
 	{
 		extendSource.GET("/tree", extendSourceHandlers.GetTree)
 		extendSource.GET("/file", extendSourceHandlers.GetFile)
+		extendSource.POST("/file", extendSourceHandlers.CreateFile)
 		extendSource.PUT("/file", extendSourceHandlers.PutFile)
+		extendSource.DELETE("/file", extendSourceHandlers.DeleteFile)
 		extendSource.GET("/registry", extendSourceHandlers.GetRegistry)
 		extendSource.POST("/hooks", extendSourceHandlers.CreateHook)
 		extendSource.DELETE("/hooks/:id", extendSourceHandlers.DeleteHook)
@@ -336,48 +337,36 @@ func registerTenantRoutes(
 		extendSource.GET("/routes/:name/usages", extendSourceHandlers.GetRouteUsages)
 	}
 
-	// Extend rebuild: same source auth; GET /latest before /:jobId
+	// Extend rebuild: GET /latest before /:jobId
 	extendRebuild := api.Group("/extend/rebuild")
-	if config.EnableMultiTenant {
-		extendRebuild.Use(sysopHandlers.SysOpAuthMiddleware())
-	} else {
-		extendRebuild.Use(authHandlers.AuthMiddleware())
-	}
+	extendRebuild.Use(extendAccess...)
 	{
 		extendRebuild.POST("", extendRebuildHandlers.PostRebuild)
 		extendRebuild.GET("/latest", extendRebuildHandlers.GetLatest)
 		extendRebuild.GET("/:jobId", extendRebuildHandlers.GetJob)
 	}
 
-	// Extend design history — per-kind gates match the resources they restore
+	// Extend design history
 	extendHistoryAssets := api.Group("/extend/history/assets")
-	extendHistoryAssets.Use(authHandlers.AuthMiddleware())
+	extendHistoryAssets.Use(extendAccess...)
 	{
 		extendHistoryAssets.GET("", extendHistoryHandlers.GetAssetSlots)
 		extendHistoryAssets.POST("/restore", extendHistoryHandlers.RestoreAsset)
 	}
 	extendHistoryCSS := api.Group("/extend/history/custom-css")
-	extendHistoryCSS.Use(authHandlers.AuthMiddleware())
+	extendHistoryCSS.Use(extendAccess...)
 	{
 		extendHistoryCSS.GET("", extendHistoryHandlers.GetCustomCSSSlots)
 		extendHistoryCSS.POST("/restore", extendHistoryHandlers.RestoreCustomCSS)
 	}
 	extendHistorySource := api.Group("/extend/history/source")
-	if config.EnableMultiTenant {
-		extendHistorySource.Use(sysopHandlers.SysOpAuthMiddleware())
-	} else {
-		extendHistorySource.Use(authHandlers.AuthMiddleware())
-	}
+	extendHistorySource.Use(extendAccess...)
 	{
 		extendHistorySource.GET("", extendHistoryHandlers.GetSourceSlots)
 		extendHistorySource.POST("/restore", extendHistoryHandlers.RestoreSource)
 	}
 	extendHistorySite := api.Group("/extend/history/site")
-	if config.EnableMultiTenant {
-		extendHistorySite.Use(sysopHandlers.SysOpAuthMiddleware())
-	} else {
-		extendHistorySite.Use(authHandlers.AuthMiddleware())
-	}
+	extendHistorySite.Use(extendAccess...)
 	{
 		extendHistorySite.GET("", extendHistoryHandlers.GetSitePoints)
 		extendHistorySite.GET("/:jobId", extendHistoryHandlers.GetSiteManifest)
@@ -395,7 +384,7 @@ func registerTenantRoutes(
 	auth := api.Group("/auth")
 	{
 		auth.POST("/visit", visitHandlers.PostVisit)
-		auth.GET("/sse", visitHandlers.GetSSE)
+		auth.GET("/sse", middleware.StreamMiddleware(streamCtx, container.Logger), visitHandlers.GetSSE)
 		auth.GET("/profile/decode", authHandlers.GetDecodeProfile)
 		auth.POST("/profile", visitHandlers.PostProfile)
 		auth.POST("/login", authHandlers.PostLogin)
@@ -405,10 +394,27 @@ func registerTenantRoutes(
 		auth.POST("/password/forgot", authHandlers.PostForgotPassword)
 		auth.POST("/password/reset", authHandlers.PostResetPassword)
 		auth.GET("/password/token", authHandlers.GetPasswordTokenStatus)
+		auth.POST("/codeword/forgot", visitHandlers.PostCodewordForgot)
+		auth.GET("/codeword/token", visitHandlers.GetCodewordTokenStatus)
+		auth.POST("/codeword/reset", visitHandlers.PostCodewordReset)
 		auth.GET("/me", authHandlers.AuthMiddleware(), authHandlers.GetMe)
 		auth.PUT("/me", authHandlers.AuthMiddleware(), authHandlers.PutMe)
 		auth.DELETE("/me", authHandlers.AuthMiddleware(), authHandlers.DeleteMe)
 		auth.POST("/password", authHandlers.AuthMiddleware(), authHandlers.PostChangePassword)
+	}
+
+	// SysOp: the tenant's own observability panel, for that tenant's admins. The two
+	// streams take the tenant from ?tenantId= (a websocket and an EventSource cannot send
+	// headers); the login is the StoryKeep cookie.
+	sysop := api.Group("/sysop")
+	sysop.Use(authHandlers.AdminOnlyMiddleware())
+	{
+		sysop.GET("/activity", sysopHandlers.GetActivityMetrics)
+		sysop.GET("/graph", sysopHandlers.GetActivityGraph)
+		sysop.GET("/ws/session-map", sysopHandlers.HandleSessionMapStream)
+		sysop.GET("/logs/stream", middleware.StreamMiddleware(streamCtx, container.Logger), sysopHandlers.StreamLogs)
+		sysop.GET("/logs/levels", sysopHandlers.LogLevelsAccess(), sysopHandlers.GetLogLevels)
+		sysop.POST("/logs/levels", sysopHandlers.LogLevelsAccess(), sysopHandlers.SetLogLevel)
 	}
 
 	adminsGroup := api.Group("/admins")
@@ -435,8 +441,6 @@ func registerTenantRoutes(
 		analytics.GET("/dashboard", analyticsHandlers.HandleDashboardAnalytics)
 		analytics.GET("/content-summary", analyticsHandlers.HandleContentSummary)
 		analytics.GET("/epinet/:id", analyticsHandlers.HandleEpinetSankey)
-		analytics.GET("/storyfragments", analyticsHandlers.HandleStoryfragmentAnalytics)
-		analytics.GET("/leads", analyticsHandlers.HandleLeadMetrics)
 		analytics.GET("/all", analyticsHandlers.HandleAllAnalytics)
 	}
 
@@ -450,8 +454,10 @@ func registerTenantRoutes(
 		admin.GET("/orphan-analysis", orphanHandlers.GetOrphanAnalysis)
 		admin.GET("/db/stats", dbHandlers.GetConnectionStats)
 		admin.GET("/pulse", analyticsHandlers.HandlePulse)
-		admin.GET("/leads/download", analyticsHandlers.HandleLeadsDownload)
-		api.POST("/aai/aai", authHandlers.AaiAuthMiddleware(), aaiHandlers.PostAai)
+		// Every lead's name and email, as a list and as a file: for admins.
+		admin.GET("/leads", authHandlers.AdminOnlyMiddleware(), analyticsHandlers.HandleLeadsList)
+		admin.GET("/leads/download", authHandlers.AdminOnlyMiddleware(), analyticsHandlers.HandleLeadsDownload)
+		api.POST("/aai/aai", authHandlers.AaiAuthMiddleware(), noWriteDeadline, aaiHandlers.PostAai)
 	}
 
 	// Fragment rendering endpoints
@@ -460,8 +466,9 @@ func registerTenantRoutes(
 		fragments.GET("/panes/:id", fragmentHandlers.GetPaneFragment)
 		fragments.GET("/panes/:id/static", fragmentHandlers.GetPaneFragmentStatic)
 		fragments.POST("/panes", fragmentHandlers.GetPaneFragmentBatch)
-		fragments.POST("/preview", fragmentHandlers.GeneratePreviewFromPayload)
-		fragments.POST("/ast-preview", fragmentHandlers.GenerateASTPreview)
+		// Editor previews: a StoryKeep session, or the /sandbox proxy's shared secret.
+		fragments.POST("/preview", authHandlers.AaiAuthMiddleware(), fragmentHandlers.GeneratePreviewFromPayload)
+		fragments.POST("/ast-preview", authHandlers.AaiAuthMiddleware(), fragmentHandlers.GenerateASTPreview)
 	}
 
 	// Search endpoints
@@ -537,9 +544,6 @@ func registerTenantRoutes(
 
 			// Pane - Write
 			protectedNodes.POST("/panes/bulk", paneHandlers.BulkProcessPanes)
-			protectedNodes.POST("/panes/create", paneHandlers.CreatePane)
-			protectedNodes.PUT("/panes/:id", paneHandlers.UpdatePane)
-			protectedNodes.DELETE("/panes/:id", paneHandlers.DeletePane)
 			protectedNodes.DELETE("/panes/bulk", paneHandlers.BulkDeletePanes)
 			protectedNodes.POST("/panes/files/bulk", paneHandlers.BulkUpdateFilePaneRelationships)
 
@@ -550,7 +554,6 @@ func registerTenantRoutes(
 
 			// Story fragment - Write
 			protectedNodes.POST("/storyfragments/create", storyFragmentHandlers.CreateStoryFragment)
-			protectedNodes.PUT("/storyfragments/:id", storyFragmentHandlers.UpdateStoryFragment)
 			protectedNodes.DELETE("/storyfragments/:id", storyFragmentHandlers.DeleteStoryFragment)
 			protectedNodes.PUT("/storyfragments/:id/complete", storyFragmentHandlers.UpdateStoryFragmentComplete)
 
@@ -566,12 +569,10 @@ func registerTenantRoutes(
 
 			// File - Write
 			protectedNodes.POST("/files/create", imageFileHandlers.CreateFile)
-			protectedNodes.PUT("/files/:id", imageFileHandlers.UpdateFile)
 			protectedNodes.DELETE("/files/:id", imageFileHandlers.DeleteFile)
 
 			// OG Images - Write
 			protectedNodes.POST("/images/og", imageFileHandlers.UploadOGImage)
-			protectedNodes.DELETE("/images/og", imageFileHandlers.DeleteOGImage)
 
 			// Epinet - Write
 			protectedNodes.POST("/epinets/create", epinetHandlers.CreateEpinet)

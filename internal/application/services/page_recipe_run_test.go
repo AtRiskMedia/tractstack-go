@@ -41,7 +41,7 @@ func setupRecipeRunTest(t *testing.T) (*PageRecipeService, *TranscriptService, *
 	service, _, tenantCtx := setupRecipeTest(t, gateway.server.URL)
 
 	_, dbCtx := setupBunnyResourceTest(t)
-	if err := database.NewTableCreator().CreateSchema(dbCtx.Database.Conn); err != nil {
+	if err := database.NewTableCreator().CreateSchema(t.Context(), dbCtx.Database.Conn); err != nil {
 		t.Fatalf("schema creation failed: %v", err)
 	}
 	tenantCtx.Database = dbCtx.Database

@@ -6,7 +6,6 @@ import (
 
 	"github.com/AtRiskMedia/tractstack-go/internal/application/services"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/internal/presentation/http/middleware"
 	"github.com/gin-gonic/gin"
 )
@@ -15,19 +14,16 @@ import (
 type ExtendRebuildHandlers struct {
 	rebuildService *services.ExtendRebuildService
 	logger         *logging.ChanneledLogger
-	perfTracker    *performance.Tracker
 }
 
 // NewExtendRebuildHandlers constructs rebuild handlers.
 func NewExtendRebuildHandlers(
 	rebuildService *services.ExtendRebuildService,
 	logger *logging.ChanneledLogger,
-	perfTracker *performance.Tracker,
 ) *ExtendRebuildHandlers {
 	return &ExtendRebuildHandlers{
 		rebuildService: rebuildService,
 		logger:         logger,
-		perfTracker:    perfTracker,
 	}
 }
 
@@ -42,7 +38,7 @@ func (h *ExtendRebuildHandlers) writeRebuildError(c *gin.Context, err error) {
 		c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
 	default:
 		h.logger.System().Error("extend rebuild error", "error", err.Error(), "path", c.Request.URL.Path)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "internal error"})
 	}
 }
 
@@ -63,7 +59,12 @@ func (h *ExtendRebuildHandlers) PostRebuild(c *gin.Context) {
 
 // GetLatest handles GET /api/v1/extend/rebuild/latest
 func (h *ExtendRebuildHandlers) GetLatest(c *gin.Context) {
-	job, err := h.rebuildService.GetLatest()
+	tenantCtx, exists := middleware.GetTenantContext(c)
+	if !exists {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
+		return
+	}
+	job, err := h.rebuildService.GetLatest(tenantCtx.TenantID)
 	if err != nil {
 		h.writeRebuildError(c, err)
 		return

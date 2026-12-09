@@ -72,6 +72,9 @@ func (r *SQLEventRepository) generateUniqueBeliefID() (string, error) {
 
 // StoreActionEvent saves a user action event to the database with duplicate protection.
 func (r *SQLEventRepository) StoreActionEvent(event *analytics.ActionEvent) error {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	// Generate truly unique ID
 	actionID, err := r.generateUniqueActionID()
 	if err != nil {
@@ -92,7 +95,7 @@ func (r *SQLEventRepository) StoreActionEvent(event *analytics.ActionEvent) erro
 
 	maxRetries := 3
 	for attempt := 1; attempt <= maxRetries; attempt++ {
-		_, err := r.db.Exec(
+		_, err := r.db.ExecContext(ctx,
 			query,
 			actionID,
 			event.ObjectID,
@@ -166,6 +169,9 @@ func (r *SQLEventRepository) StoreActionEvent(event *analytics.ActionEvent) erro
 
 // StoreBeliefEvent saves a user belief event to the database with duplicate protection.
 func (r *SQLEventRepository) StoreBeliefEvent(event *analytics.BeliefEvent) error {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	// Generate truly unique ID
 	beliefID, err := r.generateUniqueBeliefID()
 	if err != nil {
@@ -185,7 +191,7 @@ func (r *SQLEventRepository) StoreBeliefEvent(event *analytics.BeliefEvent) erro
 
 	maxRetries := 3
 	for attempt := 1; attempt <= maxRetries; attempt++ {
-		_, err := r.db.Exec(
+		_, err := r.db.ExecContext(ctx,
 			query,
 			beliefID,
 			event.BeliefID,      // Required per schema
@@ -256,6 +262,9 @@ func (r *SQLEventRepository) StoreBeliefEvent(event *analytics.BeliefEvent) erro
 
 // FindActionEventsInRange retrieves action events for cache warming.
 func (r *SQLEventRepository) FindActionEventsInRange(startTime, endTime time.Time, verbFilter []string) ([]*analytics.ActionEvent, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	if len(verbFilter) == 0 {
 		return []*analytics.ActionEvent{}, nil
 	}
@@ -289,7 +298,7 @@ func (r *SQLEventRepository) FindActionEventsInRange(startTime, endTime time.Tim
 		"endTime", endTime,
 		"verbFilter", verbFilter)
 
-	rows, err := r.db.Query(query, args...)
+	rows, err := r.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		r.logger.Database().Error("Failed to query action events in range",
 			"error", err.Error(),
@@ -360,6 +369,9 @@ func (r *SQLEventRepository) FindActionEventsInRange(startTime, endTime time.Tim
 
 // FindBeliefEventsInRange retrieves belief events for cache warming.
 func (r *SQLEventRepository) FindBeliefEventsInRange(startTime, endTime time.Time, valueFilter []string) ([]*analytics.BeliefEvent, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	if len(valueFilter) == 0 {
 		return []*analytics.BeliefEvent{}, nil
 	}
@@ -393,7 +405,7 @@ func (r *SQLEventRepository) FindBeliefEventsInRange(startTime, endTime time.Tim
 		"endTime", endTime,
 		"valueFilter", valueFilter)
 
-	rows, err := r.db.Query(query, args...)
+	rows, err := r.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		r.logger.Database().Error("Failed to query belief events in range",
 			"error", err.Error(),
@@ -460,6 +472,9 @@ func (r *SQLEventRepository) FindBeliefEventsInRange(startTime, endTime time.Tim
 
 // CountEventsInRange returns total event count for batching decisions.
 func (r *SQLEventRepository) CountEventsInRange(startTime, endTime time.Time) (int, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	start := time.Now()
 	r.logger.Database().Debug("Counting events in range", "startTime", startTime, "endTime", endTime)
 
@@ -467,7 +482,7 @@ func (r *SQLEventRepository) CountEventsInRange(startTime, endTime time.Time) (i
 
 	// Count actions
 	actionQuery := `SELECT COUNT(*) FROM actions WHERE created_at >= ? AND created_at < ?`
-	err := r.db.QueryRow(actionQuery,
+	err := r.db.QueryRowContext(ctx, actionQuery,
 		startTime.Format("2006-01-02 15:04:05"),
 		endTime.Format("2006-01-02 15:04:05")).Scan(&actionCount)
 	if err != nil {
@@ -477,7 +492,7 @@ func (r *SQLEventRepository) CountEventsInRange(startTime, endTime time.Time) (i
 
 	// Count beliefs
 	beliefQuery := `SELECT COUNT(*) FROM heldbeliefs WHERE updated_at >= ? AND updated_at < ?`
-	err = r.db.QueryRow(beliefQuery,
+	err = r.db.QueryRowContext(ctx, beliefQuery,
 		startTime.Format("2006-01-02 15:04:05"),
 		endTime.Format("2006-01-02 15:04:05")).Scan(&beliefCount)
 	if err != nil {
@@ -526,17 +541,20 @@ func (r *SQLEventRepository) parseTimestamp(timestampStr string) (time.Time, err
 
 // LoadFingerprintBeliefs reconstructs the belief state for a fingerprint from the heldbeliefs table
 func (r *SQLEventRepository) LoadFingerprintBeliefs(fingerprintID string) (map[string][]string, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	const query = `
 		SELECT b.slug, hb.verb, hb.object
 		FROM heldbeliefs hb
 		JOIN beliefs b ON hb.belief_id = b.id
 		WHERE hb.fingerprint_id = ?
-		ORDER BY hb.updated_at ASC`
+		ORDER BY hb.updated_at ASC, hb.rowid ASC`
 
 	start := time.Now()
 	r.logger.Database().Debug("Loading fingerprint beliefs", "fingerprintId", fingerprintID)
 
-	rows, err := r.db.Query(query, fingerprintID)
+	rows, err := r.db.QueryContext(ctx, query, fingerprintID)
 	if err != nil {
 		r.logger.Database().Error("Failed to query fingerprint beliefs", "error", err.Error(), "fingerprintId", fingerprintID)
 		return nil, fmt.Errorf("failed to query fingerprint beliefs: %w", err)

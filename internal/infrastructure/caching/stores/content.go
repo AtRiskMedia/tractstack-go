@@ -2,7 +2,9 @@
 package stores
 
 import (
+	"maps"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -54,7 +56,6 @@ func (cs *ContentStore) InitializeTenant(tenantID string) {
 			CategoryToIDs:                 make(map[string][]string),
 			AllPaneIDs:                    make([]string, 0),
 			FullContentMap:                make([]types.FullContentMapItem, 0),
-			ContentMapLastUpdated:         time.Now().UTC(),
 			ResourcesVersion:              time.Now().UTC(),
 			LastUpdated:                   time.Now().UTC(),
 			OrphanAnalysis:                nil,
@@ -89,7 +90,7 @@ func (cs *ContentStore) GetAllTenantIDs() []string {
 // Content Map Operations
 // =============================================================================
 
-// GetFullContentMap retrieves the full content map for a tenant
+// GetFullContentMap retrieves the full content map for a tenant, unless it is older than a write
 func (cs *ContentStore) GetFullContentMap(tenantID string) ([]types.FullContentMapItem, bool) {
 	start := time.Now()
 	cache, exists := cs.GetTenantCache(tenantID)
@@ -103,7 +104,7 @@ func (cs *ContentStore) GetFullContentMap(tenantID string) ([]types.FullContentM
 	cache.Mu.RLock()
 	defer cache.Mu.RUnlock()
 
-	if len(cache.FullContentMap) == 0 {
+	if len(cache.FullContentMap) == 0 || cache.FullContentMapListed != cache.Version.Listed {
 		if cs.logger != nil {
 			cs.logger.Cache().Debug("Cache operation", "operation", "get", "type", "contentmap", "tenantId", tenantID, "hit", false, "reason", "empty", "duration", time.Since(start))
 		}
@@ -118,7 +119,7 @@ func (cs *ContentStore) GetFullContentMap(tenantID string) ([]types.FullContentM
 }
 
 // SetFullContentMap stores the full content map for a tenant
-func (cs *ContentStore) SetFullContentMap(tenantID string, contentMap []types.FullContentMapItem) {
+func (cs *ContentStore) SetFullContentMap(tenantID string, contentMap []types.FullContentMapItem, since types.ContentVersion) {
 	start := time.Now()
 	cache, exists := cs.GetTenantCache(tenantID)
 	if !exists {
@@ -129,8 +130,11 @@ func (cs *ContentStore) SetFullContentMap(tenantID string, contentMap []types.Fu
 	cache.Mu.Lock()
 	defer cache.Mu.Unlock()
 
+	if cache.Version.Listed != since.Listed {
+		return
+	}
 	cache.FullContentMap = contentMap
-	cache.ContentMapLastUpdated = time.Now().UTC()
+	cache.FullContentMapListed = since.Listed
 	cache.LastUpdated = time.Now().UTC()
 
 	if cs.logger != nil {
@@ -156,7 +160,7 @@ func (cs *ContentStore) GetOrphanAnalysis(tenantID string) (*types.OrphanAnalysi
 	cache.Mu.RLock()
 	defer cache.Mu.RUnlock()
 
-	if cache.OrphanAnalysis == nil {
+	if cache.OrphanAnalysis == nil || cache.OrphanAnalysis.Listed != cache.Version.Listed {
 		if cs.logger != nil {
 			cs.logger.Cache().Debug("Cache operation", "operation", "get", "type", "orphan_analysis", "tenantId", tenantID, "hit", false, "reason", "nil", "duration", time.Since(start))
 		}
@@ -179,7 +183,7 @@ func (cs *ContentStore) GetOrphanAnalysis(tenantID string) (*types.OrphanAnalysi
 }
 
 // SetOrphanAnalysis stores orphan analysis data with ETag
-func (cs *ContentStore) SetOrphanAnalysis(tenantID string, payload *types.OrphanAnalysisPayload, etag string) {
+func (cs *ContentStore) SetOrphanAnalysis(tenantID string, payload *types.OrphanAnalysisPayload, etag string, since types.ContentVersion) {
 	start := time.Now()
 	cache, exists := cs.GetTenantCache(tenantID)
 	if !exists {
@@ -193,6 +197,7 @@ func (cs *ContentStore) SetOrphanAnalysis(tenantID string, payload *types.Orphan
 	cache.OrphanAnalysis = &types.OrphanAnalysisCache{
 		Data:        payload,
 		ETag:        etag,
+		Listed:      since.Listed,
 		LastUpdated: time.Now().UTC(),
 	}
 
@@ -235,7 +240,7 @@ func (cs *ContentStore) GetTractStack(tenantID, id string) (*content.TractStackN
 }
 
 // SetTractStack stores a tractstack
-func (cs *ContentStore) SetTractStack(tenantID string, node *content.TractStackNode) {
+func (cs *ContentStore) SetTractStack(tenantID string, node *content.TractStackNode, since types.ContentVersion) {
 	start := time.Now()
 	cache, exists := cs.GetTenantCache(tenantID)
 	if !exists {
@@ -245,9 +250,11 @@ func (cs *ContentStore) SetTractStack(tenantID string, node *content.TractStackN
 
 	cache.Mu.Lock()
 	defer cache.Mu.Unlock()
+	if cache.Version.Writes != since.Writes {
+		return
+	}
 
 	cache.TractStacks[node.ID] = node
-	cache.SlugToID[node.Slug] = node.ID
 	cache.LastUpdated = time.Now().UTC()
 
 	if cs.logger != nil {
@@ -284,7 +291,7 @@ func (cs *ContentStore) GetStoryFragment(tenantID, id string) (*content.StoryFra
 }
 
 // SetStoryFragment stores a storyfragment
-func (cs *ContentStore) SetStoryFragment(tenantID string, node *content.StoryFragmentNode) {
+func (cs *ContentStore) SetStoryFragment(tenantID string, node *content.StoryFragmentNode, since types.ContentVersion) {
 	start := time.Now()
 	cache, exists := cs.GetTenantCache(tenantID)
 	if !exists {
@@ -294,9 +301,11 @@ func (cs *ContentStore) SetStoryFragment(tenantID string, node *content.StoryFra
 
 	cache.Mu.Lock()
 	defer cache.Mu.Unlock()
+	if cache.Version.Writes != since.Writes {
+		return
+	}
 
 	cache.StoryFragments[node.ID] = node
-	cache.SlugToID[node.Slug] = node.ID
 	cache.LastUpdated = time.Now().UTC()
 
 	if cs.logger != nil {
@@ -333,7 +342,7 @@ func (cs *ContentStore) GetPane(tenantID, id string) (*content.PaneNode, bool) {
 }
 
 // SetPane stores a pane
-func (cs *ContentStore) SetPane(tenantID string, node *content.PaneNode) {
+func (cs *ContentStore) SetPane(tenantID string, node *content.PaneNode, since types.ContentVersion) {
 	start := time.Now()
 	cache, exists := cs.GetTenantCache(tenantID)
 	if !exists {
@@ -343,9 +352,11 @@ func (cs *ContentStore) SetPane(tenantID string, node *content.PaneNode) {
 
 	cache.Mu.Lock()
 	defer cache.Mu.Unlock()
+	if cache.Version.Writes != since.Writes {
+		return
+	}
 
 	cache.Panes[node.ID] = node
-	cache.SlugToID[node.Slug] = node.ID
 	cache.LastUpdated = time.Now().UTC()
 
 	if cs.logger != nil {
@@ -382,7 +393,7 @@ func (cs *ContentStore) GetMenu(tenantID, id string) (*content.MenuNode, bool) {
 }
 
 // SetMenu stores a menu
-func (cs *ContentStore) SetMenu(tenantID string, node *content.MenuNode) {
+func (cs *ContentStore) SetMenu(tenantID string, node *content.MenuNode, since types.ContentVersion) {
 	start := time.Now()
 	cache, exists := cs.GetTenantCache(tenantID)
 	if !exists {
@@ -392,6 +403,9 @@ func (cs *ContentStore) SetMenu(tenantID string, node *content.MenuNode) {
 
 	cache.Mu.Lock()
 	defer cache.Mu.Unlock()
+	if cache.Version.Writes != since.Writes {
+		return
+	}
 
 	cache.Menus[node.ID] = node
 	cache.LastUpdated = time.Now().UTC()
@@ -430,7 +444,7 @@ func (cs *ContentStore) GetResource(tenantID, id string) (*content.ResourceNode,
 }
 
 // SetResource stores a resource
-func (cs *ContentStore) SetResource(tenantID string, node *content.ResourceNode) {
+func (cs *ContentStore) SetResource(tenantID string, node *content.ResourceNode, since types.ContentVersion) {
 	start := time.Now()
 	cache, exists := cs.GetTenantCache(tenantID)
 	if !exists {
@@ -440,9 +454,11 @@ func (cs *ContentStore) SetResource(tenantID string, node *content.ResourceNode)
 
 	cache.Mu.Lock()
 	defer cache.Mu.Unlock()
+	if cache.Version.Writes != since.Writes {
+		return
+	}
 
 	cache.Resources[node.ID] = node
-	cache.SlugToID[node.Slug] = node.ID
 	cache.LastUpdated = time.Now().UTC()
 
 	if cs.logger != nil {
@@ -479,7 +495,7 @@ func (cs *ContentStore) GetEpinet(tenantID, id string) (*content.EpinetNode, boo
 }
 
 // SetEpinet stores an epinet
-func (cs *ContentStore) SetEpinet(tenantID string, node *content.EpinetNode) {
+func (cs *ContentStore) SetEpinet(tenantID string, node *content.EpinetNode, since types.ContentVersion) {
 	start := time.Now()
 	cache, exists := cs.GetTenantCache(tenantID)
 	if !exists {
@@ -489,6 +505,9 @@ func (cs *ContentStore) SetEpinet(tenantID string, node *content.EpinetNode) {
 
 	cache.Mu.Lock()
 	defer cache.Mu.Unlock()
+	if cache.Version.Writes != since.Writes {
+		return
+	}
 
 	cache.Epinets[node.ID] = node
 	cache.LastUpdated = time.Now().UTC()
@@ -527,7 +546,7 @@ func (cs *ContentStore) GetBelief(tenantID, id string) (*content.BeliefNode, boo
 }
 
 // SetBelief stores a belief
-func (cs *ContentStore) SetBelief(tenantID string, node *content.BeliefNode) {
+func (cs *ContentStore) SetBelief(tenantID string, node *content.BeliefNode, since types.ContentVersion) {
 	start := time.Now()
 	cache, exists := cs.GetTenantCache(tenantID)
 	if !exists {
@@ -537,9 +556,17 @@ func (cs *ContentStore) SetBelief(tenantID string, node *content.BeliefNode) {
 
 	cache.Mu.Lock()
 	defer cache.Mu.Unlock()
+	if cache.Version.Writes != since.Writes {
+		return
+	}
 
+	// Belief slugs are keyed "belief:"+slug, as GetContentBySlug's callers and
+	// InvalidateBelief use them. A renamed belief's old slug stops resolving.
+	if old, ok := cache.Beliefs[node.ID]; ok && old.Slug != node.Slug {
+		delete(cache.SlugToID, "belief:"+old.Slug)
+	}
 	cache.Beliefs[node.ID] = node
-	cache.SlugToID[node.Slug] = node.ID
+	cache.SlugToID["belief:"+node.Slug] = node.ID
 	cache.LastUpdated = time.Now().UTC()
 
 	if cs.logger != nil {
@@ -576,7 +603,7 @@ func (cs *ContentStore) GetImageFile(tenantID, id string) (*content.ImageFileNod
 }
 
 // SetImageFile stores an imagefile
-func (cs *ContentStore) SetImageFile(tenantID string, node *content.ImageFileNode) {
+func (cs *ContentStore) SetImageFile(tenantID string, node *content.ImageFileNode, since types.ContentVersion) {
 	start := time.Now()
 	cache, exists := cs.GetTenantCache(tenantID)
 	if !exists {
@@ -586,6 +613,9 @@ func (cs *ContentStore) SetImageFile(tenantID string, node *content.ImageFileNod
 
 	cache.Mu.Lock()
 	defer cache.Mu.Unlock()
+	if cache.Version.Writes != since.Writes {
+		return
+	}
 
 	cache.Files[node.ID] = node
 	cache.LastUpdated = time.Now().UTC()
@@ -625,9 +655,18 @@ func (cs *ContentStore) InvalidateContentCache(tenantID string) {
 	cache.Files = make(map[string]*content.ImageFileNode)
 	cache.SlugToID = make(map[string]string)
 	cache.CategoryToIDs = make(map[string][]string)
-	cache.AllPaneIDs = make([]string, 0)
-	cache.FullContentMap = make([]types.FullContentMapItem, 0)
+	cache.AllTractStackIDs = nil
+	cache.AllStoryFragmentIDs = nil
+	cache.AllPaneIDs = nil
+	cache.AllMenuIDs = nil
+	cache.AllResourceIDs = nil
+	cache.AllEpinetIDs = nil
+	cache.AllBeliefIDs = nil
+	cache.AllFileIDs = nil
+	cache.FullContentMap = nil
 	cache.OrphanAnalysis = nil
+	cache.Version.Writes++
+	cache.Version.Listed++
 	cache.LastUpdated = time.Now().UTC()
 
 	if cs.logger != nil {
@@ -635,32 +674,154 @@ func (cs *ContentStore) InvalidateContentCache(tenantID string) {
 	}
 }
 
-// InvalidateResource removes a specific resource from the cache.
-func (cs *ContentStore) InvalidateResource(tenantID, id string) {
+// =============================================================================
+// Writes: a write drops what it changed, and the next read loads it
+// =============================================================================
+
+// ContentVersion is taken before a read asks the database; see types.ContentVersion.
+func (cs *ContentStore) ContentVersion(tenantID string) types.ContentVersion {
+	cache, exists := cs.GetTenantCache(tenantID)
+	if !exists {
+		return types.ContentVersion{}
+	}
+	cache.Mu.RLock()
+	defer cache.Mu.RUnlock()
+	return cache.Version
+}
+
+// wrote drops what a write changed. The content map, the analysis of what uses what and
+// every read that is under way are stale with it.
+func (cs *ContentStore) wrote(tenantID string, drop func(cache *types.TenantContentCache)) {
 	cache, exists := cs.GetTenantCache(tenantID)
 	if !exists {
 		return
 	}
 	cache.Mu.Lock()
 	defer cache.Mu.Unlock()
-	if resource, ok := cache.Resources[id]; ok {
-		delete(cache.SlugToID, resource.Slug)
-	}
-	delete(cache.Resources, id)
-	// Category index may be stale after a delete; clear it.
-	cache.CategoryToIDs = make(map[string][]string)
+	drop(cache)
+	cache.Version.Writes++
+	cache.Version.Listed++
 }
 
-// TouchResourcesVersion bumps the per-tenant resources version (write-only signal).
-func (cs *ContentStore) TouchResourcesVersion(tenantID string) {
+// InvalidateTractStack drops one TractStack and the list of them all.
+func (cs *ContentStore) InvalidateTractStack(tenantID, id string) {
+	cs.wrote(tenantID, func(c *types.TenantContentCache) {
+		delete(c.TractStacks, id)
+		c.AllTractStackIDs = nil
+	})
+}
+
+// InvalidateStoryFragment drops one StoryFragment and the list of them all.
+func (cs *ContentStore) InvalidateStoryFragment(tenantID, id string) {
+	cs.wrote(tenantID, func(c *types.TenantContentCache) {
+		delete(c.StoryFragments, id)
+		c.AllStoryFragmentIDs = nil
+		maps.DeleteFunc(c.SlugToID, func(slug, _ string) bool { return strings.HasPrefix(slug, "page:") })
+	})
+}
+
+// InvalidatePane drops one Pane and the list of them all.
+func (cs *ContentStore) InvalidatePane(tenantID, id string) {
+	cs.wrote(tenantID, func(c *types.TenantContentCache) {
+		delete(c.Panes, id)
+		c.AllPaneIDs = nil
+	})
+}
+
+// InvalidateMenu drops one Menu and the list of them all.
+func (cs *ContentStore) InvalidateMenu(tenantID, id string) {
+	cs.wrote(tenantID, func(c *types.TenantContentCache) {
+		delete(c.Menus, id)
+		c.AllMenuIDs = nil
+	})
+}
+
+// InvalidateResource drops one Resource and the list of them all.
+func (cs *ContentStore) InvalidateResource(tenantID, id string) {
+	cs.wrote(tenantID, func(c *types.TenantContentCache) {
+		delete(c.Resources, id)
+		c.AllResourceIDs = nil
+		c.CategoryToIDs = make(map[string][]string)
+		c.ResourcesVersion = time.Now().UTC()
+	})
+}
+
+// InvalidateEpinet drops one Epinet and the list of them all.
+func (cs *ContentStore) InvalidateEpinet(tenantID, id string) {
+	cs.wrote(tenantID, func(c *types.TenantContentCache) {
+		delete(c.Epinets, id)
+		c.AllEpinetIDs = nil
+	})
+}
+
+// InvalidateBelief drops one Belief and the list of them all.
+func (cs *ContentStore) InvalidateBelief(tenantID, id string) {
+	cs.wrote(tenantID, func(c *types.TenantContentCache) {
+		delete(c.Beliefs, id)
+		c.AllBeliefIDs = nil
+		maps.DeleteFunc(c.SlugToID, func(slug, beliefID string) bool { return beliefID == id && strings.HasPrefix(slug, "belief:") })
+	})
+}
+
+// InvalidateFile drops one File and the list of them all.
+func (cs *ContentStore) InvalidateFile(tenantID, id string) {
+	cs.wrote(tenantID, func(c *types.TenantContentCache) {
+		delete(c.Files, id)
+		c.AllFileIDs = nil
+	})
+}
+
+// InvalidateDeletedPanes drops deleted panes and every page that lists one of them.
+func (cs *ContentStore) InvalidateDeletedPanes(tenantID string, ids []string) {
+	cs.wrote(tenantID, func(c *types.TenantContentCache) {
+		for _, id := range ids {
+			delete(c.Panes, id)
+		}
+		c.AllPaneIDs = nil
+		maps.DeleteFunc(c.StoryFragments, func(_ string, page *content.StoryFragmentNode) bool {
+			return slices.ContainsFunc(page.PaneIDs, func(id string) bool { return slices.Contains(ids, id) })
+		})
+	})
+}
+
+// InvalidateResourceFields drops one resource after a write to fields that neither the
+// content map nor a list of resources shows.
+func (cs *ContentStore) InvalidateResourceFields(tenantID, id string) {
 	cache, exists := cs.GetTenantCache(tenantID)
 	if !exists {
-		cs.InitializeTenant(tenantID)
-		cache, _ = cs.GetTenantCache(tenantID)
+		return
 	}
 	cache.Mu.Lock()
 	defer cache.Mu.Unlock()
+	delete(cache.Resources, id)
 	cache.ResourcesVersion = time.Now().UTC()
+	cache.Version.Writes++
+}
+
+// SetPageSlug remembers which page a slug names, until a page is written.
+func (cs *ContentStore) SetPageSlug(tenantID, slug, id string, since types.ContentVersion) {
+	cache, exists := cs.GetTenantCache(tenantID)
+	if !exists {
+		return
+	}
+	cache.Mu.Lock()
+	defer cache.Mu.Unlock()
+	if cache.Version.Writes == since.Writes {
+		cache.SlugToID["page:"+slug] = id
+	}
+}
+
+// SetAllIDs stores the list of every id of one kind in list.
+func (cs *ContentStore) SetAllIDs(tenantID string, ids []string, since types.ContentVersion, list func(cache *types.TenantContentCache) *[]string) {
+	cache, exists := cs.GetTenantCache(tenantID)
+	if !exists {
+		return
+	}
+	cache.Mu.Lock()
+	defer cache.Mu.Unlock()
+	if cache.Version.Writes == since.Writes {
+		*list(cache) = ids
+	}
 }
 
 // GetResourcesVersion returns the per-tenant resources version and whether it is set.
@@ -678,7 +839,7 @@ func (cs *ContentStore) GetResourcesVersion(tenantID string) (time.Time, bool) {
 }
 
 // SetCategoryIDs stores the ordered resource ID list for a category.
-func (cs *ContentStore) SetCategoryIDs(tenantID, category string, ids []string) {
+func (cs *ContentStore) SetCategoryIDs(tenantID, category string, ids []string, since types.ContentVersion) {
 	cache, exists := cs.GetTenantCache(tenantID)
 	if !exists {
 		cs.InitializeTenant(tenantID)
@@ -686,20 +847,12 @@ func (cs *ContentStore) SetCategoryIDs(tenantID, category string, ids []string) 
 	}
 	cache.Mu.Lock()
 	defer cache.Mu.Unlock()
+	if cache.Version.Writes != since.Writes {
+		return
+	}
 	copied := make([]string, len(ids))
 	copy(copied, ids)
 	cache.CategoryToIDs[category] = copied
-}
-
-// InvalidateCategoryIndex clears the category-to-IDs index for a tenant.
-func (cs *ContentStore) InvalidateCategoryIndex(tenantID string) {
-	cache, exists := cs.GetTenantCache(tenantID)
-	if !exists {
-		return
-	}
-	cache.Mu.Lock()
-	defer cache.Mu.Unlock()
-	cache.CategoryToIDs = make(map[string][]string)
 }
 
 // GetResourcesByCategory retrieves cached resource IDs for a category.
@@ -719,301 +872,4 @@ func (cs *ContentStore) GetResourcesByCategory(tenantID, category string) ([]str
 	copied := make([]string, len(ids))
 	copy(copied, ids)
 	return copied, true
-}
-
-// AddResourceID adds a resource ID to the tenant's cached list of resources.
-func (cs *ContentStore) AddResourceID(tenantID, id string) {
-	cache, exists := cs.GetTenantCache(tenantID)
-	if !exists {
-		return
-	}
-	cache.Mu.Lock()
-	defer cache.Mu.Unlock()
-	if !slices.Contains(cache.AllResourceIDs, id) {
-		cache.AllResourceIDs = append(cache.AllResourceIDs, id)
-	}
-}
-
-// RemoveResourceID removes a resource ID from the tenant's cached list of resources.
-func (cs *ContentStore) RemoveResourceID(tenantID, id string) {
-	cache, exists := cs.GetTenantCache(tenantID)
-	if !exists {
-		return
-	}
-	cache.Mu.Lock()
-	defer cache.Mu.Unlock()
-	cache.AllResourceIDs = slices.DeleteFunc(cache.AllResourceIDs, func(existingID string) bool {
-		return existingID == id
-	})
-}
-
-// InvalidateTractStack removes a specific TractStack from the cache.
-func (cs *ContentStore) InvalidateTractStack(tenantID, id string) {
-	cache, exists := cs.GetTenantCache(tenantID)
-	if !exists {
-		return
-	}
-	cache.Mu.Lock()
-	defer cache.Mu.Unlock()
-	if tractStack, ok := cache.TractStacks[id]; ok {
-		delete(cache.SlugToID, "tractstack:"+tractStack.Slug)
-	}
-	delete(cache.TractStacks, id)
-}
-
-// AddTractStackID adds a TractStack ID to the tenant's cached list.
-func (cs *ContentStore) AddTractStackID(tenantID, id string) {
-	cache, exists := cs.GetTenantCache(tenantID)
-	if !exists {
-		return
-	}
-	cache.Mu.Lock()
-	defer cache.Mu.Unlock()
-	if !slices.Contains(cache.AllTractStackIDs, id) {
-		cache.AllTractStackIDs = append(cache.AllTractStackIDs, id)
-	}
-}
-
-// RemoveTractStackID removes a TractStack ID from the tenant's cached list.
-func (cs *ContentStore) RemoveTractStackID(tenantID, id string) {
-	cache, exists := cs.GetTenantCache(tenantID)
-	if !exists {
-		return
-	}
-	cache.Mu.Lock()
-	defer cache.Mu.Unlock()
-	cache.AllTractStackIDs = slices.DeleteFunc(cache.AllTractStackIDs, func(existingID string) bool {
-		return existingID == id
-	})
-}
-
-// InvalidateStoryFragment removes a specific StoryFragment from the cache.
-func (cs *ContentStore) InvalidateStoryFragment(tenantID, id string) {
-	cache, exists := cs.GetTenantCache(tenantID)
-	if !exists {
-		return
-	}
-	cache.Mu.Lock()
-	defer cache.Mu.Unlock()
-	if storyFragment, ok := cache.StoryFragments[id]; ok {
-		delete(cache.SlugToID, "storyfragment:"+storyFragment.Slug)
-	}
-	delete(cache.StoryFragments, id)
-}
-
-// AddStoryFragmentID adds a StoryFragment ID to the tenant's cached list.
-func (cs *ContentStore) AddStoryFragmentID(tenantID, id string) {
-	cache, exists := cs.GetTenantCache(tenantID)
-	if !exists {
-		return
-	}
-	cache.Mu.Lock()
-	defer cache.Mu.Unlock()
-	if !slices.Contains(cache.AllStoryFragmentIDs, id) {
-		cache.AllStoryFragmentIDs = append(cache.AllStoryFragmentIDs, id)
-	}
-}
-
-// RemoveStoryFragmentID removes a StoryFragment ID from the tenant's cached list.
-func (cs *ContentStore) RemoveStoryFragmentID(tenantID, id string) {
-	cache, exists := cs.GetTenantCache(tenantID)
-	if !exists {
-		return
-	}
-	cache.Mu.Lock()
-	defer cache.Mu.Unlock()
-	cache.AllStoryFragmentIDs = slices.DeleteFunc(cache.AllStoryFragmentIDs, func(existingID string) bool {
-		return existingID == id
-	})
-}
-
-// InvalidatePane removes a specific Pane from the cache.
-func (cs *ContentStore) InvalidatePane(tenantID, id string) {
-	cache, exists := cs.GetTenantCache(tenantID)
-	if !exists {
-		return
-	}
-	cache.Mu.Lock()
-	defer cache.Mu.Unlock()
-	if pane, ok := cache.Panes[id]; ok {
-		delete(cache.SlugToID, pane.Slug)
-	}
-	delete(cache.Panes, id)
-}
-
-// AddPaneID adds a Pane ID to the tenant's cached list.
-func (cs *ContentStore) AddPaneID(tenantID, id string) {
-	cache, exists := cs.GetTenantCache(tenantID)
-	if !exists {
-		return
-	}
-	cache.Mu.Lock()
-	defer cache.Mu.Unlock()
-	if !slices.Contains(cache.AllPaneIDs, id) {
-		cache.AllPaneIDs = append(cache.AllPaneIDs, id)
-	}
-}
-
-// RemovePaneID removes a Pane ID from the tenant's cached list.
-func (cs *ContentStore) RemovePaneID(tenantID, id string) {
-	cache, exists := cs.GetTenantCache(tenantID)
-	if !exists {
-		return
-	}
-	cache.Mu.Lock()
-	defer cache.Mu.Unlock()
-	cache.AllPaneIDs = slices.DeleteFunc(cache.AllPaneIDs, func(existingID string) bool {
-		return existingID == id
-	})
-}
-
-// InvalidateMenu removes a specific Menu from the cache.
-func (cs *ContentStore) InvalidateMenu(tenantID, id string) {
-	cache, exists := cs.GetTenantCache(tenantID)
-	if !exists {
-		return
-	}
-	cache.Mu.Lock()
-	defer cache.Mu.Unlock()
-	delete(cache.Menus, id)
-}
-
-// AddMenuID adds a Menu ID to the tenant's cached list.
-func (cs *ContentStore) AddMenuID(tenantID, id string) {
-	cache, exists := cs.GetTenantCache(tenantID)
-	if !exists {
-		return
-	}
-	cache.Mu.Lock()
-	defer cache.Mu.Unlock()
-	if !slices.Contains(cache.AllMenuIDs, id) {
-		cache.AllMenuIDs = append(cache.AllMenuIDs, id)
-	}
-}
-
-// RemoveMenuID removes a Menu ID from the tenant's cached list.
-func (cs *ContentStore) RemoveMenuID(tenantID, id string) {
-	cache, exists := cs.GetTenantCache(tenantID)
-	if !exists {
-		return
-	}
-	cache.Mu.Lock()
-	defer cache.Mu.Unlock()
-	cache.AllMenuIDs = slices.DeleteFunc(cache.AllMenuIDs, func(existingID string) bool {
-		return existingID == id
-	})
-}
-
-// InvalidateBelief removes a specific Belief from the cache.
-func (cs *ContentStore) InvalidateBelief(tenantID, id string) {
-	cache, exists := cs.GetTenantCache(tenantID)
-	if !exists {
-		return
-	}
-	cache.Mu.Lock()
-	defer cache.Mu.Unlock()
-	if belief, ok := cache.Beliefs[id]; ok {
-		delete(cache.SlugToID, "belief:"+belief.Slug)
-	}
-	delete(cache.Beliefs, id)
-}
-
-// AddBeliefID adds a Belief ID to the tenant's cached list.
-func (cs *ContentStore) AddBeliefID(tenantID, id string) {
-	cache, exists := cs.GetTenantCache(tenantID)
-	if !exists {
-		return
-	}
-	cache.Mu.Lock()
-	defer cache.Mu.Unlock()
-	if !slices.Contains(cache.AllBeliefIDs, id) {
-		cache.AllBeliefIDs = append(cache.AllBeliefIDs, id)
-	}
-}
-
-// RemoveBeliefID removes a Belief ID from the tenant's cached list.
-func (cs *ContentStore) RemoveBeliefID(tenantID, id string) {
-	cache, exists := cs.GetTenantCache(tenantID)
-	if !exists {
-		return
-	}
-	cache.Mu.Lock()
-	defer cache.Mu.Unlock()
-	cache.AllBeliefIDs = slices.DeleteFunc(cache.AllBeliefIDs, func(existingID string) bool {
-		return existingID == id
-	})
-}
-
-// InvalidateEpinet removes a specific Epinet from the cache.
-func (cs *ContentStore) InvalidateEpinet(tenantID, id string) {
-	cache, exists := cs.GetTenantCache(tenantID)
-	if !exists {
-		return
-	}
-	cache.Mu.Lock()
-	defer cache.Mu.Unlock()
-	delete(cache.Epinets, id)
-}
-
-// AddEpinetID adds an Epinet ID to the tenant's cached list.
-func (cs *ContentStore) AddEpinetID(tenantID, id string) {
-	cache, exists := cs.GetTenantCache(tenantID)
-	if !exists {
-		return
-	}
-	cache.Mu.Lock()
-	defer cache.Mu.Unlock()
-	if !slices.Contains(cache.AllEpinetIDs, id) {
-		cache.AllEpinetIDs = append(cache.AllEpinetIDs, id)
-	}
-}
-
-// RemoveEpinetID removes an Epinet ID from the tenant's cached list.
-func (cs *ContentStore) RemoveEpinetID(tenantID, id string) {
-	cache, exists := cs.GetTenantCache(tenantID)
-	if !exists {
-		return
-	}
-	cache.Mu.Lock()
-	defer cache.Mu.Unlock()
-	cache.AllEpinetIDs = slices.DeleteFunc(cache.AllEpinetIDs, func(existingID string) bool {
-		return existingID == id
-	})
-}
-
-// InvalidateFile removes a specific File from the cache.
-func (cs *ContentStore) InvalidateFile(tenantID, id string) {
-	cache, exists := cs.GetTenantCache(tenantID)
-	if !exists {
-		return
-	}
-	cache.Mu.Lock()
-	defer cache.Mu.Unlock()
-	delete(cache.Files, id)
-}
-
-// AddFileID adds a File ID to the tenant's cached list.
-func (cs *ContentStore) AddFileID(tenantID, id string) {
-	cache, exists := cs.GetTenantCache(tenantID)
-	if !exists {
-		return
-	}
-	cache.Mu.Lock()
-	defer cache.Mu.Unlock()
-	if !slices.Contains(cache.AllFileIDs, id) {
-		cache.AllFileIDs = append(cache.AllFileIDs, id)
-	}
-}
-
-// RemoveFileID removes a File ID from the tenant's cached list.
-func (cs *ContentStore) RemoveFileID(tenantID, id string) {
-	cache, exists := cs.GetTenantCache(tenantID)
-	if !exists {
-		return
-	}
-	cache.Mu.Lock()
-	defer cache.Mu.Unlock()
-	cache.AllFileIDs = slices.DeleteFunc(cache.AllFileIDs, func(existingID string) bool {
-		return existingID == id
-	})
 }

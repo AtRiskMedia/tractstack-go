@@ -21,7 +21,10 @@ func NewSQLAdminTokenRepository(db *database.DB, logger *logging.ChanneledLogger
 }
 
 func (r *SQLAdminTokenRepository) Store(token *user.AdminToken) error {
-	_, err := r.db.Exec(`
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
+	_, err := r.db.ExecContext(ctx, `
 		INSERT INTO admin_tokens (id, admin_id, purpose, token_hash, expires_at, created_at)
 		VALUES (?, ?, ?, ?, ?, ?)
 	`,
@@ -36,7 +39,10 @@ func (r *SQLAdminTokenRepository) Store(token *user.AdminToken) error {
 }
 
 func (r *SQLAdminTokenRepository) FindValidByHash(tokenHash string) (*user.AdminToken, error) {
-	row := r.db.QueryRow(`
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
+	row := r.db.QueryRowContext(ctx, `
 		SELECT id, admin_id, purpose, token_hash, expires_at, used_at, created_at
 		FROM admin_tokens
 		WHERE token_hash = ? AND used_at IS NULL
@@ -74,14 +80,20 @@ func (r *SQLAdminTokenRepository) FindValidByHash(tokenHash string) (*user.Admin
 }
 
 func (r *SQLAdminTokenRepository) MarkUsed(id string) error {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	now := time.Now().UTC().Format(time.RFC3339)
-	_, err := r.db.Exec(`UPDATE admin_tokens SET used_at = ? WHERE id = ?`, now, id)
+	_, err := r.db.ExecContext(ctx, `UPDATE admin_tokens SET used_at = ? WHERE id = ?`, now, id)
 	return err
 }
 
 func (r *SQLAdminTokenRepository) InvalidateFor(adminID, purpose string) error {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	now := time.Now().UTC().Format(time.RFC3339)
-	_, err := r.db.Exec(`
+	_, err := r.db.ExecContext(ctx, `
 		UPDATE admin_tokens SET used_at = ?
 		WHERE admin_id = ? AND purpose = ? AND used_at IS NULL
 	`, now, adminID, purpose)
@@ -89,7 +101,10 @@ func (r *SQLAdminTokenRepository) InvalidateFor(adminID, purpose string) error {
 }
 
 func (r *SQLAdminTokenRepository) PruneExpired() error {
-	_, err := r.db.Exec(`
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
+	_, err := r.db.ExecContext(ctx, `
 		DELETE FROM admin_tokens
 		WHERE used_at IS NOT NULL OR expires_at < ?
 	`, time.Now().UTC().Format(time.RFC3339))
@@ -97,6 +112,9 @@ func (r *SQLAdminTokenRepository) PruneExpired() error {
 }
 
 func (r *SQLAdminTokenRepository) DeleteForAdmin(adminID string) error {
-	_, err := r.db.Exec(`DELETE FROM admin_tokens WHERE admin_id = ?`, adminID)
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
+	_, err := r.db.ExecContext(ctx, `DELETE FROM admin_tokens WHERE admin_id = ?`, adminID)
 	return err
 }

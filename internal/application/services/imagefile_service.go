@@ -3,41 +3,36 @@
 package services
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/entities/content"
+	"github.com/AtRiskMedia/tractstack-go/internal/domain/repositories"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/security"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
-	"github.com/AtRiskMedia/tractstack-go/pkg/config"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/utilities"
 )
 
 // ImageFileService orchestrates imagefile operations with cache-first repository pattern
 type ImageFileService struct {
-	logger            *logging.ChanneledLogger
-	perfTracker       *performance.Tracker
-	contentMapService *ContentMapService
+	logger *logging.ChanneledLogger
 }
 
 // NewImageFileService creates a new imagefile service singleton
-func NewImageFileService(logger *logging.ChanneledLogger, perfTracker *performance.Tracker, contentMapService *ContentMapService) *ImageFileService {
+func NewImageFileService(logger *logging.ChanneledLogger) *ImageFileService {
 	return &ImageFileService{
-		logger:            logger,
-		perfTracker:       perfTracker,
-		contentMapService: contentMapService,
+		logger: logger,
 	}
 }
 
 // GetAllIDs returns all imagefile IDs for a tenant by leveraging the robust repository.
 func (s *ImageFileService) GetAllIDs(tenantCtx *tenant.Context) ([]string, error) {
 	start := time.Now()
-	marker := s.perfTracker.StartOperation("get_all_imagefile_ids", tenantCtx.TenantID)
-	defer marker.Complete()
 	imageFileRepo := tenantCtx.ImageFileRepo()
 
 	// The repository's FindAll method is now the cache-aware entry point.
@@ -53,8 +48,7 @@ func (s *ImageFileService) GetAllIDs(tenantCtx *tenant.Context) ([]string, error
 	}
 
 	s.logger.Content().Info("Successfully retrieved all imagefile IDs", "tenantId", tenantCtx.TenantID, "count", len(ids), "duration", time.Since(start))
-	marker.SetSuccess(true)
-	s.logger.Perf().Info("Performance for GetAllImageFileIDs", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true)
+	s.logger.Perf().Info("Performance for GetAllImageFileIDs", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
 
 	return ids, nil
 }
@@ -62,8 +56,6 @@ func (s *ImageFileService) GetAllIDs(tenantCtx *tenant.Context) ([]string, error
 // GetByID returns an imagefile by ID (cache-first via repository)
 func (s *ImageFileService) GetByID(tenantCtx *tenant.Context, id string) (*content.ImageFileNode, error) {
 	start := time.Now()
-	marker := s.perfTracker.StartOperation("get_imagefile_by_id", tenantCtx.TenantID)
-	defer marker.Complete()
 	if id == "" {
 		return nil, fmt.Errorf("imagefile ID cannot be empty")
 	}
@@ -75,8 +67,7 @@ func (s *ImageFileService) GetByID(tenantCtx *tenant.Context, id string) (*conte
 	}
 
 	s.logger.Content().Info("Successfully retrieved imagefile by ID", "tenantId", tenantCtx.TenantID, "imagefileId", id, "found", imageFile != nil, "duration", time.Since(start))
-	marker.SetSuccess(true)
-	s.logger.Perf().Info("Performance for GetImageFileByID", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true, "imageFileId", id)
+	s.logger.Perf().Info("Performance for GetImageFileByID", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "imageFileId", id)
 
 	return imageFile, nil
 }
@@ -84,8 +75,6 @@ func (s *ImageFileService) GetByID(tenantCtx *tenant.Context, id string) (*conte
 // GetByIDs returns multiple imagefiles by IDs (cache-first with bulk loading via repository)
 func (s *ImageFileService) GetByIDs(tenantCtx *tenant.Context, ids []string) ([]*content.ImageFileNode, error) {
 	start := time.Now()
-	marker := s.perfTracker.StartOperation("get_imagefiles_by_ids", tenantCtx.TenantID)
-	defer marker.Complete()
 	if len(ids) == 0 {
 		return []*content.ImageFileNode{}, nil
 	}
@@ -97,8 +86,7 @@ func (s *ImageFileService) GetByIDs(tenantCtx *tenant.Context, ids []string) ([]
 	}
 
 	s.logger.Content().Info("Successfully retrieved imagefiles by IDs", "tenantId", tenantCtx.TenantID, "requestedCount", len(ids), "foundCount", len(imageFiles), "duration", time.Since(start))
-	marker.SetSuccess(true)
-	s.logger.Perf().Info("Performance for GetImageFilesByIDs", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true, "requestedCount", len(ids))
+	s.logger.Perf().Info("Performance for GetImageFilesByIDs", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "requestedCount", len(ids))
 
 	return imageFiles, nil
 }
@@ -106,8 +94,6 @@ func (s *ImageFileService) GetByIDs(tenantCtx *tenant.Context, ids []string) ([]
 // Create creates a new imagefile
 func (s *ImageFileService) Create(tenantCtx *tenant.Context, imageFile *content.ImageFileNode) error {
 	start := time.Now()
-	marker := s.perfTracker.StartOperation("create_imagefile", tenantCtx.TenantID)
-	defer marker.Complete()
 	if imageFile.ID == "" {
 		imageFile.ID = security.GenerateULID()
 	}
@@ -127,73 +113,15 @@ func (s *ImageFileService) Create(tenantCtx *tenant.Context, imageFile *content.
 		return fmt.Errorf("failed to create imagefile %s: %w", imageFile.ID, err)
 	}
 
-	// Surgically add the new item to the item cache and the master ID list
-	tenantCtx.CacheManager.SetFile(tenantCtx.TenantID, imageFile)
-	tenantCtx.CacheManager.AddFileID(tenantCtx.TenantID, imageFile.ID)
-	if err := s.contentMapService.RefreshContentMap(tenantCtx, tenantCtx.GetCacheManager()); err != nil {
-		s.logger.Content().Error("Failed to refresh content map after imagefile creation",
-			"error", err, "imageFileId", imageFile.ID, "tenantId", tenantCtx.TenantID)
-	}
-
 	s.logger.Content().Info("Successfully created imagefile", "tenantId", tenantCtx.TenantID, "imagefileId", imageFile.ID, "filename", imageFile.Filename, "duration", time.Since(start))
-	marker.SetSuccess(true)
-	s.logger.Perf().Info("Performance for CreateImageFile", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true, "imageFileId", imageFile.ID)
+	s.logger.Perf().Info("Performance for CreateImageFile", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "imageFileId", imageFile.ID)
 
 	return nil
 }
 
-// Update updates an existing imagefile
-func (s *ImageFileService) Update(tenantCtx *tenant.Context, imageFile *content.ImageFileNode) error {
-	start := time.Now()
-	marker := s.perfTracker.StartOperation("update_imagefile", tenantCtx.TenantID)
-	defer marker.Complete()
-	if imageFile == nil {
-		return fmt.Errorf("imagefile cannot be nil")
-	}
-	if imageFile.ID == "" {
-		return fmt.Errorf("imagefile ID cannot be empty")
-	}
-	if imageFile.Filename == "" {
-		return fmt.Errorf("imagefile filename cannot be empty")
-	}
-	if imageFile.Src == "" {
-		return fmt.Errorf("imagefile Src cannot be empty")
-	}
-
-	imageFileRepo := tenantCtx.ImageFileRepo()
-
-	existing, err := imageFileRepo.FindByID(tenantCtx.TenantID, imageFile.ID)
-	if err != nil {
-		return fmt.Errorf("failed to verify imagefile %s exists: %w", imageFile.ID, err)
-	}
-	if existing == nil {
-		return fmt.Errorf("imagefile %s not found", imageFile.ID)
-	}
-
-	err = imageFileRepo.Update(tenantCtx.TenantID, imageFile)
-	if err != nil {
-		return fmt.Errorf("failed to update imagefile %s: %w", imageFile.ID, err)
-	}
-
-	// Surgically update the item in the item cache. The ID list is not affected.
-	tenantCtx.CacheManager.SetFile(tenantCtx.TenantID, imageFile)
-	if err := s.contentMapService.RefreshContentMap(tenantCtx, tenantCtx.GetCacheManager()); err != nil {
-		s.logger.Content().Error("Failed to refresh content map after imagefile update",
-			"error", err, "imageFileId", imageFile.ID, "tenantId", tenantCtx.TenantID)
-	}
-
-	s.logger.Content().Info("Successfully updated imagefile", "tenantId", tenantCtx.TenantID, "imagefileId", imageFile.ID, "filename", imageFile.Filename, "duration", time.Since(start))
-	marker.SetSuccess(true)
-	s.logger.Perf().Info("Performance for UpdateImageFile", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true, "imageFileId", imageFile.ID)
-
-	return nil
-}
-
-// Delete deletes an imagefile from the database and removes its associated physical files from disk.
+// Delete deletes an imagefile from the database and then removes its associated physical files from disk.
 func (s *ImageFileService) Delete(tenantCtx *tenant.Context, id string) error {
 	start := time.Now()
-	marker := s.perfTracker.StartOperation("delete_imagefile", tenantCtx.TenantID)
-	defer marker.Complete()
 	if id == "" {
 		return fmt.Errorf("imagefile ID cannot be empty")
 	}
@@ -211,36 +139,42 @@ func (s *ImageFileService) Delete(tenantCtx *tenant.Context, id string) error {
 		return nil
 	}
 
-	// Step 2: Delete the physical files from disk.
-	mediaPath := filepath.Join(config.BackendPath, "config", tenantCtx.TenantID, "media")
-	var pathsToDelete []string
-
-	// Add the main src file
-	if imageFileToDelete.Src != "" {
-		pathsToDelete = append(pathsToDelete, imageFileToDelete.Src)
+	// Step 2: Delete the database record. A row that cannot be deleted keeps its files.
+	err = imageFileRepo.Delete(tenantCtx.TenantID, id)
+	if err != nil {
+		return fmt.Errorf("failed to delete imagefile record %s: %w", id, err)
 	}
 
-	// Add all files from the srcSet
-	if imageFileToDelete.SrcSet != nil && *imageFileToDelete.SrcSet != "" {
-		// Example srcSet: "/path1 1920w, /path2 1080w"
-		pairs := strings.Split(*imageFileToDelete.SrcSet, ",")
-		for _, pair := range pairs {
-			parts := strings.Fields(strings.TrimSpace(pair))
-			if len(parts) > 0 {
-				pathsToDelete = append(pathsToDelete, parts[0])
-			}
-		}
+	// Step 3: The row is gone, so the physical files can go.
+	s.removeDiskFiles(tenantCtx.TenantID, id, imageFileToDelete.Src, imageFileToDelete.SrcSet)
+
+	s.logger.Content().Info("Successfully deleted imagefile", "tenantId", tenantCtx.TenantID, "imagefileId", id, "duration", time.Since(start))
+	s.logger.Perf().Info("Performance for DeleteImageFile", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "imageFileId", id)
+
+	return nil
+}
+
+// DeleteIfUnused deletes an image file that a caller no longer needs. A file that a
+// pane or another resource still uses is kept, which is logged and is not an error.
+func (s *ImageFileService) DeleteIfUnused(tenantCtx *tenant.Context, id string) error {
+	err := s.Delete(tenantCtx, id)
+	var inUse *repositories.InUseError
+	if errors.As(err, &inUse) {
+		s.logger.Content().Info("Kept an image file that is still in use", "tenantId", tenantCtx.TenantID, "imagefileId", id, "usedBy", len(inUse.UsedBy))
+		return nil
 	}
+	return err
+}
 
-	for _, relativePath := range pathsToDelete {
-		// Convert relative URL path to absolute disk path
-		// e.g., /media/images/resources/file.webp -> /server/config/tenant/media/images/resources/file.webp
-		if !strings.HasPrefix(relativePath, "/media/") {
-			s.logger.Content().Warn("Cannot delete file with invalid path prefix", "path", relativePath)
-			continue
-		}
-		absolutePath := filepath.Join(mediaPath, strings.TrimPrefix(relativePath, "/media/"))
-
+// removeDiskFiles removes an image's src and srcSet files from disk. Only paths under
+// the tenant's media/images directory are removed; a missing file is not an error. It
+// also serves files written for an image whose row was never stored.
+func (s *ImageFileService) removeDiskFiles(tenantID, id, src string, srcSet *string) {
+	diskPaths, refused := imageFileDiskPaths(tenant.MediaPath(tenantID), src, srcSet)
+	for _, refusedPath := range refused {
+		s.logger.Content().Warn("Refused to delete image file outside the media images directory", "path", refusedPath, "imagefileId", id)
+	}
+	for _, absolutePath := range diskPaths {
 		err := os.Remove(absolutePath)
 		// We log an error but don't fail the whole operation if a file doesn't exist.
 		if err != nil && !os.IsNotExist(err) {
@@ -249,24 +183,35 @@ func (s *ImageFileService) Delete(tenantCtx *tenant.Context, id string) error {
 			s.logger.Content().Debug("Successfully deleted physical image file", "path", absolutePath)
 		}
 	}
+}
 
-	// Step 3: Delete the database record.
-	err = imageFileRepo.Delete(tenantCtx.TenantID, id)
-	if err != nil {
-		return fmt.Errorf("failed to delete imagefile record %s: %w", id, err)
+// imageFileDiskPaths returns the files on disk behind an image file record: its src
+// and every srcSet entry, each resolved under mediaPath's images directory. Stored
+// paths that are not /media/images/... or that leave the media root are returned as
+// refused. A missing media root means there is nothing to delete.
+func imageFileDiskPaths(mediaPath, src string, srcSet *string) (paths, refused []string) {
+	var urlPaths []string
+	if src != "" {
+		urlPaths = append(urlPaths, src)
 	}
-
-	// Step 4: Invalidate caches.
-	tenantCtx.CacheManager.InvalidateFile(tenantCtx.TenantID, id)
-	tenantCtx.CacheManager.RemoveFileID(tenantCtx.TenantID, id)
-	if err := s.contentMapService.RefreshContentMap(tenantCtx, tenantCtx.GetCacheManager()); err != nil {
-		s.logger.Content().Error("Failed to refresh content map after imagefile deletion",
-			"error", err, "imageFileId", id, "tenantId", tenantCtx.TenantID)
+	if srcSet != nil && *srcSet != "" {
+		// Example srcSet: "/path1 1920w, /path2 1080w"
+		for _, pair := range strings.Split(*srcSet, ",") {
+			parts := strings.Fields(strings.TrimSpace(pair))
+			if len(parts) > 0 {
+				urlPaths = append(urlPaths, parts[0])
+			}
+		}
 	}
-
-	s.logger.Content().Info("Successfully deleted imagefile", "tenantId", tenantCtx.TenantID, "imagefileId", id, "duration", time.Since(start))
-	marker.SetSuccess(true)
-	s.logger.Perf().Info("Performance for DeleteImageFile", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true, "imageFileId", id)
-
-	return nil
+	for _, urlPath := range urlPaths {
+		resolved, err := utilities.ResolveMediaURL(mediaPath, urlPath, "images")
+		if err != nil {
+			if !errors.Is(err, fs.ErrNotExist) {
+				refused = append(refused, urlPath)
+			}
+			continue
+		}
+		paths = append(paths, resolved)
+	}
+	return paths, refused
 }

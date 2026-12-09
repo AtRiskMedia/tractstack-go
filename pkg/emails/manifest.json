@@ -1,17 +1,17 @@
 {
   "templates": [
     {
-      "category": "shopify",
+      "category": "bookings",
       "name": "booking-cancelled",
       "adminTitle": "Booking Cancelled"
     },
     {
-      "category": "shopify",
+      "category": "bookings",
       "name": "booking-confirmed",
       "adminTitle": "Booking Confirmed"
     },
     {
-      "category": "shopify",
+      "category": "bookings",
       "name": "booking-remote-confirmed",
       "adminTitle": "Booking Remote Confirmed"
     },
@@ -21,14 +21,24 @@
       "adminTitle": "Orphaned Payment"
     },
     {
-      "category": "system",
-      "name": "lead-activation",
-      "adminTitle": "Lead Activation"
+      "category": "shopify",
+      "name": "payment-review",
+      "adminTitle": "Payment Needs Review"
+    },
+    {
+      "category": "shopify",
+      "name": "webhook-failed",
+      "adminTitle": "Shopify Webhook Failed"
     },
     {
       "category": "system",
       "name": "admin-password-reset",
       "adminTitle": "Admin Password Reset"
+    },
+    {
+      "category": "system",
+      "name": "lead-codeword-reset",
+      "adminTitle": "Lead Codeword Reset"
     }
   ]
 }

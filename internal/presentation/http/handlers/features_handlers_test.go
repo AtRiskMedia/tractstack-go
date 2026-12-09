@@ -11,7 +11,6 @@ import (
 
 	"github.com/AtRiskMedia/tractstack-go/internal/application/services"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 	"github.com/gin-gonic/gin"
@@ -24,6 +23,9 @@ type featuresTestSite struct {
 	t      *testing.T
 	router *gin.Engine
 	dir    string
+	// principal is the signed-in caller every request carries: the main admin unless a
+	// test sets another (nil is signed out).
+	principal *services.AdminPrincipal
 }
 
 func newFeaturesTestSite(t *testing.T, env map[string]any, brand map[string]any) *featuresTestSite {
@@ -34,7 +36,11 @@ func newFeaturesTestSite(t *testing.T, env map[string]any, brand map[string]any)
 	config.BackendPath = t.TempDir()
 	t.Cleanup(func() { config.BackendPath = previous })
 
-	site := &featuresTestSite{t: t, dir: filepath.Join(config.BackendPath, "config", "default")}
+	site := &featuresTestSite{
+		t:         t,
+		dir:       filepath.Join(config.BackendPath, "config", "default"),
+		principal: &services.AdminPrincipal{Role: "admin", IsMain: true, Username: "admin"},
+	}
 	if err := os.MkdirAll(site.dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -48,10 +54,9 @@ func newFeaturesTestSite(t *testing.T, env map[string]any, brand map[string]any)
 	if err != nil {
 		t.Fatal(err)
 	}
-	perfTracker := performance.NewTracker(performance.DefaultTrackerConfig())
-	configService := services.NewConfigService(logger, perfTracker)
-	configHandlers := NewConfigHandlers(configService, nil, logger, perfTracker)
-	googleHandlers := NewGoogleHandlers(nil, nil, configService, logger, perfTracker)
+	configService := services.NewConfigService(logger)
+	configHandlers := NewConfigHandlers(configService, nil, logger)
+	googleHandlers := NewGoogleHandlers(nil, nil, configService, logger)
 
 	site.router = gin.New()
 	site.router.Use(func(c *gin.Context) {
@@ -60,14 +65,17 @@ func newFeaturesTestSite(t *testing.T, env map[string]any, brand map[string]any)
 			t.Fatalf("load tenant config: %v", err)
 		}
 		c.Set("tenant", &tenant.Context{TenantID: "default", Config: cfg})
+		if site.principal != nil {
+			setPrincipal(c, site.principal)
+		}
 	})
 	site.router.GET("/config/features", configHandlers.GetFeatures)
 	site.router.PUT("/config/features", configHandlers.UpdateFeature)
 	site.router.GET("/config/brand", configHandlers.GetBrandConfig)
+	site.router.GET("/config/brand/full", configHandlers.GetFullBrandConfig)
 	site.router.PUT("/config/brand", configHandlers.UpdateBrandConfig)
 	site.router.GET("/config/advanced", configHandlers.GetAdvancedConfig)
 	site.router.PUT("/config/advanced", configHandlers.UpdateAdvancedConfig)
-	site.router.GET("/google/oauth/status", googleHandlers.HandleOAuthStatus)
 	site.router.GET("/google/oauth/callback", googleHandlers.HandleOAuthCallback)
 	return site
 }
@@ -160,7 +168,7 @@ func devLikeEnv() map[string]any {
 }
 
 func devLikeBrand() map[string]any {
-	return map[string]any{"ADMIN_EMAIL": "a@example.com", "ADMIN_EMAIL_NAME": "Site"}
+	return map[string]any{"ADMIN_EMAIL": "a@example.com", "ADMIN_EMAIL_NAME": "Site", "SCHEDULING": map[string]any{"timezone": "UTC", "maxLengthMinutes": 180}}
 }
 
 func TestGetFeatures(t *testing.T) {
@@ -332,16 +340,29 @@ func TestBrandFlags(t *testing.T) {
 	env["ENABLE_BOOKINGS"] = true // stored on, but Calendar is not connected
 	site := newFeaturesTestSite(t, env, devLikeBrand())
 
-	flags := func() map[string]any {
-		recorder := site.do(http.MethodGet, "/config/brand", "")
+	// The flags as StoryKeep reads them (/config/brand/full); every flag the public
+	// response also carries must give the same answer there.
+	read := func(path string) map[string]any {
+		recorder := site.do(http.MethodGet, path, "")
 		if recorder.Code != http.StatusOK {
-			t.Fatalf("GET /config/brand = %d", recorder.Code)
+			t.Fatalf("GET %s = %d", path, recorder.Code)
 		}
 		var brand map[string]any
 		if err := json.Unmarshal(recorder.Body.Bytes(), &brand); err != nil {
 			t.Fatal(err)
 		}
 		return brand
+	}
+	flags := func() map[string]any {
+		full, public := read("/config/brand/full"), read("/config/brand")
+		for key, value := range public {
+			if strings.HasPrefix(key, "HAS_") || strings.HasPrefix(key, "FEATURE_") {
+				if full[key] != value {
+					t.Errorf("public %s = %v, full = %v", key, value, full[key])
+				}
+			}
+		}
+		return full
 	}
 	check := func(brand map[string]any, want map[string]bool) {
 		t.Helper()
@@ -366,7 +387,7 @@ func TestBrandFlags(t *testing.T) {
 	site.writeJSON("env.json", env)
 	check(flags(), map[string]bool{"HAS_CALENDAR": true, "FEATURE_BOOKINGS": true})
 
-	// The two status endpoints give the same Calendar answer as the flag.
+	// The status endpoint gives the same Calendar answer as the flag.
 	var advanced struct {
 		Data struct {
 			HasGoogleSync bool `json:"hasGoogleSync"`
@@ -374,14 +395,11 @@ func TestBrandFlags(t *testing.T) {
 			HasYouTube    bool `json:"hasYouTube"`
 		} `json:"data"`
 	}
-	for _, path := range []string{"/config/advanced", "/google/oauth/status"} {
-		advanced.Data.HasGoogleSync, advanced.Data.HasYouTube = false, false
-		if err := json.Unmarshal(site.do(http.MethodGet, path, "").Body.Bytes(), &advanced); err != nil {
-			t.Fatal(err)
-		}
-		if !advanced.Data.HasGoogleSync || !advanced.Data.HasYouTube {
-			t.Errorf("%s: hasGoogleSync %v, hasYouTube %v, want both true", path, advanced.Data.HasGoogleSync, advanced.Data.HasYouTube)
-		}
+	if err := json.Unmarshal(site.do(http.MethodGet, "/config/advanced", "").Body.Bytes(), &advanced); err != nil {
+		t.Fatal(err)
+	}
+	if !advanced.Data.HasGoogleSync || !advanced.Data.HasYouTube {
+		t.Errorf("/config/advanced: hasGoogleSync %v, hasYouTube %v, want both true", advanced.Data.HasGoogleSync, advanced.Data.HasYouTube)
 	}
 	if !advanced.Data.HasResend {
 		t.Error("hasResend = false, want true")

@@ -94,26 +94,24 @@ type LoggerConfig struct {
 	ChannelLevels map[Channel]slog.Level `json:"channelLevels"` // Per-channel log levels
 
 	// Performance integration
-	EnablePerformanceCorrelation bool `json:"enablePerformanceCorrelation"` // Correlate with performance markers
-	IncludeMemoryStats           bool `json:"includeMemoryStats"`           // Include memory stats in logs
-	IncludeTenantContext         bool `json:"includeTenantContext"`         // Include tenant context in logs
+	IncludeMemoryStats   bool `json:"includeMemoryStats"`   // Include memory stats in logs
+	IncludeTenantContext bool `json:"includeTenantContext"` // Include tenant context in logs
 }
 
 // DefaultLoggerConfig returns a sensible default configuration
 func DefaultLoggerConfig() *LoggerConfig {
 	return &LoggerConfig{
-		OutputToFile:                 true,
-		OutputToConsole:              true,
-		LogDirectory:                 "logs",
-		FileRotation:                 true,
-		JSONFormat:                   true,
-		IncludeSource:                true,
-		TimestampFormat:              time.RFC3339,
-		DefaultLevel:                 slog.LevelInfo,
-		ChannelLevels:                make(map[Channel]slog.Level), // Start with empty map to respect DefaultLevel
-		EnablePerformanceCorrelation: true,
-		IncludeMemoryStats:           false,
-		IncludeTenantContext:         true,
+		OutputToFile:         true,
+		OutputToConsole:      true,
+		LogDirectory:         "logs",
+		FileRotation:         true,
+		JSONFormat:           true,
+		IncludeSource:        true,
+		TimestampFormat:      time.RFC3339,
+		DefaultLevel:         slog.LevelInfo,
+		ChannelLevels:        make(map[Channel]slog.Level), // Start with empty map to respect DefaultLevel
+		IncludeMemoryStats:   false,
+		IncludeTenantContext: true,
 	}
 }
 
@@ -299,16 +297,6 @@ func (cl *ChanneledLogger) WithTenantAndOperation(channel Channel, tenantID, ope
 	return logger.With(
 		slog.String("tenantId", tenantID),
 		slog.String("operation", operation),
-	)
-}
-
-// LogPerformanceMarker logs a performance marker with appropriate context
-func (cl *ChanneledLogger) LogPerformanceMarker(marker any) {
-	// This would integrate with the performance package
-	// For now, we'll use a generic approach
-	cl.Perf().Info("Performance marker recorded",
-		slog.Any("marker", marker),
-		slog.String("timestamp", time.Now().Format(time.RFC3339)),
 	)
 }
 

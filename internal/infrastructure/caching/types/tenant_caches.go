@@ -8,6 +8,13 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/entities/content"
 )
 
+// ContentVersion counts the writes to a tenant's content. A read takes it before it asks
+// the database, and what it loaded is cached only if nothing was written meanwhile.
+type ContentVersion struct {
+	Writes uint64 // every write
+	Listed uint64 // the writes that can change the content map or what uses what
+}
+
 // TenantContentCache holds all content nodes for a single tenant
 type TenantContentCache struct {
 	TractStacks    map[string]*content.TractStackNode    // id -> node
@@ -21,7 +28,7 @@ type TenantContentCache struct {
 
 	StoryfragmentBeliefRegistries map[string]*StoryfragmentBeliefRegistry // storyfragmentId -> belief registry
 
-	SlugToID      map[string]string   // slug -> id
+	SlugToID      map[string]string   // "belief:"+slug or "page:"+slug -> id
 	CategoryToIDs map[string][]string // category -> []id
 
 	AllTractStackIDs    []string
@@ -34,8 +41,8 @@ type TenantContentCache struct {
 	AllFileIDs          []string
 
 	// ContentMap
-	FullContentMap        []FullContentMapItem `json:"fullContentMap,omitempty"`
-	ContentMapLastUpdated time.Time            `json:"contentMapLastUpdated"`
+	FullContentMap       []FullContentMapItem `json:"fullContentMap,omitempty"`
+	FullContentMapListed uint64               // Version.Listed when its build began; older is stale
 
 	// ResourcesVersion is bumped only on resource writes (create/update/delete/bulk).
 	// It is not cleared by content-cache TTL flush or InvalidateContentCache.
@@ -49,6 +56,7 @@ type TenantContentCache struct {
 	OrphanAnalysis *OrphanAnalysisCache `json:"orphanAnalysis"`
 
 	// Cache metadata
+	Version     ContentVersion
 	LastUpdated time.Time
 	Mu          sync.RWMutex // Exported for access
 }
@@ -57,7 +65,9 @@ type TenantContentCache struct {
 type TenantHTMLChunkCache struct {
 	Chunks map[string]*HTMLChunk // "paneId:variant" -> chunk
 	Deps   map[string][]string   // nodeId -> []cacheKeys
-	Mu     sync.RWMutex          // Exported for access
+	// Version counts the invalidations: a render that began before one is not cached.
+	Version uint64
+	Mu      sync.RWMutex // Exported for access
 }
 
 // PaneVariant represents different rendering variants for personalization
@@ -81,20 +91,23 @@ type TenantAnalyticsCache struct {
 	// User journey analysis (epinets)
 	EpinetBins map[string]*HourlyEpinetBin // "epinetId:hourKey" -> bin
 
-	// Content performance analytics
-	ContentBins map[string]*HourlyContentBin // "contentId:hourKey" -> bin
-
-	// Site-wide analytics
-	SiteBins map[string]*HourlySiteBin // "hourKey" -> bin
+	// KnownVisitors is the set of fingerprint ids linked to a lead, as read from the
+	// database at KnownVisitorsAt; nil until first read. Analytics requests re-read it
+	// once it is older than the current-hour TTL.
+	KnownVisitors   map[string]struct{}
+	KnownVisitorsAt time.Time
 
 	// Computed metrics (shorter TTL)
 	LeadMetrics   *LeadMetricsCache
 	DashboardData *DashboardCache
 
 	// Cache metadata
-	LastFullHour string // Last processed hour key
-	LastUpdated  time.Time
-	Mu           sync.RWMutex // Exported for access
+	LastUpdated time.Time
+	// LastRequest is when an analytics request last read this tenant's bins (set by
+	// the analytics handlers, never by warms); the cleanup worker drops the bins of a
+	// tenant idle for a day.
+	LastRequest time.Time
+	Mu          sync.RWMutex // Exported for access
 }
 
 // FullContentMapItem represents a complete content item within the cached content map.
@@ -124,6 +137,7 @@ type FullContentMapItem struct {
 type OrphanAnalysisCache struct {
 	Data        *OrphanAnalysisPayload `json:"data"`
 	ETag        string                 `json:"etag"`
+	Listed      uint64                 // Version.Listed when the analysis began; older is stale
 	LastUpdated time.Time              `json:"lastUpdated"`
 }
 
@@ -139,13 +153,22 @@ type OrphanAnalysisPayload struct {
 
 // StoryfragmentBeliefRegistry stores extracted belief requirements per storyfragment
 type StoryfragmentBeliefRegistry struct {
-	StoryfragmentID    string                    `json:"storyfragmentId"`
-	PaneBeliefPayloads map[string]PaneBeliefData `json:"paneBeliefPayloads"` // paneId -> belief data
-	RequiredBeliefs    map[string]bool           `json:"requiredBeliefs"`    // flat list for lookup
-	RequiredBadges     []string                  `json:"requiredBadges"`     // badge requirements
-	PaneWidgetBeliefs  map[string][]string       `json:"paneWidgetBeliefs"`  // paneId -> belief slugs used by widgets
-	AllWidgetBeliefs   map[string]bool           `json:"allWidgetBeliefs"`   // flat lookup for all widget beliefs
-	LastUpdated        time.Time                 `json:"lastUpdated"`
+	StoryfragmentID    string                     `json:"storyfragmentId"`
+	PaneBeliefPayloads map[string]PaneBeliefData  `json:"paneBeliefPayloads"` // paneId -> belief data
+	RequiredBeliefs    map[string]bool            `json:"requiredBeliefs"`    // flat list for lookup
+	RequiredBadges     []string                   `json:"requiredBadges"`     // badge requirements
+	PaneWidgetBeliefs  map[string][]string        `json:"paneWidgetBeliefs"`  // paneId -> belief slugs used by widgets
+	AllWidgetBeliefs   map[string]bool            `json:"allWidgetBeliefs"`   // flat lookup for all widget beliefs
+	PaneBeliefControls map[string][]BeliefControl `json:"paneBeliefControls"` // paneId -> widgets and buttons that set a belief
+	LastUpdated        time.Time                  `json:"lastUpdated"`
+	Ticket             uint64                     `json:"-"` // order in which the builds began
+}
+
+// BeliefControl is a widget or button in a pane with which a visitor sets a belief.
+// Value is the one answer a button gives; a widget offers several and leaves it empty.
+type BeliefControl struct {
+	Slug  string `json:"slug"`
+	Value string `json:"value"`
 }
 
 // PaneBeliefData represents extracted belief data from a single pane

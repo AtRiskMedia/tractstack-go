@@ -1,14 +1,13 @@
 package handlers
 
 import (
-	"fmt"
-	"log"
+	"errors"
 	"net/http"
-	"strings"
+	"net/url"
+	"time"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/application/services"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/AtRiskMedia/tractstack-go/internal/presentation/http/middleware"
 	"github.com/gin-gonic/gin"
@@ -29,46 +28,41 @@ type SetupRequest struct {
 
 // MultiTenantHandlers contains the logic for managing multi-tenant lifecycle and routing.
 type MultiTenantHandlers struct {
-	service     *services.MultiTenantService
-	logger      *logging.ChanneledLogger
-	perfTracker *performance.Tracker
+	service *services.MultiTenantService
+	logger  *logging.ChanneledLogger
 }
 
 // NewMultiTenantHandlers creates a new instance of MultiTenantHandlers with required dependencies.
 func NewMultiTenantHandlers(
 	service *services.MultiTenantService,
 	logger *logging.ChanneledLogger,
-	perfTracker *performance.Tracker,
 ) *MultiTenantHandlers {
 	return &MultiTenantHandlers{
-		service:     service,
-		logger:      logger,
-		perfTracker: perfTracker,
+		service: service,
+		logger:  logger,
 	}
 }
 
 // HandleGetCapacity returns the current system load and tenant capacity metrics.
 func (h *MultiTenantHandlers) HandleGetCapacity(c *gin.Context) {
-	marker := h.perfTracker.StartOperation("handler_get_capacity", "system")
-	defer marker.Complete()
 
 	capacity, err := h.service.GetCapacity()
 	if err != nil {
-		marker.SetError(err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to get capacity", "details": err.Error()})
 		return
 	}
 
-	marker.SetSuccess(true)
 	c.JSON(http.StatusOK, capacity)
 }
 
-// HandleSetupInitialize starts the multi-step initialization process for a new tenant.
+// HandleSetupInitialize sets up a tenant: the browser first-run form for "default", or
+// the SaaS node, which proves itself with X-Provisioning-Secret. A refusal answers its
+// own status and reason; a failure (rolled back) answers 500 with no detail.
 func (h *MultiTenantHandlers) HandleSetupInitialize(c *gin.Context) {
 	var req SetupRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		h.logger.System().Warn("Failed to bind JSON for setup initialize", "error", err)
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request", "details": err.Error()})
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request"})
 		return
 	}
 
@@ -77,68 +71,49 @@ func (h *MultiTenantHandlers) HandleSetupInitialize(c *gin.Context) {
 		targetID = "default"
 	}
 
-	marker := h.perfTracker.StartOperation("handler_setup_initialize", targetID)
-	defer marker.Complete()
-
-	if targetID == "default" {
-		tenantManager := h.getTenantManager()
-		registry := tenantManager.GetDetector().GetRegistry()
-		defaultInfo, exists := registry.Tenants["default"]
-
-		if exists && defaultInfo.Status == "active" {
-			marker.SetError(fmt.Errorf("setup not available - tenant status: %s", defaultInfo.Status))
-			c.JSON(http.StatusConflict, gin.H{
-				"error":   "Setup not available",
-				"details": "System is already configured or not in fresh install state",
-			})
-			return
-		}
-	}
-
 	h.logger.System().Info("Starting tenant initialization", "tenantId", targetID)
 
-	domains := []string{"*"}
-	if req.Domain != "" {
-		domains = []string{req.Domain}
-		if parts := strings.Split(req.Domain, "."); len(parts) >= 3 {
-			baseDomain := strings.Join(parts[1:], ".")
-			domains = append(domains, baseDomain)
-		}
-	}
-
-	provisionReq := services.ProvisionRequest{
+	err := h.service.InitializeTenant(services.ProvisionRequest{
 		TenantID:          targetID,
 		AdminEmail:        req.AdminEmail,
 		AdminPassword:     req.AdminPassword,
 		AdminPasswordHash: req.AdminPasswordHash,
-		Domains:           domains,
+		Domain:            req.Domain,
 		TursoDatabaseURL:  req.TursoDatabaseURL,
 		TursoAuthToken:    req.TursoAuthToken,
 		HydrationToken:    req.HydrationToken,
 		AAIAPIKey:         req.AAIAPIKey,
-	}
+	}, c.GetHeader("X-Provisioning-Secret"))
 
-	if err := h.service.ProvisionTenant(provisionReq); err != nil {
-		marker.SetError(err)
-		h.logger.System().Error("Setup provisioning failed", "error", err, "tenantId", targetID)
-		c.JSON(http.StatusConflict, gin.H{"error": "Setup failed", "details": err.Error()})
+	var refusal *services.SetupRefusal
+	switch {
+	case errors.As(err, &refusal):
+		h.logger.System().Warn("Setup refused", "tenantId", targetID, "reason", refusal.Message)
+		c.JSON(setupRefusalStatus(refusal.Kind), gin.H{"error": refusal.Message})
+		return
+	case err != nil:
+		h.logger.System().Error("Setup failed and was rolled back", "tenantId", targetID, "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Setup failed"})
 		return
 	}
 
-	if err := h.service.ActivateTenant(targetID); err != nil {
-		marker.SetError(err)
-		h.logger.System().Error("Setup activation failed", "error", err, "tenantId", targetID)
-		c.JSON(http.StatusConflict, gin.H{"error": "Activation failed", "details": err.Error()})
-		return
-	}
-
-	marker.SetSuccess(true)
 	h.logger.System().Info("Tenant initialization completed successfully", "tenantId", targetID)
 
 	c.JSON(http.StatusOK, gin.H{
 		"status":  "ok",
 		"message": "Setup completed successfully",
 	})
+}
+
+func setupRefusalStatus(kind services.SetupRefusalKind) int {
+	switch kind {
+	case services.SetupForbidden:
+		return http.StatusForbidden
+	case services.SetupConflict:
+		return http.StatusConflict
+	default:
+		return http.StatusBadRequest
+	}
 }
 
 // HandleResolveDomain identifies a tenant based on the incoming request's host or domain.
@@ -163,7 +138,15 @@ func (h *MultiTenantHandlers) getTenantManager() *tenant.Manager {
 	return h.service.GetTenantManager()
 }
 
-// HandleFetchSuitcase retrieves the initial configuration bundle for a tenant's frontend.
+// suitcaseAgentBase is the SaaS node's local agent, which serves suitcases by token;
+// tests point it at an httptest server.
+var suitcaseAgentBase = "http://127.0.0.1:8081"
+
+// suitcaseClient fetches from the local agent; the timeout ends a hung agent's request.
+var suitcaseClient = &http.Client{Timeout: 10 * time.Second}
+
+// HandleFetchSuitcase returns the tenant's suitcase, the content its hydrate wizard
+// loads, from the local agent. The route is for the tenant's signed-in admin.
 func (h *MultiTenantHandlers) HandleFetchSuitcase(c *gin.Context) {
 	// Context is now provided by TenantMiddleware
 	tenantCtx, exists := middleware.GetTenantContext(c)
@@ -186,9 +169,15 @@ func (h *MultiTenantHandlers) HandleFetchSuitcase(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "No suitcase available"})
 		return
 	}
+	// A token stored before initialize checked its form is never sent to the agent.
+	if !services.ValidHydrationToken(token) {
+		h.logger.System().Warn("Stored hydration token is not a UUID; no suitcase fetched", "tenantId", tenantID)
+		c.JSON(http.StatusNotFound, gin.H{"error": "No suitcase available"})
+		return
+	}
 
 	// 3. Fetch the suitcase using the resolved token from the local agent
-	resp, err := http.Get(fmt.Sprintf("http://127.0.0.1:8081/api/local/suitcase/%s", token))
+	resp, err := suitcaseClient.Get(suitcaseAgentBase + "/api/local/suitcase/" + url.PathEscape(token))
 	if err != nil {
 		h.logger.System().Error("Failed to fetch suitcase from agent", "error", err, "tenantId", tenantID)
 		c.JSON(http.StatusBadGateway, gin.H{"error": "Failed to connect to local agent"})
@@ -197,7 +186,7 @@ func (h *MultiTenantHandlers) HandleFetchSuitcase(c *gin.Context) {
 
 	defer func() {
 		if closeErr := resp.Body.Close(); closeErr != nil {
-			log.Printf("ERROR: Failed to close suitcase response body for token %s: %v", token, closeErr)
+			h.logger.System().Warn("Failed to close suitcase response body", "error", closeErr, "tenantId", tenantID)
 		}
 	}()
 
@@ -205,7 +194,8 @@ func (h *MultiTenantHandlers) HandleFetchSuitcase(c *gin.Context) {
 	c.DataFromReader(resp.StatusCode, resp.ContentLength, resp.Header.Get("Content-Type"), resp.Body, nil)
 }
 
-// HandleSetupComplete finalizes the setup and activates a newly initialized tenant.
+// HandleSetupComplete ends the tenant's hydration window. The route is for the tenant's
+// signed-in admin.
 func (h *MultiTenantHandlers) HandleSetupComplete(c *gin.Context) {
 	// Context is now provided by TenantMiddleware
 	tenantCtx, exists := middleware.GetTenantContext(c)
@@ -221,24 +211,13 @@ func (h *MultiTenantHandlers) HandleSetupComplete(c *gin.Context) {
 		return
 	}
 
-	// 2. Use the internal token for authorization
-	token := tenantCtx.Config.HydrationToken
-
-	marker := h.perfTracker.StartOperation("handler_setup_complete", tenantID)
-	defer marker.Complete()
-
-	// 3. CompleteSetup handles token verification (if any) and final removal from disk
-	if err := h.service.CompleteSetup(tenantID, token); err != nil {
-		marker.SetError(err)
+	// 2. The caller is the tenant's signed-in admin (route middleware): clear the token
+	// on disk and in the published config.
+	if err := h.service.CompleteSetup(tenantCtx); err != nil {
 		h.logger.System().Error("Failed to complete setup", "error", err, "tenantId", tenantID)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to complete setup", "details": err.Error()})
 		return
 	}
 
-	if tenantCtx.Config != nil {
-		tenantCtx.Config.HydrationToken = ""
-	}
-
-	marker.SetSuccess(true)
 	c.JSON(http.StatusOK, gin.H{"success": true})
 }

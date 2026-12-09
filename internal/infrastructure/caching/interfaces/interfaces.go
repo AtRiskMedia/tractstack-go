@@ -10,74 +10,58 @@ import (
 
 // ContentCache defines operations for content caching
 type ContentCache interface {
+	ContentVersion(tenantID string) types.ContentVersion
 	GetTractStack(tenantID, id string) (*content.TractStackNode, bool)
-	SetTractStack(tenantID string, tractStack *content.TractStackNode)
+	SetTractStack(tenantID string, tractStack *content.TractStackNode, since types.ContentVersion)
 	GetAllTractStackIDs(tenantID string) ([]string, bool)
-	SetAllTractStackIDs(tenantID string, ids []string)
+	SetAllTractStackIDs(tenantID string, ids []string, since types.ContentVersion)
 	GetStoryFragment(tenantID, id string) (*content.StoryFragmentNode, bool)
-	SetStoryFragment(tenantID string, storyFragment *content.StoryFragmentNode)
+	SetStoryFragment(tenantID string, storyFragment *content.StoryFragmentNode, since types.ContentVersion)
 	GetAllStoryFragmentIDs(tenantID string) ([]string, bool)
-	SetAllStoryFragmentIDs(tenantID string, ids []string)
+	SetAllStoryFragmentIDs(tenantID string, ids []string, since types.ContentVersion)
 	GetPane(tenantID, id string) (*content.PaneNode, bool)
-	SetPane(tenantID string, pane *content.PaneNode)
+	SetPane(tenantID string, pane *content.PaneNode, since types.ContentVersion)
 	GetAllPaneIDs(tenantID string) ([]string, bool)
-	SetAllPaneIDs(tenantID string, ids []string)
+	SetAllPaneIDs(tenantID string, ids []string, since types.ContentVersion)
 	GetMenu(tenantID, id string) (*content.MenuNode, bool)
-	SetMenu(tenantID string, menu *content.MenuNode)
+	SetMenu(tenantID string, menu *content.MenuNode, since types.ContentVersion)
 	GetAllMenuIDs(tenantID string) ([]string, bool)
-	SetAllMenuIDs(tenantID string, ids []string)
+	SetAllMenuIDs(tenantID string, ids []string, since types.ContentVersion)
 	GetResource(tenantID, id string) (*content.ResourceNode, bool)
-	SetResource(tenantID string, resource *content.ResourceNode)
+	SetResource(tenantID string, resource *content.ResourceNode, since types.ContentVersion)
 	GetAllResourceIDs(tenantID string) ([]string, bool)
-	SetAllResourceIDs(tenantID string, ids []string)
+	SetAllResourceIDs(tenantID string, ids []string, since types.ContentVersion)
 	GetBelief(tenantID, id string) (*content.BeliefNode, bool)
-	SetBelief(tenantID string, belief *content.BeliefNode)
+	SetBelief(tenantID string, belief *content.BeliefNode, since types.ContentVersion)
 	GetAllBeliefIDs(tenantID string) ([]string, bool)
-	SetAllBeliefIDs(tenantID string, ids []string)
+	SetAllBeliefIDs(tenantID string, ids []string, since types.ContentVersion)
 	GetEpinet(tenantID, id string) (*content.EpinetNode, bool)
-	SetEpinet(tenantID string, epinet *content.EpinetNode)
+	SetEpinet(tenantID string, epinet *content.EpinetNode, since types.ContentVersion)
 	GetAllEpinetIDs(tenantID string) ([]string, bool)
-	SetAllEpinetIDs(tenantID string, ids []string)
+	SetAllEpinetIDs(tenantID string, ids []string, since types.ContentVersion)
 	GetFile(tenantID, id string) (*content.ImageFileNode, bool)
-	SetFile(tenantID string, file *content.ImageFileNode)
+	SetFile(tenantID string, file *content.ImageFileNode, since types.ContentVersion)
 	GetAllFileIDs(tenantID string) ([]string, bool)
-	SetAllFileIDs(tenantID string, ids []string)
+	SetAllFileIDs(tenantID string, ids []string, since types.ContentVersion)
 	GetContentBySlug(tenantID, slug string) (string, bool)
 	GetResourcesByCategory(tenantID, category string) ([]string, bool)
-	SetCategoryIDs(tenantID, category string, ids []string)
-	InvalidateCategoryIndex(tenantID string)
-	TouchResourcesVersion(tenantID string)
+	SetCategoryIDs(tenantID, category string, ids []string, since types.ContentVersion)
 	GetResourcesVersion(tenantID string) (time.Time, bool)
 	GetFullContentMap(tenantID string) ([]types.FullContentMapItem, bool)
-	SetFullContentMap(tenantID string, contentMap []types.FullContentMapItem)
+	SetFullContentMap(tenantID string, contentMap []types.FullContentMapItem, since types.ContentVersion)
 	GetOrphanAnalysis(tenantID string) (*types.OrphanAnalysisPayload, string, bool)
-	SetOrphanAnalysis(tenantID string, payload *types.OrphanAnalysisPayload, etag string)
-	InvalidateContentCache(tenantID string)
-	InvalidateFullContentMap(tenantID string)
+	SetOrphanAnalysis(tenantID string, payload *types.OrphanAnalysisPayload, etag string, since types.ContentVersion)
 	InvalidateResource(tenantID, id string)
-	AddResourceID(tenantID, id string)
-	RemoveResourceID(tenantID, id string)
+	InvalidateResourceFields(tenantID, id string)
+	SetPageSlug(tenantID, slug, id string, since types.ContentVersion)
 	InvalidateTractStack(tenantID, id string)
-	AddTractStackID(tenantID, id string)
-	RemoveTractStackID(tenantID, id string)
 	InvalidateStoryFragment(tenantID, id string)
-	AddStoryFragmentID(tenantID, id string)
-	RemoveStoryFragmentID(tenantID, id string)
 	InvalidatePane(tenantID, id string)
-	AddPaneID(tenantID, id string)
-	RemovePaneID(tenantID, id string)
+	InvalidateDeletedPanes(tenantID string, ids []string)
 	InvalidateMenu(tenantID, id string)
-	AddMenuID(tenantID, id string)
-	RemoveMenuID(tenantID, id string)
 	InvalidateBelief(tenantID, id string)
-	AddBeliefID(tenantID, id string)
-	RemoveBeliefID(tenantID, id string)
 	InvalidateEpinet(tenantID, id string)
-	AddEpinetID(tenantID, id string)
-	RemoveEpinetID(tenantID, id string)
 	InvalidateFile(tenantID, id string)
-	AddFileID(tenantID, id string)
-	RemoveFileID(tenantID, id string)
 }
 
 // UserStateCache defines operations for user state caching
@@ -86,6 +70,7 @@ type UserStateCache interface {
 	SetVisitState(tenantID string, state *types.VisitState)
 	GetFingerprintState(tenantID, fingerprintID string) (*types.FingerprintState, bool)
 	SetFingerprintState(tenantID string, state *types.FingerprintState)
+	UpdateFingerprintState(tenantID, fingerprintID string, fn func(next *types.FingerprintState) bool) bool
 	IsKnownFingerprint(tenantID, fingerprintID string) bool
 	SetKnownFingerprint(tenantID, fingerprintID string, isKnown bool)
 	LoadKnownFingerprints(tenantID string, fingerprints map[string]bool)
@@ -110,11 +95,11 @@ type UserStateCache interface {
 // HTMLChunkCache defines operations for HTML fragment caching
 type HTMLChunkCache interface {
 	GetHTMLChunk(tenantID, paneID string, variant types.PaneVariant) (*types.HTMLChunk, bool)
-	SetHTMLChunk(tenantID, paneID string, variant types.PaneVariant, html string, dependsOn []string)
+	SetHTMLChunk(tenantID, paneID string, variant types.PaneVariant, html string, dependsOn []string, since uint64)
+	HTMLChunkVersion(tenantID string) uint64
 	GetChunkDependencies(tenantID, nodeID string) ([]string, bool)
 	InvalidateByDependency(tenantID, nodeID string)
 	InvalidateHTMLChunkCache(tenantID string)
-	InvalidateHTMLChunk(tenantID, paneID string, variant types.PaneVariant)
 	GetAllHTMLChunkIDs(tenantID string) []string
 }
 
@@ -122,18 +107,14 @@ type HTMLChunkCache interface {
 type AnalyticsCache interface {
 	GetHourlyEpinetBin(tenantID, epinetID, hourKey string) (*types.HourlyEpinetBin, bool)
 	SetHourlyEpinetBin(tenantID, epinetID, hourKey string, bin *types.HourlyEpinetBin)
-	GetHourlyContentBin(tenantID, contentID, hourKey string) (*types.HourlyContentBin, bool)
-	SetHourlyContentBin(tenantID, contentID, hourKey string, bin *types.HourlyContentBin)
-	GetHourlySiteBin(tenantID, hourKey string) (*types.HourlySiteBin, bool)
-	SetHourlySiteBin(tenantID, hourKey string, bin *types.HourlySiteBin)
 	GetLeadMetricsWithETag(tenantID, cacheKey string) (*types.LeadMetricsData, string, bool)
 	SetLeadMetricsWithETag(tenantID, cacheKey string, data *types.LeadMetricsData, etag string)
 	GetDashboardDataWithETag(tenantID, cacheKey string) (*types.DashboardData, string, bool)
 	SetDashboardDataWithETag(tenantID, cacheKey string, data *types.DashboardData, etag string)
 	GetHourlyEpinetRange(tenantID, epinetID string, hourKeys []string) (map[string]*types.HourlyEpinetBin, []string)
 	PurgeExpiredBins(tenantID string, olderThan string)
+	DeleteEpinetBins(tenantID, epinetID string)
 	InvalidateAnalyticsCache(tenantID string)
-	UpdateLastFullHour(tenantID, hourKey string)
 }
 
 // Cache is the main interface that combines all cache operations
@@ -144,7 +125,6 @@ type Cache interface {
 	AnalyticsCache
 	InvalidateTenant(tenantID string)
 	GetMemoryStats() map[string]any
-	InvalidateAll()
 	Health() map[string]any
 }
 
@@ -152,8 +132,6 @@ type Cache interface {
 type ReadOnlyAnalyticsCache interface {
 	GetHourlyEpinetBin(tenantID, epinetID, hourKey string) (*types.HourlyEpinetBin, bool)
 	GetHourlyEpinetRange(tenantID, epinetID string, hourKeys []string) (map[string]*types.HourlyEpinetBin, []string)
-	GetHourlyContentBin(tenantID, contentID, hourKey string) (*types.HourlyContentBin, bool)
-	GetHourlySiteBin(tenantID, hourKey string) (*types.HourlySiteBin, bool)
 	GetLeadMetrics(tenantID string) (*types.LeadMetricsCache, bool)
 	GetDashboardData(tenantID string) (*types.DashboardCache, bool)
 }
@@ -161,13 +139,10 @@ type ReadOnlyAnalyticsCache interface {
 // WriteOnlyAnalyticsCache prevents cache warmer from reading during computation
 type WriteOnlyAnalyticsCache interface {
 	SetHourlyEpinetBin(tenantID, epinetID, hourKey string, bin *types.HourlyEpinetBin)
-	SetHourlyContentBin(tenantID, contentID, hourKey string, bin *types.HourlyContentBin)
-	SetHourlySiteBin(tenantID, hourKey string, bin *types.HourlySiteBin)
 	SetLeadMetrics(tenantID string, metrics *types.LeadMetricsCache)
 	SetDashboardData(tenantID string, data *types.DashboardCache)
 	PurgeExpiredBins(tenantID string, olderThan string)
 	InvalidateAnalyticsCache(tenantID string)
-	UpdateLastFullHour(tenantID, hourKey string)
 }
 
 // CacheTTL represents a time-to-live duration for cache entries.

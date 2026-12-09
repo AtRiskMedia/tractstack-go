@@ -23,16 +23,6 @@ func (a *WriteOnlyAnalyticsCacheAdapter) SetHourlyEpinetBin(tenantID, epinetID, 
 	a.manager.SetHourlyEpinetBin(tenantID, epinetID, hourKey, bin)
 }
 
-// SetHourlyContentBin stores the hourly analytics bin for a specific content item.
-func (a *WriteOnlyAnalyticsCacheAdapter) SetHourlyContentBin(tenantID, contentID, hourKey string, bin *types.HourlyContentBin) {
-	a.manager.SetHourlyContentBin(tenantID, contentID, hourKey, bin)
-}
-
-// SetHourlySiteBin stores the hourly analytics bin for the entire site.
-func (a *WriteOnlyAnalyticsCacheAdapter) SetHourlySiteBin(tenantID, hourKey string, bin *types.HourlySiteBin) {
-	a.manager.SetHourlySiteBin(tenantID, hourKey, bin)
-}
-
 // SetLeadMetrics calls the underlying manager's ETag-aware method with placeholder values.
 func (a *WriteOnlyAnalyticsCacheAdapter) SetLeadMetrics(tenantID string, metrics *types.LeadMetricsCache) {
 	a.manager.SetLeadMetricsWithETag(tenantID, "", metrics.Data, "")
@@ -51,9 +41,4 @@ func (a *WriteOnlyAnalyticsCacheAdapter) PurgeExpiredBins(tenantID string, older
 // InvalidateAnalyticsCache clears all analytics-related cache entries for a tenant.
 func (a *WriteOnlyAnalyticsCacheAdapter) InvalidateAnalyticsCache(tenantID string) {
 	a.manager.InvalidateAnalyticsCache(tenantID)
-}
-
-// UpdateLastFullHour updates the marker indicating the last fully processed hour for analytics.
-func (a *WriteOnlyAnalyticsCacheAdapter) UpdateLastFullHour(tenantID, hourKey string) {
-	a.manager.UpdateLastFullHour(tenantID, hourKey)
 }

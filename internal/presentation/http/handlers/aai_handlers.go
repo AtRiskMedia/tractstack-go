@@ -7,24 +7,21 @@ import (
 
 	"github.com/AtRiskMedia/tractstack-go/internal/application/services"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/internal/presentation/http/middleware"
 	"github.com/gin-gonic/gin"
 )
 
 // AAIHandlers contains all Assembly AI-related HTTP handlers
 type AAIHandlers struct {
-	aaiService  *services.AAIService
-	logger      *logging.ChanneledLogger
-	perfTracker *performance.Tracker
+	aaiService *services.AAIService
+	logger     *logging.ChanneledLogger
 }
 
 // NewAAIHandlers creates AAI handlers with injected dependencies
-func NewAAIHandlers(aaiService *services.AAIService, logger *logging.ChanneledLogger, perfTracker *performance.Tracker) *AAIHandlers {
+func NewAAIHandlers(aaiService *services.AAIService, logger *logging.ChanneledLogger) *AAIHandlers {
 	return &AAIHandlers{
-		aaiService:  aaiService,
-		logger:      logger,
-		perfTracker: perfTracker,
+		aaiService: aaiService,
+		logger:     logger,
 	}
 }
 
@@ -53,8 +50,6 @@ func (h *AAIHandlers) PostAai(c *gin.Context) {
 	}
 
 	start := time.Now()
-	marker := h.perfTracker.StartOperation("post_ask_lemur_request", tenantCtx.TenantID)
-	defer marker.Complete()
 	h.logger.System().Debug("Received ask LeMUR request", "method", c.Request.Method, "path", c.Request.URL.Path, "tenantId", tenantCtx.TenantID)
 
 	var req AaiRequest
@@ -86,8 +81,7 @@ func (h *AAIHandlers) PostAai(c *gin.Context) {
 	}
 
 	h.logger.System().Info("AAI service call successful", "tenantId", tenantCtx.TenantID, "duration", time.Since(start))
-	marker.SetSuccess(true)
-	h.logger.Perf().Info("Performance for PostAai request", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true)
+	h.logger.Perf().Info("Performance for PostAai request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
 
 	c.JSON(http.StatusOK, AaiResponse{
 		Success: true,

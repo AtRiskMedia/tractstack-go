@@ -2,16 +2,16 @@
 package media
 
 import (
-	"encoding/base64"
+	"errors"
 	"fmt"
-	"io"
-	"net/http"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
 
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/utilities"
 	"github.com/chai2010/webp"
 	"github.com/disintegration/imaging"
 )
@@ -28,158 +28,64 @@ func NewImageProcessor(basePath string) *ImageProcessor {
 	}
 }
 
-// ProcessBase64Image handles any base64 image upload with automatic format detection
-// Returns the full file path on disk
-func (p *ImageProcessor) ProcessBase64Image(data, filename, subdir string) (string, error) {
-	if data == "" {
-		return "", fmt.Errorf("empty base64 data")
+// WriteImageFile writes checked image bytes (from ParseImageDataURL or
+// CheckDownloadedImage) to targetDir/filename and returns the full path. An SVG is
+// sanitised first (SanitizeSVG); one that does not parse is refused with
+// ErrInvalidImage.
+func WriteImageFile(targetDir, filename, mime string, raw []byte) (string, error) {
+	if mime == MIMESVG {
+		clean, err := SanitizeSVG(raw)
+		if err != nil {
+			return "", fmt.Errorf("%w: %v", ErrInvalidImage, err)
+		}
+		raw = clean
 	}
-
-	// Extract file extension from MIME type
-	ext := extractExtension(data)
-	if ext == "" {
-		return "", fmt.Errorf("unsupported image format")
-	}
-
-	// Construct filename with extension
-	fullFilename := fmt.Sprintf("%s.%s", filename, ext)
-
-	// Create target directory
-	targetDir := filepath.Join(p.basePath, subdir)
-	if err := os.MkdirAll(targetDir, 0o755); err != nil {
-		return "", fmt.Errorf("failed to create directory: %w", err)
-	}
-
-	// Route to appropriate processor based on format
-	if strings.Contains(data, "image/svg+xml") {
-		return processSVG(data, fullFilename, targetDir)
-	}
-	return processBinaryImage(data, fullFilename, targetDir)
-}
-
-// ProcessVersionedImage handles brand asset uploads with timestamp versioning and cleanup
-// Used for og and oglogo assets only - returns relative URL path and new version timestamp
-func (p *ImageProcessor) ProcessVersionedImage(data, baseFilename, subdir string, currentVersion int64) (string, int64, error) {
-	if data == "" {
-		return "", 0, fmt.Errorf("empty base64 data")
-	}
-
-	// Extract file extension
-	ext := extractExtension(data)
-	if ext == "" {
-		return "", 0, fmt.Errorf("unsupported image format")
-	}
-
-	// Create target directory
-	targetDir := filepath.Join(p.basePath, subdir)
-	if err := os.MkdirAll(targetDir, 0o755); err != nil {
-		return "", 0, fmt.Errorf("failed to create directory: %w", err)
-	}
-
-	// Delete old versioned file if exists
-	if currentVersion > 0 {
-		deleteVersionedFile(baseFilename, currentVersion, targetDir)
-	}
-
-	// Generate new timestamp
-	newVersion := time.Now().Unix()
-	versionedFilename := fmt.Sprintf("%s-%d.%s", baseFilename, newVersion, ext)
-
-	// Process the image
-	var err error
-	if strings.Contains(data, "image/svg+xml") {
-		_, err = processSVG(data, versionedFilename, targetDir)
-	} else {
-		_, err = processBinaryImage(data, versionedFilename, targetDir)
-	}
-
-	if err != nil {
-		return "", 0, err
-	}
-
-	// Return relative URL path for serving by nginx
-	relativePath := filepath.Join("/media", subdir, versionedFilename)
-	// Ensure forward slashes for URLs
-	relativePath = strings.ReplaceAll(relativePath, "\\", "/")
-
-	return relativePath, newVersion, nil
-}
-
-// processSVG handles SVG-specific base64 processing
-func processSVG(data, filename, targetDir string) (string, error) {
-	// SVG regex pattern
-	svgPattern := regexp.MustCompile(`^data:image/svg\+xml;base64,`)
-	if !svgPattern.MatchString(data) {
-		return "", fmt.Errorf("invalid SVG base64 format")
-	}
-
-	// Strip prefix and decode
-	b64Data := svgPattern.ReplaceAllString(data, "")
-	decoded, err := base64.StdEncoding.DecodeString(b64Data)
-	if err != nil {
-		return "", fmt.Errorf("failed to decode base64: %w", err)
-	}
-
-	// Write as UTF-8 text
 	fullPath := filepath.Join(targetDir, filename)
-	if err := os.WriteFile(fullPath, decoded, 0o644); err != nil {
-		return "", fmt.Errorf("failed to write SVG file: %w", err)
+	if err := os.WriteFile(fullPath, raw, 0o644); err != nil {
+		return "", fmt.Errorf("failed to write image file: %w", err)
 	}
-
 	return fullPath, nil
 }
 
-// extractExtension auto-detects file extension from MIME type
-func extractExtension(data string) string {
-	switch {
-	case strings.Contains(data, "data:image/svg+xml"):
-		return "svg"
-	case strings.Contains(data, "data:image/png"):
-		return "png"
-	case strings.Contains(data, "data:image/jpeg") || strings.Contains(data, "data:image/jpg"):
-		return "jpg"
-	case strings.Contains(data, "data:image/x-icon") || strings.Contains(data, "data:image/vnd.microsoft.icon"):
-		return "ico"
-	case strings.Contains(data, "data:image/webp"):
-		return "webp"
-	default:
-		// Fallback to PNG
-		return "png"
-	}
+// ogNodeIDPattern is what an OG image's node id may look like: node ids are ULIDs, and
+// the id becomes part of a file name under images/og and images/thumbs.
+var ogNodeIDPattern = regexp.MustCompile(`^[A-Za-z0-9_]{1,64}$`)
+
+// IsValidOGNodeID reports whether nodeID is safe to use in an OG image file name.
+func IsValidOGNodeID(nodeID string) bool {
+	return ogNodeIDPattern.MatchString(nodeID)
 }
 
-// deleteVersionedFile cleans up old versioned files before new upload
-func deleteVersionedFile(baseFilename string, version int64, targetDir string) {
-	// Try common extensions
-	extensions := []string{"svg", "png", "jpg", "jpeg", "ico", "webp"}
-
-	for _, ext := range extensions {
-		oldFilename := fmt.Sprintf("%s-%d.%s", baseFilename, version, ext)
-		oldPath := filepath.Join(targetDir, oldFilename)
-
-		defer func() {
-			if err := os.Remove(oldPath); err != nil {
-				fmt.Printf("[ERROR] Failed to remove original file: %v\n", err)
-			}
-		}()
-	}
-}
-
-// DeleteOGImageAndThumbnails removes OG image and associated thumbnails
+// DeleteOGImageAndThumbnails removes an OG image and its three thumbnails. The image
+// must lie under images/og of this processor's media root; a legacy stored value of
+// /images/og/<name> is read as /media/images/og/<name>. A missing media root means
+// there is nothing to delete.
 func (p *ImageProcessor) DeleteOGImageAndThumbnails(imagePath string) error {
 	if imagePath == "" {
 		return fmt.Errorf("empty image path")
 	}
+	if strings.HasPrefix(imagePath, "/images/og/") {
+		imagePath = "/media" + imagePath
+	}
 
-	// Extract filename and base name
-	filename := filepath.Base(imagePath)
+	originalPath, err := utilities.ResolveMediaURL(p.basePath, imagePath, "images/og")
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("refused OG image path: %w", err)
+	}
+
+	// Thumbnails are named after the original's base name, so they stay in this
+	// media root's thumbs directory.
+	filename := filepath.Base(originalPath)
 	basename := filename
 	if dotIndex := strings.LastIndex(filename, "."); dotIndex != -1 {
 		basename = filename[:dotIndex]
 	}
-
-	// Remove original image
-	originalPath := filepath.Join(p.basePath, strings.TrimPrefix(imagePath, "/media/"))
+	if basename == "" || basename == "." || basename == ".." {
+		return fmt.Errorf("refused OG image path: bad file name")
+	}
 
 	if err := os.Remove(originalPath); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("failed to remove original image: %w", err)
@@ -260,10 +166,15 @@ func (p *ImageProcessor) ProcessOGImageWithThumbnails(data, nodeID string) (stri
 		return "", nil, fmt.Errorf("empty base64 data")
 	}
 
-	// Extract file extension from MIME type
-	ext := extractExtension(data)
-	if ext == "" {
-		return "", nil, fmt.Errorf("unsupported image format")
+	// The type, size and pixel checks; every refusal wraps ErrInvalidImage.
+	mime, raw, err := ParseImageDataURL(data)
+	if err != nil {
+		return "", nil, err
+	}
+	ext := ExtensionForMIME(mime)
+
+	if !IsValidOGNodeID(nodeID) {
+		return "", nil, fmt.Errorf("invalid OG image node id")
 	}
 
 	// Generate timestamped filename: {nodeID}-{timestamp}.{ext}
@@ -271,18 +182,26 @@ func (p *ImageProcessor) ProcessOGImageWithThumbnails(data, nodeID string) (stri
 	filename := fmt.Sprintf("%s-%d.%s", nodeID, timestamp, ext)
 
 	// Create directories
-	ogDir := filepath.Join(p.basePath, "images", "og")
-	thumbsDir := filepath.Join(p.basePath, "images", "thumbs")
-
-	if err := os.MkdirAll(ogDir, 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(p.basePath, "images", "og"), 0o755); err != nil {
 		return "", nil, fmt.Errorf("failed to create og directory: %w", err)
 	}
-	if err := os.MkdirAll(thumbsDir, 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(p.basePath, "images", "thumbs"), 0o755); err != nil {
 		return "", nil, fmt.Errorf("failed to create thumbs directory: %w", err)
 	}
 
+	// Resolve the final original path and the thumbnails directory under the media
+	// root before writing anything.
+	ogTarget, err := utilities.ResolveUnderRoot(p.basePath, filepath.Join("images", "og", filename))
+	if err != nil {
+		return "", nil, fmt.Errorf("refused OG image path: %w", err)
+	}
+	thumbsDir, err := utilities.ResolveUnderRoot(p.basePath, filepath.Join("images", "thumbs"))
+	if err != nil {
+		return "", nil, fmt.Errorf("refused OG thumbnails path: %w", err)
+	}
+
 	// Save original image to /images/og/
-	originalPath, err := processBinaryImage(data, filename, ogDir)
+	originalPath, err := WriteImageFile(filepath.Dir(ogTarget), filepath.Base(ogTarget), mime, raw)
 	if err != nil {
 		return "", nil, fmt.Errorf("failed to save original image: %w", err)
 	}
@@ -308,37 +227,6 @@ func (p *ImageProcessor) ProcessOGImageWithThumbnails(data, nodeID string) (stri
 	return relativeOriginal, relativeThumbnails, nil
 }
 
-// processBinaryImage handles binary image processing (PNG, JPG, ICO, WebP)
-func processBinaryImage(data, filename, targetDir string) (string, error) {
-	// Binary image regex pattern
-	binaryPattern := regexp.MustCompile(`^data:image/[^;]+;base64,`)
-	if !binaryPattern.MatchString(data) {
-		return "", fmt.Errorf("invalid binary image base64 format")
-	}
-
-	// Strip prefix and decode
-	b64Data := binaryPattern.ReplaceAllString(data, "")
-
-	decoded, err := base64.StdEncoding.DecodeString(b64Data)
-	if err != nil {
-		return "", fmt.Errorf("failed to decode base64: %w", err)
-	}
-
-	// Write as binary
-	fullPath := filepath.Join(targetDir, filename)
-
-	if err := os.WriteFile(fullPath, decoded, 0o644); err != nil {
-		return "", fmt.Errorf("failed to write binary file: %w", err)
-	}
-
-	// Verify file was actually written
-	if _, err := os.Stat(fullPath); err != nil {
-		return "", fmt.Errorf("file verification failed: %w", err)
-	}
-
-	return fullPath, nil
-}
-
 // ProcessContentImageWithSizes handles content image processing with responsive sizes
 // Creates responsive WebP versions for raster images or saves SVG as-is
 // Returns main src path and srcSet string (srcSet is nil for SVGs)
@@ -347,11 +235,12 @@ func (p *ImageProcessor) ProcessContentImageWithSizes(data, fileID string) (stri
 		return "", nil, fmt.Errorf("empty base64 data")
 	}
 
-	// Extract file extension from MIME type
-	ext := extractExtension(data)
-	if ext == "" {
-		return "", nil, fmt.Errorf("unsupported image format")
+	// The type, size and pixel checks; every refusal wraps ErrInvalidImage.
+	mime, raw, err := ParseImageDataURL(data)
+	if err != nil {
+		return "", nil, err
 	}
+	ext := ExtensionForMIME(mime)
 
 	// Get current month path for organization
 	monthPath := getMonthPath()
@@ -365,7 +254,7 @@ func (p *ImageProcessor) ProcessContentImageWithSizes(data, fileID string) (stri
 	// Handle SVG files (no resizing needed)
 	if ext == "svg" {
 		filename := fmt.Sprintf("%s.%s", fileID, ext)
-		_, err := processSVG(data, filename, monthDir)
+		_, err := WriteImageFile(monthDir, filename, mime, raw)
 		if err != nil {
 			fmt.Printf("[ERROR] Failed to save SVG: %v\n", err)
 			return "", nil, fmt.Errorf("failed to save SVG: %w", err)
@@ -377,7 +266,7 @@ func (p *ImageProcessor) ProcessContentImageWithSizes(data, fileID string) (stri
 
 	// Handle raster images (PNG, JPG, WebP) - create responsive versions
 	filename := fmt.Sprintf("%s.%s", fileID, ext)
-	originalPath, err := processBinaryImage(data, filename, monthDir)
+	originalPath, err := WriteImageFile(monthDir, filename, mime, raw)
 	if err != nil {
 		fmt.Printf("[ERROR] Failed to save original image: %v\n", err)
 		return "", nil, fmt.Errorf("failed to save original image: %w", err)
@@ -490,11 +379,12 @@ func (p *ImageProcessor) ProcessResourceImageWithSizes(data, fileID string) (str
 		return "", nil, fmt.Errorf("empty base64 data")
 	}
 
-	// Extract file extension from MIME type
-	ext := extractExtension(data)
-	if ext == "" {
-		return "", nil, fmt.Errorf("unsupported image format")
+	// The type, size and pixel checks; every refusal wraps ErrInvalidImage.
+	mime, raw, err := ParseImageDataURL(data)
+	if err != nil {
+		return "", nil, err
 	}
+	ext := ExtensionForMIME(mime)
 
 	// Use a dedicated 'resources' path for organization
 	const resourcePath = "resources"
@@ -508,7 +398,7 @@ func (p *ImageProcessor) ProcessResourceImageWithSizes(data, fileID string) (str
 	// Handle SVG files (no resizing needed)
 	if ext == "svg" {
 		filename := fmt.Sprintf("%s.%s", fileID, ext)
-		_, err := processSVG(data, filename, resourceDir)
+		_, err := WriteImageFile(resourceDir, filename, mime, raw)
 		if err != nil {
 			fmt.Printf("[ERROR] Failed to save SVG for resource: %v\n", err)
 			return "", nil, fmt.Errorf("failed to save SVG for resource: %w", err)
@@ -520,7 +410,7 @@ func (p *ImageProcessor) ProcessResourceImageWithSizes(data, fileID string) (str
 
 	// Handle raster images (PNG, JPG, WebP) - create responsive versions
 	filename := fmt.Sprintf("%s.%s", fileID, ext)
-	originalPath, err := processBinaryImage(data, filename, resourceDir)
+	originalPath, err := WriteImageFile(resourceDir, filename, mime, raw)
 	if err != nil {
 		fmt.Printf("[ERROR] Failed to save original resource image: %v\n", err)
 		return "", nil, fmt.Errorf("failed to save original resource image: %w", err)
@@ -546,51 +436,25 @@ func (p *ImageProcessor) ProcessResourceImageWithSizes(data, fileID string) (str
 	return mainSrc, &srcSet, nil
 }
 
-// ProcessURL downloads an image from a URL, validates it, and generates responsive versions.
-// It saves files to the 'resources' directory and returns the main src path and srcSet string.
-func (p *ImageProcessor) ProcessURL(url string, fileID string) (string, *string, error) {
-	if url == "" {
+// ProcessURL downloads an image from an allowed https URL, checks it as an upload is
+// checked, and generates responsive versions in the 'resources' directory. It returns
+// the main src path and srcSet string. A URL, redirect or address the fetch refuses
+// wraps ErrImageURLRefused; refused bytes wrap ErrInvalidImage.
+func (p *ImageProcessor) ProcessURL(imageURL, fileID string, allowedHosts []string) (string, *string, error) {
+	if imageURL == "" {
 		return "", nil, fmt.Errorf("empty url provided")
 	}
 
 	// 1. Download the file
-	client := &http.Client{Timeout: 30 * time.Second}
-	resp, err := client.Get(url)
+	raw, err := fetchImage(imageURL, allowedHosts)
 	if err != nil {
-		return "", nil, fmt.Errorf("failed to download image: %w", err)
-	}
-	defer func() {
-		if err := resp.Body.Close(); err != nil {
-			fmt.Printf("[ERROR] Failed to close response body: %v\n", err)
-		}
-	}()
-
-	if resp.StatusCode != http.StatusOK {
-		return "", nil, fmt.Errorf("download failed with status: %d", resp.StatusCode)
+		return "", nil, err
 	}
 
-	// 2. Detect Extension from Content-Type
-	contentType := resp.Header.Get("Content-Type")
-	var ext string
-	switch {
-	case strings.Contains(contentType, "image/jpeg"):
-		ext = "jpg"
-	case strings.Contains(contentType, "image/png"):
-		ext = "png"
-	case strings.Contains(contentType, "image/webp"):
-		ext = "webp"
-	default:
-		// Fallback: try to guess from URL
-		switch {
-		case strings.HasSuffix(url, ".jpg") || strings.HasSuffix(url, ".jpeg"):
-			ext = "jpg"
-		case strings.HasSuffix(url, ".png"):
-			ext = "png"
-		case strings.HasSuffix(url, ".webp"):
-			ext = "webp"
-		default:
-			return "", nil, fmt.Errorf("unsupported content type: %s", contentType)
-		}
+	// 2. The type comes from the bytes; the same checks as an upload.
+	mime, err := CheckDownloadedImage(raw)
+	if err != nil {
+		return "", nil, err
 	}
 
 	// 3. Prepare Target Directory (Resources)
@@ -600,25 +464,11 @@ func (p *ImageProcessor) ProcessURL(url string, fileID string) (string, *string,
 		return "", nil, fmt.Errorf("failed to create resources directory: %w", err)
 	}
 
-	// 4. Save the downloaded stream to a temporary file
-	// We need it on disk because generateContentImageSizes expects a file path
-	filename := fmt.Sprintf("%s.%s", fileID, ext)
-	downloadPath := filepath.Join(resourceDir, filename)
-
-	out, err := os.Create(downloadPath)
+	// 4. Save the download; generateContentImageSizes expects a file path
+	filename := fmt.Sprintf("%s.%s", fileID, ExtensionForMIME(mime))
+	downloadPath, err := WriteImageFile(resourceDir, filename, mime, raw)
 	if err != nil {
-		return "", nil, fmt.Errorf("failed to create temp file: %w", err)
-	}
-
-	if _, err := io.Copy(out, resp.Body); err != nil {
-		if closeErr := out.Close(); closeErr != nil {
-			fmt.Printf("[ERROR] Failed to close file after copy error: %v\n", closeErr)
-		}
-		return "", nil, fmt.Errorf("failed to save download: %w", err)
-	}
-
-	if err := out.Close(); err != nil {
-		return "", nil, fmt.Errorf("failed to close temp file: %w", err)
+		return "", nil, err
 	}
 
 	// 5. Generate Responsive Versions

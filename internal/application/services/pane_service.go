@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -15,8 +16,6 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/repositories"
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/services/markdown"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/security"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/mitchellh/mapstructure"
 )
@@ -24,8 +23,6 @@ import (
 // PaneService orchestrates pane operations with cache-first repository pattern
 type PaneService struct {
 	logger               *logging.ChanneledLogger
-	perfTracker          *performance.Tracker
-	contentMapService    *ContentMapService
 	registryOrchestrator *RegistryRebuildOrchestrator
 	markdownConverter    *markdown.Converter
 	aaiService           *AAIService
@@ -57,16 +54,12 @@ var slugRegex = regexp.MustCompile(`^[a-z0-9-]+$`)
 // NewPaneService creates a new pane service singleton
 func NewPaneService(
 	logger *logging.ChanneledLogger,
-	perfTracker *performance.Tracker,
-	contentMapService *ContentMapService,
 	registryOrchestrator *RegistryRebuildOrchestrator,
 	aaiService *AAIService,
 	resourceService *ResourceService,
 ) *PaneService {
 	return &PaneService{
 		logger:               logger,
-		perfTracker:          perfTracker,
-		contentMapService:    contentMapService,
 		registryOrchestrator: registryOrchestrator,
 		markdownConverter:    markdown.NewConverter(),
 		aaiService:           aaiService,
@@ -89,128 +82,6 @@ func StringToTimeHookFunc() mapstructure.DecodeHookFunc {
 		}
 		return time.Parse(time.RFC3339Nano, data.(string))
 	}
-}
-
-func (s *PaneService) generateMarkdownFromNodes(paneID string, optionsPayload map[string]any) (string, error) {
-	if optionsPayload == nil {
-		return "", nil
-	}
-	nodesData, exists := optionsPayload["nodes"]
-	if !exists {
-		return "", nil
-	}
-	nodes, ok := nodesData.([]any)
-	if !ok {
-		s.logger.Content().Warn("Pane optionsPayload 'nodes' field is not an array, cannot generate markdown",
-			"paneId", paneID, "type", fmt.Sprintf("%T", nodesData))
-		return "", nil
-	}
-	if len(nodes) == 0 {
-		return "", nil
-	}
-
-	nodeMap := make(map[string]map[string]any)
-	childMap := make(map[string][]string)
-
-	for _, nodeInterface := range nodes {
-		node, ok := nodeInterface.(map[string]any)
-		if !ok {
-			continue
-		}
-		id, idOk := node["id"].(string)
-		if !idOk {
-			continue
-		}
-		nodeMap[id] = node
-		if parentID, parentIDOk := node["parentId"].(string); parentIDOk {
-			childMap[parentID] = append(childMap[parentID], id)
-		}
-	}
-
-	gatherDescendants := func(startNodeID string) []any {
-		var result []any
-		var queue []string
-		queue = append(queue, startNodeID)
-		visited := make(map[string]bool)
-
-		for len(queue) > 0 {
-			currentID := queue[0]
-			queue = queue[1:]
-
-			if visited[currentID] {
-				continue
-			}
-			visited[currentID] = true
-
-			if startNode, ok := nodeMap[currentID]; ok {
-				result = append(result, startNode)
-			}
-
-			if children, ok := childMap[currentID]; ok {
-				queue = append(queue, children...)
-			}
-		}
-		return result
-	}
-
-	for _, nodeInterface := range nodes {
-		node, _ := nodeInterface.(map[string]any)
-		id, _ := node["id"].(string)
-		if strings.HasPrefix(id, "fts-markdown-") {
-			nodesForConversion := gatherDescendants(id)
-			return s.markdownConverter.ConvertNodesToMarkdown(nodesForConversion)
-		}
-	}
-
-	var rootContentNodeIDs []string
-	for _, nodeInterface := range nodes {
-		node, _ := nodeInterface.(map[string]any)
-		id, _ := node["id"].(string)
-		parentID, _ := node["parentId"].(string)
-		if parentID == paneID {
-			nodeType, _ := node["nodeType"].(string)
-			if nodeType == "Markdown" || nodeType == "GridLayoutNode" {
-				rootContentNodeIDs = append(rootContentNodeIDs, id)
-			}
-		}
-	}
-
-	var markdownStrings []string
-	for _, rootID := range rootContentNodeIDs {
-		rootNode := nodeMap[rootID]
-		nodeType, _ := rootNode["nodeType"].(string)
-
-		if nodeType == "Markdown" {
-			nodesForConversion := gatherDescendants(rootID)
-			markdownBody, err := s.markdownConverter.ConvertNodesToMarkdown(nodesForConversion)
-			if err != nil {
-				s.logger.Content().Error("Failed to generate markdown from a direct MarkdownNode",
-					"error", err, "paneId", paneID, "markdownNodeId", rootID)
-				continue
-			}
-			markdownStrings = append(markdownStrings, markdownBody)
-		} else if nodeType == "GridLayoutNode" {
-			columnIDs := childMap[rootID]
-			for _, columnID := range columnIDs {
-				columnNode, exists := nodeMap[columnID]
-				if !exists {
-					continue
-				}
-				if colNodeType, _ := columnNode["nodeType"].(string); colNodeType == "Markdown" {
-					nodesForConversion := gatherDescendants(columnID)
-					markdownBody, err := s.markdownConverter.ConvertNodesToMarkdown(nodesForConversion)
-					if err != nil {
-						s.logger.Content().Error("Failed to generate markdown from a GridLayout column",
-							"error", err, "paneId", paneID, "gridLayoutId", rootID, "columnId", columnID)
-						continue
-					}
-					markdownStrings = append(markdownStrings, markdownBody)
-				}
-			}
-		}
-	}
-
-	return strings.Join(markdownStrings, "\n\n"), nil
 }
 
 // isSystemGenerated checks if a title and slug match the system-generated pattern.
@@ -253,26 +124,45 @@ func convertPayloadToPaneNode(payload map[string]any) (*content.PaneNode, error)
 	return &pane, nil
 }
 
-// ensureUniqueSlug checks if a slug is unique and appends a suffix if it's not.
-func (s *PaneService) ensureUniqueSlug(tenantCtx *tenant.Context, desiredSlug string, paneIDToExclude string) (string, error) {
-	paneRepo := tenantCtx.PaneRepo()
-	currentSlug := desiredSlug
-	counter := 2
+// paneBatchSize is how many panes one transaction saves: 23 requests, 2.2 s at the slowest
+// speed measured on Turso, which ends a transaction that blocks another writer after 5 s.
+// A variable only so that tests can set it.
+var paneBatchSize = 5
 
-	for {
-		existingPane, err := paneRepo.FindBySlug(tenantCtx.TenantID, currentSlug)
-		if err != nil {
-			return "", fmt.Errorf("failed to check for existing slug '%s': %w", currentSlug, err)
+// savePanes stores new panes and updates known ones, paneBatchSize to a transaction, and
+// stops at the first batch that fails: the batches before it stay. It returns the ids saved.
+func (s *PaneService) savePanes(tenantCtx *tenant.Context, panes []*content.PaneNode) ([]string, error) {
+	for _, pane := range panes {
+		if pane.ID == "" || pane.Title == "" || pane.Slug == "" {
+			return nil, fmt.Errorf("pane %q needs an id, a title and a slug", pane.ID)
 		}
-
-		if existingPane == nil || existingPane.ID == paneIDToExclude {
-			return currentSlug, nil
-		}
-
-		s.logger.Content().Info("Slug conflict found, generating new slug.", "originalSlug", desiredSlug, "conflictingId", existingPane.ID, "attempt", counter)
-		currentSlug = fmt.Sprintf("%s-%d", desiredSlug, counter)
-		counter++
 	}
+	writes := make([]repositories.PaneWrite, len(panes))
+	for i, pane := range panes {
+		body, err := s.markdownConverter.PaneMarkdown(pane.ID, pane.OptionsPayload)
+		if err != nil {
+			return nil, fmt.Errorf("markdown generation failed for pane %s: %w", pane.ID, err)
+		}
+		writes[i] = repositories.PaneWrite{Pane: pane, MarkdownBody: body}
+	}
+
+	var saved, tried []string
+	var err error
+	for batch := range slices.Chunk(writes, paneBatchSize) {
+		for _, write := range batch {
+			tried = append(tried, write.Pane.ID)
+		}
+		if err = tenantCtx.PaneRepo().SaveMany(tenantCtx.TenantID, batch); err != nil {
+			break
+		}
+		saved = slices.Clone(tried)
+	}
+	// Also for the batch that failed: it may have landed.
+	s.enqueueRegistries(tenantCtx, s.pagesOf(tenantCtx, tried))
+	if err != nil {
+		return saved, fmt.Errorf("saved %d of %d panes: %w", len(saved), len(panes), err)
+	}
+	return saved, nil
 }
 
 // BulkProcessPanes handles the efficient processing of multiple panes,
@@ -288,7 +178,7 @@ func (s *PaneService) BulkProcessPanes(tenantCtx *tenant.Context, panePayloads [
 		optionsPayload, _ := payload["optionsPayload"].(map[string]any)
 
 		if isSystemGenerated(title, slug) {
-			markdownBody, _ := s.generateMarkdownFromNodes(id, optionsPayload)
+			markdownBody, _ := s.markdownConverter.PaneMarkdown(id, optionsPayload)
 			if markdownBody != "" {
 				panesNeedingAI = append(panesNeedingAI, paneNeedingAI{payload, markdownBody, i})
 			}
@@ -310,30 +200,18 @@ func (s *PaneService) BulkProcessPanes(tenantCtx *tenant.Context, panePayloads [
 		}
 	}
 
-	var processedIDs []string
-	paneRepo := tenantCtx.PaneRepo()
-	for _, payload := range panePayloads {
+	panes := make([]*content.PaneNode, len(panePayloads))
+	for i, payload := range panePayloads {
 		pane, err := convertPayloadToPaneNode(payload)
 		if err != nil {
-			s.logger.Content().Error("Failed to convert payload to PaneNode, failing batch.", "error", err, "payloadId", payload["id"], "tenantId", tenantCtx.TenantID)
+			s.logger.Content().Error("Failed to convert payload to PaneNode, failing the save.", "error", err, "payloadId", payload["id"], "tenantId", tenantCtx.TenantID)
 			return nil, err
 		}
-
-		existing, err := paneRepo.FindByID(tenantCtx.TenantID, pane.ID)
-		if err != nil {
-			return nil, fmt.Errorf("failed to check existence for pane %s: %w", pane.ID, err)
-		}
-
-		if existing != nil {
-			err = s.Update(tenantCtx, pane)
-		} else {
-			err = s.Create(tenantCtx, pane)
-		}
-
-		if err != nil {
-			return nil, fmt.Errorf("failed to process pane %s: %w", pane.ID, err)
-		}
-		processedIDs = append(processedIDs, pane.ID)
+		panes[i] = pane
+	}
+	processedIDs, err := s.savePanes(tenantCtx, panes)
+	if err != nil {
+		return nil, err
 	}
 
 	s.logger.Content().Info("Successfully processed bulk panes", "tenantId", tenantCtx.TenantID, "count", len(processedIDs), "duration", time.Since(start))
@@ -517,149 +395,6 @@ func (s *PaneService) GetContextPanes(tenantCtx *tenant.Context) ([]*content.Pan
 	return contextPanes, nil
 }
 
-// Create creates a new pane
-// Create creates a new pane
-func (s *PaneService) Create(tenantCtx *tenant.Context, pane *content.PaneNode) error {
-	start := time.Now()
-	if pane.ID == "" {
-		pane.ID = security.GenerateULID()
-	}
-	if pane == nil {
-		return fmt.Errorf("pane cannot be nil")
-	}
-	if pane.Title == "" {
-		return fmt.Errorf("pane title cannot be empty")
-	}
-	if pane.Slug == "" {
-		return fmt.Errorf("pane slug cannot be empty")
-	}
-
-	uniqueSlug, err := s.ensureUniqueSlug(tenantCtx, pane.Slug, "")
-	if err != nil {
-		return err
-	}
-	pane.Slug = uniqueSlug
-
-	markdownBody, err := s.generateMarkdownFromNodes(pane.ID, pane.OptionsPayload)
-	if err != nil {
-		return fmt.Errorf("markdown generation failed for new pane %s: %w", pane.ID, err)
-	}
-
-	paneRepo := tenantCtx.PaneRepo()
-	err = paneRepo.Store(tenantCtx.TenantID, pane, markdownBody)
-	if err != nil {
-		return fmt.Errorf("failed to create pane %s: %w", pane.ID, err)
-	}
-
-	tenantCtx.CacheManager.SetPane(tenantCtx.TenantID, pane)
-	tenantCtx.CacheManager.AddPaneID(tenantCtx.TenantID, pane.ID)
-	if err := s.contentMapService.RefreshContentMap(tenantCtx, tenantCtx.GetCacheManager()); err != nil {
-		s.logger.Content().Error("Failed to refresh content map after pane creation",
-			"error", err, "paneId", pane.ID, "tenantId", tenantCtx.TenantID)
-	}
-
-	s.triggerRebuildForPaneParents(tenantCtx, pane.ID)
-
-	s.logger.Content().Info("Successfully created pane", "tenantId", tenantCtx.TenantID, "paneId", pane.ID, "title", pane.Title, "slug", pane.Slug, "duration", time.Since(start))
-	s.logger.Perf().Info("Performance for CreatePane", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "paneId", pane.ID)
-
-	return nil
-}
-
-// Update updates an existing pane
-func (s *PaneService) Update(tenantCtx *tenant.Context, pane *content.PaneNode) error {
-	start := time.Now()
-	if pane == nil {
-		return fmt.Errorf("pane cannot be nil")
-	}
-	if pane.ID == "" {
-		return fmt.Errorf("pane ID cannot be empty")
-	}
-	if pane.Title == "" {
-		return fmt.Errorf("pane title cannot be empty")
-	}
-	if pane.Slug == "" {
-		return fmt.Errorf("pane slug cannot be empty")
-	}
-
-	paneRepo := tenantCtx.PaneRepo()
-
-	existing, err := paneRepo.FindByID(tenantCtx.TenantID, pane.ID)
-	if err != nil {
-		return fmt.Errorf("failed to verify pane %s exists: %w", pane.ID, err)
-	}
-	if existing == nil {
-		return fmt.Errorf("pane %s not found", pane.ID)
-	}
-
-	uniqueSlug, err := s.ensureUniqueSlug(tenantCtx, pane.Slug, pane.ID)
-	if err != nil {
-		return err
-	}
-	pane.Slug = uniqueSlug
-
-	markdownBody, err := s.generateMarkdownFromNodes(pane.ID, pane.OptionsPayload)
-	if err != nil {
-		return fmt.Errorf("markdown generation failed for pane update %s: %w", pane.ID, err)
-	}
-
-	err = paneRepo.Update(tenantCtx.TenantID, pane, markdownBody)
-	if err != nil {
-		return fmt.Errorf("failed to update pane %s: %w", pane.ID, err)
-	}
-
-	tenantCtx.CacheManager.SetPane(tenantCtx.TenantID, pane)
-	if err := s.contentMapService.RefreshContentMap(tenantCtx, tenantCtx.GetCacheManager()); err != nil {
-		s.logger.Content().Error("Failed to refresh content map after pane update",
-			"error", err, "paneId", pane.ID, "tenantId", tenantCtx.TenantID)
-	}
-	tenantCtx.CacheManager.InvalidateByDependency(tenantCtx.TenantID, pane.ID)
-
-	s.triggerRebuildForPaneParents(tenantCtx, pane.ID)
-
-	s.logger.Content().Info("Successfully updated pane", "tenantId", tenantCtx.TenantID, "paneId", pane.ID, "title", pane.Title, "slug", pane.Slug, "duration", time.Since(start))
-	s.logger.Perf().Info("Performance for UpdatePane", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "paneId", pane.ID)
-
-	return nil
-}
-
-// Delete deletes a pane
-func (s *PaneService) Delete(tenantCtx *tenant.Context, id string) error {
-	start := time.Now()
-	if id == "" {
-		return fmt.Errorf("pane ID cannot be empty")
-	}
-
-	paneRepo := tenantCtx.PaneRepo()
-
-	s.triggerRebuildForPaneParents(tenantCtx, id)
-
-	existing, err := paneRepo.FindByID(tenantCtx.TenantID, id)
-	if err != nil {
-		return fmt.Errorf("failed to verify pane %s exists: %w", id, err)
-	}
-	if existing == nil {
-		return fmt.Errorf("pane %s not found", id)
-	}
-
-	err = paneRepo.Delete(tenantCtx.TenantID, id)
-	if err != nil {
-		return fmt.Errorf("failed to delete pane %s: %w", id, err)
-	}
-
-	tenantCtx.CacheManager.InvalidatePane(tenantCtx.TenantID, id)
-	tenantCtx.CacheManager.RemovePaneID(tenantCtx.TenantID, id)
-	if err := s.contentMapService.RefreshContentMap(tenantCtx, tenantCtx.GetCacheManager()); err != nil {
-		s.logger.Content().Error("Failed to refresh content map after pane deletion",
-			"error", err, "paneId", id, "tenantId", tenantCtx.TenantID)
-	}
-
-	s.logger.Content().Info("Successfully deleted pane", "tenantId", tenantCtx.TenantID, "paneId", id, "duration", time.Since(start))
-	s.logger.Perf().Info("Performance for DeletePane", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "paneId", id)
-
-	return nil
-}
-
 // GetPaneTemplate returns a pane template in the same format as full-payload
 func (s *PaneService) GetPaneTemplate(tenantCtx *tenant.Context, paneID string) (*PaneTemplatePayload, error) {
 	start := time.Now()
@@ -717,21 +452,10 @@ func (s *PaneService) BulkUpdateFilePaneRelationships(tenantCtx *tenant.Context,
 		if paneID == "" {
 			return fmt.Errorf("pane ID cannot be empty")
 		}
-		existing, err := paneRepo.FindByID(tenantCtx.TenantID, paneID)
-		if err != nil {
-			return fmt.Errorf("failed to verify pane %s exists: %w", paneID, err)
-		}
-		if existing == nil {
-			return fmt.Errorf("pane %s not found", paneID)
-		}
 	}
 
 	if err := paneRepo.UpdateFilePaneRelationships(tenantCtx.TenantID, relationships); err != nil {
 		return fmt.Errorf("failed to bulk update file-pane relationships: %w", err)
-	}
-
-	for paneID := range relationships {
-		tenantCtx.CacheManager.InvalidatePane(tenantCtx.TenantID, paneID)
 	}
 
 	s.logger.Content().Info("Successfully bulk updated file-pane relationships", "tenantId", tenantCtx.TenantID, "paneCount", len(relationships), "duration", time.Since(start))
@@ -740,19 +464,20 @@ func (s *PaneService) BulkUpdateFilePaneRelationships(tenantCtx *tenant.Context,
 	return nil
 }
 
-// triggerRebuildForPaneParents finds all storyfragments containing a pane and enqueues them for a registry rebuild.
-func (s *PaneService) triggerRebuildForPaneParents(tenantCtx *tenant.Context, paneID string) {
-	storyFragmentRepo := tenantCtx.StoryFragmentRepo()
-	parentSFIDs, err := storyFragmentRepo.FindIDsByPaneID(paneID)
+// pagesOf returns the pages that hold any of the panes.
+func (s *PaneService) pagesOf(tenantCtx *tenant.Context, paneIDs []string) []string {
+	pageIDs, err := tenantCtx.StoryFragmentRepo().FindIDsByPaneIDs(paneIDs)
 	if err != nil {
-		s.logger.Content().Error("Failed to find parent storyfragments for pane", "error", err, "paneId", paneID)
-		return
+		s.logger.Content().Error("Failed to find the pages of saved panes", "error", err, "paneIds", paneIDs)
 	}
+	return pageIDs
+}
 
-	if len(parentSFIDs) > 0 {
-		s.logger.Cache().Info("Found parent storyfragments for pane update, enqueuing registry rebuilds", "paneId", paneID, "storyFragmentCount", len(parentSFIDs), "storyFragmentIds", parentSFIDs)
-		for _, sfID := range parentSFIDs {
-			s.registryOrchestrator.EnqueueRebuild(tenantCtx.TenantID, sfID)
+// enqueueRegistries has the belief registries of pages rebuilt.
+func (s *PaneService) enqueueRegistries(tenantCtx *tenant.Context, pageIDs []string) {
+	for _, id := range pageIDs {
+		if !s.registryOrchestrator.EnqueueRebuild(tenantCtx.TenantID, id) {
+			tenantCtx.CacheManager.InvalidateStoryfragmentBeliefRegistry(tenantCtx.TenantID, id)
 		}
 	}
 }
@@ -776,45 +501,11 @@ func (s *PaneService) BulkDelete(tenantCtx *tenant.Context, ids []string) error 
 		return nil
 	}
 
-	// 1. Gather all unique parent StoryFragments (to trigger rebuilds later)
-	storyFragmentRepo := tenantCtx.StoryFragmentRepo()
-	uniqueParentSFIDs := make(map[string]bool)
-
-	for _, paneID := range ids {
-		parentSFIDs, err := storyFragmentRepo.FindIDsByPaneID(paneID)
-		if err != nil {
-			s.logger.Content().Error("Failed to find parent storyfragments during bulk delete", "error", err, "paneId", paneID)
-			continue
-		}
-		for _, sfID := range parentSFIDs {
-			uniqueParentSFIDs[sfID] = true
-		}
-	}
-
-	// 2. Perform Bulk Delete in Repository
-	paneRepo := tenantCtx.PaneRepo()
-	if err := paneRepo.DeleteMany(tenantCtx.TenantID, ids); err != nil {
+	pageIDs := s.pagesOf(tenantCtx, ids) // before the delete: it removes the panes from their pages
+	err := tenantCtx.PaneRepo().DeleteMany(tenantCtx.TenantID, ids)
+	s.enqueueRegistries(tenantCtx, pageIDs) // also after an error: the delete may have landed
+	if err != nil {
 		return fmt.Errorf("failed to bulk delete panes: %w", err)
-	}
-
-	// 3. Invalidate Cache for each pane
-	for _, id := range ids {
-		tenantCtx.CacheManager.InvalidatePane(tenantCtx.TenantID, id)
-		tenantCtx.CacheManager.RemovePaneID(tenantCtx.TenantID, id)
-	}
-
-	// 4. Refresh Content Map (Once)
-	if err := s.contentMapService.RefreshContentMap(tenantCtx, tenantCtx.GetCacheManager()); err != nil {
-		s.logger.Content().Error("Failed to refresh content map after bulk pane deletion",
-			"error", err, "tenantId", tenantCtx.TenantID)
-	}
-
-	// 5. Trigger Registry Rebuilds for unique parents
-	if len(uniqueParentSFIDs) > 0 {
-		s.logger.Cache().Info("Bulk delete affecting parents, enqueuing registry rebuilds", "count", len(uniqueParentSFIDs))
-		for sfID := range uniqueParentSFIDs {
-			s.registryOrchestrator.EnqueueRebuild(tenantCtx.TenantID, sfID)
-		}
 	}
 
 	s.logger.Content().Info("Successfully bulk deleted panes", "tenantId", tenantCtx.TenantID, "count", len(ids), "duration", time.Since(start))

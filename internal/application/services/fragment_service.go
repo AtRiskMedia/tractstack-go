@@ -12,20 +12,21 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/entities/widgets"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/types"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/AtRiskMedia/tractstack-go/internal/presentation/templates"
 )
+
+// MaxPreviewPaneNodes is the most nodes one pane of a preview request may carry.
+const MaxPreviewPaneNodes = 5000
 
 // FragmentService orchestrates fragment generation with personalization
 type FragmentService struct {
 	widgetContextService    *WidgetContextService
 	sessionBeliefService    *SessionBeliefService
 	beliefEvaluationService *BeliefEvaluationService
-	perfTracker             *performance.Tracker
 	logger                  *logging.ChanneledLogger
 	buttonRenderer          *templates.UnsetButtonRenderer
-	scrollTargetSvc         *ScrollTargetService
+	registries              *BeliefRegistryService
 }
 
 // NewFragmentService creates a new fragment service
@@ -33,19 +34,16 @@ func NewFragmentService(
 	widgetContextService *WidgetContextService,
 	sessionBeliefService *SessionBeliefService,
 	beliefEvaluationService *BeliefEvaluationService,
-	perfTracker *performance.Tracker,
 	logger *logging.ChanneledLogger,
 	buttonRenderer *templates.UnsetButtonRenderer,
-	scrollTargetSvc *ScrollTargetService,
 ) *FragmentService {
 	return &FragmentService{
 		widgetContextService:    widgetContextService,
 		sessionBeliefService:    sessionBeliefService,
 		beliefEvaluationService: beliefEvaluationService,
-		perfTracker:             perfTracker,
 		logger:                  logger,
 		buttonRenderer:          buttonRenderer,
-		scrollTargetSvc:         scrollTargetSvc,
+		registries:              NewBeliefRegistryService(logger),
 	}
 }
 
@@ -57,6 +55,7 @@ func (s *FragmentService) GenerateFragment(
 	s.logger.Content().Debug("GENERATE FRAGMENT START", "paneId", paneID, "sessionId", sessionID, "storyfragmentId", storyfragmentID)
 
 	// Step 1: Load the essential static data for the pane.
+	since := tenantCtx.CacheManager.HTMLChunkVersion(tenantCtx.TenantID) // before the pane is read
 	paneRepo := tenantCtx.PaneRepo()
 	pane, err := paneRepo.FindByID(tenantCtx.TenantID, paneID)
 	if err != nil || pane == nil {
@@ -66,18 +65,20 @@ func (s *FragmentService) GenerateFragment(
 	// Early exit for context panes - they never need belief/personalization logic.
 	if pane.IsContextPane {
 		s.logger.Content().Debug("Context pane detected, using static generation", "paneId", paneID)
-		return s.getCachedOrGenerateHTML(tenantCtx, pane)
+		return s.getCachedOrGenerateHTML(tenantCtx, pane, since)
 	}
 
 	// For non-context panes, we need a storyfragmentID to check for widgets.
 	if storyfragmentID == "" {
 		s.logger.Content().Debug("No storyfragmentID provided, using static generation", "paneId", paneID)
-		return s.getCachedOrGenerateHTML(tenantCtx, pane)
+		return s.getCachedOrGenerateHTML(tenantCtx, pane, since)
 	}
 
 	// Get the belief registry to check for widgets.
-	cacheManager := tenantCtx.CacheManager
-	beliefRegistry, hasRegistry := cacheManager.GetStoryfragmentBeliefRegistry(tenantCtx.TenantID, storyfragmentID)
+	beliefRegistry, err := s.registries.Of(tenantCtx, storyfragmentID)
+	if err != nil {
+		return "", err
+	}
 
 	var htmlContent string
 
@@ -91,14 +92,14 @@ func (s *FragmentService) GenerateFragment(
 	} else {
 		// Otherwise, it's safe to use the fast, cached, non-personalized version.
 		s.logger.Content().Debug("No personalization required. Using cached base HTML.", "paneId", paneID)
-		htmlContent, err = s.getCachedOrGenerateHTML(tenantCtx, pane)
+		htmlContent, err = s.getCachedOrGenerateHTML(tenantCtx, pane, since)
 		if err != nil {
 			return "", fmt.Errorf("failed to get cached HTML: %w", err)
 		}
 	}
 
 	// Finally, apply the visibility wrapper.
-	if hasRegistry && beliefRegistry != nil {
+	if beliefRegistry != nil {
 		htmlContent = s.applyBeliefVisibility(tenantCtx, htmlContent, paneID, sessionID, storyfragmentID, beliefRegistry)
 	}
 
@@ -117,8 +118,11 @@ func (s *FragmentService) GenerateFragmentBatch(
 	errors := make(map[string]string)
 
 	// Get belief registry once for all panes
-	cacheManager := tenantCtx.CacheManager
-	beliefRegistry, hasRegistry := cacheManager.GetStoryfragmentBeliefRegistry(tenantCtx.TenantID, storyfragmentID)
+	beliefRegistry, err := s.registries.Of(tenantCtx, storyfragmentID)
+	if err != nil {
+		return nil, nil, err
+	}
+	hasRegistry := beliefRegistry != nil
 
 	s.logger.Content().Debug("🔍 BATCH BELIEF REGISTRY",
 		"hasRegistry", hasRegistry,
@@ -163,6 +167,7 @@ func (s *FragmentService) generateSingleFragment(
 	widgetCtx *widgets.WidgetContext,
 ) (string, error) {
 	// Load pane
+	since := tenantCtx.CacheManager.HTMLChunkVersion(tenantCtx.TenantID) // before the pane is read
 	paneRepo := tenantCtx.PaneRepo()
 	pane, err := paneRepo.FindByID(tenantCtx.TenantID, paneID)
 	if err != nil {
@@ -182,7 +187,7 @@ func (s *FragmentService) generateSingleFragment(
 	} else {
 		s.logger.Content().Debug("🔍 BATCH USING CACHED HTML", "paneId", paneID)
 		// Use the fast, cached, non-personalized version
-		htmlContent, err = s.getCachedOrGenerateHTML(tenantCtx, pane)
+		htmlContent, err = s.getCachedOrGenerateHTML(tenantCtx, pane, since)
 		if err != nil {
 			return "", fmt.Errorf("failed to get cached HTML: %w", err)
 		}
@@ -224,7 +229,7 @@ func (s *FragmentService) shouldBypassCacheForWidgets(
 }
 
 // getCachedOrGenerateHTML handles cache-first HTML generation
-func (s *FragmentService) getCachedOrGenerateHTML(tenantCtx *tenant.Context, pane *content.PaneNode) (string, error) {
+func (s *FragmentService) getCachedOrGenerateHTML(tenantCtx *tenant.Context, pane *content.PaneNode, since uint64) (string, error) {
 	cacheManager := tenantCtx.CacheManager
 	variant := types.PaneVariant{
 		BeliefMode:      "default",
@@ -262,7 +267,7 @@ func (s *FragmentService) getCachedOrGenerateHTML(tenantCtx *tenant.Context, pan
 		}
 	}
 
-	cacheManager.SetHTMLChunk(tenantCtx.TenantID, pane.ID, variant, htmlContent, dependencies)
+	cacheManager.SetHTMLChunk(tenantCtx.TenantID, pane.ID, variant, htmlContent, dependencies, since)
 	s.logger.Content().Debug("🔍 HTML CACHED", "paneId", pane.ID, "dependencies", dependencies)
 
 	return htmlContent, nil
@@ -332,8 +337,7 @@ func (s *FragmentService) applyBeliefVisibility(
 			if len(effectiveFilter) > 0 {
 				beliefsToUnset := s.beliefEvaluationService.ExtractBeliefsToUnset(effectiveFilter)
 				if len(beliefsToUnset) > 0 {
-					gotoPaneID := s.scrollTargetSvc.FindScrollTargetPane(beliefsToUnset, beliefRegistry)
-					buttonHTML := s.buttonRenderer.RenderUnsetButton(paneID, beliefsToUnset, gotoPaneID)
+					buttonHTML := s.buttonRenderer.RenderUnsetButton(paneID, beliefsToUnset)
 					result = s.buttonRenderer.InjectButtonIntoHTML(result, buttonHTML)
 				}
 			}
@@ -402,6 +406,10 @@ func (s *FragmentService) convertStringMapToInterfaceMap(input map[string]string
 // GenerateHTMLFromPayload generates HTML directly from OptionsPayload without database persistence
 // This bypasses all belief-based visibility and personalization for preview purposes
 func (s *FragmentService) GenerateHTMLFromPayload(tenantCtx *tenant.Context, paneID string, optionsPayload map[string]any) (string, error) {
+	if count := PayloadNodeCount(optionsPayload); count > MaxPreviewPaneNodes {
+		return "", fmt.Errorf("pane has %d nodes; the limit is %d", count, MaxPreviewPaneNodes)
+	}
+
 	var bgColour *string
 	var isDecorative bool
 
@@ -422,7 +430,7 @@ func (s *FragmentService) GenerateHTMLFromPayload(tenantCtx *tenant.Context, pan
 		OptionsPayload: optionsPayload,
 	}
 
-	nodesData, parentChildMap, err := templates.ExtractNodesFromPane(tempPane)
+	nodesData, parentChildMap, treeCuts, err := templates.ExtractNodesFromPane(tempPane)
 	if err != nil {
 		return "", fmt.Errorf("failed to extract nodes from payload: %w", err)
 	}
@@ -451,7 +459,26 @@ func (s *FragmentService) GenerateHTMLFromPayload(tenantCtx *tenant.Context, pan
 	}
 
 	generator := templates.NewGenerator(renderCtx)
-	return generator.RenderPaneFragment(paneID), nil
+	html := generator.RenderPaneFragment(paneID)
+	logTreeCuts(s.logger, paneID, treeCuts, generator.Cuts())
+	return html, nil
+}
+
+// PayloadNodeCount is the length of a pane payload's nodes array, or 0 if it has none.
+func PayloadNodeCount(optionsPayload map[string]any) int {
+	nodes, _ := optionsPayload["nodes"].([]any)
+	return len(nodes)
+}
+
+// logTreeCuts logs what the parser left out of a pane's nodes and the render edges the
+// renderer did not follow, one Warn line each on the content channel.
+func logTreeCuts(logger *logging.ChanneledLogger, paneID string, parsed, rendered []templates.TreeCut) {
+	for _, cut := range parsed {
+		logger.Content().Warn("Pane node left out of render", "paneId", paneID, "nodeId", cut.NodeID, "reason", cut.Reason)
+	}
+	for _, cut := range rendered {
+		logger.Content().Warn("Pane render edge cut", "paneId", paneID, "nodeId", cut.NodeID, "reason", cut.Reason)
+	}
 }
 
 // extractHTMLAST safely extracts and type-casts the HTMLAST from the options payload
@@ -488,7 +515,7 @@ func (s *FragmentService) generateFreshHTMLWithWidgets(
 	sessionID, storyfragmentID string,
 	widgetCtx *widgets.WidgetContext,
 ) string {
-	nodesData, parentChildMap, err := templates.ExtractNodesFromPane(pane)
+	nodesData, parentChildMap, treeCuts, err := templates.ExtractNodesFromPane(pane)
 	if err != nil {
 		s.logger.Content().Error("Failed to extract nodes", "error", err.Error(), "paneId", pane.ID)
 		return fmt.Sprintf(`<div>Error extracting nodes for pane %s</div>`, pane.ID)
@@ -523,12 +550,14 @@ func (s *FragmentService) generateFreshHTMLWithWidgets(
 	}
 
 	generator := templates.NewGenerator(renderCtx)
-	return generator.RenderPaneFragment(pane.ID)
+	html := generator.RenderPaneFragment(pane.ID)
+	logTreeCuts(s.logger, pane.ID, treeCuts, generator.Cuts())
+	return html
 }
 
 // generateBaseHTML creates non-personalized HTML for caching
 func (s *FragmentService) generateBaseHTML(tenantCtx *tenant.Context, pane *content.PaneNode) (string, error) {
-	nodesData, parentChildMap, err := templates.ExtractNodesFromPane(pane)
+	nodesData, parentChildMap, treeCuts, err := templates.ExtractNodesFromPane(pane)
 	if err != nil {
 		return "", fmt.Errorf("failed to extract nodes: %w", err)
 	}
@@ -562,7 +591,9 @@ func (s *FragmentService) generateBaseHTML(tenantCtx *tenant.Context, pane *cont
 	}
 
 	generator := templates.NewGenerator(renderCtx)
-	return generator.RenderPaneFragment(pane.ID), nil
+	html := generator.RenderPaneFragment(pane.ID)
+	logTreeCuts(s.logger, pane.ID, treeCuts, generator.Cuts())
+	return html, nil
 }
 
 // GenerateHTMLFromAST generates HTML directly from a provided AST without database persistence
@@ -576,7 +607,7 @@ func (s *FragmentService) GenerateHTMLFromAST(tenantCtx *tenant.Context, paneID 
 		HTMLAST:      htmlAst,
 	}
 
-	nodesData, parentChildMap, err := templates.ExtractNodesFromPane(tempPane)
+	nodesData, parentChildMap, treeCuts, err := templates.ExtractNodesFromPane(tempPane)
 	if err != nil {
 		return "", fmt.Errorf("failed to extract nodes from payload: %w", err)
 	}
@@ -607,6 +638,7 @@ func (s *FragmentService) GenerateHTMLFromAST(tenantCtx *tenant.Context, paneID 
 	}
 
 	generator := templates.NewGenerator(renderCtx)
-
-	return generator.RenderPaneFragment(paneID), nil
+	html := generator.RenderPaneFragment(paneID)
+	logTreeCuts(s.logger, paneID, treeCuts, generator.Cuts())
+	return html, nil
 }

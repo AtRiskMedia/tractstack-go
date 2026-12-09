@@ -7,8 +7,8 @@ import (
 	"time"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/application/services"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/fts"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/internal/presentation/http/middleware"
 	"github.com/gin-gonic/gin"
 )
@@ -17,15 +17,13 @@ import (
 type SearchHandlers struct {
 	searchService *services.SearchService
 	logger        *logging.ChanneledLogger
-	perfTracker   *performance.Tracker
 }
 
 // NewSearchHandlers creates search handlers with injected dependencies
-func NewSearchHandlers(searchService *services.SearchService, logger *logging.ChanneledLogger, perfTracker *performance.Tracker) *SearchHandlers {
+func NewSearchHandlers(searchService *services.SearchService, logger *logging.ChanneledLogger) *SearchHandlers {
 	return &SearchHandlers{
 		searchService: searchService,
 		logger:        logger,
-		perfTracker:   perfTracker,
 	}
 }
 
@@ -58,8 +56,6 @@ func (h *SearchHandlers) HandleDiscovery(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
 		return
 	}
-	marker := h.perfTracker.StartOperation("search_discover_request", tenantCtx.TenantID)
-	defer marker.Complete()
 
 	sessionID := c.GetHeader("X-TractStack-Session-ID")
 	if sessionID == "" {
@@ -81,12 +77,11 @@ func (h *SearchHandlers) HandleDiscovery(c *gin.Context) {
 
 	suggestions, err := h.searchService.GetDiscoverSuggestions(tenantCtx, query)
 	if err != nil {
-		h.logger.System().Error("Failed to get discovery suggestions", "error", err, "tenantId", tenantCtx.TenantID, "query", query)
+		h.logger.System().Error("Failed to get discovery suggestions", "error", err, "tenantId", tenantCtx.TenantID, "query", fts.LimitQuery(query))
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to retrieve search suggestions"})
 		return
 	}
 
-	marker.SetSuccess(true)
 	c.JSON(http.StatusOK, gin.H{"suggestions": suggestions})
 }
 
@@ -97,8 +92,6 @@ func (h *SearchHandlers) HandleRetrieval(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
 		return
 	}
-	marker := h.perfTracker.StartOperation("search_retrieve_request", tenantCtx.TenantID)
-	defer marker.Complete()
 
 	term := c.Query("term")
 	if term == "" {
@@ -110,11 +103,10 @@ func (h *SearchHandlers) HandleRetrieval(c *gin.Context) {
 
 	results, err := h.searchService.RetrieveFullResults(tenantCtx, term, isTopic)
 	if err != nil {
-		h.logger.System().Error("Failed to retrieve full search results", "error", err, "tenantId", tenantCtx.TenantID, "term", term, "isTopic", isTopic)
+		h.logger.System().Error("Failed to retrieve full search results", "error", err, "tenantId", tenantCtx.TenantID, "term", fts.LimitQuery(term), "isTopic", isTopic)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to retrieve search results"})
 		return
 	}
 
-	marker.SetSuccess(true)
 	c.JSON(http.StatusOK, results)
 }

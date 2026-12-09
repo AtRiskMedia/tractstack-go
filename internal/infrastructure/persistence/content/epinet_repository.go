@@ -11,6 +11,7 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/entities/content"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/interfaces"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/database"
 	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 )
 
@@ -36,6 +37,7 @@ func (r *EpinetRepository) FindByID(tenantID, id string) (*content.EpinetNode, e
 		return epinet, nil
 	}
 
+	since := r.cache.ContentVersion(tenantID)
 	epinet, err := r.loadFromDB(id)
 	if err != nil {
 		return nil, err
@@ -44,7 +46,7 @@ func (r *EpinetRepository) FindByID(tenantID, id string) (*content.EpinetNode, e
 		return nil, nil
 	}
 
-	r.cache.SetEpinet(tenantID, epinet)
+	r.cache.SetEpinet(tenantID, epinet, since)
 	return epinet, nil
 }
 
@@ -54,6 +56,7 @@ func (r *EpinetRepository) FindAll(tenantID string) ([]*content.EpinetNode, erro
 		return r.FindByIDs(tenantID, ids)
 	}
 
+	since := r.cache.ContentVersion(tenantID)
 	ids, err := r.loadAllIDsFromDB()
 	if err != nil {
 		return nil, err
@@ -62,7 +65,7 @@ func (r *EpinetRepository) FindAll(tenantID string) ([]*content.EpinetNode, erro
 		return []*content.EpinetNode{}, nil
 	}
 
-	r.cache.SetAllEpinetIDs(tenantID, ids)
+	r.cache.SetAllEpinetIDs(tenantID, ids, since)
 
 	return r.FindByIDs(tenantID, ids)
 }
@@ -81,13 +84,14 @@ func (r *EpinetRepository) FindByIDs(tenantID string, ids []string) ([]*content.
 	}
 
 	if len(missingIDs) > 0 {
+		since := r.cache.ContentVersion(tenantID)
 		missingEpinets, err := r.loadMultipleFromDB(missingIDs)
 		if err != nil {
 			return nil, err
 		}
 
 		for _, epinet := range missingEpinets {
-			r.cache.SetEpinet(tenantID, epinet)
+			r.cache.SetEpinet(tenantID, epinet, since)
 			result = append(result, epinet)
 		}
 	}
@@ -97,6 +101,9 @@ func (r *EpinetRepository) FindByIDs(tenantID string, ids []string) ([]*content.
 
 // Store saves a new Epinet node to the database and ensures cache consistency.
 func (r *EpinetRepository) Store(tenantID string, epinet *content.EpinetNode) error {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	stepsJSON, _ := json.Marshal(epinet.Steps)
 
 	query := `INSERT INTO epinets (id, title, options_payload) VALUES (?, ?, ?)`
@@ -104,7 +111,8 @@ func (r *EpinetRepository) Store(tenantID string, epinet *content.EpinetNode) er
 	start := time.Now()
 	r.logger.Database().Debug("Executing epinet insert", "id", epinet.ID)
 
-	_, err := r.db.Exec(query, epinet.ID, epinet.Title, string(stepsJSON))
+	_, err := r.db.ExecContext(ctx, query, epinet.ID, epinet.Title, string(stepsJSON))
+	r.cache.InvalidateEpinet(tenantID, epinet.ID) // whatever the answer: a write may land unanswered
 	if err != nil {
 		r.logger.Database().Error("Epinet insert failed", "error", err.Error(), "id", epinet.ID)
 		return fmt.Errorf("failed to insert epinet: %w", err)
@@ -115,12 +123,14 @@ func (r *EpinetRepository) Store(tenantID string, epinet *content.EpinetNode) er
 	if duration > config.SlowQueryThreshold {
 		r.logger.LogSlowQuery(query, duration, tenantID)
 	}
-	r.cache.SetEpinet(tenantID, epinet)
 	return nil
 }
 
 // Update modifies an existing Epinet node and clears relevant cache entries.
 func (r *EpinetRepository) Update(tenantID string, epinet *content.EpinetNode) error {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	stepsJSON, _ := json.Marshal(epinet.Steps)
 
 	query := `UPDATE epinets SET title = ?, options_payload = ? WHERE id = ?`
@@ -128,7 +138,8 @@ func (r *EpinetRepository) Update(tenantID string, epinet *content.EpinetNode) e
 	start := time.Now()
 	r.logger.Database().Debug("Executing epinet update", "id", epinet.ID)
 
-	_, err := r.db.Exec(query, epinet.Title, string(stepsJSON), epinet.ID)
+	_, err := r.db.ExecContext(ctx, query, epinet.Title, string(stepsJSON), epinet.ID)
+	r.cache.InvalidateEpinet(tenantID, epinet.ID) // whatever the answer: a write may land unanswered
 	if err != nil {
 		r.logger.Database().Error("Epinet update failed", "error", err.Error(), "id", epinet.ID)
 		return fmt.Errorf("failed to update epinet: %w", err)
@@ -139,18 +150,21 @@ func (r *EpinetRepository) Update(tenantID string, epinet *content.EpinetNode) e
 	if duration > config.SlowQueryThreshold {
 		r.logger.LogSlowQuery(query, duration, tenantID)
 	}
-	r.cache.SetEpinet(tenantID, epinet)
 	return nil
 }
 
 // Delete removes an Epinet node from storage and triggers a cleanup of dependent cache items.
 func (r *EpinetRepository) Delete(tenantID, id string) error {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	query := `DELETE FROM epinets WHERE id = ?`
 
 	start := time.Now()
 	r.logger.Database().Debug("Executing epinet delete", "id", id)
 
-	_, err := r.db.Exec(query, id)
+	_, err := r.db.ExecContext(ctx, query, id)
+	r.cache.InvalidateEpinet(tenantID, id) // whatever the answer: a write may land unanswered
 	if err != nil {
 		r.logger.Database().Error("Epinet delete failed", "error", err.Error(), "id", id)
 		return fmt.Errorf("failed to delete epinet: %w", err)
@@ -165,12 +179,15 @@ func (r *EpinetRepository) Delete(tenantID, id string) error {
 }
 
 func (r *EpinetRepository) loadAllIDsFromDB() ([]string, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	query := `SELECT id FROM epinets ORDER BY id`
 
 	start := time.Now()
 	r.logger.Database().Debug("Loading all epinet IDs from database")
 
-	rows, err := r.db.Query(query)
+	rows, err := r.db.QueryContext(ctx, query)
 	if err != nil {
 		r.logger.Database().Error("Failed to query epinet IDs", "error", err.Error())
 		return nil, fmt.Errorf("failed to query epinet IDs: %w", err)
@@ -199,12 +216,15 @@ func (r *EpinetRepository) loadAllIDsFromDB() ([]string, error) {
 }
 
 func (r *EpinetRepository) loadFromDB(id string) (*content.EpinetNode, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	query := `SELECT id, title, options_payload FROM epinets WHERE id = ?`
 
 	start := time.Now()
 	r.logger.Database().Debug("Loading epinet from database", "id", id)
 
-	row := r.db.QueryRow(query, id)
+	row := r.db.QueryRowContext(ctx, query, id)
 
 	var epinet content.EpinetNode
 	var optionsPayloadStr string
@@ -235,6 +255,9 @@ func (r *EpinetRepository) loadFromDB(id string) (*content.EpinetNode, error) {
 }
 
 func (r *EpinetRepository) loadMultipleFromDB(ids []string) ([]*content.EpinetNode, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	if len(ids) == 0 {
 		return []*content.EpinetNode{}, nil
 	}
@@ -252,7 +275,7 @@ func (r *EpinetRepository) loadMultipleFromDB(ids []string) ([]*content.EpinetNo
 	start := time.Now()
 	r.logger.Database().Debug("Loading multiple epinets from database", "count", len(ids))
 
-	rows, err := r.db.Query(query, args...)
+	rows, err := r.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		r.logger.Database().Error("Failed to query multiple epinets", "error", err.Error(), "count", len(ids))
 		return nil, fmt.Errorf("failed to query epinets: %w", err)

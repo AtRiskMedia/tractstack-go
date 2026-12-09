@@ -12,7 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/utilities"
 	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 )
 
@@ -24,6 +24,8 @@ const (
 var (
 	ErrSourceNotFound     = errors.New("source file not found")
 	ErrSourceTooLarge     = errors.New("source file too large")
+	ErrSourceRequired     = errors.New("the site needs this file")
+	ErrSourceExists       = errors.New("file already exists")
 	ErrSourceInvalidPath  = errors.New("invalid source path")
 	ErrSourceForbidden    = errors.New("source path forbidden")
 	ErrSourceNotText      = errors.New("not a text source file")
@@ -38,20 +40,18 @@ type SourceNode struct {
 	Size     int64  `json:"size"`
 	Mtime    string `json:"mtime"`
 	IsDir    bool   `json:"isDir"`
-	Flag     string `json:"flag,omitempty"`
 	TooLarge bool   `json:"tooLarge,omitempty"`
 }
 
 // ExtendSourceService serves allowlisted source under SourceRoot.
 type ExtendSourceService struct {
-	logger      *logging.ChanneledLogger
-	perfTracker *performance.Tracker
-	history     *ExtendHistoryService
+	logger  *logging.ChanneledLogger
+	history *ExtendHistoryService
 }
 
 // NewExtendSourceService creates the source file service.
-func NewExtendSourceService(logger *logging.ChanneledLogger, perfTracker *performance.Tracker) *ExtendSourceService {
-	return &ExtendSourceService{logger: logger, perfTracker: perfTracker}
+func NewExtendSourceService(logger *logging.ChanneledLogger) *ExtendSourceService {
+	return &ExtendSourceService{logger: logger}
 }
 
 // SetHistory attaches design-history snapshots for writes.
@@ -112,7 +112,6 @@ func (s *ExtendSourceService) Tree(tenantID string) ([]SourceNode, error) {
 			Size:  info.Size(),
 			Mtime: info.ModTime().UTC().Format(time.RFC3339),
 			IsDir: isDir,
-			Flag:  SourcePathFlag(rel),
 		}
 		if !isDir && info.Size() > sourceMaxFileBytes {
 			n.TooLarge = true
@@ -283,6 +282,8 @@ func (s *ExtendSourceService) GetFile(tenantID, rel string) (string, error) {
 
 // PutFile writes text to an allowlisted source file. Refuses core blades.
 func (s *ExtendSourceService) PutFile(tenantID, rel, content string) error {
+	sourceTreeMu.RLock()
+	defer sourceTreeMu.RUnlock()
 	root, err := s.sourceRoot()
 	if err != nil {
 		return err
@@ -308,8 +309,102 @@ func (s *ExtendSourceService) PutFile(tenantID, rel, content string) error {
 	} else if info.IsDir() {
 		return ErrSourceNotFound
 	}
-	if s.history != nil {
-		_ = s.history.SnapshotBeforeWrite(tenantID, HistoryNsSource(rel), abs)
+	if err := snapshotSourceFile(s.history, tenantID, rel, abs); err != nil {
+		return err
 	}
-	return os.WriteFile(abs, []byte(content), 0o644)
+	return utilities.WriteFileAtomic(abs, []byte(content), 0o644)
+}
+
+// CreateFile makes a new, empty source file. An existing path is refused and left as it is.
+func (s *ExtendSourceService) CreateFile(tenantID, rel string) error {
+	sourceTreeMu.RLock()
+	defer sourceTreeMu.RUnlock()
+	root, err := s.sourceRoot()
+	if err != nil {
+		return err
+	}
+	if IsCoreCodehookBladePath(rel) {
+		return fmt.Errorf("%w: core blade", ErrSourceForbidden)
+	}
+	abs, err := GuardAllowlistedSourcePath(root, rel, s.loadRouteNames(tenantID))
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrSourceInvalidPath, err)
+	}
+	if _, err := os.Stat(abs); err == nil {
+		return fmt.Errorf("%w: %s", ErrSourceExists, rel)
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	if err := snapshotSourceFile(s.history, tenantID, rel, abs); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+		return err
+	}
+	// O_EXCL, not WriteFileAtomic, whose rename would replace a file made meanwhile.
+	f, err := os.OpenFile(abs, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if os.IsExist(err) {
+		return fmt.Errorf("%w: %s", ErrSourceExists, rel)
+	}
+	if err != nil {
+		return err
+	}
+	return f.Close()
+}
+
+// requiredSourceFiles are the site's own files that the package imports: they can be
+// edited, not deleted.
+var requiredSourceFiles = map[string]struct{}{
+	"src/custom/HeaderWidget.astro": {},
+	"src/custom/customHelpers.ts":   {},
+}
+
+// DeleteFile removes one of the site's own files under src/custom. Its content is kept in
+// the file history, which a new file of the same name shows again. Hook and route blades
+// are removed as hooks and routes, which check what uses them.
+func (s *ExtendSourceService) DeleteFile(tenantID, rel string) error {
+	sourceTreeMu.RLock()
+	defer sourceTreeMu.RUnlock()
+	root, err := s.sourceRoot()
+	if err != nil {
+		return err
+	}
+	ns, err := HistoryNsSource(rel)
+	if err != nil || !strings.HasPrefix(ns, "src/custom/") || !IsAllowlistedSourcePath(ns, nil) {
+		return fmt.Errorf("%w: only files under src/custom can be deleted here", ErrSourceInvalidPath)
+	}
+	if _, needed := requiredSourceFiles[ns]; needed {
+		return fmt.Errorf("%w: %s", ErrSourceRequired, ns)
+	}
+	abs, err := ResolveUnderRoot(root, ns)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrSourceInvalidPath, err)
+	}
+	if info, err := os.Stat(abs); os.IsNotExist(err) || (err == nil && info.IsDir()) {
+		return ErrSourceNotFound
+	} else if err != nil {
+		return err
+	}
+	if err := snapshotSourceFile(s.history, tenantID, ns, abs); err != nil {
+		return err
+	}
+	if err := os.Remove(abs); err != nil {
+		return err
+	}
+	removeEmptiedDirs(ns, abs)
+	return nil
+}
+
+// snapshotSourceFile captures a source file's current version before it is written or
+// removed. A capture that fails is returned, so the caller changes nothing: history
+// never silently skips a version.
+func snapshotSourceFile(h *ExtendHistoryService, tenantID, rel, abs string) error {
+	if h == nil {
+		return nil
+	}
+	ns, err := HistoryNsSource(rel)
+	if err != nil {
+		return err
+	}
+	return h.SnapshotBeforeWrite(tenantID, ns, abs)
 }

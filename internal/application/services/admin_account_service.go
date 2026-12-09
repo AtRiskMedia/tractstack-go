@@ -2,6 +2,7 @@ package services
 
 import (
 	"fmt"
+	"net/mail"
 	"strings"
 	"time"
 
@@ -42,6 +43,17 @@ type UpdateAdminInput struct {
 	Password    *string
 }
 
+// normaliseAccountEmail trims and lower-cases an account's email and requires one bare
+// address, like name@example.com.
+func normaliseAccountEmail(email string) (string, error) {
+	e := strings.ToLower(strings.TrimSpace(email))
+	parsed, err := mail.ParseAddress(e)
+	if err != nil || parsed.Address != e {
+		return "", fmt.Errorf("invalid email address")
+	}
+	return e, nil
+}
+
 func (s *AdminAccountService) logAuth(msg string, args ...any) {
 	if s.logger != nil {
 		s.logger.Auth().Info(msg, args...)
@@ -76,9 +88,12 @@ func (s *AdminAccountService) Create(p *AdminPrincipal, in CreateAdminInput, ten
 	if len(in.Password) < minPasswordLength {
 		return nil, fmt.Errorf("password must be at least %d characters", minPasswordLength)
 	}
-	email := strings.ToLower(strings.TrimSpace(in.Email))
-	if email == "" {
+	if strings.TrimSpace(in.Email) == "" {
 		return nil, fmt.Errorf("email is required")
+	}
+	email, err := normaliseAccountEmail(in.Email)
+	if err != nil {
+		return nil, err
 	}
 
 	repo := tenantCtx.AdminRepo()
@@ -143,27 +158,36 @@ func (s *AdminAccountService) Update(p *AdminPrincipal, id string, in UpdateAdmi
 		}
 		target.Username = u
 	}
+	// The account is signed out (its token version moves) only when its email, role or
+	// password really changes: the edit form sends every field on each save.
 	if in.Email != nil {
-		e := strings.ToLower(strings.TrimSpace(*in.Email))
-		if other, _ := repo.FindByEmail(e); other != nil && other.ID != target.ID {
-			return nil, fmt.Errorf("email already exists")
+		e, err := normaliseAccountEmail(*in.Email)
+		if err != nil {
+			return nil, err
 		}
-		target.Email = e
-		target.TokenVersion++
+		if e != strings.ToLower(target.Email) {
+			if other, _ := repo.FindByEmail(e); other != nil && other.ID != target.ID {
+				return nil, fmt.Errorf("email already exists")
+			}
+			target.Email = e
+			target.TokenVersion++
+		}
 	}
 	if in.DisplayName != nil {
 		target.DisplayName = strings.TrimSpace(*in.DisplayName)
 	}
 	if in.Role != nil {
-		if !p.IsMain {
-			return nil, fmt.Errorf("only the main admin can change roles")
-		}
 		r := strings.TrimSpace(*in.Role)
 		if r != "admin" && r != "editor" {
 			return nil, fmt.Errorf("invalid role")
 		}
-		target.Role = r
-		target.TokenVersion++
+		if r != target.Role {
+			if !p.IsMain {
+				return nil, fmt.Errorf("only the main admin can change roles")
+			}
+			target.Role = r
+			target.TokenVersion++
+		}
 	}
 	if in.Password != nil && *in.Password != "" {
 		if len(*in.Password) < minPasswordLength {
@@ -215,39 +239,54 @@ func (s *AdminAccountService) Delete(p *AdminPrincipal, id string, tenantCtx *te
 	return nil
 }
 
-// UpdateMe updates the caller's own profile (not username for anyone; email/display for self).
-func (s *AdminAccountService) UpdateMe(p *AdminPrincipal, displayName *string, email *string, tenantCtx *tenant.Context) (*domainUser.Admin, error) {
-	if p == nil || p.Sub == "" || p.Sub == "sysop" {
-		return nil, fmt.Errorf("forbidden")
+// UpdateMe updates the caller's own display name and email. Every call needs the
+// caller's current password. A changed email must be one bare address no other account
+// uses, and it moves the token version, so emailChanged tells the caller to issue a new
+// session; an unchanged email changes nothing about the session.
+func (s *AdminAccountService) UpdateMe(p *AdminPrincipal, displayName, email *string, currentPassword string, tenantCtx *tenant.Context) (admin *domainUser.Admin, emailChanged bool, err error) {
+	if p == nil || p.Sub == "" {
+		return nil, false, fmt.Errorf("forbidden")
 	}
 	repo := tenantCtx.AdminRepo()
-	admin, err := repo.FindByID(p.Sub)
+	admin, err = repo.FindByID(p.Sub)
 	if err != nil || admin == nil {
-		return nil, fmt.Errorf("account not found")
+		return nil, false, fmt.Errorf("account not found")
+	}
+	if currentPassword == "" {
+		return nil, false, fmt.Errorf("current password is required")
+	}
+	if !ownPasswordMatches(admin, currentPassword, tenantCtx) {
+		return nil, false, fmt.Errorf("current password is incorrect")
 	}
 	if displayName != nil {
 		admin.DisplayName = strings.TrimSpace(*displayName)
 	}
 	if email != nil {
-		e := strings.ToLower(strings.TrimSpace(*email))
-		if other, _ := repo.FindByEmail(e); other != nil && other.ID != admin.ID {
-			return nil, fmt.Errorf("email already exists")
+		e, err := normaliseAccountEmail(*email)
+		if err != nil {
+			return nil, false, err
 		}
-		admin.Email = e
-		admin.TokenVersion++
+		if e != strings.ToLower(admin.Email) {
+			if other, _ := repo.FindByEmail(e); other != nil && other.ID != admin.ID {
+				return nil, false, fmt.Errorf("email already exists")
+			}
+			admin.Email = e
+			admin.TokenVersion++
+			emailChanged = true
+		}
 	}
 	if err := repo.Update(admin); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if s.authService != nil {
 		s.authService.InvalidateAdminPrincipalCache(tenantCtx, admin.ID)
 	}
-	return admin, nil
+	return admin, emailChanged, nil
 }
 
 // DeleteSelf allows non-main users to delete their own account.
 func (s *AdminAccountService) DeleteSelf(p *AdminPrincipal, tenantCtx *tenant.Context) error {
-	if p == nil || p.IsMain || p.Sub == "" || p.Sub == "sysop" {
+	if p == nil || p.IsMain || p.Sub == "" {
 		return fmt.Errorf("forbidden")
 	}
 	if err := tenantCtx.AdminRepo().Delete(p.Sub); err != nil {

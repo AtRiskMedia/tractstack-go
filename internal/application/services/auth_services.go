@@ -4,13 +4,13 @@ package services
 import (
 	"crypto/rand"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/user"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/security"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/golang-jwt/jwt/v5"
@@ -20,16 +20,14 @@ import (
 // AuthService handles authentication workflows and JWT operations
 type AuthService struct {
 	logger        *logging.ChanneledLogger
-	perfTracker   *performance.Tracker
 	emailWorker   *EmailWorker
 	configService *ConfigService
 }
 
 // NewAuthService creates a new authentication service
-func NewAuthService(logger *logging.ChanneledLogger, perfTracker *performance.Tracker, emailWorker *EmailWorker, configService *ConfigService) *AuthService {
+func NewAuthService(logger *logging.ChanneledLogger, emailWorker *EmailWorker, configService *ConfigService) *AuthService {
 	return &AuthService{
 		logger:        logger,
-		perfTracker:   perfTracker,
 		emailWorker:   emailWorker,
 		configService: configService,
 	}
@@ -51,12 +49,10 @@ type ProfileDecodeResult struct {
 
 // CreateLeadResult holds the result of a lead creation operation
 type CreateLeadResult struct {
-	Success        bool
 	Profile        *user.Profile
 	Token          string
 	EncryptedEmail string
 	EncryptedCode  string
-	Error          string
 }
 
 // DecodeProfileToken validates and decodes a JWT profile token
@@ -85,9 +81,23 @@ func (a *AuthService) AuthenticateAdmin(password string, tenantCtx *tenant.Conte
 	return &AuthResult{Success: false, Error: "Invalid credentials"}
 }
 
-// CreateLead creates a new lead with encrypted credentials
+// ErrLeadExists is returned by CreateLead when a lead with that email already exists.
+var ErrLeadExists = errors.New("lead already exists")
+
+// CreateLead creates a new lead. It sends no email: nothing has proved the address
+// belongs to the visitor. The returned EncryptedEmail and EncryptedCode are the
+// browser's fast-pass copy; the codeword itself is stored only as a bcrypt hash.
 func (a *AuthService) CreateLead(firstName, email, password, contactPersona, shortBio string, tenantCtx *tenant.Context) (*CreateLeadResult, error) {
 	leadRepo := tenantCtx.LeadRepo()
+
+	existing, err := leadRepo.FindByEmail(email)
+	if err != nil {
+		return nil, fmt.Errorf("lead lookup failed")
+	}
+	if existing != nil {
+		return nil, ErrLeadExists
+	}
+
 	encryptedEmail, err := security.Encrypt(email, tenantCtx.Config.AESKey)
 	if err != nil {
 		return nil, fmt.Errorf("email encryption failed")
@@ -110,13 +120,16 @@ func (a *AuthService) CreateLead(firstName, email, password, contactPersona, sho
 		PasswordHash:   string(hashedPassword),
 		ContactPersona: contactPersona,
 		ShortBio:       shortBio,
-		EncryptedCode:  encryptedCode,
 		EncryptedEmail: encryptedEmail,
 		CreatedAt:      time.Now().UTC(),
 		Changed:        time.Now().UTC(),
 	}
 
 	if err := leadRepo.Store(newLead); err != nil {
+		// Two creates for one email at once: the UNIQUE index refuses the second.
+		if strings.Contains(err.Error(), "UNIQUE constraint failed") {
+			return nil, ErrLeadExists
+		}
 		a.logger.Auth().Error("Failed to store new lead", "error", err, "leadId", newLead.ID)
 		return nil, fmt.Errorf("failed to create profile")
 	}
@@ -134,27 +147,7 @@ func (a *AuthService) CreateLead(firstName, email, password, contactPersona, sho
 		return nil, fmt.Errorf("token generation failed")
 	}
 
-	if a.emailWorker != nil {
-		siteURL := tenantCtx.Config.BrandConfig.SiteURL
-		if siteURL == "" {
-			siteURL = "https://tractstack.com"
-		}
-		activationURL := fmt.Sprintf("%s/storykeep/init?token=%s", siteURL, token)
-
-		_ = a.emailWorker.Enqueue(EmailJob{
-			TenantID:     tenantCtx.TenantID,
-			To:           []string{email},
-			Category:     "system",
-			TemplateName: "lead-activation",
-			Data: map[string]any{
-				"FirstName":     firstName,
-				"ActivationURL": activationURL,
-			},
-		})
-	}
-
 	return &CreateLeadResult{
-		Success:        true,
 		Profile:        profile,
 		Token:          token,
 		EncryptedEmail: encryptedEmail,
@@ -164,6 +157,9 @@ func (a *AuthService) CreateLead(firstName, email, password, contactPersona, sho
 
 // GenerateJWT creates a JWT token with given claims
 func (a *AuthService) GenerateJWT(claims jwt.MapClaims, jwtSecret string) (string, error) {
+	if jwtSecret == "" {
+		return "", security.ErrEmptyJWTSecret
+	}
 	if _, ok := claims["iat"]; !ok {
 		claims["iat"] = time.Now().UTC().Unix()
 	}
@@ -240,28 +236,34 @@ func (a *AuthService) GetTokenInfo(tokenString string, tenantCtx *tenant.Context
 	return info
 }
 
-// ValidateEncryptedCredentials validates profile credentials using encrypted data
-func (a *AuthService) ValidateEncryptedCredentials(encryptedEmail, encryptedCode string, tenantCtx *tenant.Context) *user.Profile {
+// ValidateEncryptedCredentials validates the browser's fast-pass copy of the
+// credentials. It returns nil and no error for credentials that do not match, and
+// ErrLeadBusy when the bcrypt gate was full.
+func (a *AuthService) ValidateEncryptedCredentials(encryptedEmail, encryptedCode string, tenantCtx *tenant.Context) (*user.Profile, error) {
 	leadRepo := tenantCtx.LeadRepo()
 	decryptedEmail, err := security.Decrypt(encryptedEmail, tenantCtx.Config.AESKey)
 	if err != nil {
 		a.logger.Auth().Warn("Failed to decrypt email for credential validation", "tenantId", tenantCtx.TenantID)
-		return nil
+		return nil, nil
 	}
 
 	decryptedCode, err := security.Decrypt(encryptedCode, tenantCtx.Config.AESKey)
 	if err != nil {
 		a.logger.Auth().Warn("Failed to decrypt code for credential validation", "tenantId", tenantCtx.TenantID)
-		return nil
+		return nil, nil
 	}
 
 	lead, err := leadRepo.FindByEmail(decryptedEmail)
 	if err != nil || lead == nil {
-		return nil
+		return nil, nil
 	}
 
-	if err := bcrypt.CompareHashAndPassword([]byte(lead.PasswordHash), []byte(decryptedCode)); err != nil {
-		return nil
+	ok, err := leadBcrypt.matches(lead.PasswordHash, decryptedCode)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, nil
 	}
 
 	return &user.Profile{
@@ -270,25 +272,5 @@ func (a *AuthService) ValidateEncryptedCredentials(encryptedEmail, encryptedCode
 		Email:          lead.Email,
 		ContactPersona: lead.ContactPersona,
 		ShortBio:       lead.ShortBio,
-	}
-}
-
-// VerifyLeadIdentity checks an email and codeword combination and returns the LeadID if valid
-func (s *AuthService) VerifyLeadIdentity(tenantCtx *tenant.Context, email string, codeword string) (*string, error) {
-	leadRepo := tenantCtx.LeadRepo()
-
-	lead, err := leadRepo.FindByEmail(email)
-	if err != nil {
-		return nil, fmt.Errorf("database error verifying lead: %w", err)
-	}
-
-	if lead == nil {
-		return nil, fmt.Errorf("lead not found")
-	}
-
-	if lead.EncryptedCode != codeword {
-		return nil, fmt.Errorf("invalid codeword")
-	}
-
-	return &lead.ID, nil
+	}, nil
 }

@@ -1,49 +1,23 @@
 package middleware
 
 import (
-	"net/url"
-	"strings"
-
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/gin-contrib/cors"
 	"github.com/gin-gonic/gin"
 )
 
-// CORSMiddleware provides enhanced CORS configuration with port range support
+// CORSMiddleware answers preflights and refuses foreign origins. It is the coarse form
+// of the tenant origin rule (originAllowed): a preflight carries no tenant, so an origin
+// passes when it could belong to some tenant, as "default" (same hostname as the API) or
+// as any tenant's own registered host. TenantOriginMiddleware then checks the tenant.
 func CORSMiddleware(tenantManager *tenant.Manager) gin.HandlerFunc {
 	config := cors.Config{
-		AllowOriginFunc: func(origin string) bool {
-			// Parse the origin URL
-			u, err := url.Parse(origin)
-			if err != nil {
-				return false
+		AllowOriginWithContextFunc: func(c *gin.Context, origin string) bool {
+			var hosts []string
+			for _, info := range tenantManager.GetDetector().GetRegistry().Tenants {
+				hosts = append(hosts, ownDomains(info.Domains)...)
 			}
-
-			hostname := u.Hostname()
-
-			// Allow localhost and IPv6 development origins
-			if strings.HasPrefix(hostname, "localhost") ||
-				strings.HasPrefix(hostname, "127.0.0.1") ||
-				strings.HasPrefix(hostname, "[::1]") {
-				return true
-			}
-
-			// For production domains, validate against tenant registry
-			// Try default tenant first (most common case)
-			detector := tenantManager.GetDetector()
-			if detector.ValidateDomain("default", hostname) {
-				return true
-			}
-
-			// If default fails, check all registered tenants
-			registry := detector.GetRegistry()
-			for tenantID := range registry.Tenants {
-				if detector.ValidateDomain(tenantID, hostname) {
-					return true
-				}
-			}
-
-			return false
+			return originAllowed(origin, c.Request.Host, true, c.Request.TLS != nil, hosts)
 		},
 		AllowMethods: []string{
 			"GET", "POST", "PUT", "DELETE", "OPTIONS",

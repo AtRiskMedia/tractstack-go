@@ -2,34 +2,22 @@
 package handlers
 
 import (
+	"crypto/subtle"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/application/services"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/internal/presentation/http/middleware"
 	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 	"github.com/gin-gonic/gin"
 )
 
-// LookupLeadRequest contains the email for the frictionless lead lookup
-type LookupLeadRequest struct {
-	Email string `json:"email" binding:"required,email"`
-}
-
 // AuthHandlers contains all authentication-related HTTP handlers
 type AuthHandlers struct {
 	authService *services.AuthService
 	logger      *logging.ChanneledLogger
-	perfTracker *performance.Tracker
-}
-
-// VerifyLeadRequest contains auth fields for lead verification request
-type VerifyLeadRequest struct {
-	Email    string `json:"email" binding:"required,email"`
-	Codeword string `json:"codeword" binding:"required"`
 }
 
 // LoginRequest represents the structure for login requests
@@ -65,11 +53,10 @@ type RefreshTokenResponse struct {
 }
 
 // NewAuthHandlers creates auth handlers with injected dependencies
-func NewAuthHandlers(authService *services.AuthService, logger *logging.ChanneledLogger, perfTracker *performance.Tracker) *AuthHandlers {
+func NewAuthHandlers(authService *services.AuthService, logger *logging.ChanneledLogger) *AuthHandlers {
 	return &AuthHandlers{
 		authService: authService,
 		logger:      logger,
-		perfTracker: perfTracker,
 	}
 }
 
@@ -82,8 +69,6 @@ func (h *AuthHandlers) GetDecodeProfile(c *gin.Context) {
 	}
 
 	start := time.Now()
-	marker := h.perfTracker.StartOperation("get_decode_profile_request", tenantCtx.TenantID)
-	defer marker.Complete()
 	h.logger.Auth().Debug("Received decode profile request", "method", c.Request.Method, "path", c.Request.URL.Path, "tenantId", tenantCtx.TenantID)
 
 	// Get Authorization header
@@ -106,8 +91,7 @@ func (h *AuthHandlers) GetDecodeProfile(c *gin.Context) {
 	}
 
 	h.logger.Auth().Info("Profile token decoded successfully", "tenantId", tenantCtx.TenantID, "hasProfile", result.Profile != nil, "duration", time.Since(start))
-	marker.SetSuccess(true)
-	h.logger.Perf().Info("Performance for GetDecodeProfile request", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true)
+	h.logger.Perf().Info("Performance for GetDecodeProfile request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
 
 	c.JSON(http.StatusOK, gin.H{"profile": result.Profile})
 }
@@ -121,11 +105,9 @@ func (h *AuthHandlers) GetAuthStatus(c *gin.Context) {
 	}
 
 	start := time.Now()
-	marker := h.perfTracker.StartOperation("get_auth_status_request", tenantCtx.TenantID)
-	defer marker.Complete()
 	h.logger.Auth().Debug("Received auth status request", "method", c.Request.Method, "path", c.Request.URL.Path, "tenantId", tenantCtx.TenantID)
 
-	token := extractAuthToken(c)
+	token := extractAuthToken(c, tenantCtx.TenantID)
 	authMethod := ""
 	if c.GetHeader("Authorization") != "" {
 		authMethod = "bearer"
@@ -153,8 +135,7 @@ func (h *AuthHandlers) GetAuthStatus(c *gin.Context) {
 	}
 
 	h.logger.Auth().Info("Auth status check completed", "tenantId", tenantCtx.TenantID, "authenticated", authenticated, "method", authMethod, "duration", time.Since(start))
-	marker.SetSuccess(true)
-	h.logger.Perf().Info("Performance for GetAuthStatus request", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true)
+	h.logger.Perf().Info("Performance for GetAuthStatus request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
 
 	c.JSON(http.StatusOK, response)
 }
@@ -174,6 +155,9 @@ func (h *AuthHandlers) AuthMiddleware() gin.HandlerFunc {
 			h.logger.Auth().Warn("Unauthorized access attempt", "tenantId", tenantCtx.TenantID, "path", c.Request.URL.Path)
 			c.JSON(http.StatusUnauthorized, gin.H{"error": "Authentication required"})
 			c.Abort()
+			return
+		}
+		if mustChangeBlocked(c, p) {
 			return
 		}
 		setPrincipal(c, p)
@@ -198,9 +182,26 @@ func (h *AuthHandlers) AdminOnlyMiddleware() gin.HandlerFunc {
 			c.Abort()
 			return
 		}
+		if mustChangeBlocked(c, p) {
+			return
+		}
 		setPrincipal(c, p)
 		c.Next()
 	}
+}
+
+// sandboxSecretAllowed reports whether an Authorization header carries the sandbox
+// proxy's shared secret. The secret is one per server, so a multi-tenant server never
+// accepts it: it would open every tenant's AI key. An unset secret matches nothing.
+func sandboxSecretAllowed(header, secret string, multiTenant bool) bool {
+	if multiTenant || secret == "" {
+		return false
+	}
+	token, isBearer := strings.CutPrefix(header, "Bearer ")
+	if !isBearer {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(token), []byte(secret)) == 1
 }
 
 // AaiAuthMiddleware provides specific authentication for the aai endpoint.
@@ -215,15 +216,14 @@ func (h *AuthHandlers) AaiAuthMiddleware() gin.HandlerFunc {
 			return
 		}
 
-		// Path 1: Check for standard admin/editor JWT cookie.
+		// Path 1: the tenant's admin or editor session cookie (cookie only: the
+		// Authorization header carries the sandbox secret, not a JWT).
 		// This authenticates a real user logged into the editor.
-		if adminCookie, err := c.Cookie("admin_auth"); err == nil && adminCookie != "" {
-			if h.authService.ValidateAdminOrEditorToken(adminCookie, tenantCtx) {
-				c.Next()
-				return
-			}
-		} else if editorCookie, err := c.Cookie("editor_auth"); err == nil && editorCookie != "" {
-			if h.authService.ValidateAdminOrEditorToken(editorCookie, tenantCtx) {
+		if token, _ := authCookieToken(c, tenantCtx.TenantID); token != "" {
+			if p, ok := h.authService.ValidateTokenWithRolesPrincipal(token, tenantCtx, []string{"admin", "editor"}); ok {
+				if mustChangeBlocked(c, p) {
+					return
+				}
 				c.Next()
 				return
 			}
@@ -231,14 +231,9 @@ func (h *AuthHandlers) AaiAuthMiddleware() gin.HandlerFunc {
 
 		// Path 2: Check for the sandbox proxy's shared secret in the Authorization header.
 		// This authenticates the server-to-server request from the Astro BFF.
-		authHeader := c.GetHeader("Authorization")
-		if len(authHeader) > 7 && strings.HasPrefix(authHeader, "Bearer ") {
-			token := authHeader[7:]
-			// The secret must be configured on the server and must match the token.
-			if config.SandboxSecret != "" && token == config.SandboxSecret {
-				c.Next()
-				return
-			}
+		if sandboxSecretAllowed(c.GetHeader("Authorization"), config.SandboxSecret, config.EnableMultiTenant) {
+			c.Next()
+			return
 		}
 
 		// If neither authentication path succeeded, deny access.
@@ -257,8 +252,6 @@ func (h *AuthHandlers) PostLogin(c *gin.Context) {
 	}
 
 	start := time.Now()
-	marker := h.perfTracker.StartOperation("post_login_request", tenantCtx.TenantID)
-	defer marker.Complete()
 	h.logger.Auth().Debug("Received login request", "method", c.Request.Method, "path", c.Request.URL.Path, "tenantId", tenantCtx.TenantID)
 
 	var loginReq struct {
@@ -272,38 +265,35 @@ func (h *AuthHandlers) PostLogin(c *gin.Context) {
 		return
 	}
 
-	if !allowAuthAttempt(tenantCtx.TenantID, c.ClientIP(), loginReq.Username) {
-		c.JSON(http.StatusTooManyRequests, gin.H{"error": "Too many attempts"})
+	clientIP := c.ClientIP()
+	identity := normaliseIdentity(loginReq.Username)
+	if ok, retryAfter := authLimiter.Check(tenantCtx.TenantID, clientIP, identity); !ok {
+		tooManyAttempts(c, retryAfter, gin.H{"error": "Too many attempts"})
 		return
 	}
 
 	result := h.authService.AuthenticateAdminUsername(loginReq.Username, loginReq.Password, tenantCtx)
 
 	if !result.Success {
-		h.logger.Auth().Warn("Login attempt failed", "tenantId", tenantCtx.TenantID, "error", result.Error, "duration", time.Since(start))
-		marker.SetSuccess(false)
-		h.logger.Perf().Info("Performance for PostLogin request", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", false)
+		authLimiter.Fail(tenantCtx.TenantID, clientIP, identity)
+		h.logger.Auth().Warn("Login attempt failed", "tenantId", tenantCtx.TenantID, "clientIP", clientIP, "error", result.Error, "duration", time.Since(start))
+		h.logger.Perf().Info("Performance for PostLogin request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", false)
 
 		c.JSON(http.StatusUnauthorized, gin.H{"error": result.Error})
 		return
 	}
 
-	cookieName := "admin_auth"
-	if result.Role == "editor" {
-		cookieName = "editor_auth"
-	}
+	authLimiter.Succeed(tenantCtx.TenantID, clientIP, identity)
+	setAuthCookie(c, tenantCtx, result.Role, result.Token)
 
-	cookieDomain := cookieDomainFor(tenantCtx)
-	c.SetCookie(cookieName, result.Token, 86400, "/", cookieDomain, cookieSecure(c), true)
+	h.logger.Auth().Info("Login successful", "tenantId", tenantCtx.TenantID, "role", result.Role, "domain", authCookieDomain(tenantCtx), "duration", time.Since(start))
+	h.logger.Perf().Info("Performance for PostLogin request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
 
-	h.logger.Auth().Info("Login successful", "tenantId", tenantCtx.TenantID, "role", result.Role, "domain", cookieDomain, "duration", time.Since(start))
-	marker.SetSuccess(true)
-	h.logger.Perf().Info("Performance for PostLogin request", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true)
-
+	// No token in the body: the browser calls this route directly, and the session
+	// lives only in the HttpOnly cookie.
 	resp := gin.H{
 		"status": "ok",
 		"role":   result.Role,
-		"token":  result.Token,
 	}
 	if result.Principal != nil {
 		resp["mustChangePassword"] = result.Principal.MustChangePassword
@@ -323,18 +313,12 @@ func (h *AuthHandlers) PostLogout(c *gin.Context) {
 	}
 
 	start := time.Now()
-	marker := h.perfTracker.StartOperation("post_logout_request", tenantCtx.TenantID)
-	defer marker.Complete()
 	h.logger.Auth().Debug("Received logout request", "method", c.Request.Method, "path", c.Request.URL.Path, "tenantId", tenantCtx.TenantID)
 
-	cookieDomain := cookieDomainFor(tenantCtx)
-	secure := cookieSecure(c)
-	c.SetCookie("admin_auth", "", -1, "/", cookieDomain, secure, true)
-	c.SetCookie("editor_auth", "", -1, "/", cookieDomain, secure, true)
+	clearAuthCookies(c, tenantCtx)
 
-	h.logger.Auth().Info("Logout completed", "tenantId", tenantCtx.TenantID, "domain", cookieDomain, "duration", time.Since(start))
-	marker.SetSuccess(true)
-	h.logger.Perf().Info("Performance for PostLogout request", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true)
+	h.logger.Auth().Info("Logout completed", "tenantId", tenantCtx.TenantID, "domain", authCookieDomain(tenantCtx), "duration", time.Since(start))
+	h.logger.Perf().Info("Performance for PostLogout request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
 
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
@@ -351,26 +335,12 @@ func (h *AuthHandlers) PostRefreshToken(c *gin.Context) {
 	}
 
 	start := time.Now()
-	marker := h.perfTracker.StartOperation("post_refresh_token_request", tenantCtx.TenantID)
-	defer marker.Complete()
 	h.logger.Auth().Debug("Received refresh token request", "method", c.Request.Method, "path", c.Request.URL.Path, "tenantId", tenantCtx.TenantID)
 
-	var currentToken string
-	var tokenSource string
-
-	authHeader := c.GetHeader("Authorization")
-	if authHeader != "" && len(authHeader) > 7 && authHeader[:7] == "Bearer " {
-		currentToken = authHeader[7:]
-		tokenSource = "bearer"
-	} else {
-		if adminCookie, err := c.Cookie("admin_auth"); err == nil && adminCookie != "" {
-			currentToken = adminCookie
-			tokenSource = "admin_cookie"
-		} else if editorCookie, err := c.Cookie("editor_auth"); err == nil && editorCookie != "" {
-			currentToken = editorCookie
-			tokenSource = "editor_cookie"
-		}
-	}
+	// The session cookie only: the renewed token goes back in the cookie, never in
+	// the body, so a token sent any other way could not be renewed.
+	currentToken, cookieRole := authCookieToken(c, tenantCtx.TenantID)
+	tokenSource := cookieRole + "_cookie"
 
 	if currentToken == "" {
 		h.logger.Auth().Warn("Refresh token request with no current token", "tenantId", tenantCtx.TenantID)
@@ -392,81 +362,14 @@ func (h *AuthHandlers) PostRefreshToken(c *gin.Context) {
 		return
 	}
 
-	if tokenSource == "admin_cookie" || tokenSource == "editor_cookie" {
-		cookieName := "admin_auth"
-		if p.Role == "editor" {
-			cookieName = "editor_auth"
-		}
-		c.SetCookie(cookieName, newToken, 86400, "/", cookieDomainFor(tenantCtx), cookieSecure(c), true)
-	}
+	setAuthCookie(c, tenantCtx, p.Role, newToken)
 
 	h.logger.Auth().Info("Token refresh successful", "tenantId", tenantCtx.TenantID, "role", p.Role, "source", tokenSource, "duration", time.Since(start))
-	marker.SetSuccess(true)
-	h.logger.Perf().Info("Performance for PostRefreshToken request", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true)
+	h.logger.Perf().Info("Performance for PostRefreshToken request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
 
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"role":    p.Role,
-		"token":   newToken,
 		"message": "Token refreshed successfully",
-	})
-}
-
-// HandleVerifyLead authenticates a lead using their email and codeword
-func (h *AuthHandlers) HandleVerifyLead(c *gin.Context) {
-	tenantCtx, exists := middleware.GetTenantContext(c)
-	if !exists {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
-		return
-	}
-
-	var req VerifyLeadRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
-		return
-	}
-
-	leadID, err := h.authService.VerifyLeadIdentity(tenantCtx, req.Email, req.Codeword)
-	if err != nil {
-		h.logger.System().Warn("Lead verification failed", "email", req.Email, "error", err)
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid credentials"})
-		return
-	}
-
-	c.JSON(http.StatusOK, gin.H{"leadId": leadID})
-}
-
-// HandleLookupLead checks if a lead exists by email and returns their ID if so.
-func (h *AuthHandlers) HandleLookupLead(c *gin.Context) {
-	tenantCtx, exists := middleware.GetTenantContext(c)
-	if !exists {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
-		return
-	}
-
-	var req LookupLeadRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request format"})
-		return
-	}
-
-	leadRepo := tenantCtx.LeadRepo()
-	lead, err := leadRepo.FindByEmail(req.Email)
-	if err != nil {
-		h.logger.System().Warn("Database error during lead lookup", "error", err, "email", req.Email)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "lookup failed"})
-		return
-	}
-
-	// Email not found
-	if lead == nil {
-		c.JSON(http.StatusOK, gin.H{"exists": false})
-		return
-	}
-
-	// Email found, return the linking ID for the booking handshake
-	c.JSON(http.StatusOK, gin.H{
-		"exists": true,
-		"leadId": lead.ID,
 	})
 }

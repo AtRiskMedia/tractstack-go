@@ -44,7 +44,7 @@ func TestEnsureMainAdmin_SeedsDistractor(t *testing.T) {
 	db := setupAdminsDB(t)
 	defer db.Close()
 
-	if err := EnsureMainAdmin(db, "admin@example.com"); err != nil {
+	if err := EnsureMainAdmin(t.Context(), db, "admin@example.com"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -70,10 +70,10 @@ func TestEnsureMainAdmin_Idempotent(t *testing.T) {
 	db := setupAdminsDB(t)
 	defer db.Close()
 
-	if err := EnsureMainAdmin(db, "a@example.com"); err != nil {
+	if err := EnsureMainAdmin(t.Context(), db, "a@example.com"); err != nil {
 		t.Fatal(err)
 	}
-	if err := EnsureMainAdmin(db, "b@example.com"); err != nil {
+	if err := EnsureMainAdmin(t.Context(), db, "b@example.com"); err != nil {
 		t.Fatal(err)
 	}
 	var count int
@@ -91,7 +91,20 @@ func TestEnsureMainAdmin_Idempotent(t *testing.T) {
 func TestEnsureMainAdmin_RequiresEmail(t *testing.T) {
 	db := setupAdminsDB(t)
 	defer db.Close()
-	if err := EnsureMainAdmin(db, "  "); err == nil {
+	if err := EnsureMainAdmin(t.Context(), db, "  "); err == nil {
 		t.Fatal("expected error for empty email")
+	}
+}
+
+func TestEnsureMainAdmin_ExistingMainIgnoresBlankEmail(t *testing.T) {
+	db := setupAdminsDB(t)
+	defer db.Close()
+	if err := EnsureMainAdmin(t.Context(), db, "a@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	for _, blank := range []string{"", "   "} {
+		if err := EnsureMainAdmin(t.Context(), db, blank); err != nil {
+			t.Fatalf("existing main admin with email %q: %v", blank, err)
+		}
 	}
 }

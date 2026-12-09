@@ -6,14 +6,14 @@ import (
 )
 
 // tenantFeatureEnabled reports whether a feature is in use for a tenant. It reads the
-// tenant's config file and nothing else, so a worker asks it before building a tenant
-// context: a tenant whose feature is off costs no database call. A config that cannot
-// be read counts as off.
-func tenantFeatureEnabled(tenantID string, feature tenant.Feature, logger *logging.ChanneledLogger) bool {
-	tenantConfig, err := tenant.LoadTenantConfig(tenantID, logger)
+// tenant's published config from its cached context, so a worker asks it before any
+// database query or vendor call: a tenant whose feature is off costs neither. A
+// context that cannot be had counts as off.
+func tenantFeatureEnabled(manager *tenant.Manager, tenantID string, feature tenant.Feature, logger *logging.ChanneledLogger) bool {
+	tenantCtx, err := manager.NewContextFromID(tenantID)
 	if err != nil {
-		logger.System().Error("Failed to load tenant config for a feature check", "tenantId", tenantID, "feature", feature, "error", err)
+		logger.System().Error("Failed to get tenant context for a feature check", "tenantId", tenantID, "feature", feature, "error", err)
 		return false
 	}
-	return tenant.FeatureEnabled(tenantConfig, feature)
+	return tenant.FeatureEnabled(tenantCtx.Config, feature)
 }

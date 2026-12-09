@@ -44,8 +44,8 @@ type YouTubeService struct {
 	resourceService *ResourceService
 	requestGroup    singleflight.Group
 
-	// Push topics Disconnect has asked the hub to unsubscribe, by tenant id, until the
-	// hub has verified the request. In memory: the channel keys are already cleared.
+	// Push topics Disconnect has asked the hub to unsubscribe, by tenant id, with how long
+	// the hub has to verify it. In memory: the channel keys are already cleared.
 	pendingUnsubscribes map[string]youtubePendingUnsubscribe
 	unsubscribeMutex    sync.Mutex
 }
@@ -75,40 +75,45 @@ func (s *YouTubeService) IsConfigured(tenantCtx *tenant.Context) bool {
 // ensureAccessToken returns a valid access token from the YouTube slot, refreshing it
 // when needed, or always when force is set. It mirrors
 // GoogleCalendarService.ensureAccessToken. A revoked grant clears the YouTube slot only
-// and records when; the channel keys and the calendar slot are left as they are.
+// and records when; the channel keys and the calendar slot are left as they are. It
+// reads the tenant's currently published config, not the caller's snapshot, so a long
+// pass on one context sees a token another call has just stored or cleared.
 func (s *YouTubeService) ensureAccessToken(ctx context.Context, tenantCtx *tenant.Context, force bool) (string, error) {
-	if !s.IsConfigured(tenantCtx) {
+	cur := tenantCtx.CurrentConfig()
+	if !tenant.ModuleConnected(cur, tenant.ModuleYouTube) {
 		return "", fmt.Errorf("youtube not connected")
 	}
 
-	needsRefresh := force || tenantCtx.Config.YouTubeAccessToken == ""
-	if !needsRefresh && tenantCtx.Config.YouTubeTokenExpiry != "" {
-		expiry, err := time.Parse(time.RFC3339, tenantCtx.Config.YouTubeTokenExpiry)
+	needsRefresh := force || cur.YouTubeAccessToken == ""
+	if !needsRefresh && cur.YouTubeTokenExpiry != "" {
+		expiry, err := time.Parse(time.RFC3339, cur.YouTubeTokenExpiry)
 		if err != nil || time.Now().Add(config.GoogleOAuthRefreshLead).After(expiry) {
 			needsRefresh = true
 		}
 	}
 
 	if !needsRefresh {
-		return tenantCtx.Config.YouTubeAccessToken, nil
+		return cur.YouTubeAccessToken, nil
 	}
 
 	var payload *GoogleTokenPayload
 	var err error
 	for attempt := 1; attempt <= config.GoogleOAuthRefreshRetries; attempt++ {
-		payload, err = s.oauthService.RefreshAccessToken(ctx, tenantCtx, tenantCtx.Config.YouTubeRefreshToken)
+		payload, err = s.oauthService.RefreshAccessToken(ctx, tenantCtx, cur.YouTubeRefreshToken)
 		if err == nil {
 			break
 		}
 
 		if strings.Contains(err.Error(), "invalid_grant") {
-			tenantCtx.Config.YouTubeAccessToken = ""
-			tenantCtx.Config.YouTubeRefreshToken = ""
-			tenantCtx.Config.YouTubeTokenExpiry = ""
-			if tenantCtx.Config.YouTubeDisconnectedAt == "" {
-				tenantCtx.Config.YouTubeDisconnectedAt = time.Now().UTC().Format(time.RFC3339)
-			}
-			_ = s.configService.SaveAdvancedConfig(tenantCtx)
+			_, _ = s.configService.UpdateAdvanced(tenantCtx, func(cfg *tenant.Config) error {
+				cfg.YouTubeAccessToken = ""
+				cfg.YouTubeRefreshToken = ""
+				cfg.YouTubeTokenExpiry = ""
+				if cfg.YouTubeDisconnectedAt == "" {
+					cfg.YouTubeDisconnectedAt = time.Now().UTC().Format(time.RFC3339)
+				}
+				return nil
+			})
 			return "", fmt.Errorf("%w: %v", ErrYouTubeDisconnected, err)
 		}
 
@@ -125,10 +130,12 @@ func (s *YouTubeService) ensureAccessToken(ctx context.Context, tenantCtx *tenan
 	}
 
 	expiry := time.Now().Add(time.Duration(payload.ExpiresIn) * time.Second).UTC()
-	tenantCtx.Config.YouTubeAccessToken = payload.AccessToken
-	tenantCtx.Config.YouTubeRefreshToken = payload.RefreshToken
-	tenantCtx.Config.YouTubeTokenExpiry = expiry.Format(time.RFC3339)
-	if saveErr := s.configService.SaveAdvancedConfig(tenantCtx); saveErr != nil {
+	if _, saveErr := s.configService.UpdateAdvanced(tenantCtx, func(cfg *tenant.Config) error {
+		cfg.YouTubeAccessToken = payload.AccessToken
+		cfg.YouTubeRefreshToken = payload.RefreshToken
+		cfg.YouTubeTokenExpiry = expiry.Format(time.RFC3339)
+		return nil
+	}); saveErr != nil {
 		s.logger.System().Warn("Failed to persist refreshed youtube token", "error", saveErr, "tenantId", tenantCtx.TenantID)
 	}
 

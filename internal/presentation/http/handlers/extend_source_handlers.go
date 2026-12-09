@@ -6,7 +6,6 @@ import (
 
 	"github.com/AtRiskMedia/tractstack-go/internal/application/services"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/internal/presentation/http/middleware"
 	"github.com/gin-gonic/gin"
 )
@@ -17,7 +16,6 @@ type ExtendSourceHandlers struct {
 	registryService *services.ExtendRegistryService
 	usageService    *services.ExtendUsageService
 	logger          *logging.ChanneledLogger
-	perfTracker     *performance.Tracker
 }
 
 // NewExtendSourceHandlers constructs source handlers.
@@ -26,14 +24,12 @@ func NewExtendSourceHandlers(
 	registryService *services.ExtendRegistryService,
 	usageService *services.ExtendUsageService,
 	logger *logging.ChanneledLogger,
-	perfTracker *performance.Tracker,
 ) *ExtendSourceHandlers {
 	return &ExtendSourceHandlers{
 		sourceService:   sourceService,
 		registryService: registryService,
 		usageService:    usageService,
 		logger:          logger,
-		perfTracker:     perfTracker,
 	}
 }
 
@@ -66,11 +62,12 @@ func (h *ExtendSourceHandlers) writeSourceError(c *gin.Context, err error) {
 	case errors.Is(err, services.ErrSourceNotText):
 		c.JSON(http.StatusUnsupportedMediaType, gin.H{"error": err.Error()})
 	case errors.Is(err, services.ErrExtendCoreID), errors.Is(err, services.ErrExtendCollision),
-		errors.Is(err, services.ErrExtendTrunkExists):
+		errors.Is(err, services.ErrExtendTrunkExists), errors.Is(err, services.ErrSourceExists),
+		errors.Is(err, services.ErrSourceRequired):
 		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
 	default:
 		h.logger.System().Error("extend source error", "error", err.Error(), "path", c.Request.URL.Path)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "internal error"})
 	}
 }
 
@@ -124,6 +121,42 @@ func (h *ExtendSourceHandlers) PutFile(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"ok": true, "path": body.Path})
+}
+
+type createSourceFileBody struct {
+	Path string `json:"path" binding:"required"`
+}
+
+// CreateFile handles POST /api/v1/extend/source/file
+func (h *ExtendSourceHandlers) CreateFile(c *gin.Context) {
+	tid, ok := h.tenantID(c)
+	if !ok {
+		return
+	}
+	var body createSourceFileBody
+	if err := c.ShouldBindJSON(&body); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "path required"})
+		return
+	}
+	if err := h.sourceService.CreateFile(tid, body.Path); err != nil {
+		h.writeSourceError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"ok": true, "path": body.Path})
+}
+
+// DeleteFile handles DELETE /api/v1/extend/source/file?path=
+func (h *ExtendSourceHandlers) DeleteFile(c *gin.Context) {
+	tid, ok := h.tenantID(c)
+	if !ok {
+		return
+	}
+	path := c.Query("path")
+	if err := h.sourceService.DeleteFile(tid, path); err != nil {
+		h.writeSourceError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"ok": true, "path": path})
 }
 
 // GetRegistry handles GET /api/v1/extend/source/registry

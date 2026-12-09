@@ -1,7 +1,22 @@
 // Package booking defines the core domain entities for the native booking engine.
 package booking
 
-import "time"
+import (
+	"regexp"
+	"time"
+)
+
+// traceIDPattern is a ULID: 26 characters of Crockford base32, as the checkout makes them.
+var traceIDPattern = regexp.MustCompile(`^[0-9A-HJKMNP-TV-Z]{26}$`)
+
+// CheckoutHoldTimeout is how long an IN_CHECKOUT hold keeps its slot, counted from the
+// hold's creation, for a buyer who is paying in Shopify checkout (plan 20 decision 4).
+const CheckoutHoldTimeout = 24 * time.Hour
+
+// ValidTraceID reports whether id has the shape of a booking trace id.
+func ValidTraceID(id string) bool {
+	return traceIDPattern.MatchString(id)
+}
 
 // BookingStatus represents the current state of a booking lifecycle.
 type BookingStatus string
@@ -10,6 +25,10 @@ const (
 	StatusPending   BookingStatus = "PENDING"
 	StatusConfirmed BookingStatus = "CONFIRMED"
 	StatusCancelled BookingStatus = "CANCELLED"
+	// StatusInCheckout is a hold handed to Shopify checkout: it keeps its slot for
+	// CheckoutHoldTimeout from its creation, the buyer can no longer release it, and the
+	// paid order confirms it.
+	StatusInCheckout BookingStatus = "IN_CHECKOUT"
 )
 
 // AppointmentMode captures whether a booking is in person or remote.
@@ -41,7 +60,7 @@ type Booking struct {
 	LeadName              string           `json:"leadName,omitempty"`
 	StartTime             time.Time        `json:"startTime"`                // Enforced UTC
 	EndTime               time.Time        `json:"endTime"`                  // Enforced UTC
-	Status                BookingStatus    `json:"status"`                   // PENDING, CONFIRMED, or CANCELLED
+	Status                BookingStatus    `json:"status"`                   // PENDING, IN_CHECKOUT, CONFIRMED, or CANCELLED
 	ShopifyOrderID        *string          `json:"shopifyOrderId,omitempty"` // Optional: Populated upon successful checkout webhook
 	AppointmentMode       AppointmentMode  `json:"appointmentMode"`
 	GoogleEventID         *string          `json:"googleEventId,omitempty"`

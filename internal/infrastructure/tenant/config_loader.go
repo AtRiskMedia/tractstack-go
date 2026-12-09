@@ -3,12 +3,17 @@ package tenant
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/types"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/utilities"
 	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 )
 
@@ -106,13 +111,17 @@ func LoadTenantConfig(tenantID string, _ *logging.ChanneledLogger) (*Config, err
 			return nil, fmt.Errorf("failed to marshal empty tailwind whitelist: %w", err)
 		}
 
-		if err := os.WriteFile(whitelistPath, whitelistData, 0o644); err != nil {
+		if err := utilities.WriteFileAtomic(whitelistPath, whitelistData, 0o644); err != nil {
 			return nil, fmt.Errorf("failed to create tailwind whitelist file: %w", err)
 		}
 	}
 
 	return &tenantConfig, nil
 }
+
+// DefaultMaxLengthMinutes is the booking Max Duration of a schedule with no value for it
+// (a site that never saved one). A saved 0 means no limit.
+const DefaultMaxLengthMinutes = 180
 
 // LoadBrandConfig loads brand configuration for a specific tenant
 func LoadBrandConfig(tenantID string) (*types.BrandConfig, error) {
@@ -146,7 +155,7 @@ func LoadBrandConfig(tenantID string) (*types.BrandConfig, error) {
 			DesignLibrary:      &types.DesignLibraryConfig{},
 			ShowShopifyHelper:  true,
 			Scheduling: types.Scheduling{
-				MaxLengthMinutes: 180,
+				MaxLengthMinutes: DefaultMaxLengthMinutes,
 				AllowRemote:      false,
 				RemoteOnly:       false,
 			},
@@ -162,6 +171,16 @@ func LoadBrandConfig(tenantID string) (*types.BrandConfig, error) {
 	var brand types.BrandConfig
 	if err := json.Unmarshal(data, &brand); err != nil {
 		return nil, fmt.Errorf("failed to parse brand config: %w", err)
+	}
+	// A schedule with no Max Duration value starts at the default; a stored 0 stays 0.
+	var stored struct {
+		Scheduling *struct {
+			MaxLengthMinutes *int `json:"maxLengthMinutes"`
+		} `json:"SCHEDULING"`
+	}
+	if err := json.Unmarshal(data, &stored); err == nil &&
+		(stored.Scheduling == nil || stored.Scheduling.MaxLengthMinutes == nil) {
+		brand.Scheduling.MaxLengthMinutes = DefaultMaxLengthMinutes
 	}
 
 	// Load known resources separately
@@ -238,43 +257,26 @@ type Info struct {
 	DatabaseType string   `json:"databaseType"` // "turso", "sqlite3"
 }
 
-// LoadTenantRegistry loads the global tenant registry
+// ErrRegistryMissing is returned by LoadTenantRegistry and UpdateRegistry when
+// tenants.json does not exist. Only EnsureTenantRegistry, at boot, creates it.
+var ErrRegistryMissing = errors.New("tenant registry tenants.json is missing")
+
+// registryMu serialises every write of tenants.json in this process.
+var registryMu sync.Mutex
+
+func registryPath() string {
+	return filepath.Join(config.BackendPath, "config", "t8k", "tenants.json")
+}
+
+// LoadTenantRegistry reads the global tenant registry. It never writes: a missing
+// file is ErrRegistryMissing, an unparsable file is an error, and a null tenants map
+// is returned as an empty map.
 func LoadTenantRegistry() (*Registry, error) {
-	registryPath := filepath.Join(config.BackendPath, "config", "t8k", "tenants.json")
-
-	if _, err := os.Stat(registryPath); os.IsNotExist(err) {
-		// Create default registry with inactive default tenant
-		defaultRegistry := &Registry{
-			Tenants: map[string]Info{
-				"default": {
-					TenantID:     "default",
-					Domains:      []string{"*"},
-					Status:       "inactive",
-					DatabaseType: "",
-				},
-			},
-		}
-
-		// Save default registry to disk
-		registryDir := filepath.Dir(registryPath)
-		if err := os.MkdirAll(registryDir, 0o755); err != nil {
-			return nil, fmt.Errorf("failed to create registry directory: %w", err)
-		}
-
-		data, err := json.MarshalIndent(defaultRegistry, "", "  ")
-		if err != nil {
-			return nil, fmt.Errorf("failed to marshal default registry: %w", err)
-		}
-
-		if err := os.WriteFile(registryPath, data, 0o644); err != nil {
-			return nil, fmt.Errorf("failed to write default registry: %w", err)
-		}
-
-		return defaultRegistry, nil
-	}
-
-	data, err := os.ReadFile(registryPath)
+	data, err := os.ReadFile(registryPath())
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, ErrRegistryMissing
+		}
 		return nil, fmt.Errorf("failed to read tenant registry: %w", err)
 	}
 
@@ -282,48 +284,103 @@ func LoadTenantRegistry() (*Registry, error) {
 	if err := json.Unmarshal(data, &registry); err != nil {
 		return nil, fmt.Errorf("failed to parse tenant registry: %w", err)
 	}
+	if registry.Tenants == nil {
+		registry.Tenants = make(map[string]Info)
+	}
 
 	return &registry, nil
 }
 
-// RegisterTenant is the canonical registry-seed writer. It is invoked only by
-// the startup empty-registry fallback (when tenants.json exists but contains an
-// empty tenants map) to seed the default tenant as "inactive" (awaiting setup).
-// Normal tenant creation does not go through here; it flows through
-// ProvisionTenant, which writes a "reserved" row plus materialized config.
-func RegisterTenant(tenantID string) error {
-	registryPath := filepath.Join(config.BackendPath, "config", "t8k", "tenants.json")
+// UpdateRegistry reads tenants.json from disk under the registry lock, applies fn to
+// it, and writes the result atomically. It returns the registry as written. It never
+// creates the file: a missing registry is ErrRegistryMissing. fn must not call
+// UpdateRegistry, EnsureTenantRegistry or Detector.RefreshRegistry.
+func UpdateRegistry(fn func(*Registry) error) (*Registry, error) {
+	registryMu.Lock()
+	defer registryMu.Unlock()
 
 	registry, err := LoadTenantRegistry()
 	if err != nil {
-		return err
+		return nil, err
+	}
+	if err := fn(registry); err != nil {
+		return nil, err
+	}
+	if err := writeRegistry(registry); err != nil {
+		return nil, err
+	}
+	return registry, nil
+}
+
+// EnsureTenantRegistry is called once at boot, before the tenant manager is built.
+// When tenants.json is missing, or holds no tenants, it seeds a registry with only
+// "default" as "inactive" (awaiting setup) with no domains ("*" is not seeded: no
+// origin rule reads it as "any"), but only on a fresh install: if any
+// tenant config directory holds an env.json, it returns an error naming them and
+// writes nothing, so a lost registry stops boot instead of exposing setup.
+func EnsureTenantRegistry() (*Registry, error) {
+	registryMu.Lock()
+	defer registryMu.Unlock()
+
+	registry, err := LoadTenantRegistry()
+	if err != nil && !errors.Is(err, ErrRegistryMissing) {
+		return nil, err
+	}
+	if err == nil && len(registry.Tenants) > 0 {
+		return registry, nil
 	}
 
-	// Add tenant if it doesn't exist
-	if _, exists := registry.Tenants[tenantID]; !exists {
-		registry.Tenants[tenantID] = Info{
-			TenantID:     tenantID,
-			Domains:      []string{"*"},
-			Status:       "inactive",
-			DatabaseType: "",
-		}
-
-		// Ensure directory exists
-		registryDir := filepath.Dir(registryPath)
-		if err := os.MkdirAll(registryDir, 0o755); err != nil {
-			return fmt.Errorf("failed to create registry directory: %w", err)
-		}
-
-		// Save registry
-		data, err := json.MarshalIndent(registry, "", "  ")
-		if err != nil {
-			return fmt.Errorf("failed to marshal registry: %w", err)
-		}
-
-		if err := os.WriteFile(registryPath, data, 0o644); err != nil {
-			return fmt.Errorf("failed to write registry: %w", err)
-		}
+	configured, err := configuredTenantDirs()
+	if err != nil {
+		return nil, err
+	}
+	if len(configured) > 0 {
+		return nil, fmt.Errorf("tenant registry %s is missing or empty, but tenant config directories exist: %s; restore tenants.json before starting",
+			registryPath(), strings.Join(configured, ", "))
 	}
 
+	seeded := &Registry{
+		Tenants: map[string]Info{
+			"default": {
+				TenantID:     "default",
+				Domains:      []string{},
+				Status:       "inactive",
+				DatabaseType: "",
+			},
+		},
+	}
+	if err := writeRegistry(seeded); err != nil {
+		return nil, err
+	}
+	return seeded, nil
+}
+
+// configuredTenantDirs lists the config directories that hold an env.json, which only
+// provisioning writes. config/t8k holds the registry itself and is never a tenant.
+func configuredTenantDirs() ([]string, error) {
+	matches, err := filepath.Glob(filepath.Join(config.BackendPath, "config", "*", "env.json"))
+	if err != nil {
+		return nil, fmt.Errorf("failed to scan tenant config directories: %w", err)
+	}
+	dirs := make([]string, 0, len(matches))
+	for _, m := range matches {
+		name := filepath.Base(filepath.Dir(m))
+		if name == "t8k" {
+			continue
+		}
+		dirs = append(dirs, name)
+	}
+	sort.Strings(dirs)
+	return dirs, nil
+}
+
+func writeRegistry(registry *Registry) error {
+	data, err := json.MarshalIndent(registry, "", "  ")
+	if err != nil {
+		return fmt.Errorf("failed to marshal registry: %w", err)
+	}
+	if err := utilities.WriteFileAtomic(registryPath(), data, 0o644); err != nil {
+		return fmt.Errorf("failed to write registry: %w", err)
+	}
 	return nil
 }

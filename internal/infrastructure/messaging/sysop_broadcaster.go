@@ -3,6 +3,7 @@ package messaging
 import (
 	"encoding/json"
 	"log"
+	"log/slog"
 	"math"
 	"sort"
 	"strings"
@@ -10,7 +11,8 @@ import (
 	"time"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/manager"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/utilities"
 	"github.com/gorilla/websocket"
 )
 
@@ -48,18 +50,18 @@ type SysOpBroadcaster struct {
 	register      chan *SysOpClient
 	unregister    chan *SysOpClient
 	cacheManager  *manager.Manager
-	tenantManager *tenant.Manager
+	logger        *logging.ChanneledLogger
 	mu            sync.RWMutex
 }
 
 // NewSysOpBroadcaster creates a new broadcaster instance.
-func NewSysOpBroadcaster(tm *tenant.Manager, cm *manager.Manager) *SysOpBroadcaster {
+func NewSysOpBroadcaster(cm *manager.Manager, logger *logging.ChanneledLogger) *SysOpBroadcaster {
 	return &SysOpBroadcaster{
 		tenantClients: make(map[string]map[*SysOpClient]bool),
 		register:      make(chan *SysOpClient),
 		unregister:    make(chan *SysOpClient),
 		cacheManager:  cm,
-		tenantManager: tm,
+		logger:        logger,
 	}
 }
 
@@ -71,32 +73,58 @@ func (b *SysOpBroadcaster) Run() {
 	for {
 		select {
 		case client := <-b.register:
-			b.mu.Lock()
-			if _, ok := b.tenantClients[client.TenantID]; !ok {
-				b.tenantClients[client.TenantID] = make(map[*SysOpClient]bool)
-			}
-			b.tenantClients[client.TenantID][client] = true
-			log.Printf("SysOp client registered for tenant: %s", client.TenantID)
-			b.mu.Unlock()
-
+			b.addClient(client)
 		case client := <-b.unregister:
-			b.mu.Lock()
-			if clients, ok := b.tenantClients[client.TenantID]; ok {
-				if _, ok := clients[client]; ok {
-					delete(clients, client)
-					close(client.Send)
-					if len(clients) == 0 {
-						delete(b.tenantClients, client.TenantID)
-					}
-				}
-			}
-			log.Printf("SysOp client unregistered for tenant: %s", client.TenantID)
-			b.mu.Unlock()
-
+			b.removeClient(client)
 		case <-ticker.C:
-			b.broadcastSessionMaps()
+			b.runBroadcast()
 		}
 	}
+}
+
+// The loop must never stop: Register and Unregister are unbuffered sends, so every
+// websocket upgrade and every read-pump exit would block forever. Each step therefore
+// recovers its own panic, and each lock is released by a defer, so a recovered panic
+// cannot leave b.mu held.
+
+func (b *SysOpBroadcaster) addClient(client *SysOpClient) {
+	defer utilities.Recover("sysop register", b.systemLogger(), nil)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if _, ok := b.tenantClients[client.TenantID]; !ok {
+		b.tenantClients[client.TenantID] = make(map[*SysOpClient]bool)
+	}
+	b.tenantClients[client.TenantID][client] = true
+	log.Printf("SysOp client registered for tenant: %s", client.TenantID)
+}
+
+func (b *SysOpBroadcaster) removeClient(client *SysOpClient) {
+	defer utilities.Recover("sysop unregister", b.systemLogger(), nil)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if clients, ok := b.tenantClients[client.TenantID]; ok {
+		if _, ok := clients[client]; ok {
+			delete(clients, client)
+			close(client.Send)
+			if len(clients) == 0 {
+				delete(b.tenantClients, client.TenantID)
+			}
+		}
+	}
+	log.Printf("SysOp client unregistered for tenant: %s", client.TenantID)
+}
+
+func (b *SysOpBroadcaster) runBroadcast() {
+	defer utilities.Recover("sysop session map broadcast", b.systemLogger(), nil)
+	b.broadcastSessionMaps()
+}
+
+// systemLogger returns the System channel, or nil (slog's default) without a logger.
+func (b *SysOpBroadcaster) systemLogger() *slog.Logger {
+	if b.logger == nil {
+		return nil
+	}
+	return b.logger.System()
 }
 
 // Register queues a client for registration.
@@ -111,12 +139,7 @@ func (b *SysOpBroadcaster) Unregister(client *SysOpClient) {
 
 // broadcastSessionMaps gathers and sends the session state for all tenants with active clients.
 func (b *SysOpBroadcaster) broadcastSessionMaps() {
-	b.mu.RLock()
-	tenantIDs := make([]string, 0, len(b.tenantClients))
-	for tenantID := range b.tenantClients {
-		tenantIDs = append(tenantIDs, tenantID)
-	}
-	b.mu.RUnlock()
+	tenantIDs := b.clientTenantIDs()
 
 	for _, tenantID := range tenantIDs {
 		fullStateList := b.getSessionStatesForTenant(tenantID)
@@ -128,47 +151,48 @@ func (b *SysOpBroadcaster) broadcastSessionMaps() {
 			continue
 		}
 
-		b.mu.RLock()
-		if clients, ok := b.tenantClients[tenantID]; ok {
-			for client := range clients {
-				select {
-				case client.Send <- message:
-				default:
-				}
+		b.sendToTenant(tenantID, message)
+	}
+}
+
+func (b *SysOpBroadcaster) clientTenantIDs() []string {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	tenantIDs := make([]string, 0, len(b.tenantClients))
+	for tenantID := range b.tenantClients {
+		tenantIDs = append(tenantIDs, tenantID)
+	}
+	return tenantIDs
+}
+
+// sendToTenant sends under the read lock: removeClient closes a Send channel only under
+// the write lock, so no send can reach a closed channel.
+func (b *SysOpBroadcaster) sendToTenant(tenantID string, message []byte) {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if clients, ok := b.tenantClients[tenantID]; ok {
+		for client := range clients {
+			select {
+			case client.Send <- message:
+			default:
 			}
 		}
-		b.mu.RUnlock()
 	}
 }
 
 // getSessionStatesForTenant is the core logic for calculating the state of each session.
+// It holds at most one user-state lock at a time (single-lock getters), so it can
+// never take the sessions and fingerprints locks in the reverse of the store's order.
 func (b *SysOpBroadcaster) getSessionStatesForTenant(tenantID string) []SessionState {
-	ctx, err := b.tenantManager.NewContextFromID(tenantID)
-	if err != nil {
-		log.Printf("SysOp broadcaster could not create context for tenant %s: %v", tenantID, err)
-		return []SessionState{}
-	}
-	defer func() {
-		if err := ctx.Close(); err != nil {
-			log.Printf("Failed to close tenant context in getSessionStatesForTenant: %v", err)
+	sessionIDs := b.cacheManager.GetAllSessionIDs(tenantID)
+	states := make([]SessionState, 0, len(sessionIDs))
+	for _, sessionID := range sessionIDs {
+		session, exists := b.cacheManager.GetSession(tenantID, sessionID)
+		if !exists {
+			continue
 		}
-	}()
-
-	userCache, err := ctx.CacheManager.GetTenantUserStateCache(tenantID)
-	if err != nil {
-		log.Printf("SysOp broadcaster could not get user state cache for tenant %s: %v", tenantID, err)
-		return []SessionState{}
-	}
-
-	userCache.SessionsMu.RLock()
-	userCache.FingerprintsMu.RLock()
-	defer userCache.FingerprintsMu.RUnlock()
-	defer userCache.SessionsMu.RUnlock()
-
-	states := make([]SessionState, 0, len(userCache.SessionStates))
-	for _, session := range userCache.SessionStates {
 		hasBeliefs := false
-		if fpState, exists := userCache.FingerprintStates[session.FingerprintID]; exists {
+		if fpState, exists := b.cacheManager.GetFingerprintState(tenantID, session.FingerprintID); exists {
 			hasBeliefs = len(fpState.HeldBeliefs) > 0
 		}
 		states = append(states, SessionState{

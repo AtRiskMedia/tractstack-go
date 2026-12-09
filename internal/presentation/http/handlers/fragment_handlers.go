@@ -1,31 +1,46 @@
 package handlers
 
 import (
+	"fmt"
 	"net/http"
 	"time"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/application/services"
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/entities/rendering"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/internal/presentation/http/middleware"
 	"github.com/gin-gonic/gin"
 )
+
+// Caps on the preview and batch routes; the per-pane node cap is services.MaxPreviewPaneNodes.
+const (
+	maxPreviewPanes      = 200
+	maxPreviewTotalNodes = 50000
+	maxBatchPaneIDs      = 200
+)
+
+// requireJSON answers 415 unless the request says it is JSON. A cross-site HTML form
+// cannot send application/json, and ShouldBindJSON would parse its body anyway.
+func requireJSON(c *gin.Context) bool {
+	if c.ContentType() != "application/json" {
+		c.JSON(http.StatusUnsupportedMediaType, gin.H{"error": "Content-Type must be application/json"})
+		return false
+	}
+	return true
+}
 
 // FragmentHandlers handles HTTP requests for fragment endpoints
 // This is a thin wrapper around FragmentService following the established pattern
 type FragmentHandlers struct {
 	fragmentService *services.FragmentService
 	logger          *logging.ChanneledLogger
-	perfTracker     *performance.Tracker
 }
 
 // NewFragmentHandlers creates a new fragment handlers instance
-func NewFragmentHandlers(fragmentService *services.FragmentService, logger *logging.ChanneledLogger, perfTracker *performance.Tracker) *FragmentHandlers {
+func NewFragmentHandlers(fragmentService *services.FragmentService, logger *logging.ChanneledLogger) *FragmentHandlers {
 	return &FragmentHandlers{
 		fragmentService: fragmentService,
 		logger:          logger,
-		perfTracker:     perfTracker,
 	}
 }
 
@@ -61,9 +76,6 @@ func (h *FragmentHandlers) GetPaneFragment(c *gin.Context) {
 		return
 	}
 
-	marker := h.perfTracker.StartOperation("get_pane_fragment_request", tenantCtx.TenantID)
-	defer marker.Complete()
-
 	// Extract path parameter
 	paneID := c.Param("id")
 	if paneID == "" {
@@ -88,8 +100,7 @@ func (h *FragmentHandlers) GetPaneFragment(c *gin.Context) {
 	c.Header("Pragma", "no-cache")
 	c.Header("Expires", "0")
 
-	marker.SetSuccess(true)
-	h.logger.Perf().Info("Performance for GetPaneFragment request", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true, "paneId", paneID)
+	h.logger.Perf().Info("Performance for GetPaneFragment request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "paneId", paneID)
 	c.Data(http.StatusOK, "text/html; charset=utf-8", []byte(html))
 }
 
@@ -107,8 +118,7 @@ func (h *FragmentHandlers) GetPaneFragmentBatch(c *gin.Context) {
 		return
 	}
 
-	marker := h.perfTracker.StartOperation("get_pane_fragment_batch_request", tenantCtx.TenantID)
-	defer marker.Complete()
+	start := time.Now()
 
 	// Parse request body
 	var req BatchFragmentRequest
@@ -120,6 +130,10 @@ func (h *FragmentHandlers) GetPaneFragmentBatch(c *gin.Context) {
 	// Validate pane IDs
 	if len(req.PaneIDs) == 0 {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "At least one pane ID is required"})
+		return
+	}
+	if len(req.PaneIDs) > maxBatchPaneIDs {
+		c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("At most %d pane IDs are allowed", maxBatchPaneIDs)})
 		return
 	}
 
@@ -146,8 +160,7 @@ func (h *FragmentHandlers) GetPaneFragmentBatch(c *gin.Context) {
 		response["errors"] = errors
 	}
 
-	marker.SetSuccess(true)
-	h.logger.Perf().Info("Performance for GetPaneFragmentBatch request", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true, "paneCount", len(req.PaneIDs))
+	h.logger.Perf().Info("Performance for GetPaneFragmentBatch request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "paneCount", len(req.PaneIDs))
 	c.JSON(http.StatusOK, response)
 }
 
@@ -162,9 +175,6 @@ func (h *FragmentHandlers) GetPaneFragmentStatic(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Tenant context not found"})
 		return
 	}
-
-	marker := h.perfTracker.StartOperation("get_pane_fragment_static_request", tenantCtx.TenantID)
-	defer marker.Complete()
 
 	// Extract path parameter
 	paneID := c.Param("id")
@@ -186,8 +196,7 @@ func (h *FragmentHandlers) GetPaneFragmentStatic(c *gin.Context) {
 	c.Header("Pragma", "no-cache")
 	c.Header("Expires", "0")
 
-	marker.SetSuccess(true)
-	h.logger.Perf().Info("Performance for GetPaneFragmentStatic request", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true, "paneId", paneID)
+	h.logger.Perf().Info("Performance for GetPaneFragmentStatic request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "paneId", paneID)
 	c.Data(http.StatusOK, "text/html; charset=utf-8", []byte(html))
 }
 
@@ -200,8 +209,11 @@ func (h *FragmentHandlers) GeneratePreviewFromPayload(c *gin.Context) {
 		return
 	}
 
-	marker := h.perfTracker.StartOperation("generate_preview_from_payload_request", tenantCtx.TenantID)
-	defer marker.Complete()
+	start := time.Now()
+
+	if !requireJSON(c) {
+		return
+	}
 
 	var req PreviewFromPayloadRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -211,6 +223,18 @@ func (h *FragmentHandlers) GeneratePreviewFromPayload(c *gin.Context) {
 
 	if len(req.Panes) == 0 {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "at least one pane is required"})
+		return
+	}
+	if len(req.Panes) > maxPreviewPanes {
+		c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("at most %d panes are allowed", maxPreviewPanes)})
+		return
+	}
+	totalNodes := 0
+	for _, paneData := range req.Panes {
+		totalNodes += services.PayloadNodeCount(paneData.OptionsPayload)
+	}
+	if totalNodes > maxPreviewTotalNodes {
+		c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("at most %d nodes are allowed in one request", maxPreviewTotalNodes)})
 		return
 	}
 
@@ -232,9 +256,8 @@ func (h *FragmentHandlers) GeneratePreviewFromPayload(c *gin.Context) {
 		response["errors"] = errors
 	}
 
-	marker.SetSuccess(true)
 	h.logger.Perf().Info("Performance for GeneratePreviewFromPayload request",
-		"duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true, "paneCount", len(req.Panes))
+		"duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "paneCount", len(req.Panes))
 
 	c.JSON(http.StatusOK, response)
 }
@@ -248,8 +271,11 @@ func (h *FragmentHandlers) GenerateASTPreview(c *gin.Context) {
 		return
 	}
 
-	marker := h.perfTracker.StartOperation("generate_ast_preview_request", tenantCtx.TenantID)
-	defer marker.Complete()
+	start := time.Now()
+
+	if !requireJSON(c) {
+		return
+	}
 
 	// Use the new struct that expects "tree"
 	var req PreviewCreativePaneData
@@ -271,9 +297,8 @@ func (h *FragmentHandlers) GenerateASTPreview(c *gin.Context) {
 		return
 	}
 
-	marker.SetSuccess(true)
 	h.logger.Perf().Info("Performance for GenerateASTPreview request",
-		"duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true, "paneId", req.ID)
+		"duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "paneId", req.ID)
 
 	c.Data(http.StatusOK, "text/html; charset=utf-8", []byte(html))
 }

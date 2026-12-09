@@ -10,6 +10,7 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/entities/content"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/interfaces"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/database"
 	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 )
 
@@ -35,6 +36,7 @@ func (r *ImageFileRepository) FindByID(tenantID, id string) (*content.ImageFileN
 		return imageFile, nil
 	}
 
+	since := r.cache.ContentVersion(tenantID)
 	imageFile, err := r.loadFromDB(id)
 	if err != nil {
 		return nil, err
@@ -43,7 +45,7 @@ func (r *ImageFileRepository) FindByID(tenantID, id string) (*content.ImageFileN
 		return nil, nil
 	}
 
-	r.cache.SetFile(tenantID, imageFile)
+	r.cache.SetFile(tenantID, imageFile, since)
 	return imageFile, nil
 }
 
@@ -56,6 +58,7 @@ func (r *ImageFileRepository) FindAll(tenantID string) ([]*content.ImageFileNode
 
 	// --- CACHE MISS FALLBACK ---
 	// 2. Load all IDs from the database.
+	since := r.cache.ContentVersion(tenantID)
 	ids, err := r.loadAllIDsFromDB()
 	if err != nil {
 		return nil, err
@@ -65,7 +68,7 @@ func (r *ImageFileRepository) FindAll(tenantID string) ([]*content.ImageFileNode
 	}
 
 	// 3. Set the master ID list in the cache immediately.
-	r.cache.SetAllFileIDs(tenantID, ids)
+	r.cache.SetAllFileIDs(tenantID, ids, since)
 
 	// 4. Use the robust FindByIDs method to load the actual objects.
 	return r.FindByIDs(tenantID, ids)
@@ -85,13 +88,14 @@ func (r *ImageFileRepository) FindByIDs(tenantID string, ids []string) ([]*conte
 	}
 
 	if len(missingIDs) > 0 {
+		since := r.cache.ContentVersion(tenantID)
 		missingFiles, err := r.loadMultipleFromDB(missingIDs)
 		if err != nil {
 			return nil, err
 		}
 
 		for _, imageFile := range missingFiles {
-			r.cache.SetFile(tenantID, imageFile)
+			r.cache.SetFile(tenantID, imageFile, since)
 			result = append(result, imageFile)
 		}
 	}
@@ -101,13 +105,17 @@ func (r *ImageFileRepository) FindByIDs(tenantID string, ids []string) ([]*conte
 
 // Store saves a new image file record into the persistence layer.
 func (r *ImageFileRepository) Store(tenantID string, imageFile *content.ImageFileNode) error {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	query := `INSERT INTO files (id, filename, alt_description, url, src_set) VALUES (?, ?, ?, ?, ?)`
 
 	start := time.Now()
 	r.logger.Database().Debug("Executing file insert", "id", imageFile.ID)
 
-	_, err := r.db.Exec(query, imageFile.ID, imageFile.Filename,
+	_, err := r.db.ExecContext(ctx, query, imageFile.ID, imageFile.Filename,
 		imageFile.AltDescription, imageFile.Src, imageFile.SrcSet)
+	r.cache.InvalidateFile(tenantID, imageFile.ID) // whatever the answer: a write may land unanswered
 	if err != nil {
 		r.logger.Database().Error("File insert failed", "error", err.Error(), "id", imageFile.ID)
 		return fmt.Errorf("failed to insert file: %w", err)
@@ -118,41 +126,22 @@ func (r *ImageFileRepository) Store(tenantID string, imageFile *content.ImageFil
 	if duration > config.SlowQueryThreshold {
 		r.logger.LogSlowQuery(query, duration, tenantID)
 	}
-	r.cache.SetFile(tenantID, imageFile)
 	return nil
 }
 
-// Update modifies an existing image file record in the persistence layer.
-func (r *ImageFileRepository) Update(tenantID string, imageFile *content.ImageFileNode) error {
-	query := `UPDATE files SET filename = ?, alt_description = ?, url = ?, src_set = ? WHERE id = ?`
-
-	start := time.Now()
-	r.logger.Database().Debug("Executing file update", "id", imageFile.ID)
-
-	_, err := r.db.Exec(query, imageFile.Filename, imageFile.AltDescription,
-		imageFile.Src, imageFile.SrcSet, imageFile.ID)
-	if err != nil {
-		r.logger.Database().Error("File update failed", "error", err.Error(), "id", imageFile.ID)
-		return fmt.Errorf("failed to update file: %w", err)
-	}
-
-	r.logger.Database().Info("File update completed", "id", imageFile.ID, "duration", time.Since(start))
-	duration := time.Since(start)
-	if duration > config.SlowQueryThreshold {
-		r.logger.LogSlowQuery(query, duration, tenantID)
-	}
-	r.cache.SetFile(tenantID, imageFile)
-	return nil
-}
-
-// Delete removes an image file record from the persistence layer by ID.
+// Delete removes an image file record by ID, unless a pane or a resource still uses
+// it: then it returns an InUseError listing them and deletes nothing.
 func (r *ImageFileRepository) Delete(tenantID, id string) error {
 	query := `DELETE FROM files WHERE id = ?`
 
 	start := time.Now()
 	r.logger.Database().Debug("Executing file delete", "id", id)
 
-	_, err := r.db.Exec(query, id)
+	err := deleteUnlessUsed(r.db, "files", "file", id, []string{
+		`SELECT p.id, p.title FROM file_panes fp JOIN panes p ON p.id = fp.pane_id WHERE fp.file_id = ? ORDER BY p.title`,
+		`SELECT r.id, r.title FROM file_resources fr JOIN resources r ON r.id = fr.resource_id WHERE fr.file_id = ? ORDER BY r.title`,
+	}, nil)
+	r.cache.InvalidateFile(tenantID, id) // whatever the answer: a write may land unanswered
 	if err != nil {
 		r.logger.Database().Error("File delete failed", "error", err.Error(), "id", id)
 		return fmt.Errorf("failed to delete file: %w", err)
@@ -167,12 +156,15 @@ func (r *ImageFileRepository) Delete(tenantID, id string) error {
 }
 
 func (r *ImageFileRepository) loadAllIDsFromDB() ([]string, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	query := `SELECT id FROM files ORDER BY filename`
 
 	start := time.Now()
 	r.logger.Database().Debug("Loading all file IDs from database")
 
-	rows, err := r.db.Query(query)
+	rows, err := r.db.QueryContext(ctx, query)
 	if err != nil {
 		r.logger.Database().Error("Failed to query file IDs", "error", err.Error())
 		return nil, fmt.Errorf("failed to query files: %w", err)
@@ -201,12 +193,15 @@ func (r *ImageFileRepository) loadAllIDsFromDB() ([]string, error) {
 }
 
 func (r *ImageFileRepository) loadFromDB(id string) (*content.ImageFileNode, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	query := `SELECT id, filename, alt_description, url, src_set FROM files WHERE id = ?`
 
 	start := time.Now()
 	r.logger.Database().Debug("Loading file from database", "id", id)
 
-	row := r.db.QueryRow(query, id)
+	row := r.db.QueryRowContext(ctx, query, id)
 
 	var imageFile content.ImageFileNode
 	var srcSet sql.NullString
@@ -237,6 +232,9 @@ func (r *ImageFileRepository) loadFromDB(id string) (*content.ImageFileNode, err
 }
 
 func (r *ImageFileRepository) loadMultipleFromDB(ids []string) ([]*content.ImageFileNode, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	if len(ids) == 0 {
 		return []*content.ImageFileNode{}, nil
 	}
@@ -254,7 +252,7 @@ func (r *ImageFileRepository) loadMultipleFromDB(ids []string) ([]*content.Image
 	start := time.Now()
 	r.logger.Database().Debug("Loading multiple files from database", "count", len(ids))
 
-	rows, err := r.db.Query(query, args...)
+	rows, err := r.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		r.logger.Database().Error("Failed to query multiple files", "error", err.Error(), "count", len(ids))
 		return nil, fmt.Errorf("failed to query files: %w", err)

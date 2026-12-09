@@ -13,13 +13,16 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/bulk"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/content"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/database"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/emailoutbox"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/sale"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/shopifywebhook"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/transcript"
 	persistenceUser "github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/user"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/videopipeline"
 )
 
-// Context holds tenant-specific request context
+// Context holds tenant-specific request context. A context the manager publishes is
+// never changed: config changes go through UpdateConfig, which publishes a new one.
 type Context struct {
 	TenantID     string
 	Config       *Config
@@ -29,6 +32,9 @@ type Context struct {
 	Logger       *logging.ChanneledLogger
 	ftsService   *fts.Service
 	Domains      []string
+
+	// manager publishes config changes (UpdateConfig); nil for contexts built by hand.
+	manager *Manager
 }
 
 // Close cleans up the tenant context
@@ -162,6 +168,12 @@ func (ctx *Context) AdminTokenRepo() domainUser.AdminTokenRepository {
 	return persistenceUser.NewSQLAdminTokenRepository(db, ctx.Logger)
 }
 
+// LeadTokenRepo returns a lead codeword-reset token repository instance.
+func (ctx *Context) LeadTokenRepo() domainUser.LeadTokenRepository {
+	db := &database.DB{DB: ctx.Database.Conn}
+	return persistenceUser.NewSQLLeadTokenRepository(db, ctx.Logger)
+}
+
 // FingerprintRepo returns a fingerprint repository instance.
 // It returns the interface type from the domain layer.
 func (ctx *Context) FingerprintRepo() domainUser.FingerprintRepository {
@@ -189,6 +201,16 @@ func (ctx *Context) SaleRepo() repositories.SaleRepository {
 // VideoPipelineRepo returns the repository for video pipeline jobs and Bunny webhook events.
 func (ctx *Context) VideoPipelineRepo() repositories.VideoPipelineRepository {
 	return videopipeline.NewVideoPipelineRepository(ctx.Database.Conn, ctx.Logger)
+}
+
+// EmailOutboxRepo returns the repository for the durable email outbox.
+func (ctx *Context) EmailOutboxRepo() repositories.EmailOutboxRepository {
+	return emailoutbox.NewEmailOutboxRepository(ctx.Database.Conn, ctx.Logger)
+}
+
+// ShopifyWebhookRepo returns the repository for recorded Shopify webhook deliveries.
+func (ctx *Context) ShopifyWebhookRepo() repositories.ShopifyWebhookRepository {
+	return shopifywebhook.NewShopifyWebhookRepository(ctx.Database.Conn, ctx.Logger)
 }
 
 // TranscriptRepo returns the repository for stored video transcripts.

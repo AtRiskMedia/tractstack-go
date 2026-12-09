@@ -12,7 +12,6 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/application/services"
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/entities/transcript"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/internal/presentation/http/middleware"
 	"github.com/gin-gonic/gin"
 )
@@ -30,12 +29,14 @@ type TranscriptEditsRequest struct {
 	Version int                  `json:"version"`
 }
 
-// TranscriptMomentRequest is the body that creates or updates a moment.
+// TranscriptMomentRequest is the body that creates or updates a moment. An
+// update must carry the version the moment had when it was read.
 type TranscriptMomentRequest struct {
 	Label     string            `json:"label"`
 	StartWord *int              `json:"startWord"`
 	EndWord   *int              `json:"endWord"`
 	Spans     []transcript.Span `json:"spans"`
+	Version   *int              `json:"version"`
 }
 
 // TranscriptMomentOrderRequest is the body of PUT /api/v1/transcripts/:id/moments/order.
@@ -72,19 +73,16 @@ type TranscriptWordChunkResponse struct {
 type TranscriptHandlers struct {
 	transcriptService *services.TranscriptService
 	logger            *logging.ChanneledLogger
-	perfTracker       *performance.Tracker
 }
 
 // NewTranscriptHandlers creates a new instance of TranscriptHandlers.
 func NewTranscriptHandlers(
 	transcriptService *services.TranscriptService,
 	logger *logging.ChanneledLogger,
-	perfTracker *performance.Tracker,
 ) *TranscriptHandlers {
 	return &TranscriptHandlers{
 		transcriptService: transcriptService,
 		logger:            logger,
-		perfTracker:       perfTracker,
 	}
 }
 
@@ -95,9 +93,6 @@ func (h *TranscriptHandlers) HandleGetTranscript(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
 		return
 	}
-
-	marker := h.perfTracker.StartOperation("get_transcript", tenantCtx.TenantID)
-	defer marker.Complete()
 
 	stored, err := h.transcriptService.GetTranscript(tenantCtx, c.Param("id"))
 	if err != nil {
@@ -117,7 +112,6 @@ func (h *TranscriptHandlers) HandleGetTranscript(c *gin.Context) {
 		return
 	}
 
-	marker.SetSuccess(true)
 	c.JSON(http.StatusOK, TranscriptResponse{
 		ID:              stored.ID,
 		ResourceID:      stored.ResourceID,
@@ -143,9 +137,6 @@ func (h *TranscriptHandlers) HandleGetTranscriptWords(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
 		return
 	}
-
-	marker := h.perfTracker.StartOperation("get_transcript_words", tenantCtx.TenantID)
-	defer marker.Complete()
 
 	fromChunk, fromErr := strconv.Atoi(c.Query("fromChunk"))
 	toChunk, toErr := strconv.Atoi(c.Query("toChunk"))
@@ -190,7 +181,6 @@ func (h *TranscriptHandlers) HandleGetTranscriptWords(c *gin.Context) {
 		})
 	}
 
-	marker.SetSuccess(true)
 	c.JSON(http.StatusOK, gin.H{"chunks": response})
 }
 
@@ -226,9 +216,6 @@ func (h *TranscriptHandlers) HandlePutTranscriptEdits(c *gin.Context) {
 		return
 	}
 
-	marker := h.perfTracker.StartOperation("put_transcript_edits", tenantCtx.TenantID)
-	defer marker.Complete()
-
 	var req TranscriptEditsRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
@@ -252,7 +239,6 @@ func (h *TranscriptHandlers) HandlePutTranscriptEdits(c *gin.Context) {
 		return
 	}
 
-	marker.SetSuccess(true)
 	c.JSON(http.StatusOK, gin.H{"version": version})
 }
 
@@ -265,9 +251,6 @@ func (h *TranscriptHandlers) HandleGetTranscriptText(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
 		return
 	}
-
-	marker := h.perfTracker.StartOperation("get_transcript_text", tenantCtx.TenantID)
-	defer marker.Complete()
 
 	startWord, endWord := -1, -1
 	startQuery, endQuery := c.Query("startWord"), c.Query("endWord")
@@ -287,7 +270,6 @@ func (h *TranscriptHandlers) HandleGetTranscriptText(c *gin.Context) {
 		return
 	}
 
-	marker.SetSuccess(true)
 	c.JSON(http.StatusOK, gin.H{"text": text})
 }
 
@@ -301,9 +283,6 @@ func (h *TranscriptHandlers) HandleListTranscriptMoments(c *gin.Context) {
 		return
 	}
 
-	marker := h.perfTracker.StartOperation("list_transcript_moments", tenantCtx.TenantID)
-	defer marker.Complete()
-
 	moments, err := h.transcriptService.ListResolved(
 		tenantCtx,
 		c.Param("id"),
@@ -315,28 +294,27 @@ func (h *TranscriptHandlers) HandleListTranscriptMoments(c *gin.Context) {
 		return
 	}
 
-	marker.SetSuccess(true)
 	c.JSON(http.StatusOK, gin.H{"moments": moments})
 }
 
-// bindMomentInput reads a moment body. It answers 400 itself and returns false
-// when the body can't be used.
-func bindMomentInput(c *gin.Context) (services.MomentInput, bool) {
+// bindMomentInput reads a moment body, and its version when it has one. It
+// answers 400 itself and returns false when the body can't be used.
+func bindMomentInput(c *gin.Context) (services.MomentInput, *int, bool) {
 	var req TranscriptMomentRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
-		return services.MomentInput{}, false
+		return services.MomentInput{}, nil, false
 	}
 	if req.StartWord == nil || req.EndWord == nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "startWord and endWord are required"})
-		return services.MomentInput{}, false
+		return services.MomentInput{}, nil, false
 	}
 	return services.MomentInput{
 		Label:     req.Label,
 		StartWord: *req.StartWord,
 		EndWord:   *req.EndWord,
 		Spans:     req.Spans,
-	}, true
+	}, req.Version, true
 }
 
 // HandleCreateTranscriptMoment handles POST /api/v1/transcripts/:id/moments.
@@ -347,10 +325,7 @@ func (h *TranscriptHandlers) HandleCreateTranscriptMoment(c *gin.Context) {
 		return
 	}
 
-	marker := h.perfTracker.StartOperation("create_transcript_moment", tenantCtx.TenantID)
-	defer marker.Complete()
-
-	input, ok := bindMomentInput(c)
+	input, _, ok := bindMomentInput(c)
 	if !ok {
 		return
 	}
@@ -361,7 +336,6 @@ func (h *TranscriptHandlers) HandleCreateTranscriptMoment(c *gin.Context) {
 		return
 	}
 
-	marker.SetSuccess(true)
 	c.JSON(http.StatusOK, moment)
 }
 
@@ -372,9 +346,6 @@ func (h *TranscriptHandlers) HandleReorderTranscriptMoments(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
 		return
 	}
-
-	marker := h.perfTracker.StartOperation("reorder_transcript_moments", tenantCtx.TenantID)
-	defer marker.Complete()
 
 	var req TranscriptMomentOrderRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -387,11 +358,11 @@ func (h *TranscriptHandlers) HandleReorderTranscriptMoments(c *gin.Context) {
 		return
 	}
 
-	marker.SetSuccess(true)
 	c.JSON(http.StatusOK, gin.H{"success": true})
 }
 
-// HandleUpdateTranscriptMoment handles PUT /api/v1/transcript-moments/:mid.
+// HandleUpdateTranscriptMoment handles PUT /api/v1/transcript-moments/:mid. A
+// stale version is answered 409 with the current moment, and nothing is written.
 func (h *TranscriptHandlers) HandleUpdateTranscriptMoment(c *gin.Context) {
 	tenantCtx, exists := middleware.GetTenantContext(c)
 	if !exists {
@@ -399,21 +370,25 @@ func (h *TranscriptHandlers) HandleUpdateTranscriptMoment(c *gin.Context) {
 		return
 	}
 
-	marker := h.perfTracker.StartOperation("update_transcript_moment", tenantCtx.TenantID)
-	defer marker.Complete()
-
-	input, ok := bindMomentInput(c)
+	input, version, ok := bindMomentInput(c)
 	if !ok {
 		return
 	}
+	if version == nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "version is required: reload the transcript"})
+		return
+	}
 
-	moment, err := h.transcriptService.UpdateMoment(tenantCtx, c.Param("mid"), input)
+	moment, conflict, err := h.transcriptService.UpdateMoment(tenantCtx, c.Param("mid"), input, *version)
 	if err != nil {
 		h.respondTranscriptError(c, "Failed to update moment", err, tenantCtx.TenantID)
 		return
 	}
+	if conflict != nil {
+		c.JSON(http.StatusConflict, gin.H{"error": "version_conflict", "data": conflict})
+		return
+	}
 
-	marker.SetSuccess(true)
 	c.JSON(http.StatusOK, moment)
 }
 
@@ -425,14 +400,10 @@ func (h *TranscriptHandlers) HandleDeleteTranscriptMoment(c *gin.Context) {
 		return
 	}
 
-	marker := h.perfTracker.StartOperation("delete_transcript_moment", tenantCtx.TenantID)
-	defer marker.Complete()
-
 	if err := h.transcriptService.DeleteMoment(tenantCtx, c.Param("mid")); err != nil {
 		h.respondTranscriptError(c, "Failed to delete moment", err, tenantCtx.TenantID)
 		return
 	}
 
-	marker.SetSuccess(true)
 	c.JSON(http.StatusOK, gin.H{"success": true})
 }

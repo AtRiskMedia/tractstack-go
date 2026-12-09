@@ -1,31 +1,13 @@
 package services
 
-import (
-	"sort"
-	"strings"
-)
-
-// Core IDs in the order templates/custom/minimal/codehooks.ts lists them
-// (shopify ids are registry/platform, not core — they come from hooks[]).
-var managedManifestCoreIDs = []string{
-	"featured-article",
-	"list-content",
-	"search-widget",
-	"epinet",
-}
-
-const managedManifestComment = `// Static, hand-maintained per-install manifest of available codehook ids.
-// The backend never sees this; it is a frontend build capability list only.
-// To add/remove a hook, edit this array AND add/remove the matching blade at
-// src/pages/codehooks/{id}.astro. Not regenerated automatically.
-`
+import "strings"
 
 // GenerateHookScaffold returns the Phase 3 hook trunk bytes (§5 Generators).
 // kind is "astro" or "astro+jsx"; it changes only the kind comment line.
 func GenerateHookScaffold(id, kind string) string {
 	kindLine := "// Import Astro components from '@/custom/…' and render them below."
 	if kind == "astro+jsx" {
-		kindLine = `// Import a React island from '@/custom/…' and render it with client:load or client:only="react".`
+		kindLine = "// Import a React island from '@/custom/…' and render it with client:visible (client:load if it must run before it is seen). It must render on the server."
 	}
 	var b strings.Builder
 	b.WriteString("---\n")
@@ -33,7 +15,9 @@ func GenerateHookScaffold(id, kind string) string {
 	b.WriteString("// CodeHook \"")
 	b.WriteString(id)
 	b.WriteString("\". Edit freely; this file is yours.\n")
-	b.WriteString("// Props arrive as query params: ?paneId=…&tenantId=…&options=<JSON string>\n")
+	b.WriteString("// Props arrive as query params: ?paneId=…&options=<JSON string>\n")
+	b.WriteString("// The tenant is Astro.locals.tenant?.id || import.meta.env.PUBLIC_TENANTID || 'default', never a query param.\n")
+	b.WriteString("// The blade is fetched on the server without the visitor's cookies.\n")
 	b.WriteString(kindLine)
 	b.WriteString("\n")
 	b.WriteString("const options = Astro.url.searchParams.get('options');\n")
@@ -45,40 +29,6 @@ func GenerateHookScaffold(id, kind string) string {
 	b.WriteString(id)
 	b.WriteString("</code> — replace this with your markup.</p>\n")
 	b.WriteString("</div>\n")
-	return b.String()
-}
-
-// GenerateManagedManifest regenerates src/custom/codehooks.ts (§5).
-// Core ids first (minimal template order), then registry hook ids sorted.
-func GenerateManagedManifest(hookIDs []string) string {
-	seen := make(map[string]struct{}, len(hookIDs))
-	var extra []string
-	for _, id := range hookIDs {
-		if id == "" || IsCoreBladeID(id) {
-			continue
-		}
-		if _, ok := seen[id]; ok {
-			continue
-		}
-		seen[id] = struct{}{}
-		extra = append(extra, id)
-	}
-	sort.Strings(extra)
-
-	var b strings.Builder
-	b.WriteString(managedManifestComment)
-	b.WriteString("export const availableCodeHookIds: string[] = [\n")
-	for _, id := range managedManifestCoreIDs {
-		b.WriteString("  '")
-		b.WriteString(id)
-		b.WriteString("',\n")
-	}
-	for _, id := range extra {
-		b.WriteString("  '")
-		b.WriteString(id)
-		b.WriteString("',\n")
-	}
-	b.WriteString("];\n")
 	return b.String()
 }
 

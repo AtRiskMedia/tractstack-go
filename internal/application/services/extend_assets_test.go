@@ -28,7 +28,7 @@ func TestAssetUploadTreeDeleteReference(t *testing.T) {
 	cleanup, sourceRoot := withTempBackend(t)
 	defer cleanup()
 
-	svc := NewExtendAssetService(nil, nil)
+	svc := NewExtendAssetService(nil)
 	tenant := "default"
 
 	// referencing source line

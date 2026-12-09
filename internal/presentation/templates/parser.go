@@ -8,25 +8,41 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/entities/rendering"
 )
 
-// ExtractNodesFromPane parses the optionsPayload.nodes array and builds data structures
-func ExtractNodesFromPane(paneNode *content.PaneNode) (map[string]*rendering.NodeRenderData, map[string][]string, error) {
+// MaxParentCSS is the most parentCss entries a node keeps; Markdown and GridLayout
+// nest one wrapper per entry.
+const MaxParentCSS = 64
+
+// TreeCut records a payload entry the parser left out or shortened, or a render edge
+// the renderer did not follow, so the caller can log it.
+type TreeCut struct {
+	NodeID string
+	Reason string
+}
+
+// ExtractNodesFromPane parses the optionsPayload.nodes array and builds data structures.
+// The result is a tree: each id is kept once (the last copy wins), sits in exactly one
+// parent's child list, never in its own, and an entry carrying the pane's own id is left
+// out (every caller puts the pane node in itself). What was left out is returned.
+func ExtractNodesFromPane(paneNode *content.PaneNode) (map[string]*rendering.NodeRenderData, map[string][]string, []TreeCut, error) {
 	nodesData := make(map[string]*rendering.NodeRenderData)
 	parentChildMap := make(map[string][]string)
+	var cuts []TreeCut
 
 	if paneNode.OptionsPayload == nil {
-		return nodesData, parentChildMap, nil
+		return nodesData, parentChildMap, cuts, nil
 	}
 
 	nodesInterface, exists := paneNode.OptionsPayload["nodes"]
 	if !exists {
-		return nodesData, parentChildMap, nil
+		return nodesData, parentChildMap, cuts, nil
 	}
 
 	nodesArray, ok := nodesInterface.([]any)
 	if !ok {
-		return nodesData, parentChildMap, fmt.Errorf("nodes is not an array")
+		return nodesData, parentChildMap, cuts, fmt.Errorf("nodes is not an array")
 	}
 
+	parsed := make([]*rendering.NodeRenderData, 0, len(nodesArray))
 	for _, nodeInterface := range nodesArray {
 		nodeMap, ok := nodeInterface.(map[string]any)
 		if !ok {
@@ -34,23 +50,37 @@ func ExtractNodesFromPane(paneNode *content.PaneNode) (map[string]*rendering.Nod
 		}
 
 		nodeData, err := parseNodeFromMap(nodeMap)
-		if err != nil {
+		if err != nil || nodeData.ID == "" {
 			continue
 		}
 
-		if nodeData.ID != "" {
-			nodesData[nodeData.ID] = nodeData
-
-			if nodeData.ParentID != "" {
-				if parentChildMap[nodeData.ParentID] == nil {
-					parentChildMap[nodeData.ParentID] = make([]string, 0)
-				}
-				parentChildMap[nodeData.ParentID] = append(parentChildMap[nodeData.ParentID], nodeData.ID)
-			}
+		if nodeData.ID == paneNode.ID {
+			cuts = append(cuts, TreeCut{NodeID: nodeData.ID, Reason: "entry has the pane's own id"})
+			continue
 		}
+		if _, seen := nodesData[nodeData.ID]; seen {
+			cuts = append(cuts, TreeCut{NodeID: nodeData.ID, Reason: "duplicate id, earlier copy dropped"})
+		}
+		if len(nodeData.ParentCSS) > MaxParentCSS {
+			cuts = append(cuts, TreeCut{NodeID: nodeData.ID, Reason: fmt.Sprintf("parentCss has %d entries, kept %d", len(nodeData.ParentCSS), MaxParentCSS)})
+			nodeData.ParentCSS = nodeData.ParentCSS[:MaxParentCSS]
+		}
+		nodesData[nodeData.ID] = nodeData
+		parsed = append(parsed, nodeData)
 	}
 
-	return nodesData, parentChildMap, nil
+	for _, nodeData := range parsed {
+		if nodesData[nodeData.ID] != nodeData || nodeData.ParentID == "" {
+			continue
+		}
+		if nodeData.ParentID == nodeData.ID {
+			cuts = append(cuts, TreeCut{NodeID: nodeData.ID, Reason: "node is its own parent"})
+			continue
+		}
+		parentChildMap[nodeData.ParentID] = append(parentChildMap[nodeData.ParentID], nodeData.ID)
+	}
+
+	return nodesData, parentChildMap, cuts, nil
 }
 
 // parseNodeFromMap converts a map[string]any to NodeRenderData
@@ -192,7 +222,9 @@ func parseNodeFromMap(nodeMap map[string]any) (*rendering.NodeRenderData, error)
 					SvgFill:    getStringValue(breakMobile, "svgFill"),
 				}
 			}
-			// Note: hiddenViewport flags are parsed globally above now
+			visualBreakNode.HiddenViewportMobile = nodeData.HiddenViewportMobile
+			visualBreakNode.HiddenViewportTablet = nodeData.HiddenViewportTablet
+			visualBreakNode.HiddenViewportDesktop = nodeData.HiddenViewportDesktop
 			nodeData.VisualBreakData = visualBreakNode
 		} else {
 			bgImageData := &rendering.BackgroundImageData{}
@@ -207,6 +239,10 @@ func parseNodeFromMap(nodeMap map[string]any) (*rendering.NodeRenderData, error)
 
 			if size, ok := nodeMap["size"].(string); ok {
 				bgImageData.Size = size
+			}
+
+			if objectFit, ok := nodeMap["objectFit"].(string); ok {
+				bgImageData.ObjectFit = objectFit
 			}
 
 			nodeData.BgImageData = bgImageData

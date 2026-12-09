@@ -11,8 +11,15 @@ import (
 type SaleStatus string
 
 const (
-	SaleStatusPaid SaleStatus = "PAID"
+	SaleStatusPaid              SaleStatus = "PAID"
+	SaleStatusPartiallyRefunded SaleStatus = "PARTIALLY_REFUNDED"
+	SaleStatusRefunded          SaleStatus = "REFUNDED"
+	SaleStatusCancelled         SaleStatus = "CANCELLED"
 )
+
+// FinalSaleStatuses are the statuses a redelivered orders/paid never overwrites: an
+// order that was refunded or cancelled stays so.
+var FinalSaleStatuses = []SaleStatus{SaleStatusRefunded, SaleStatusPartiallyRefunded, SaleStatusCancelled}
 
 // SaleProductLine captures the immutable line-item details received from Shopify.
 type SaleProductLine struct {
@@ -26,13 +33,17 @@ type SaleProductLine struct {
 	IsLocalPickup bool   `json:"isLocalPickup"`
 }
 
-// Sale is the receipt log row written from Shopify orders/paid webhooks.
+// Sale is the receipt log row written from Shopify orders/paid webhooks. ID is the
+// Shopify order id for rows written since plan 20 and the booking trace id for older
+// rows; TraceID is the order's trace id attribute, when it had one.
 type Sale struct {
 	ID                string            `json:"id"`
+	TraceID           string            `json:"traceId"`
 	LeadID            string            `json:"leadId"`
 	BookingID         *string           `json:"bookingId"`
 	ShopifyOrderID    string            `json:"shopifyOrderId"`
 	TotalAmount       string            `json:"totalAmount"`
+	RefundedAmount    string            `json:"refundedAmount"`
 	Status            SaleStatus        `json:"status"`
 	Products          []SaleProductLine `json:"products"`
 	AppointmentIntent bool              `json:"appointmentIntent"`
@@ -56,20 +67,32 @@ type SaleListItem struct {
 	CreatedAt         time.Time         `json:"createdAt"`
 }
 
-// SaleMetrics contains paid Shopify receipt aggregates for the dashboard.
+// CurrencyTotals holds the money totals of the sales in one currency other than the
+// shop currency.
+type CurrencyTotals struct {
+	CurrencyCode          string `json:"currencyCode"`
+	PaidOrderTotalMonth   string `json:"paidOrderTotalMonth"`
+	PaidOrderTotalYear    string `json:"paidOrderTotalYear"`
+	PaidOrderTotalAllTime string `json:"paidOrderTotalAllTime"`
+}
+
+// SaleMetrics contains paid Shopify receipt aggregates for the dashboard. The money
+// fields are in CurrencyCode, the currency most sales are in; ByCurrency holds the
+// totals of any other currency.
 type SaleMetrics struct {
-	PaidOrderTotalMonth       string `json:"paidOrderTotalMonth"`
-	PaidOrderTotalYear        string `json:"paidOrderTotalYear"`
-	PaidOrderTotalAllTime     string `json:"paidOrderTotalAllTime"`
-	PaidOrdersMonth           int    `json:"paidOrdersMonth"`
-	PaidOrdersYear            int    `json:"paidOrdersYear"`
-	PaidOrdersAllTime         int    `json:"paidOrdersAllTime"`
-	AveragePaidOrderMonth     string `json:"averagePaidOrderMonth"`
-	UniquePayingCustomers     int    `json:"uniquePayingCustomers"`
-	LocalPickupLineTotalMonth string `json:"localPickupLineTotalMonth"`
-	LocalPickupOrdersMonth    int    `json:"localPickupOrdersMonth"`
-	AppointmentOrdersMonth    int    `json:"appointmentOrdersMonth"`
-	ProductOnlyOrdersMonth    int    `json:"productOnlyOrdersMonth"`
-	OrphanOrdersMonth         int    `json:"orphanOrdersMonth"`
-	CurrencyCode              string `json:"currencyCode"`
+	PaidOrderTotalMonth       string           `json:"paidOrderTotalMonth"`
+	PaidOrderTotalYear        string           `json:"paidOrderTotalYear"`
+	PaidOrderTotalAllTime     string           `json:"paidOrderTotalAllTime"`
+	PaidOrdersMonth           int              `json:"paidOrdersMonth"`
+	PaidOrdersYear            int              `json:"paidOrdersYear"`
+	PaidOrdersAllTime         int              `json:"paidOrdersAllTime"`
+	AveragePaidOrderMonth     string           `json:"averagePaidOrderMonth"`
+	UniquePayingCustomers     int              `json:"uniquePayingCustomers"`
+	LocalPickupLineTotalMonth string           `json:"localPickupLineTotalMonth"`
+	LocalPickupOrdersMonth    int              `json:"localPickupOrdersMonth"`
+	AppointmentOrdersMonth    int              `json:"appointmentOrdersMonth"`
+	ProductOnlyOrdersMonth    int              `json:"productOnlyOrdersMonth"`
+	OrphanOrdersMonth         int              `json:"orphanOrdersMonth"`
+	CurrencyCode              string           `json:"currencyCode"`
+	ByCurrency                []CurrencyTotals `json:"byCurrency"`
 }

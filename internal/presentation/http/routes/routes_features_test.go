@@ -1,29 +1,30 @@
 package routes
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha1"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/application/container"
 	"github.com/AtRiskMedia/tractstack-go/internal/application/services"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/AtRiskMedia/tractstack-go/internal/presentation/http/handlers"
 	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 	"github.com/gin-gonic/gin"
-	"github.com/golang-jwt/jwt/v5"
 )
 
 const (
@@ -100,11 +101,11 @@ var openRoutes = []string{
 	"GET /api/v1/bunny/library/status",
 	"POST /api/v1/bunny/library/apply-recommended",
 	"GET /api/v1/google/oauth/callback",
-	"GET /api/v1/google/oauth/start",
-	"GET /api/v1/google/oauth/status",
+	"POST /api/v1/google/oauth/start",
 	"POST /api/v1/google/oauth/disconnect",
 	"GET /api/v1/config/brand",
 	"PUT /api/v1/config/brand",
+	"GET /api/v1/config/brand/full",
 	"GET /api/v1/config/advanced",
 	"PUT /api/v1/config/advanced",
 	"GET /api/v1/config/features",
@@ -132,6 +133,7 @@ type routesTestSite struct {
 	router *gin.Engine
 	dir    string
 	token  string
+	admins *sql.DB
 }
 
 // allConnectedEnv is a site with every module connected and every feature switched on.
@@ -188,7 +190,7 @@ func newRoutesTestSiteWith(t *testing.T, env map[string]any, extend func(*contai
 		t.Fatal(err)
 	}
 	site.writeJSON("env.json", env)
-	site.writeJSON("brand.json", map[string]any{"ADMIN_EMAIL": "a@example.com", "ADMIN_EMAIL_NAME": "Site"})
+	site.writeJSON("brand.json", map[string]any{"ADMIN_EMAIL": "a@example.com", "ADMIN_EMAIL_NAME": "Site", "SCHEDULING": map[string]any{"timezone": "UTC"}})
 
 	loggerConfig := logging.DefaultLoggerConfig()
 	loggerConfig.OutputToFile = false
@@ -197,30 +199,26 @@ func newRoutesTestSiteWith(t *testing.T, env map[string]any, extend func(*contai
 	if err != nil {
 		t.Fatal(err)
 	}
-	perfTracker := performance.NewTracker(performance.DefaultTrackerConfig())
-	configService := services.NewConfigService(logger, perfTracker)
+	configService := services.NewConfigService(logger)
 	appContainer := &container.Container{
 		Logger:        logger,
-		PerfTracker:   perfTracker,
 		ConfigService: configService,
-		AuthService:   services.NewAuthService(logger, perfTracker, nil, configService),
+		AuthService:   services.NewAuthService(logger, nil, configService),
 	}
 	if extend != nil {
 		extend(appContainer)
 	}
 
-	// An admin's token, as StoryKeep sends it.
-	token, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
-		"type":     "admin_auth",
-		"tenantId": "default",
-		"role":     "admin",
-		"sub":      "sysop",
-		"exp":      time.Now().Add(time.Hour).Unix(),
-	}).SignedString([]byte(routesTestJWTSecret))
+	// The site's main admin, and its token as StoryKeep sends it.
+	admins, err := sql.Open("sqlite3", filepath.Join(t.TempDir(), "admins.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	site.token = token
+	t.Cleanup(func() { _ = admins.Close() })
+	createAdminsTable(t, admins)
+	site.admins = admins
+	insertAdmin(t, admins, "main-admin", "admin", true)
+	site.token = signAdminToken(t, routesTestJWTSecret, "default", "main-admin", "admin", true)
 
 	site.router = gin.New()
 	site.router.Use(func(c *gin.Context) {
@@ -236,7 +234,7 @@ func newRoutesTestSiteWith(t *testing.T, env map[string]any, extend func(*contai
 		if err != nil {
 			t.Fatalf("load tenant config: %v", err)
 		}
-		c.Set("tenant", &tenant.Context{TenantID: "default", Config: cfg})
+		c.Set("tenant", &tenant.Context{TenantID: "default", Config: cfg, Database: &tenant.Database{Conn: admins}})
 	}
 	hooksAPI := site.router.Group("/api/v1/hooks")
 	hooksAPI.Use(loadTenant)
@@ -245,7 +243,8 @@ func newRoutesTestSiteWith(t *testing.T, env map[string]any, extend func(*contai
 	registerTenantRoutes(
 		hooksAPI, api, appContainer,
 		handlers.NewSysOpHandlers(appContainer),
-		handlers.NewMultiTenantHandlers(nil, logger, perfTracker),
+		handlers.NewMultiTenantHandlers(nil, logger),
+		context.Background(),
 	)
 	return site
 }
@@ -486,9 +485,6 @@ func TestOpenRoutesStayReachableWithEveryFeatureOff(t *testing.T) {
 	if recorder := site.request("GET /api/v1/config/brand", true); recorder.Code != http.StatusOK {
 		t.Errorf("GET /config/brand = %d %s", recorder.Code, recorder.Body.String())
 	}
-	if recorder := site.request("GET /api/v1/google/oauth/status", false); recorder.Code != http.StatusOK {
-		t.Errorf("GET /google/oauth/status = %d %s", recorder.Code, recorder.Body.String())
-	}
 	// Turning a feature back on is how the owner gets out of this state.
 	request := httptest.NewRequest(http.MethodPut, "/api/v1/config/features", strings.NewReader(`{"feature":"video","enabled":true}`))
 	request.Header.Set("Content-Type", "application/json")
@@ -533,21 +529,53 @@ func TestSignedOutCallerGets401BeforeTheFeatureIsAsked(t *testing.T) {
 	}
 }
 
-// The hub's verification is answered by its handler with every feature off: 404 for
-// what this tenant did not ask for, never the feature middleware's answer.
+// The hub's verification is answered by its handler with YouTube off: the challenge for
+// what this tenant asked the hub for, 404 for anything else, never the feature
+// middleware's answer.
 func TestYouTubeHubVerificationHasNoFeature(t *testing.T) {
-	// Only the hub's verification is requested here, and it calls no vendor.
+	var youtube *services.YouTubeService
 	site := newRoutesTestSiteWith(t, allConnectedEnv(), func(c *container.Container) {
-		c.YouTubeService = services.NewYouTubeService(c.Logger, nil, c.ConfigService, nil)
+		youtube = services.NewYouTubeService(c.Logger, nil, c.ConfigService, nil)
+		c.YouTubeService = youtube
 	})
-	site.set(map[string]any{"ENABLE_YOUTUBE": false, "YOUTUBE_WEBHOOK_BASE": "https://backend.example.com"})
+	site.set(map[string]any{"ENABLE_YOUTUBE": false})
 
-	topic := "https://www.youtube.com/xml/feeds/videos.xml?channel_id=UC1"
-	path := "/api/v1/hooks/youtube?hub.mode=subscribe&hub.challenge=abc&hub.lease_seconds=60&hub.topic=" + strings.ReplaceAll(strings.ReplaceAll(topic, "?", "%3F"), "=", "%3D")
+	// The hub is stubbed: it keeps what the site posts to it.
+	var posted url.Values
+	transport := http.DefaultTransport
+	http.DefaultTransport = hubStub(func(r *http.Request) (*http.Response, error) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			return nil, err
+		}
+		posted, err = url.ParseQuery(string(body))
+		return &http.Response{StatusCode: http.StatusAccepted, Header: http.Header{}, Body: http.NoBody}, err
+	})
+	t.Cleanup(func() { http.DefaultTransport = transport })
+
+	cfg, err := tenant.LoadTenantConfig("default", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := youtube.Subscribe(context.Background(), &tenant.Context{TenantID: "default", Config: cfg}, "https://backend.example.com"); err != nil {
+		t.Fatal(err)
+	}
+	callback, err := url.Parse(posted.Get("hub.callback"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	question := url.Values{"hub.mode": {"subscribe"}, "hub.challenge": {"abc"}, "hub.lease_seconds": {"60"}, "hub.topic": {posted.Get("hub.topic")}}.Encode()
+
 	recorder := httptest.NewRecorder()
-	site.router.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, path, nil))
+	site.router.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, callback.RequestURI()+"&"+question, nil))
 	if recorder.Code != http.StatusOK || recorder.Body.String() != "abc" {
-		t.Errorf("verification of this tenant's own topic = %d %q, want 200 abc", recorder.Code, recorder.Body.String())
+		t.Errorf("the hub's verification of this tenant's subscribe = %d %q, want 200 abc", recorder.Code, recorder.Body.String())
+	}
+
+	recorder = httptest.NewRecorder()
+	site.router.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/api/v1/hooks/youtube?"+question, nil))
+	if recorder.Code != http.StatusNotFound {
+		t.Errorf("a subscribe without the callback's code = %d, want 404", recorder.Code)
 	}
 
 	recorder = httptest.NewRecorder()
@@ -556,3 +584,7 @@ func TestYouTubeHubVerificationHasNoFeature(t *testing.T) {
 		t.Errorf("verification of an unsubscribe nobody asked for = %d, want 404", recorder.Code)
 	}
 }
+
+type hubStub func(*http.Request) (*http.Response, error)
+
+func (f hubStub) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

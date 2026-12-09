@@ -65,7 +65,6 @@ type oauthStateRecord struct {
 	TenantID  string
 	Purpose   string
 	ExpiresAt time.Time
-	Used      bool
 }
 
 // GoogleTokenPayload captures oauth token response fields needed by the system.
@@ -92,7 +91,8 @@ func NewGoogleOAuthService(logger *logging.ChanneledLogger) *GoogleOAuthService 
 	}
 }
 
-// GenerateState creates single-use state bound to tenant and purpose with TTL.
+// GenerateState creates a single-use state bound to tenant and purpose with a TTL. It
+// also drops every expired state, so abandoned sign-ins do not pile up.
 func (s *GoogleOAuthService) GenerateState(tenantID, purpose string) (string, error) {
 	randomBytes := make([]byte, 32)
 	if _, err := rand.Read(randomBytes); err != nil {
@@ -102,17 +102,22 @@ func (s *GoogleOAuthService) GenerateState(tenantID, purpose string) (string, er
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	now := time.Now()
+	for key, record := range s.stateMap {
+		if now.After(record.ExpiresAt) {
+			delete(s.stateMap, key)
+		}
+	}
 	s.stateMap[state] = oauthStateRecord{
 		TenantID:  tenantID,
 		Purpose:   purpose,
-		ExpiresAt: time.Now().Add(config.GoogleOAuthStateTTL),
-		Used:      false,
+		ExpiresAt: now.Add(config.GoogleOAuthStateTTL),
 	}
 	return state, nil
 }
 
-// ValidateAndConsumeState enforces single-use + ttl and returns the purpose the state
-// was created for.
+// ValidateAndConsumeState enforces the TTL and the tenant, deletes the state so it
+// cannot be used twice, and returns the purpose it was created for.
 func (s *GoogleOAuthService) ValidateAndConsumeState(tenantID, state string) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -120,9 +125,6 @@ func (s *GoogleOAuthService) ValidateAndConsumeState(tenantID, state string) (st
 	record, ok := s.stateMap[state]
 	if !ok {
 		return "", fmt.Errorf("invalid oauth state")
-	}
-	if record.Used {
-		return "", fmt.Errorf("oauth state already consumed")
 	}
 	if time.Now().After(record.ExpiresAt) {
 		delete(s.stateMap, state)
@@ -132,8 +134,7 @@ func (s *GoogleOAuthService) ValidateAndConsumeState(tenantID, state string) (st
 		return "", fmt.Errorf("oauth state tenant mismatch")
 	}
 
-	record.Used = true
-	s.stateMap[state] = record
+	delete(s.stateMap, state)
 	return record.Purpose, nil
 }
 

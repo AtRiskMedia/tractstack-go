@@ -2,13 +2,15 @@
 package middleware
 
 import (
+	"errors"
 	"fmt"
+	"math"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/types"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
+	"github.com/AtRiskMedia/tractstack-go/internal/application/services"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/gin-gonic/gin"
 )
@@ -42,13 +44,11 @@ func isBotUserAgent(ua string) bool {
 }
 
 // TenantMiddleware creates middleware that extracts tenant information and creates a full tenant context.
-func TenantMiddleware(tenantManager *tenant.Manager, perfTracker *performance.Tracker) gin.HandlerFunc {
+func TenantMiddleware(tenantManager *tenant.Manager) gin.HandlerFunc {
 	logger := tenantManager.GetLogger()
 
 	return func(c *gin.Context) {
 		start := time.Now()
-		marker := perfTracker.StartOperation("middleware_tenant_resolution", "unknown")
-		defer marker.Complete()
 
 		// 1. Explicit Identity
 		tenantID := c.GetHeader("X-Tenant-ID")
@@ -68,12 +68,6 @@ func TenantMiddleware(tenantManager *tenant.Manager, perfTracker *performance.Tr
 			}
 		}
 
-		marker.AddMetadata("path", c.Request.URL.Path)
-		marker.AddMetadata("method", c.Request.Method)
-		if tenantID != "" {
-			marker.TenantID = tenantID
-		}
-
 		if tenantID == "" {
 			// 3. Stateful Verification & Bot Silencing
 			hasState := false
@@ -82,16 +76,12 @@ func TenantMiddleware(tenantManager *tenant.Manager, perfTracker *performance.Tr
 			}
 
 			if !hasState && isBotUserAgent(c.Request.UserAgent()) {
-				marker.SetSuccess(false)
-				marker.SetError(fmt.Errorf("bot request discarded"))
 				c.AbortWithStatus(http.StatusForbidden)
 				return
 			}
 
 			errMsg := "X-Tenant-ID header or registered domain is required"
 			logger.Tenant().Warn(errMsg, "path", c.Request.URL.Path, "host", c.Request.Host)
-			marker.SetSuccess(false)
-			marker.SetError(fmt.Errorf("%s", errMsg))
 			c.JSON(http.StatusBadRequest, gin.H{"error": errMsg})
 			c.Abort()
 			return
@@ -99,6 +89,18 @@ func TenantMiddleware(tenantManager *tenant.Manager, perfTracker *performance.Tr
 
 		tenantCtx, err := tenantManager.GetContext(c)
 		if err != nil {
+			// A tenant that failed its boot steps waits for its next retry: 503 with
+			// Retry-After, and no error detail in the response.
+			var unavailable *tenant.UnavailableError
+			if errors.As(err, &unavailable) {
+				retryAfter := max(1, int(math.Ceil(time.Until(unavailable.RetryAt).Seconds())))
+				logger.Tenant().Warn("Tenant unavailable", "tenantId", tenantID, "retryAfterSeconds", retryAfter)
+				c.Header("Retry-After", strconv.Itoa(retryAfter))
+				c.JSON(http.StatusServiceUnavailable, gin.H{"error": "tenant unavailable"})
+				c.Abort()
+				return
+			}
+
 			if tenantID == "default" {
 				detector := tenantManager.GetDetector()
 				if detector.GetTenantStatus("default") == "inactive" {
@@ -120,7 +122,6 @@ func TenantMiddleware(tenantManager *tenant.Manager, perfTracker *performance.Tr
 					c.Set("tenant", safeCtx)
 					c.Set("setupNeeded", true)
 					c.Set("tenantId", "default")
-					marker.SetSuccess(true)
 					c.Next()
 					return
 				}
@@ -128,55 +129,22 @@ func TenantMiddleware(tenantManager *tenant.Manager, perfTracker *performance.Tr
 
 			errMsg := fmt.Sprintf("tenant '%s' not found or failed to initialize", tenantID)
 			logger.Tenant().Error(errMsg, "error", err, "tenantId", tenantID)
-			marker.SetSuccess(false)
-			marker.SetError(err)
 			c.JSON(http.StatusNotFound, gin.H{"error": "tenant not found"})
 			c.Abort()
 			return
 		}
 
-		// Hybrid Restoration: Check for persistence cookie if memory is empty
+		// Hybrid Restoration: a session missing from memory is restored from the
+		// fingerprint cookie, but only when the cookie is the fingerprint id signed for
+		// this tenant. An unsigned or tampered value is ignored: no query, nothing set.
 		cookieSessionID, _ := c.Cookie("tractstack_session_id")
-		cookieFingerprintID, _ := c.Cookie("tractstack_fingerprint")
+		cookieFingerprint, _ := c.Cookie("tractstack_fingerprint")
 
-		if cookieFingerprintID != "" && tenantCtx.Database != nil {
-			_, sessionExists := tenantCtx.CacheManager.GetSession(tenantCtx.TenantID, cookieSessionID)
-
-			if !sessionExists && cookieSessionID != "" {
-				var dbFingerprintID string
-				var latestVisitID string
-
-				query := `
-					SELECT f.id, v.id 
-					FROM fingerprints f 
-					JOIN visits v ON f.id = v.fingerprint_id 
-					WHERE f.id = ? 
-					ORDER BY v.created_at DESC 
-					LIMIT 1`
-
-				err := tenantCtx.Database.Conn.QueryRowContext(c.Request.Context(), query, cookieFingerprintID).Scan(&dbFingerprintID, &latestVisitID)
-
-				if err == nil && dbFingerprintID == cookieFingerprintID {
-					restoredSession := &types.SessionData{
-						SessionID:     cookieSessionID,
-						FingerprintID: cookieFingerprintID,
-						VisitID:       latestVisitID,
-						CreatedAt:     time.Now().UTC(),
-						LastActivity:  time.Now().UTC(),
-						ExpiresAt:     time.Now().UTC().Add(24 * time.Hour),
-						IsExpired:     false,
-					}
-					tenantCtx.CacheManager.SetSession(tenantCtx.TenantID, restoredSession)
-
-					logger.Tenant().Info("Restored session from fingerprint cookie",
-						"sessionId", cookieSessionID,
-						"fingerprintId", cookieFingerprintID,
-						"visitId", latestVisitID,
-						"tenantId", tenantCtx.TenantID)
-				}
+		if cookieFingerprint != "" && cookieSessionID != "" {
+			if _, sessionExists := tenantCtx.CacheManager.GetSession(tenantCtx.TenantID, cookieSessionID); !sessionExists {
+				// A failed lookup is logged there; the request goes on without a session.
+				_, _ = services.RestoreVisitorSession(tenantCtx, logger, cookieSessionID, cookieFingerprint)
 			}
-
-			c.Set("fingerprint_id", cookieFingerprintID)
 		}
 
 		logger.Tenant().Debug("Tenant context resolved successfully",
@@ -184,7 +152,6 @@ func TenantMiddleware(tenantManager *tenant.Manager, perfTracker *performance.Tr
 			"duration", time.Since(start),
 			"database", tenantCtx.GetDatabaseInfo(),
 		)
-		marker.SetSuccess(true)
 
 		c.Set("tenant", tenantCtx)
 

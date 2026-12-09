@@ -9,12 +9,12 @@
 document.addEventListener('alpine:init', () => {
   Alpine.data('sysOpApp', () => ({
     // --- AUTH & CORE STATE ---
+    // The StoryKeep login cookie authenticates every call; the tenant is the page's
+    // ?tenant= value, which StoryKeep's header sets.
     authenticated: false,
-    sysOpToken: null,
-    tenantToken: null,
     currentTab: 'dashboard',
-    currentTenant: 'default',
-    availableTenants: [],
+    currentTenant: new URLSearchParams(window.location.search).get('tenant') || 'default',
+    signInMessage: 'Sign in to StoryKeep as an admin of this site, then open SysOp from StoryKeep.',
 
     // --- UNIFIED DATA STORE ---
     // All polled data lives here and is shared across tabs
@@ -62,13 +62,9 @@ document.addEventListener('alpine:init', () => {
 
     // --- CONFIG ---
     apiEndpoints: {
-      sysop_auth: '/api/sysop/auth',
-      sysop_login: '/api/sysop/login',
-      sysop_tenants: '/api/sysop/tenants',
-      sysop_activity: '/api/sysop/activity',
-      sysop_tenant_token: '/api/sysop/tenant-token',
-      sysop_orphan_analysis: '/api/sysop/orphan-analysis',
-      sysop_graph_realtime: '/api/sysop/graph',
+      sysop_activity: '/api/v1/sysop/activity',
+      orphan_analysis: '/api/v1/admin/orphan-analysis',
+      sysop_graph_realtime: '/api/v1/sysop/graph',
       analytics: '/api/v1/analytics/dashboard',
       nodes: {
         tractstacks: '/api/v1/nodes/tractstacks',
@@ -165,7 +161,7 @@ document.addEventListener('alpine:init', () => {
 
     // --- CORE METHODS ---
     init() {
-      this.checkAuth();
+      this.checkAccess();
       this.setupEventListeners();
       this.setupGraphResizeHandling();
       this.$watch('logFilters', () => { if (this.currentTab === 'logs') this.connectLogStream(); });
@@ -192,68 +188,49 @@ document.addEventListener('alpine:init', () => {
       });
     },
 
-    // --- AUTHENTICATION FLOW ---
-    async checkAuth() {
+    // --- ACCESS FLOW ---
+    // The panel opens only for a signed-in admin of this tenant: the first SysOp call
+    // answers 200, or 401/403 without a login.
+    async checkAccess() {
       try {
-        const response = await fetch(this.apiEndpoints.sysop_auth);
-        const data = await response.json();
-        this.setupLoginForm(data);
+        const response = await fetch(this.apiEndpoints.sysop_activity, { headers: this.tenantHeaders() });
+        if (response.status === 401 || response.status === 403) {
+          this.signedOut();
+          return;
+        }
+        if (!response.ok) {
+          this.showError('Connection to server failed.');
+          return;
+        }
+        this.showDashboard();
       } catch (error) {
         this.showError('Connection to server failed.');
       }
     },
-    setupLoginForm(authData) {
+    tenantHeaders() {
+      return { 'X-Tenant-ID': this.currentTenant };
+    },
+    // signedOut stops polling and both streams and shows only the sign-in message.
+    signedOut() {
+      this.stopMasterPolling();
+      this.disconnectLogStream();
+      this.disconnectSessionSocket();
+      this.authenticated = false;
       const messageEl = document.getElementById('login-message');
-      messageEl.textContent = authData.message || 'Please authenticate to continue.';
-      if (!authData.passwordRequired) {
-        document.getElementById('no-auth-form').style.display = 'block';
-        document.getElementById('enter-btn').focus();
-      } else {
-        document.getElementById('password-form').style.display = 'block';
-        document.getElementById('password-input').focus();
+      if (messageEl) {
+        messageEl.textContent = this.signInMessage;
       }
     },
     setupEventListeners() {
-      document.getElementById('login-btn')?.addEventListener('click', () => this.handleLogin());
-      document.getElementById('enter-btn')?.addEventListener('click', () => this.handleNoAuthLogin());
-      document.getElementById('password-input')?.addEventListener('keypress', (e) => { if (e.key === 'Enter') this.handleLogin(); });
       document.addEventListener('keydown', (e) => this.handleGlobalKeys(e));
     },
-    async handleLogin() {
-      const password = document.getElementById('password-input').value;
-      try {
-        const response = await fetch(this.apiEndpoints.sysop_login, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ password }) });
-        const data = await response.json();
-        if (data.success) {
-          this.sysOpToken = data.token;
-          this.authenticated = true;
-          if (data.warning) { document.getElementById('login-message').textContent = data.warning; }
-          this.showDashboard();
-        } else { this.showError('Authentication failed'); }
-      } catch (error) { this.showError('Connection failed'); }
-    },
-    handleNoAuthLogin() { this.authenticated = true; this.sysOpToken = 'no-auth-required'; this.showDashboard(); },
-    async showDashboard() {
+    showDashboard() {
       this.authenticated = true;
-      await this.loadTenants();
-      await this.fetchTenantToken(this.currentTenant);
       this.startMasterPolling(); // Start unified background polling
       this.switchTab('dashboard');
     },
 
-    // --- TENANT & TAB MANAGEMENT ---
-    async loadTenants() {
-      try {
-        const response = await fetch(this.apiEndpoints.sysop_tenants, { headers: { 'Authorization': `Bearer ${this.sysOpToken}` } });
-        if (!response.ok) throw new Error('Failed to fetch tenants');
-        const data = await response.json();
-        this.availableTenants = data.tenants || ['default'];
-        this.availableTenants.sort();
-      } catch (error) {
-        console.warn('Could not load tenants:', error);
-        this.availableTenants = ['default'];
-      }
-    },
+    // --- TAB MANAGEMENT ---
 
     switchTab(tabName) {
       // Clean up tab-specific connections
@@ -277,49 +254,9 @@ document.addEventListener('alpine:init', () => {
       // No need to start/stop polling - it runs in background for all tabs
     },
 
-    async switchTenant(newTenant) {
-      if (newTenant !== this.currentTenant) {
-        this.currentTenant = newTenant;
-        this.sessionStates = [];
-        this.sessionStats = { total: 0, lead: 0, active: 0, dormant: 0, withBeliefs: 0 };
-
-        // Reset data store for new tenant
-        this.dataStore = {
-          connectionStatus: 'CONNECTING',
-          lastUpdate: null,
-          activity: {},
-          orphanAnalysis: { status: 'offline' },
-          nodes: {},
-          analyticsStatus: 'offline',
-          analyticsOverview: {},
-          graphData: { nodes: [], links: [] },
-          graphStats: { nodes: 0, links: 0 }
-        };
-
-        await this.fetchTenantToken(newTenant);
-        this.switchTab(this.currentTab);
-      }
-    },
-
-    async fetchTenantToken(tenantId) {
-      this.tenantToken = null;
-      try {
-        const response = await fetch(this.apiEndpoints.sysop_tenant_token, { method: 'POST', headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${this.sysOpToken}` }, body: JSON.stringify({ tenantId }) });
-        const data = await response.json();
-        if (data.success && data.token) {
-          this.tenantToken = data.token;
-        } else {
-          throw new Error(data.error || 'Failed to get tenant token');
-        }
-      } catch (error) {
-        console.error(`Failed to fetch token for tenant ${tenantId}:`, error);
-        this.dataStore.connectionStatus = 'OFFLINE';
-      }
-    },
-
     handleGlobalKeys(e) {
       if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
-      const keyMap = { 'd': 'dashboard', 's': 'status', 'c': 'cache', 'a': 'analytics', 't': 'tenants', 'g': 'graph', 'l': 'logs' };
+      const keyMap = { 'd': 'dashboard', 's': 'status', 'c': 'cache', 'a': 'analytics', 'g': 'graph', 'l': 'logs' };
       if (keyMap[e.key.toLowerCase()]) {
         e.preventDefault();
         this.switchTab(keyMap[e.key.toLowerCase()]);
@@ -354,31 +291,33 @@ document.addEventListener('alpine:init', () => {
     },
 
     async fetchAllData() {
-      if (!this.sysOpToken || !this.tenantToken) return;
+      if (!this.authenticated) return;
 
       console.log('Background polling: fetching all data...');
 
-      const headers = { 'Authorization': `Bearer ${this.tenantToken}`, 'X-Tenant-ID': this.currentTenant };
-      const sysOpHeaders = { 'Authorization': `Bearer ${this.sysOpToken}` };
-      const activityEndpoint = `${this.apiEndpoints.sysop_activity}?tenant=${this.currentTenant}`;
-      const orphanEndpoint = `${this.apiEndpoints.sysop_orphan_analysis}?tenant=${this.currentTenant}`;
-      const graphEndpoint = `${this.apiEndpoints.sysop_graph_realtime}?tenant=${this.currentTenant}`;
-
-      const fetchWithTenantToken = (endpoint) => fetch(endpoint, { headers }).then(res => res.ok ? res.json() : Promise.reject(new Error(`Failed ${endpoint}`)));
-      const fetchWithSysOpToken = (endpoint) => fetch(endpoint, { headers: sysOpHeaders }).then(res => res.ok ? res.json() : Promise.reject(new Error(`Failed ${endpoint}`)));
+      // Same-origin fetches carry the StoryKeep cookie; a 401 or 403 means the login is gone.
+      const headers = this.tenantHeaders();
+      const fetchJSON = (endpoint) => fetch(endpoint, { headers }).then(res => {
+        if (res.status === 401 || res.status === 403) return Promise.reject({ signedOut: true });
+        return res.ok ? res.json() : Promise.reject(new Error(`Failed ${endpoint}`));
+      });
 
       try {
         // Fetch all endpoints in parallel
-        const nodeEndpoints = Object.values(this.apiEndpoints.nodes).map(url => fetchWithTenantToken(url));
+        const nodeEndpoints = Object.values(this.apiEndpoints.nodes).map(url => fetchJSON(url));
         const requests = [
-          fetchWithTenantToken(this.apiEndpoints.analytics),     // 0: analytics
-          fetchWithSysOpToken(activityEndpoint),                // 1: activity
-          fetchWithSysOpToken(orphanEndpoint),                  // 2: orphan analysis
-          fetchWithSysOpToken(graphEndpoint),                   // 3: graph data
+          fetchJSON(this.apiEndpoints.analytics),               // 0: analytics
+          fetchJSON(this.apiEndpoints.sysop_activity),          // 1: activity
+          fetchJSON(this.apiEndpoints.orphan_analysis),         // 2: orphan analysis
+          fetchJSON(this.apiEndpoints.sysop_graph_realtime),    // 3: graph data
           ...nodeEndpoints                                      // 4+: node counts
         ];
 
         const results = await Promise.allSettled(requests);
+        if (results.some(result => result.status === 'rejected' && result.reason?.signedOut)) {
+          this.signedOut();
+          return;
+        }
         const getData = (result, def) => result.status === 'fulfilled' ? result.value : def;
 
         const analytics = getData(results[0], { dashboard: {} });
@@ -704,14 +643,9 @@ document.addEventListener('alpine:init', () => {
     // --- WebSocket Methods for Session Universe (unchanged - real-time) ---
     connectSessionSocket() {
       this.disconnectSessionSocket();
-      if (!this.sysOpToken) {
-        console.error("SysOp token not available.");
-        this.sessionSocketStatus = 'ERROR';
-        return;
-      }
       this.sessionSocketStatus = 'CONNECTING';
       const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const url = `${protocol}//${window.location.host}/api/sysop/ws/session-map?tenant=${this.currentTenant}&token=${this.sysOpToken}`;
+      const url = `${protocol}//${window.location.host}/api/v1/sysop/ws/session-map?tenantId=${encodeURIComponent(this.currentTenant)}`;
       this.sessionSocket = new WebSocket(url);
       this.sessionSocket.onopen = () => { this.sessionSocketStatus = 'ONLINE'; };
       this.sessionSocket.onclose = () => {
@@ -754,7 +688,8 @@ document.addEventListener('alpine:init', () => {
       this.disconnectLogStream();
       this.logs = [];
       this.logConnectionStatus = 'CONNECTING';
-      const url = `/sysop-logs/stream?channel=${this.logFilters.channel}&level=${this.logFilters.level}`;
+      const params = new URLSearchParams({ tenantId: this.currentTenant, channel: this.logFilters.channel, level: this.logFilters.level });
+      const url = `/api/v1/sysop/logs/stream?${params.toString()}`;
       this.logEvtSource = new EventSource(url);
       this.logEvtSource.onopen = () => { this.logConnectionStatus = 'Connected'; };
       this.logEvtSource.onmessage = (event) => {

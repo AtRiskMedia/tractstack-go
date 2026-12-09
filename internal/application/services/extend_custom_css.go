@@ -9,8 +9,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/utilities"
 	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 )
 
@@ -37,7 +37,6 @@ func CustomCSSPath(backendPath, tenantID string) string {
 type ExtendCustomCSSService struct {
 	configService *ConfigService
 	logger        *logging.ChanneledLogger
-	perfTracker   *performance.Tracker
 	history       *ExtendHistoryService
 }
 
@@ -45,12 +44,10 @@ type ExtendCustomCSSService struct {
 func NewExtendCustomCSSService(
 	configService *ConfigService,
 	logger *logging.ChanneledLogger,
-	perfTracker *performance.Tracker,
 ) *ExtendCustomCSSService {
 	return &ExtendCustomCSSService{
 		configService: configService,
 		logger:        logger,
-		perfTracker:   perfTracker,
 	}
 }
 
@@ -97,43 +94,47 @@ func (s *ExtendCustomCSSService) Put(tenantCtx *tenant.Context, content string) 
 		return 0, ErrCustomCSSNotText
 	}
 
-	path := CustomCSSPath(config.BackendPath, tenantCtx.TenantID)
+	if err := s.writeFile(tenantCtx.TenantID, content); err != nil {
+		return 0, err
+	}
+	return s.BumpStylesVer(tenantCtx)
+}
+
+// writeFile captures the current custom.css and replaces it, under the file's lock. The
+// lock is released before the version bump, which updates the tenant's config.
+func (s *ExtendCustomCSSService) writeFile(tenantID, content string) error {
+	lock := customCSSLock(tenantID)
+	lock.RLock()
+	defer lock.RUnlock()
+
+	path := CustomCSSPath(config.BackendPath, tenantID)
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return 0, fmt.Errorf("create css directory: %w", err)
+		return fmt.Errorf("create css directory: %w", err)
 	}
 	if s.history != nil {
-		_ = s.history.SnapshotBeforeWrite(tenantCtx.TenantID, HistoryNsCustomCSS(), path)
-	}
-
-	tmpPath := path + ".tmp"
-	goodPath := path + ".good"
-	if err := os.WriteFile(tmpPath, []byte(content), 0o644); err != nil {
-		return 0, fmt.Errorf("write temp custom.css: %w", err)
-	}
-
-	hadOriginal := false
-	if _, err := os.Stat(path); err == nil {
-		hadOriginal = true
-		if err := os.Rename(path, goodPath); err != nil {
-			_ = os.Remove(tmpPath)
-			return 0, fmt.Errorf("backup custom.css: %w", err)
+		if err := s.history.SnapshotBeforeWrite(tenantID, HistoryNsCustomCSS(), path); err != nil {
+			return err
 		}
 	}
-	if err := os.Rename(tmpPath, path); err != nil {
-		if hadOriginal {
-			_ = os.Rename(goodPath, path)
-		}
-		_ = os.Remove(tmpPath)
-		return 0, fmt.Errorf("activate custom.css: %w", err)
+	if err := utilities.WriteFileAtomic(path, []byte(content), 0o644); err != nil {
+		return fmt.Errorf("write custom.css: %w", err)
 	}
+	return nil
+}
 
+// BumpStylesVer sets STYLES_VER to now, so the stylesheet's URL changes and browsers
+// fetch the new custom.css.
+func (s *ExtendCustomCSSService) BumpStylesVer(tenantCtx *tenant.Context) (int64, error) {
+	if tenantCtx == nil || tenantCtx.Config == nil || tenantCtx.Config.BrandConfig == nil {
+		return 0, fmt.Errorf("brand configuration not loaded")
+	}
 	newVersion := time.Now().Unix()
-	updated := *tenantCtx.Config.BrandConfig
-	updated.StylesVer = newVersion
-	if err := s.configService.SaveBrandConfig(tenantCtx.TenantID, &updated); err != nil {
+	// Bump the version on the published brand config (UpdateBrand copies it)
+	if _, err := s.configService.UpdateBrand(tenantCtx, func(cfg *tenant.Config) error {
+		cfg.BrandConfig.StylesVer = newVersion
+		return nil
+	}); err != nil {
 		return 0, fmt.Errorf("update STYLES_VER: %w", err)
 	}
-	tenantCtx.Config.BrandConfig = &updated
-
 	return newVersion, nil
 }

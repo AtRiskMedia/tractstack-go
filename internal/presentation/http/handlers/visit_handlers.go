@@ -3,6 +3,8 @@ package handlers
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"sync/atomic"
@@ -12,7 +14,6 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/user"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/messaging"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/security"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/AtRiskMedia/tractstack-go/internal/presentation/http/middleware"
@@ -26,7 +27,6 @@ type VisitHandlers struct {
 	authService    *services.AuthService
 	broadcaster    messaging.Broadcaster
 	logger         *logging.ChanneledLogger
-	perfTracker    *performance.Tracker
 }
 
 // ProfileRequest defines the payload for creating or updating a visitor profile.
@@ -56,16 +56,6 @@ type ProfileResponse struct {
 	Error          string        `json:"error,omitempty"`
 }
 
-// VisitResponse defines the tracking data returned after processing a visit.
-type VisitResponse struct {
-	Fingerprint string        `json:"fingerprint"`
-	VisitID     string        `json:"visitId"`
-	HasProfile  bool          `json:"hasProfile"`
-	Profile     *user.Profile `json:"profile,omitempty"`
-	Token       string        `json:"token,omitempty"`
-	Consent     string        `json:"consent"`
-}
-
 // SSEMessage defines the structure for data pushed via Server-Sent Events.
 type SSEMessage struct {
 	Type      string `json:"type"`
@@ -75,20 +65,14 @@ type SSEMessage struct {
 }
 
 // NewVisitHandlers initializes a new VisitHandlers instance with required services.
-func NewVisitHandlers(sessionService *services.SessionService, authService *services.AuthService, broadcaster messaging.Broadcaster, logger *logging.ChanneledLogger, perfTracker *performance.Tracker) *VisitHandlers {
+func NewVisitHandlers(sessionService *services.SessionService, authService *services.AuthService, broadcaster messaging.Broadcaster, logger *logging.ChanneledLogger) *VisitHandlers {
 	return &VisitHandlers{
 		sessionService: sessionService,
 		authService:    authService,
 		broadcaster:    broadcaster,
 		logger:         logger,
-		perfTracker:    perfTracker,
 	}
 }
-
-var (
-	activeSSEConnections int64
-	maxSSEConnections    = int64(1000)
-)
 
 type safeSSEConnection struct {
 	ch     chan string
@@ -112,8 +96,6 @@ func (h *VisitHandlers) PostVisit(c *gin.Context) {
 	}
 
 	start := time.Now()
-	marker := h.perfTracker.StartOperation("post_visit_request", tenantCtx.TenantID)
-	defer marker.Complete()
 	h.logger.Auth().Debug("Received post visit request", "method", c.Request.Method, "path", c.Request.URL.Path, "tenantId", tenantCtx.TenantID)
 
 	var req services.VisitRequest
@@ -122,18 +104,6 @@ func (h *VisitHandlers) PostVisit(c *gin.Context) {
 			h.logger.Auth().Error("Visit request JSON binding failed", "tenantId", tenantCtx.TenantID, "error", err.Error())
 			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request format"})
 			return
-		}
-	}
-
-	// Hybrid Restoration: Inject fingerprint from cookie if available
-	// This ensures that if the middleware found a valid fingerprint (persistence)
-	// but no valid session (memory), we try to bind the new session to that
-	// existing fingerprint instead of generating a random one (Warming).
-	if cookieFingerprint, ok := c.Get("fingerprint_id"); ok {
-		fpStr := cookieFingerprint.(string)
-		// Only suggest the cookie fingerprint if the client isn't explicitly claiming one
-		if req.FingerprintID == nil {
-			req.FingerprintID = &fpStr
 		}
 	}
 
@@ -146,17 +116,16 @@ func (h *VisitHandlers) PostVisit(c *gin.Context) {
 		newSessionID := security.GenerateULID()
 		req.SessionID = &newSessionID
 		h.logger.Auth().Debug("No session ID in request, generated new one for warming", "sessionId", newSessionID, "tenantId", tenantCtx.TenantID)
+	} else if !security.ValidSessionID(*req.SessionID) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid session ID", "success": false})
+		return
 	}
 
 	h.logger.Auth().Debug("Processing visit request",
 		"tenantId", tenantCtx.TenantID,
 		"storyfragmentId", storyfragmentID,
 		"hasSessionId", req.SessionID != nil,
-		"hasEncryptedEmail", req.EncryptedEmail != nil,
-		"hasEncryptedCode", req.EncryptedCode != nil,
-		"hasCloneRequest", req.TractStackSessionID != nil,
-		"hasConsent", req.Consent != nil,
-		"hasFingerprintId", req.FingerprintID != nil)
+		"hasConsent", req.Consent != nil)
 
 	result := h.sessionService.ProcessVisitRequest(&req, storyfragmentID, tenantCtx)
 
@@ -165,16 +134,10 @@ func (h *VisitHandlers) PostVisit(c *gin.Context) {
 			"tenantId", tenantCtx.TenantID,
 			"error", result.Error,
 			"duration", time.Since(start))
-		marker.SetSuccess(false)
-		h.logger.Perf().Info("Performance for PostVisit request", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", false)
+		h.logger.Perf().Info("Performance for PostVisit request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", false)
 
 		status := http.StatusInternalServerError
-		switch result.Error {
-		case "session ID required":
-			status = http.StatusBadRequest
-		case "invalid credentials":
-			status = http.StatusUnauthorized
-		case "failed to decrypt email", "failed to decrypt code":
+		if result.Error == "session ID required" {
 			status = http.StatusBadRequest
 		}
 		c.JSON(status, gin.H{"error": result.Error, "success": false})
@@ -186,12 +149,10 @@ func (h *VisitHandlers) PostVisit(c *gin.Context) {
 		"sessionId", result.SessionID,
 		"fingerprintId", result.FingerprintID,
 		"visitId", result.VisitID,
-		"hasProfile", result.HasProfile,
 		"wasRestored", result.Restored,
 		"duration", time.Since(start))
 
-	marker.SetSuccess(true)
-	h.logger.Perf().Info("Performance for PostVisit request", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true)
+	h.logger.Perf().Info("Performance for PostVisit request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
 
 	c.JSON(http.StatusOK, result)
 }
@@ -204,14 +165,17 @@ func (h *VisitHandlers) GetSSE(c *gin.Context) {
 		return
 	}
 
-	marker := h.perfTracker.StartOperation("get_sse_request", tenantCtx.TenantID)
-	defer marker.Complete()
+	start := time.Now()
 	h.logger.SSE().Debug("Received SSE connection request", "method", c.Request.Method, "path", c.Request.URL.Path, "tenantId", tenantCtx.TenantID)
 
 	sessionID := c.Query("sessionId")
 	if sessionID == "" {
 		h.logger.SSE().Error("SSE connection request missing session ID", "tenantId", tenantCtx.TenantID)
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Session ID required for SSE connection"})
+		return
+	}
+	if !security.ValidSessionID(sessionID) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid session ID"})
 		return
 	}
 
@@ -222,53 +186,60 @@ func (h *VisitHandlers) GetSSE(c *gin.Context) {
 		return
 	}
 
-	currentConnections := atomic.LoadInt64(&activeSSEConnections)
-	if currentConnections >= maxSSEConnections {
+	// Only a session this tenant knows gets a stream.
+	if _, known := tenantCtx.CacheManager.GetSession(tenantCtx.TenantID, sessionID); !known {
+		c.JSON(http.StatusNotFound, gin.H{"error": "unknown session"})
+		return
+	}
+
+	release, ok := sseStreams.Acquire(tenantCtx.TenantID)
+	if !ok {
 		h.logger.SSE().Debug("SSE connection limit reached",
 			"tenantId", tenantCtx.TenantID,
 			"sessionId", sessionID,
-			"currentConnections", currentConnections,
-			"maxConnections", maxSSEConnections)
-		c.JSON(http.StatusServiceUnavailable, gin.H{
+			"maxConnections", config.MaxSessionsPerTenant)
+		c.JSON(http.StatusTooManyRequests, gin.H{
 			"error": "SSE connection limit reached. Please try again later.",
 		})
 		return
 	}
 
+	// CORS headers come from the CORS middleware, for allowed origins only.
 	c.Header("Content-Type", "text/event-stream")
 	c.Header("Cache-Control", "no-cache")
 	c.Header("Connection", "keep-alive")
-	c.Header("Access-Control-Allow-Origin", "*")
 
-	atomic.AddInt64(&activeSSEConnections, 1)
 	connectionStart := time.Now()
+	sessionJSON, _ := json.Marshal(sessionID)
+	tenantJSON, _ := json.Marshal(tenantCtx.TenantID)
 
 	connection := &safeSSEConnection{
 		ch: h.broadcaster.AddClientWithSession(tenantCtx.TenantID, sessionID),
 	}
 
 	defer func() {
-		connection.SafeClose()
-		atomic.AddInt64(&activeSSEConnections, -1)
+		// Remove before close: every send happens under the broadcaster's lock, which
+		// the remove takes, so once it returns no broadcast can reach the closed channel.
 		h.broadcaster.RemoveClientWithSession(connection.ch, tenantCtx.TenantID, sessionID)
+		connection.SafeClose()
+		release()
 
 		h.logger.SSE().Info("SSE connection cleanup completed",
 			"tenantId", tenantCtx.TenantID,
 			"sessionId", sessionID,
 			"connectionDuration", time.Since(connectionStart),
-			"remainingConnections", atomic.LoadInt64(&activeSSEConnections))
-		marker.SetSuccess(true)
-		h.logger.Perf().Info("Performance for GetSSE request", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true)
+			"remainingConnections", sseStreams.Count(tenantCtx.TenantID))
+		h.logger.Perf().Info("Performance for GetSSE request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
 	}()
 
 	h.logger.SSE().Info("SSE connection established",
 		"tenantId", tenantCtx.TenantID,
 		"sessionId", sessionID,
 		"storyfragmentId", storyfragmentID,
-		"totalConnections", atomic.LoadInt64(&activeSSEConnections))
+		"totalConnections", sseStreams.Count(tenantCtx.TenantID))
 
-	initialMessage := fmt.Sprintf("event: connected\ndata: {\"status\":\"ready\",\"sessionId\":\"%s\",\"tenantId\":\"%s\",\"connectionCount\":%d}\n\n",
-		sessionID, tenantCtx.TenantID, h.broadcaster.GetSessionConnectionCount(tenantCtx.TenantID, sessionID))
+	initialMessage := fmt.Sprintf("event: connected\ndata: {\"status\":\"ready\",\"sessionId\":%s,\"tenantId\":%s,\"connectionCount\":%d}\n\n",
+		sessionJSON, tenantJSON, h.broadcaster.GetSessionConnectionCount(tenantCtx.TenantID, sessionID))
 	if _, err := c.Writer.WriteString(initialMessage); err != nil {
 		h.logger.SSE().Error("SSE initial message failed",
 			"tenantId", tenantCtx.TenantID,
@@ -311,7 +282,7 @@ func (h *VisitHandlers) GetSSE(c *gin.Context) {
 			c.Writer.Flush()
 
 		case <-ticker.C:
-			heartbeat := fmt.Sprintf("event: heartbeat\ndata: {\"timestamp\":%d,\"sessionId\":\"%s\",\"tenantId\":\"%s\"}\n\n", time.Now().UTC().Unix(), sessionID, tenantCtx.TenantID)
+			heartbeat := fmt.Sprintf("event: heartbeat\ndata: {\"timestamp\":%d,\"sessionId\":%s,\"tenantId\":%s}\n\n", time.Now().UTC().Unix(), sessionJSON, tenantJSON)
 			if _, err := c.Writer.WriteString(heartbeat); err != nil {
 				h.logger.SSE().Error("SSE heartbeat failed",
 					"tenantId", tenantCtx.TenantID,
@@ -332,8 +303,6 @@ func (h *VisitHandlers) PostProfile(c *gin.Context) {
 		return
 	}
 
-	marker := h.perfTracker.StartOperation("post_profile_request", tenantCtx.TenantID)
-	defer marker.Complete()
 	h.logger.Auth().Debug("Received post profile request", "method", c.Request.Method, "path", c.Request.URL.Path, "tenantId", tenantCtx.TenantID)
 
 	var req ProfileRequest
@@ -349,12 +318,12 @@ func (h *VisitHandlers) PostProfile(c *gin.Context) {
 	}
 
 	if req.EncryptedEmail != nil && req.EncryptedCode != nil {
-		result := h.handleProfileValidation(&req, tenantCtx)
-		if !result.Success {
-			c.JSON(http.StatusUnauthorized, result)
-		} else {
-			c.JSON(http.StatusOK, result)
+		result, status := h.handleProfileValidation(&req, tenantCtx)
+		if status == http.StatusTooManyRequests {
+			tooManyAttempts(c, time.Second, gin.H{"success": false, "error": "Too many attempts"})
+			return
 		}
+		c.JSON(status, result)
 		return
 	}
 
@@ -364,12 +333,32 @@ func (h *VisitHandlers) PostProfile(c *gin.Context) {
 	}
 
 	if req.IsUpdate {
-		result := h.handleProfileUpdate(&req, tenantCtx)
+		// A codeword sign-in: counted per tenant, address and email; only failures count.
+		identity := normaliseIdentity(req.Email)
+		if ok, retryAfter := leadLimiter.Check(tenantCtx.TenantID, c.ClientIP(), identity); !ok {
+			tooManyAttempts(c, retryAfter, gin.H{"success": false, "error": "Too many attempts"})
+			return
+		}
+		lead, err := h.sessionService.ValidateLeadCredentials(req.Email, req.Codeword, tenantCtx)
+		switch {
+		case errors.Is(err, services.ErrLeadBusy):
+			tooManyAttempts(c, time.Second, gin.H{"success": false, "error": "Too many attempts"})
+			return
+		case errors.Is(err, services.ErrInvalidLeadCredentials):
+			leadLimiter.Fail(tenantCtx.TenantID, c.ClientIP(), identity)
+			c.JSON(http.StatusUnauthorized, ProfileResponse{Success: false, Error: "Invalid credentials"})
+			return
+		case err != nil:
+			c.JSON(http.StatusUnauthorized, ProfileResponse{Success: false, Error: "Invalid credentials"})
+			return
+		}
+		leadLimiter.Succeed(tenantCtx.TenantID, c.ClientIP(), identity)
+		result := h.leadSignIn(tenantCtx, lead, req.Codeword, *req.SessionID)
 		if !result.Success {
 			c.JSON(http.StatusUnauthorized, result)
-		} else {
-			c.JSON(http.StatusOK, result)
+			return
 		}
+		c.JSON(http.StatusOK, result)
 	} else {
 		if req.FirstName == "" || req.ContactPersona == "" {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "FirstName and ContactPersona required for profile creation"})
@@ -377,12 +366,14 @@ func (h *VisitHandlers) PostProfile(c *gin.Context) {
 		}
 
 		result, err := h.authService.CreateLead(req.FirstName, req.Email, req.Codeword, req.ContactPersona, req.ShortBio, tenantCtx)
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		if errors.Is(err, services.ErrLeadExists) {
+			// The same answer as any unique-email signup; no lead id, profile or token.
+			c.JSON(http.StatusConflict, gin.H{"error": "profile could not be created"})
 			return
 		}
-		if !result.Success {
-			c.JSON(http.StatusConflict, gin.H{"error": result.Error})
+		if err != nil {
+			h.logger.Auth().Error("Profile creation failed", "tenantId", tenantCtx.TenantID, "error", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "profile could not be created"})
 			return
 		}
 
@@ -406,17 +397,18 @@ func (h *VisitHandlers) PostProfile(c *gin.Context) {
 	}
 }
 
-func (h *VisitHandlers) validateEncryptedCredentials(encryptedEmail, encryptedCode string, tenantCtx *tenant.Context) *user.Profile {
-	return h.authService.ValidateEncryptedCredentials(encryptedEmail, encryptedCode, tenantCtx)
-}
-
-func (h *VisitHandlers) handleProfileValidation(req *ProfileRequest, tenantCtx *tenant.Context) *ProfileResponse {
-	profile := h.validateEncryptedCredentials(*req.EncryptedEmail, *req.EncryptedCode, tenantCtx)
+// handleProfileValidation is the fast pass: the browser's encrypted copy of the
+// credentials. It returns the answer and its status.
+func (h *VisitHandlers) handleProfileValidation(req *ProfileRequest, tenantCtx *tenant.Context) (*ProfileResponse, int) {
+	profile, err := h.authService.ValidateEncryptedCredentials(*req.EncryptedEmail, *req.EncryptedCode, tenantCtx)
+	if errors.Is(err, services.ErrLeadBusy) {
+		return nil, http.StatusTooManyRequests
+	}
 	if profile == nil {
 		return &ProfileResponse{
 			Success: false,
 			Error:   "Invalid credentials",
-		}
+		}, http.StatusUnauthorized
 	}
 
 	sessionResponse, err := h.sessionService.HandleProfileSession(tenantCtx, profile, *req.SessionID)
@@ -424,7 +416,7 @@ func (h *VisitHandlers) handleProfileValidation(req *ProfileRequest, tenantCtx *
 		return &ProfileResponse{
 			Success: false,
 			Error:   fmt.Sprintf("Session handling failed: %v", err),
-		}
+		}, http.StatusUnauthorized
 	}
 
 	token, err := h.authService.GenerateJWT(map[string]any{
@@ -441,7 +433,7 @@ func (h *VisitHandlers) handleProfileValidation(req *ProfileRequest, tenantCtx *
 		return &ProfileResponse{
 			Success: false,
 			Error:   "Token generation failed",
-		}
+		}, http.StatusUnauthorized
 	}
 
 	return &ProfileResponse{
@@ -454,18 +446,13 @@ func (h *VisitHandlers) handleProfileValidation(req *ProfileRequest, tenantCtx *
 		VisitID:        sessionResponse.VisitID,
 		HasProfile:     true,
 		Consent:        "1",
-	}
+	}, http.StatusOK
 }
 
-func (h *VisitHandlers) handleProfileUpdate(req *ProfileRequest, tenantCtx *tenant.Context) *ProfileResponse {
-	lead, err := h.sessionService.ValidateLeadCredentials(req.Email, req.Codeword, tenantCtx)
-	if err != nil {
-		return &ProfileResponse{
-			Success: false,
-			Error:   "Invalid credentials",
-		}
-	}
-
+// leadSignIn binds the session to a lead whose codeword was just checked and builds the
+// sign-in answer: the profile, a profile token, and the browser's fast-pass copy (made
+// from the codeword itself; the server keeps none). The codeword reset answers the same.
+func (h *VisitHandlers) leadSignIn(tenantCtx *tenant.Context, lead *user.Lead, codeword, sessionID string) *ProfileResponse {
 	profile := &user.Profile{
 		LeadID:         lead.ID,
 		Firstname:      lead.FirstName,
@@ -474,7 +461,17 @@ func (h *VisitHandlers) handleProfileUpdate(req *ProfileRequest, tenantCtx *tena
 		ShortBio:       lead.ShortBio,
 	}
 
-	sessionResponse, err := h.sessionService.HandleProfileSession(tenantCtx, profile, *req.SessionID)
+	// The browser's fast-pass copy is made from the codeword just checked; the server
+	// keeps no reversible copy of it.
+	encryptedCode, err := security.Encrypt(codeword, tenantCtx.Config.AESKey)
+	if err != nil {
+		return &ProfileResponse{
+			Success: false,
+			Error:   "Credential encryption failed",
+		}
+	}
+
+	sessionResponse, err := h.sessionService.HandleProfileSession(tenantCtx, profile, sessionID)
 	if err != nil {
 		return &ProfileResponse{
 			Success: false,
@@ -504,7 +501,7 @@ func (h *VisitHandlers) handleProfileUpdate(req *ProfileRequest, tenantCtx *tena
 		Profile:        profile,
 		Token:          token,
 		EncryptedEmail: lead.EncryptedEmail,
-		EncryptedCode:  lead.EncryptedCode,
+		EncryptedCode:  encryptedCode,
 		Fingerprint:    sessionResponse.Fingerprint,
 		VisitID:        sessionResponse.VisitID,
 		HasProfile:     true,

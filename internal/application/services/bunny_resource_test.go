@@ -11,7 +11,6 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/manager"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/types"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	_ "github.com/mattn/go-sqlite3"
 )
@@ -48,7 +47,6 @@ func setupBunnyResourceTest(t *testing.T) (*ResourceService, *tenant.Context) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	perfTracker := performance.NewTracker(nil)
 	cacheManager := manager.NewManager(logger)
 	cacheManager.InitializeTenant(bunnyTestTenant)
 
@@ -60,8 +58,7 @@ func setupBunnyResourceTest(t *testing.T) (*ResourceService, *tenant.Context) {
 		Logger:       logger,
 	}
 
-	contentMapService := NewContentMapService(logger, perfTracker)
-	resourceService := NewResourceService(logger, perfTracker, contentMapService, nil)
+	resourceService := NewResourceService(logger, nil)
 	return resourceService, tenantCtx
 }
 
@@ -116,9 +113,8 @@ func TestMergeSystemFields(t *testing.T) {
 
 	// A sentinel content map: any refresh would rebuild it from the database and drop it.
 	sentinel := []types.FullContentMapItem{{ID: "sentinel", Title: "sentinel", Slug: "sentinel", Type: "Sentinel"}}
-	tenantCtx.CacheManager.SetFullContentMap(bunnyTestTenant, sentinel)
+	tenantCtx.CacheManager.SetFullContentMap(bunnyTestTenant, sentinel, tenantCtx.CacheManager.ContentVersion(bunnyTestTenant))
 
-	tenantCtx.CacheManager.TouchResourcesVersion(bunnyTestTenant)
 	versionBefore, ok := tenantCtx.CacheManager.GetResourcesVersion(bunnyTestTenant)
 	if !ok {
 		t.Fatal("resources version not set")

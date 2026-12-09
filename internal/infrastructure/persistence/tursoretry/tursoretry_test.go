@@ -32,12 +32,14 @@ var (
 	_ httpStmt = (*stmt)(nil)
 )
 
-func openDB(t *testing.T, dsn string) *sql.DB {
+// openDB opens a pool the way production opens Turso: sql.OpenDB over NewConnector.
+func openDB(t *testing.T, addr string) *sql.DB {
 	t.Helper()
-	db, err := sql.Open(DriverName, dsn)
+	c, err := NewConnector(addr, "test-token")
 	if err != nil {
 		t.Fatal(err)
 	}
+	db := sql.OpenDB(c)
 	t.Cleanup(func() { db.Close() })
 	return db
 }
@@ -125,12 +127,12 @@ func TestBeginIsRetried(t *testing.T) {
 	if err := tx.Commit(); err != nil {
 		t.Fatal(err)
 	}
-	wantSeen(t, srv, "BEGIN", "BEGIN", "COMMIT")
+	wantSeen(t, srv, "BEGIN IMMEDIATE", "BEGIN IMMEDIATE", "COMMIT")
 
 	srv.Drop(3)
 	_, err = db.Begin()
 	wantGivenUp(t, err)
-	wantSeen(t, srv, "BEGIN", "BEGIN", "BEGIN")
+	wantSeen(t, srv, "BEGIN IMMEDIATE", "BEGIN IMMEDIATE", "BEGIN IMMEDIATE")
 }
 
 func TestExecOutsideTransactionIsNotRetried(t *testing.T) {
@@ -187,7 +189,7 @@ func TestStatementsInsideTransactionAreNotRetried(t *testing.T) {
 			if err := tx.Rollback(); err != nil {
 				t.Fatal(err)
 			}
-			wantSeen(t, srv, "BEGIN", statement, "ROLLBACK")
+			wantSeen(t, srv, "BEGIN IMMEDIATE", statement, "ROLLBACK")
 		})
 	}
 }
@@ -213,7 +215,7 @@ func TestRetryResumesAfterTransactionEnds(t *testing.T) {
 			if err := selectOne(db); err != nil {
 				t.Fatalf("query after %s: %v", name, err)
 			}
-			wantSeen(t, srv, "BEGIN", name, "SELECT 1", "SELECT 1")
+			wantSeen(t, srv, "BEGIN IMMEDIATE", name, "SELECT 1", "SELECT 1")
 		})
 	}
 }
@@ -251,7 +253,7 @@ func TestErrorStatusIsNotRetried(t *testing.T) {
 	srv.Fail(http.StatusInternalServerError)
 	_, err := db.Begin()
 	wantUnchanged(t, err)
-	wantSeen(t, srv, "BEGIN")
+	wantSeen(t, srv, "BEGIN IMMEDIATE")
 }
 
 func TestCancelledContextIsNotRetried(t *testing.T) {
@@ -446,4 +448,77 @@ func TestConnectionKinds(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The connector hands database/sql the same connections Open does: the HTTP one wrapped
+// with the same interface set, websocket and file ones as libsql made them. Its driver
+// is this package's.
+func TestConnectorConnectionKinds(t *testing.T) {
+	srv := tursotest.New(t)
+	ctx := context.Background()
+
+	connect := func(t *testing.T, addr string) driver.Conn {
+		t.Helper()
+		c, err := NewConnector(addr, "secret")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := c.Driver().(Driver); !ok {
+			t.Fatalf("connector driver is %T, want tursoretry.Driver", c.Driver())
+		}
+		got, err := c.Connect(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { got.Close() })
+		return got
+	}
+
+	t.Run("http is wrapped with the DSN path's interface set", func(t *testing.T) {
+		for _, addr := range []string{srv.URL, "libsql://db.example", "https://db.example"} {
+			got := connect(t, addr)
+			wrapped, ok := got.(*conn)
+			if !ok {
+				t.Fatalf("%s: got %T, want the wrapper", addr, got)
+			}
+			st, err := wrapped.Prepare("SELECT 1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := st.(*stmt); !ok {
+				t.Fatalf("%s: statement is %T, want the wrapper", addr, st)
+			}
+		}
+		viaOpen, err := Driver{}.Open(srv.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		viaConnector := connect(t, srv.URL)
+		if reflect.TypeOf(viaOpen) != reflect.TypeOf(viaConnector) {
+			t.Fatalf("connector gave %T, Open gave %T", viaConnector, viaOpen)
+		}
+	})
+
+	others := map[string]string{
+		"websocket": hranaWebsocketServer(t),
+		"file":      "file:" + filepath.Join(t.TempDir(), "site.db"),
+	}
+	for kind, addr := range others {
+		t.Run(kind+" is left as the libsql driver made it", func(t *testing.T) {
+			inner, err := libsql.Driver{}.Open(addr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer inner.Close()
+			if got := connect(t, addr); reflect.TypeOf(got) != reflect.TypeOf(inner) {
+				t.Fatalf("got %T, want the libsql driver's own %T", got, inner)
+			}
+		})
+	}
+
+	t.Run("an empty token is refused", func(t *testing.T) {
+		if _, err := NewConnector(srv.URL, ""); err == nil {
+			t.Fatal("NewConnector accepted an empty token")
+		}
+	})
 }

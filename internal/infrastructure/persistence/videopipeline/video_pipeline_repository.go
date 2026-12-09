@@ -8,6 +8,7 @@ import (
 
 	entity "github.com/AtRiskMedia/tractstack-go/internal/domain/entities/videopipeline"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/database"
 )
 
 const jobColumns = `id, resource_id, bunny_guid, stage, auto_transcribe, attempts, next_run_at, aai_transcript_id, media_url, webhook_base, last_error, created_at, updated_at`
@@ -83,11 +84,14 @@ func boolToSQLiteInt(v bool) int {
 
 // Create inserts a new job.
 func (r *SQLVideoPipelineRepository) Create(tenantID string, job *entity.Job) error {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	query := `
 		INSERT INTO video_pipeline_jobs (` + jobColumns + `)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 
-	if _, err := r.db.Exec(
+	if _, err := r.db.ExecContext(ctx,
 		query,
 		job.ID,
 		job.ResourceID,
@@ -109,8 +113,11 @@ func (r *SQLVideoPipelineRepository) Create(tenantID string, job *entity.Job) er
 }
 
 func (r *SQLVideoPipelineRepository) findOne(where string, arg any) (*entity.Job, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	query := `SELECT ` + jobColumns + ` FROM video_pipeline_jobs WHERE ` + where
-	job, err := scanJob(r.db.QueryRow(query, arg))
+	job, err := scanJob(r.db.QueryRowContext(ctx, query, arg))
 	if err != nil {
 		if err == sql.ErrNoRows {
 			return nil, nil
@@ -132,6 +139,9 @@ func (r *SQLVideoPipelineRepository) FindByBunnyGUID(tenantID, guid string) (*en
 
 // FindDue lists the jobs the worker must look at now, oldest due first.
 func (r *SQLVideoPipelineRepository) FindDue(tenantID string, now time.Time, limit int) ([]*entity.Job, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	query := `
 		SELECT ` + jobColumns + `
 		FROM video_pipeline_jobs
@@ -139,7 +149,7 @@ func (r *SQLVideoPipelineRepository) FindDue(tenantID string, now time.Time, lim
 		ORDER BY next_run_at ASC
 		LIMIT ?`
 
-	rows, err := r.db.Query(query, now.UTC(), limit)
+	rows, err := r.db.QueryContext(ctx, query, now.UTC(), limit)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query due video pipeline jobs: %w", err)
 	}
@@ -165,13 +175,16 @@ func (r *SQLVideoPipelineRepository) FindDue(tenantID string, now time.Time, lim
 
 // Update writes every column of the job.
 func (r *SQLVideoPipelineRepository) Update(tenantID string, job *entity.Job) error {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	query := `
 		UPDATE video_pipeline_jobs
 		SET stage = ?, auto_transcribe = ?, attempts = ?, next_run_at = ?, aai_transcript_id = ?,
 		    media_url = ?, webhook_base = ?, last_error = ?, updated_at = ?
 		WHERE id = ?`
 
-	if _, err := r.db.Exec(
+	if _, err := r.db.ExecContext(ctx,
 		query,
 		job.Stage,
 		boolToSQLiteInt(job.AutoTranscribe),
@@ -191,13 +204,16 @@ func (r *SQLVideoPipelineRepository) Update(tenantID string, job *entity.Job) er
 
 // UpdateProgress writes the columns the worker owns.
 func (r *SQLVideoPipelineRepository) UpdateProgress(tenantID string, job *entity.Job) error {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	query := `
 		UPDATE video_pipeline_jobs
 		SET stage = ?, attempts = ?, next_run_at = ?, aai_transcript_id = ?, media_url = ?,
 		    last_error = ?, updated_at = ?
 		WHERE id = ?`
 
-	if _, err := r.db.Exec(
+	if _, err := r.db.ExecContext(ctx,
 		query,
 		job.Stage,
 		job.Attempts,
@@ -215,24 +231,30 @@ func (r *SQLVideoPipelineRepository) UpdateProgress(tenantID string, job *entity
 
 // RequestAutoTranscribe turns auto_transcribe on for a job that is uploading or encoding.
 func (r *SQLVideoPipelineRepository) RequestAutoTranscribe(tenantID, id, webhookBase string, now time.Time) error {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	query := `
 		UPDATE video_pipeline_jobs
 		SET auto_transcribe = 1, webhook_base = ?, next_run_at = ?, updated_at = ?
 		WHERE id = ?`
 
-	if _, err := r.db.Exec(query, nullable(webhookBase), now.UTC(), now.UTC(), id); err != nil {
+	if _, err := r.db.ExecContext(ctx, query, nullable(webhookBase), now.UTC(), now.UTC(), id); err != nil {
 		return fmt.Errorf("failed to request transcription on video pipeline job: %w", err)
 	}
 	return nil
 }
 
 func (r *SQLVideoPipelineRepository) wake(where string, arg any, now time.Time) (bool, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	query := `
 		UPDATE video_pipeline_jobs
 		SET next_run_at = ?
 		WHERE ` + where + ` AND stage NOT IN (` + restingStages + `)`
 
-	res, err := r.db.Exec(query, now.UTC(), arg)
+	res, err := r.db.ExecContext(ctx, query, now.UTC(), arg)
 	if err != nil {
 		return false, fmt.Errorf("failed to wake video pipeline job: %w", err)
 	}
@@ -255,12 +277,15 @@ func (r *SQLVideoPipelineRepository) WakeByAAITranscriptID(tenantID, aaiTranscri
 
 // WakeRetrying makes every job that is waiting out a backoff due now.
 func (r *SQLVideoPipelineRepository) WakeRetrying(tenantID string, now time.Time) (int, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	query := `
 		UPDATE video_pipeline_jobs
 		SET next_run_at = ?
 		WHERE attempts > 0 AND next_run_at > ? AND stage NOT IN (` + restingStages + `)`
 
-	res, err := r.db.Exec(query, now.UTC(), now.UTC())
+	res, err := r.db.ExecContext(ctx, query, now.UTC(), now.UTC())
 	if err != nil {
 		return 0, fmt.Errorf("failed to wake retrying video pipeline jobs: %w", err)
 	}
@@ -273,7 +298,10 @@ func (r *SQLVideoPipelineRepository) WakeRetrying(tenantID string, now time.Time
 
 // DeleteByResourceID removes the job of a resource, if it has one.
 func (r *SQLVideoPipelineRepository) DeleteByResourceID(tenantID, resourceID string) error {
-	if _, err := r.db.Exec(`DELETE FROM video_pipeline_jobs WHERE resource_id = ?`, resourceID); err != nil {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
+	if _, err := r.db.ExecContext(ctx, `DELETE FROM video_pipeline_jobs WHERE resource_id = ?`, resourceID); err != nil {
 		return fmt.Errorf("failed to delete video pipeline job: %w", err)
 	}
 	return nil
@@ -281,12 +309,15 @@ func (r *SQLVideoPipelineRepository) DeleteByResourceID(tenantID, resourceID str
 
 // InsertWebhookEvent records a Bunny webhook EventId once.
 func (r *SQLVideoPipelineRepository) InsertWebhookEvent(tenantID, eventID, videoGUID string, status int, receivedAt time.Time) (bool, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	query := `
 		INSERT INTO bunny_webhook_events (event_id, video_guid, status, received_at)
 		VALUES (?, ?, ?, ?)
 		ON CONFLICT(event_id) DO NOTHING`
 
-	res, err := r.db.Exec(query, eventID, videoGUID, status, receivedAt.UTC())
+	res, err := r.db.ExecContext(ctx, query, eventID, videoGUID, status, receivedAt.UTC())
 	if err != nil {
 		return false, fmt.Errorf("failed to record bunny webhook event: %w", err)
 	}
@@ -299,7 +330,10 @@ func (r *SQLVideoPipelineRepository) InsertWebhookEvent(tenantID, eventID, video
 
 // DeleteWebhookEventsBefore removes recorded webhook events older than the boundary.
 func (r *SQLVideoPipelineRepository) DeleteWebhookEventsBefore(tenantID string, boundary time.Time) (int, error) {
-	res, err := r.db.Exec(`DELETE FROM bunny_webhook_events WHERE received_at <= ?`, boundary.UTC())
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
+	res, err := r.db.ExecContext(ctx, `DELETE FROM bunny_webhook_events WHERE received_at <= ?`, boundary.UTC())
 	if err != nil {
 		return 0, fmt.Errorf("failed to delete old bunny webhook events: %w", err)
 	}

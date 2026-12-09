@@ -2,8 +2,11 @@
 package database
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/security"
@@ -17,30 +20,25 @@ func NewTableCreator() *TableCreator {
 	return &TableCreator{}
 }
 
-// CreateSchema executes all necessary queries to build the tenant's database tables and indexes.
-func (tc *TableCreator) CreateSchema(db *sql.DB) error {
-	for _, tableSQL := range tables {
-		if _, err := db.Exec(tableSQL); err != nil {
-			return fmt.Errorf("failed to create table for query [%s]: %w", tableSQL, err)
-		}
-	}
-
-	for _, indexSQL := range indexes {
-		if _, err := db.Exec(indexSQL); err != nil {
-			return fmt.Errorf("failed to create index for query [%s]: %w", indexSQL, err)
-		}
+// CreateSchema creates the tables and indexes that do not exist yet. They go out as one
+// request: on Turso every request is a network round trip. A failure keeps what was made
+// before it, and the next run makes the rest.
+func (tc *TableCreator) CreateSchema(ctx context.Context, db *sql.DB) error {
+	statements := strings.Join(slices.Concat(tables, indexes), ";\n")
+	if _, err := db.ExecContext(ctx, statements); err != nil {
+		return fmt.Errorf("schema batch: %w", err)
 	}
 	return nil
 }
 
 // SeedInitialContent adds the default content required for a new tenant to function.
-func (tc *TableCreator) SeedInitialContent(db *sql.DB) error {
+func (tc *TableCreator) SeedInitialContent(ctx context.Context, db *sql.DB) error {
 	// Idempotently create the default "HELLO" TractStack.
 	var tractStackID string
-	err := db.QueryRow("SELECT id FROM tractstacks WHERE slug = 'HELLO'").Scan(&tractStackID)
+	err := db.QueryRowContext(ctx, "SELECT id FROM tractstacks WHERE slug = 'HELLO'").Scan(&tractStackID)
 	if err == sql.ErrNoRows {
 		tractStackID = security.GenerateULID()
-		_, err = db.Exec(`INSERT INTO tractstacks (id, title, slug) VALUES (?, ?, ?)`, tractStackID, "Tract Stack", "HELLO")
+		_, err = db.ExecContext(ctx, `INSERT INTO tractstacks (id, title, slug) VALUES (?, ?, ?)`, tractStackID, "Tract Stack", "HELLO")
 		if err != nil {
 			return fmt.Errorf("failed to insert default tractstack: %w", err)
 		}
@@ -50,7 +48,7 @@ func (tc *TableCreator) SeedInitialContent(db *sql.DB) error {
 
 	// Idempotently create the default "hello" StoryFragment.
 	var storyFragmentExists bool
-	err = db.QueryRow("SELECT EXISTS(SELECT 1 FROM storyfragments WHERE slug = 'hello')").Scan(&storyFragmentExists)
+	err = db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM storyfragments WHERE slug = 'hello')").Scan(&storyFragmentExists)
 	if err != nil {
 		return fmt.Errorf("failed to check for storyfragment existence: %w", err)
 	}
@@ -58,7 +56,7 @@ func (tc *TableCreator) SeedInitialContent(db *sql.DB) error {
 	if !storyFragmentExists {
 		storyFragmentID := security.GenerateULID()
 		now := time.Now().UTC()
-		_, err = db.Exec(`INSERT INTO storyfragments (id, title, slug, tractstack_id, created, changed) VALUES (?, ?, ?, ?, ?, ?)`,
+		_, err = db.ExecContext(ctx, `INSERT INTO storyfragments (id, title, slug, tractstack_id, created, changed) VALUES (?, ?, ?, ?, ?, ?)`,
 			storyFragmentID, "", "hello", tractStackID, now, now)
 		if err != nil {
 			return fmt.Errorf("failed to insert default storyfragment: %w", err)
@@ -67,7 +65,7 @@ func (tc *TableCreator) SeedInitialContent(db *sql.DB) error {
 
 	// Idempotently create the default epinet.
 	var epinetExists bool
-	err = db.QueryRow("SELECT EXISTS(SELECT 1 FROM epinets WHERE title = 'My Tract Stack')").Scan(&epinetExists)
+	err = db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM epinets WHERE title = 'My Tract Stack')").Scan(&epinetExists)
 	if err != nil {
 		return fmt.Errorf("failed to check for epinet existence: %w", err)
 	}
@@ -75,7 +73,7 @@ func (tc *TableCreator) SeedInitialContent(db *sql.DB) error {
 	if !epinetExists {
 		epinetID := security.GenerateULID()
 		optionsPayload := `{"promoted":true,"steps":[{"title":"Entered Site","gateType":"commitmentAction","objectType":"StoryFragment","values":["ENTERED"]},{"title":"Experienced Site","gateType":"commitmentAction","objectType":"StoryFragment","values":["PAGEVIEWED"]},{"title":"Experienced Content","gateType":"commitmentAction","objectType":"Pane","values":["READ","GLOSSED","CLICKED","WATCHED"]}]}`
-		_, err = db.Exec(`INSERT INTO epinets (id, title, options_payload) VALUES (?, ?, ?)`, epinetID, "My Tract Stack", optionsPayload)
+		_, err = db.ExecContext(ctx, `INSERT INTO epinets (id, title, options_payload) VALUES (?, ?, ?)`, epinetID, "My Tract Stack", optionsPayload)
 		if err != nil {
 			return fmt.Errorf("failed to insert default epinet: %w", err)
 		}
@@ -100,7 +98,7 @@ var tables = []string{
 	`CREATE TABLE IF NOT EXISTS file_resources (id TEXT PRIMARY KEY, file_id TEXT, resource_id TEXT)`,
 	`CREATE TABLE IF NOT EXISTS visits (id TEXT PRIMARY KEY, fingerprint_id TEXT NOT NULL REFERENCES fingerprints(id), campaign_id TEXT REFERENCES campaigns(id), created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP)`,
 	`CREATE TABLE IF NOT EXISTS fingerprints (id TEXT PRIMARY KEY, lead_id TEXT REFERENCES leads(id), created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP)`,
-	`CREATE TABLE IF NOT EXISTS leads (id TEXT PRIMARY KEY, first_name TEXT NOT NULL, email TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL, contact_persona TEXT NOT NULL, short_bio TEXT, encrypted_code TEXT, encrypted_email TEXT, created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, changed TIMESTAMP)`,
+	`CREATE TABLE IF NOT EXISTS leads (id TEXT PRIMARY KEY, first_name TEXT NOT NULL, email TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL, contact_persona TEXT NOT NULL, short_bio TEXT, encrypted_email TEXT, created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, changed TIMESTAMP)`,
 	`CREATE TABLE IF NOT EXISTS campaigns (id TEXT PRIMARY KEY, name TEXT NOT NULL, source TEXT, medium TEXT, term TEXT, content TEXT, http_referrer TEXT, created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP)`,
 	`CREATE TABLE IF NOT EXISTS actions (id TEXT PRIMARY KEY, object_id TEXT NOT NULL, object_type TEXT NOT NULL, duration INTEGER, visit_id TEXT NOT NULL REFERENCES visits(id), fingerprint_id TEXT NOT NULL REFERENCES fingerprints(id), verb TEXT NOT NULL, created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP)`,
 	`CREATE TABLE IF NOT EXISTS beliefs (id TEXT PRIMARY KEY, title TEXT NOT NULL, slug TEXT NOT NULL UNIQUE, scale TEXT NOT NULL, custom_values TEXT)`,
@@ -112,7 +110,10 @@ var tables = []string{
 	`CREATE TABLE IF NOT EXISTS storyfragment_has_topic (id NUMERIC PRIMARY KEY, storyfragment_id TEXT NOT NULL REFERENCES storyfragments(id), topic_id NUMERIC NOT NULL REFERENCES storyfragment_topics(id))`,
 	`CREATE TABLE IF NOT EXISTS storyfragment_details (id NUMERIC PRIMARY KEY, storyfragment_id TEXT NOT NULL REFERENCES storyfragments(id), description TEXT NOT NULL)`,
 	`CREATE TABLE IF NOT EXISTS bookings (id TEXT PRIMARY KEY, resource_ids TEXT NOT NULL, lead_id TEXT REFERENCES leads(id), start_time TIMESTAMP NOT NULL, end_time TIMESTAMP NOT NULL, status TEXT NOT NULL, shopify_order_id TEXT, appointment_mode TEXT NOT NULL DEFAULT 'IN_PERSON', google_event_id TEXT, google_meet_url TEXT, google_sync_status TEXT NOT NULL DEFAULT 'NOT_SYNCED', google_last_error TEXT, confirmation_email_sent INTEGER NOT NULL DEFAULT 0, link_added_email_sent INTEGER NOT NULL DEFAULT 0, created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP)`,
-	`CREATE TABLE IF NOT EXISTS sales (id TEXT PRIMARY KEY, lead_id TEXT, booking_id TEXT, shopify_order_id TEXT NOT NULL UNIQUE, total_amount TEXT NOT NULL, status TEXT NOT NULL, products TEXT NOT NULL, appointment_intent INTEGER NOT NULL DEFAULT 0, created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP)`,
+	// The SHA-256 of each pending hold's secret, which release and free confirm require.
+	`CREATE TABLE IF NOT EXISTS booking_holds (booking_id TEXT PRIMARY KEY, secret_hash TEXT NOT NULL, created_at TIMESTAMP NOT NULL)`,
+	`CREATE TABLE IF NOT EXISTS sales (id TEXT PRIMARY KEY, lead_id TEXT, booking_id TEXT, shopify_order_id TEXT NOT NULL UNIQUE, total_amount TEXT NOT NULL, status TEXT NOT NULL, products TEXT NOT NULL, appointment_intent INTEGER NOT NULL DEFAULT 0, created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, trace_id TEXT, refunded_amount TEXT NOT NULL DEFAULT '0')`,
+	`CREATE TABLE IF NOT EXISTS sale_refunds (refund_id TEXT PRIMARY KEY, shopify_order_id TEXT NOT NULL, amount TEXT NOT NULL, created_at TIMESTAMP NOT NULL)`,
 	`CREATE VIRTUAL TABLE IF NOT EXISTS pane_content_fts USING fts5(pane_id UNINDEXED, content, tokenize = 'porter unicode61')`,
 	`CREATE VIRTUAL TABLE IF NOT EXISTS storyfragment_metadata_fts USING fts5(storyfragment_id UNINDEXED, content, tokenize = 'porter unicode61')`,
 	`CREATE VIRTUAL TABLE IF NOT EXISTS resource_body_fts USING fts5(resource_id UNINDEXED, content, tokenize = 'porter unicode61')`,
@@ -141,6 +142,15 @@ var tables = []string{
 		used_at TIMESTAMP,
 		created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
 	)`,
+	`CREATE TABLE IF NOT EXISTS lead_tokens (
+		id TEXT PRIMARY KEY,
+		lead_id TEXT NOT NULL REFERENCES leads(id),
+		purpose TEXT NOT NULL CHECK (purpose IN ('reset')),
+		token_hash TEXT NOT NULL UNIQUE,
+		expires_at TIMESTAMP NOT NULL,
+		used_at TIMESTAMP,
+		created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+	)`,
 	`CREATE TABLE IF NOT EXISTS video_pipeline_jobs (
 		id TEXT PRIMARY KEY,
 		resource_id TEXT NOT NULL UNIQUE,
@@ -156,6 +166,38 @@ var tables = []string{
 		created_at TIMESTAMP NOT NULL,
 		updated_at TIMESTAMP NOT NULL
 	)`,
+	`CREATE TABLE IF NOT EXISTS email_outbox (
+		id TEXT PRIMARY KEY,
+		category TEXT NOT NULL,
+		template_name TEXT NOT NULL,
+		recipients TEXT NOT NULL,
+		data TEXT NOT NULL,
+		status TEXT NOT NULL,
+		attempts INTEGER NOT NULL DEFAULT 0,
+		next_run_at TIMESTAMP NOT NULL,
+		claimed_at TIMESTAMP,
+		sent_at TIMESTAMP,
+		last_error TEXT,
+		created_at TIMESTAMP NOT NULL,
+		updated_at TIMESTAMP NOT NULL
+	)`,
+	`CREATE TABLE IF NOT EXISTS shopify_webhooks (
+		webhook_id TEXT PRIMARY KEY,
+		topic TEXT NOT NULL,
+		event_id TEXT,
+		shop_domain TEXT,
+		triggered_at TEXT,
+		body TEXT NOT NULL,
+		status TEXT NOT NULL,
+		attempts INTEGER NOT NULL DEFAULT 0,
+		next_run_at TIMESTAMP NOT NULL,
+		claimed_at TIMESTAMP,
+		processed_at TIMESTAMP,
+		last_error TEXT,
+		received_at TIMESTAMP NOT NULL,
+		updated_at TIMESTAMP NOT NULL
+	)`,
+	`CREATE TABLE IF NOT EXISTS shopify_sync_state (id INTEGER PRIMARY KEY CHECK (id = 1), last_success_at TEXT)`,
 	`CREATE TABLE IF NOT EXISTS bunny_webhook_events (
 		event_id TEXT PRIMARY KEY,
 		video_guid TEXT,
@@ -202,7 +244,8 @@ var tables = []string{
 		spans TEXT NOT NULL,
 		position INTEGER NOT NULL,
 		created_at TIMESTAMP NOT NULL,
-		updated_at TIMESTAMP NOT NULL
+		updated_at TIMESTAMP NOT NULL,
+		version INTEGER NOT NULL DEFAULT 1
 	)`,
 }
 
@@ -225,10 +268,13 @@ var indexes = []string{
 	`CREATE INDEX IF NOT EXISTS idx_actions_visit_id ON actions(visit_id)`,
 	`CREATE INDEX IF NOT EXISTS idx_actions_fingerprint_id ON actions(fingerprint_id)`,
 	`CREATE INDEX IF NOT EXISTS idx_actions_verb ON actions(verb)`,
+	`CREATE INDEX IF NOT EXISTS idx_actions_created_at ON actions(created_at)`,
+	`CREATE INDEX IF NOT EXISTS idx_actions_verb_created_at ON actions(verb, created_at)`,
 	`CREATE INDEX IF NOT EXISTS idx_beliefs_slug ON beliefs(slug)`,
 	`CREATE INDEX IF NOT EXISTS idx_heldbeliefs_belief_id ON heldbeliefs(belief_id)`,
 	`CREATE INDEX IF NOT EXISTS idx_heldbeliefs_fingerprint_id ON heldbeliefs(fingerprint_id)`,
 	`CREATE INDEX IF NOT EXISTS idx_heldbeliefs_composite ON heldbeliefs(fingerprint_id, belief_id)`,
+	`CREATE INDEX IF NOT EXISTS idx_heldbeliefs_updated_at ON heldbeliefs(updated_at)`,
 	`CREATE INDEX IF NOT EXISTS idx_panes_slug ON panes(slug)`,
 	`CREATE INDEX IF NOT EXISTS idx_resources_slug ON resources(slug)`,
 	`CREATE INDEX IF NOT EXISTS idx_resources_category ON resources(category_slug)`,
@@ -244,10 +290,16 @@ var indexes = []string{
 	`CREATE INDEX IF NOT EXISTS idx_bookings_time ON bookings(start_time, end_time)`,
 	`CREATE INDEX IF NOT EXISTS idx_bookings_status ON bookings(status)`,
 	`CREATE INDEX IF NOT EXISTS idx_sales_created_at ON sales(created_at DESC)`,
+	`CREATE INDEX IF NOT EXISTS idx_sales_trace_id ON sales(trace_id)`,
+	`CREATE INDEX IF NOT EXISTS idx_sale_refunds_order ON sale_refunds(shopify_order_id)`,
 	`CREATE UNIQUE INDEX IF NOT EXISTS idx_admins_one_main ON admins(is_main) WHERE is_main = 1`,
 	`CREATE INDEX IF NOT EXISTS idx_admin_tokens_admin ON admin_tokens(admin_id)`,
 	`CREATE INDEX IF NOT EXISTS idx_admin_tokens_expires ON admin_tokens(expires_at)`,
+	`CREATE INDEX IF NOT EXISTS idx_lead_tokens_lead ON lead_tokens(lead_id)`,
+	`CREATE INDEX IF NOT EXISTS idx_lead_tokens_expires ON lead_tokens(expires_at)`,
 	`CREATE INDEX IF NOT EXISTS idx_vpj_due ON video_pipeline_jobs(stage, next_run_at)`,
 	`CREATE INDEX IF NOT EXISTS idx_vpj_aai ON video_pipeline_jobs(aai_transcript_id)`,
+	`CREATE INDEX IF NOT EXISTS idx_email_outbox_due ON email_outbox(status, next_run_at)`,
+	`CREATE INDEX IF NOT EXISTS idx_shopify_webhooks_due ON shopify_webhooks(status, next_run_at)`,
 	`CREATE INDEX IF NOT EXISTS idx_transcript_moments_t ON transcript_moments(transcript_id, position)`,
 }

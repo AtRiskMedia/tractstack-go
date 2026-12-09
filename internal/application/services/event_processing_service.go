@@ -5,10 +5,12 @@ import (
 	"fmt"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/analytics"
 	domainEvents "github.com/AtRiskMedia/tractstack-go/internal/domain/events"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/types"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/messaging"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
@@ -93,8 +95,7 @@ func (s *EventProcessingService) ProcessEventsWithSSE(
 
 			eventRepo := tenantCtx.EventRepo()
 			if err := eventRepo.StoreActionEvent(actionEvent); err != nil {
-				s.logger.Database().Error("Failed to store Pane action event",
-					"error", err.Error(), "tenantId", tenantCtx.TenantID, "paneId", event.ID)
+				s.logEventDropped(tenantCtx.TenantID, event.Verb, event.Type, event.ID, err)
 			}
 
 		case "Impression":
@@ -123,8 +124,7 @@ func (s *EventProcessingService) ProcessEventsWithSSE(
 
 			eventRepo := tenantCtx.EventRepo()
 			if err := eventRepo.StoreActionEvent(actionEvent); err != nil {
-				s.logger.Database().Error("Failed to store Impression action event",
-					"error", err.Error(), "tenantId", tenantCtx.TenantID, "impressionId", event.ID)
+				s.logEventDropped(tenantCtx.TenantID, event.Verb, event.Type, event.ID, err)
 			}
 
 		case "StoryFragment":
@@ -155,8 +155,7 @@ func (s *EventProcessingService) ProcessEventsWithSSE(
 
 				eventRepo := tenantCtx.EventRepo()
 				if err := eventRepo.StoreActionEvent(actionEvent); err != nil {
-					s.logger.Database().Error("Failed to store StoryFragment action event",
-						"error", err.Error(), "tenantId", tenantCtx.TenantID, "storyFragmentId", event.ID)
+					s.logEventDropped(tenantCtx.TenantID, event.Verb, event.Type, event.ID, err)
 				}
 			}
 		}
@@ -222,85 +221,88 @@ func (s *EventProcessingService) processBelief(tenantCtx *tenant.Context, sessio
 	cacheManager := tenantCtx.CacheManager
 	beliefSlug := event.ID
 
-	// --- 1. Get User State from Cache ---
+	// --- 1. Find the session's fingerprint ---
 	sessionData, exists := cacheManager.GetSession(tenantCtx.TenantID, sessionID)
 	if !exists {
 		// If we can't get the session, we can't get the fingerprint. This is a hard error.
 		return false, fmt.Errorf("session not found: %s", sessionID)
 	}
 
-	fingerprintState, exists := cacheManager.GetFingerprintState(tenantCtx.TenantID, sessionData.FingerprintID)
-	if !exists {
-		// If we can't get the fingerprint state, we can't update it. Hard error.
-		return false, fmt.Errorf("fingerprint state not found: %s", sessionData.FingerprintID)
-	}
-
-	if fingerprintState.HeldBeliefs == nil {
-		fingerprintState.HeldBeliefs = make(map[string][]string)
-	}
-
-	// --- 2. Apply Belief Change to In-Memory State ---
-	changed := false
-	switch event.Verb {
-	case "UNSET":
-		if _, exists := fingerprintState.HeldBeliefs[beliefSlug]; exists {
-			delete(fingerprintState.HeldBeliefs, beliefSlug)
-			changed = true
+	// --- 2. Validate set verbs before anything touches memory ---
+	// UNSET is not validated: removing an absent key does nothing, and removing
+	// a stale key is cleanup.
+	beliefID := ""
+	if event.Verb != "UNSET" {
+		if len(event.Verb) > MaxBeliefValueLength ||
+			(event.Verb == "IDENTIFY_AS" && len(event.Object) > MaxBeliefValueLength) {
+			s.logger.Content().Debug("Belief value over the length cap; state unchanged",
+				"slug", beliefSlug, "tenantId", tenantCtx.TenantID, "maxBytes", MaxBeliefValueLength)
+			return false, nil
 		}
-	case "IDENTIFY_AS":
-		s.logger.Content().Debug("processBelief IDENTIFY_AS",
-			"beliefSlug", beliefSlug,
-			"eventVerb", event.Verb,
-			"eventObject", event.Object)
-		if event.Object != "" {
-			currentValues := fingerprintState.HeldBeliefs[beliefSlug]
+		id, err := tenantCtx.BeliefRepo().FindIDBySlug(tenantCtx.TenantID, beliefSlug)
+		if err != nil || id == "" {
+			s.logger.Content().Debug("Unknown belief slug; state unchanged",
+				"slug", beliefSlug, "tenantId", tenantCtx.TenantID, "error", err)
+			return false, nil
+		}
+		beliefID = id
+	}
+
+	// --- 3. Apply the change by copy and swap in the store ---
+	// The closure runs under the store lock: no cache, DB or logging calls in it.
+	found := false
+	changed := false
+	var oldValues []string
+	cacheManager.UpdateFingerprintState(tenantCtx.TenantID, sessionData.FingerprintID, func(next *types.FingerprintState) bool {
+		found = true
+		oldValues = next.HeldBeliefs[beliefSlug]
+		switch event.Verb {
+		case "UNSET":
+			if _, held := next.HeldBeliefs[beliefSlug]; held {
+				delete(next.HeldBeliefs, beliefSlug)
+				changed = true
+			}
+		case "IDENTIFY_AS":
 			// For IDENTIFY_AS beliefs, replace the entire array with the new single value
-			if len(currentValues) == 0 || currentValues[0] != event.Object {
-				s.logger.Content().Debug("processBelief IDENTIFY_AS updating cache",
-					"beliefSlug", beliefSlug,
-					"oldValues", currentValues,
-					"newValue", event.Object)
-				fingerprintState.HeldBeliefs[beliefSlug] = []string{event.Object}
+			if event.Object != "" && (len(oldValues) == 0 || oldValues[0] != event.Object) {
+				next.HeldBeliefs[beliefSlug] = []string{event.Object}
+				changed = true
+			}
+		default:
+			if !slices.Contains(oldValues, event.Verb) {
+				next.HeldBeliefs[beliefSlug] = []string{event.Verb}
 				changed = true
 			}
 		}
-	default:
-		currentValues := fingerprintState.HeldBeliefs[beliefSlug]
-		if !slices.Contains(currentValues, event.Verb) {
-			fingerprintState.HeldBeliefs[beliefSlug] = []string{event.Verb}
-			changed = true
-		}
+		return changed
+	})
+	if !found {
+		// If we can't get the fingerprint state, we can't update it. Hard error.
+		return false, fmt.Errorf("fingerprint state not found: %s", sessionData.FingerprintID)
 	}
-
-	// --- 3. Save In-Memory State *Immediately* ---
-	if changed {
-		// This is the critical change: save the state *before* any DB ops.
-		cacheManager.SetFingerprintState(tenantCtx.TenantID, fingerprintState)
-	} else {
-		// No change, nothing more to do.
+	if !changed {
 		return false, nil
+	}
+	if event.Verb == "IDENTIFY_AS" {
+		s.logger.Content().Debug("processBelief IDENTIFY_AS updated cache",
+			"beliefSlug", beliefSlug,
+			"oldValues", oldValues,
+			"newValue", event.Object)
 	}
 
 	// --- 4. Attempt to Store Analytics (Eventual Consistency) ---
 	// From this point on, failure is logged but does not block the user's state.
-
-	// A. Find the belief's database ID for analytics logging.
-	beliefID, exists := cacheManager.GetContentBySlug(tenantCtx.TenantID, "belief:"+beliefSlug)
-	if !exists {
-		// Cache miss, try to get it from the DB.
-		var foundID string
-		err := tenantCtx.Database.Conn.QueryRow("SELECT id FROM beliefs WHERE slug = ?", beliefSlug).Scan(&foundID)
-		if err != nil {
-			s.logger.Content().Warn("Failed to get belief ID from DB for analytics, but user state was saved.",
-				"slug", beliefSlug, "tenantId", tenantCtx.TenantID, "error", err.Error())
-			// Return (true, nil) to signal the state change was successful.
+	if beliefID == "" {
+		// UNSET was not validated: resolve the id for its analytics row now.
+		id, err := tenantCtx.BeliefRepo().FindIDBySlug(tenantCtx.TenantID, beliefSlug)
+		if err != nil || id == "" {
+			s.logger.Content().Debug("Belief not found for UNSET analytics; state change kept",
+				"slug", beliefSlug, "tenantId", tenantCtx.TenantID, "error", err)
 			return true, nil
 		}
-		beliefID = foundID
-		// We don't need to cache this; the belief service will on next load.
+		beliefID = id
 	}
 
-	// B. Store the analytics event.
 	eventRepo := tenantCtx.EventRepo()
 	beliefEventForStorage := &analytics.BeliefEvent{
 		BeliefID:      beliefID,
@@ -310,12 +312,31 @@ func (s *EventProcessingService) processBelief(tenantCtx *tenant.Context, sessio
 		UpdatedAt:     time.Now().UTC(),
 	}
 
-	// This call is already non-blocking (it just logs its own errors).
 	if err := eventRepo.StoreBeliefEvent(beliefEventForStorage); err != nil {
-		s.logger.Database().Error("Failed to store belief event for analytics",
-			"error", err.Error(), "tenantId", tenantCtx.TenantID, "beliefId", beliefID, "verb", event.Verb)
+		s.logEventDropped(tenantCtx.TenantID, event.Verb, "Belief", beliefID, err)
 	}
 
 	// Return success.
 	return true, nil
+}
+
+// logEventDropped records a visitor event that could not be stored and is lost to
+// analytics. The insert is not tried again: with the 5 s busy timeout a busy error
+// already means 5 s of write contention on the visitor's own request, and a retry
+// would double that wait. The line carries the tenant, the verb and the object, and
+// says whether the database was busy or failed another way.
+func (s *EventProcessingService) logEventDropped(tenantID, verb, objectType, objectID string, err error) {
+	s.logger.Database().Warn("Visitor event not stored; it is lost to analytics",
+		"tenantId", tenantID, "verb", verb, "objectType", objectType, "objectId", objectID,
+		"cause", eventStoreFailureCause(err), "error", err.Error())
+}
+
+// eventStoreFailureCause classes a failed event insert: "busy" when the database
+// was locked or busy for the whole busy timeout, "other" for anything else.
+func eventStoreFailureCause(err error) string {
+	text := strings.ToLower(err.Error())
+	if strings.Contains(text, "database is locked") || strings.Contains(text, "database table is locked") || strings.Contains(text, "sqlite_busy") || strings.Contains(text, "busy") {
+		return "busy"
+	}
+	return "other"
 }

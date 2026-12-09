@@ -16,7 +16,6 @@ import (
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/types"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	pkgconfig "github.com/AtRiskMedia/tractstack-go/pkg/config"
 )
@@ -88,9 +87,8 @@ func setupRecipeTest(t *testing.T, gatewayURL string) (*PageRecipeService, *AAIS
 	if err != nil {
 		t.Fatal(err)
 	}
-	perfTracker := performance.NewTracker(nil)
 
-	aaiService := NewAAIService(logger, perfTracker)
+	aaiService := NewAAIService(logger)
 	aaiService.gatewayBaseURL = gatewayURL
 
 	// The seed design library, as a new tenant receives it.
@@ -113,7 +111,7 @@ func setupRecipeTest(t *testing.T, gatewayURL string) (*PageRecipeService, *AAIS
 		Logger: logger,
 	}
 
-	service := NewPageRecipeService(tenant.NewLocalRecipeConfigLoader(), aaiService, NewTranscriptService(logger), logger, perfTracker)
+	service := NewPageRecipeService(tenant.NewLocalRecipeConfigLoader(), aaiService, NewTranscriptService(logger), logger)
 	return service, aaiService, tenantCtx
 }
 

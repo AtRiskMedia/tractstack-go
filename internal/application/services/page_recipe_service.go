@@ -15,8 +15,8 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/entities/transcript"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/types"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/utilities"
 )
 
 // PageRecipe is the root schema of a page recipe (v1): everything needed to
@@ -149,12 +149,10 @@ const RecipeDefaultSeekButtonLabel = "Watch this Moment"
 // bunnyCodeHookPrefix starts the copy of a Bunny player code node.
 const bunnyCodeHookPrefix = "bunny("
 
-var recipeNamePattern = regexp.MustCompile(`^[a-z0-9-]+$`)
-
 // IsValidRecipePathParam reports whether a recipe category or name is safe to
-// use as a path element.
+// use as a path element (utilities.IsValidPathParam).
 func IsValidRecipePathParam(value string) bool {
-	return recipeNamePattern.MatchString(value)
+	return utilities.IsValidPathParam(value)
 }
 
 // RecipeValidationItem is one validation finding. Field is the JSON path into
@@ -199,98 +197,77 @@ type PageRecipeService struct {
 	aaiService        *AAIService
 	transcriptService *TranscriptService
 	logger            *logging.ChanneledLogger
-	perfTracker       *performance.Tracker
 }
 
 // NewPageRecipeService creates a new instance of the page recipe service.
-func NewPageRecipeService(loader tenant.RecipeConfigLoader, aaiService *AAIService, transcriptService *TranscriptService, logger *logging.ChanneledLogger, perfTracker *performance.Tracker) *PageRecipeService {
+func NewPageRecipeService(loader tenant.RecipeConfigLoader, aaiService *AAIService, transcriptService *TranscriptService, logger *logging.ChanneledLogger) *PageRecipeService {
 	return &PageRecipeService{
 		loader:            loader,
 		aaiService:        aaiService,
 		transcriptService: transcriptService,
 		logger:            logger,
-		perfTracker:       perfTracker,
 	}
 }
 
 // GetRecipe fetches the requested recipe: the tenant's file, or the system
 // default when the tenant has none.
 func (s *PageRecipeService) GetRecipe(tenantID, category, name string) (*PageRecipe, error) {
-	marker := s.perfTracker.StartOperation("page_recipe_get", tenantID)
-	defer marker.Complete()
 
 	filename := fmt.Sprintf("%s.json", name)
 
 	data, err := s.loader.ReadRecipe(tenantID, category, filename)
 	if err != nil {
-		marker.SetError(err)
 		return nil, fmt.Errorf("failed to read recipe data: %w", err)
 	}
 
 	var recipe PageRecipe
 	if err := json.Unmarshal(data, &recipe); err != nil {
-		marker.SetError(err)
 		return nil, fmt.Errorf("failed to parse recipe JSON: %w", err)
 	}
 
-	marker.SetSuccess(true)
 	return &recipe, nil
 }
 
 // SaveRecipe persists a recipe to the tenant's configuration directory and
 // lists it in the tenant manifest under its title. The caller validates first.
 func (s *PageRecipeService) SaveRecipe(tenantID, category, name string, recipe *PageRecipe) error {
-	marker := s.perfTracker.StartOperation("page_recipe_save", tenantID)
-	defer marker.Complete()
 
 	data, err := json.MarshalIndent(recipe, "", "  ")
 	if err != nil {
-		marker.SetError(err)
 		return fmt.Errorf("failed to marshal recipe: %w", err)
 	}
 
 	filename := fmt.Sprintf("%s.json", name)
 	if err := s.loader.WriteRecipe(tenantID, category, filename, data); err != nil {
-		marker.SetError(err)
 		return fmt.Errorf("failed to write recipe file: %w", err)
 	}
 
 	if err := s.loader.UpsertManifestEntry(tenantID, category, name, recipe.Title); err != nil {
-		marker.SetError(err)
 		return fmt.Errorf("failed to update recipe manifest: %w", err)
 	}
 
-	marker.SetSuccess(true)
 	return nil
 }
 
 // DeleteRecipe removes a tenant recipe and its manifest entry. A system default
 // can't be deleted; deleting a tenant override of one restores the default.
 func (s *PageRecipeService) DeleteRecipe(tenantID, category, name string) error {
-	marker := s.perfTracker.StartOperation("page_recipe_delete", tenantID)
-	defer marker.Complete()
 
 	if err := s.loader.DeleteRecipe(tenantID, category, name); err != nil {
-		marker.SetError(err)
 		return err
 	}
 
-	marker.SetSuccess(true)
 	return nil
 }
 
 // ListRecipes returns the merged system and tenant recipe manifests (titles and names).
 func (s *PageRecipeService) ListRecipes(tenantID string) (map[string][]tenant.RecipeListEntry, error) {
-	marker := s.perfTracker.StartOperation("page_recipe_list", tenantID)
-	defer marker.Complete()
 
 	recipes, err := s.loader.ListRecipes(tenantID)
 	if err != nil {
-		marker.SetError(err)
 		return nil, fmt.Errorf("failed to list recipes via loader: %w", err)
 	}
 
-	marker.SetSuccess(true)
 	return recipes, nil
 }
 
@@ -697,8 +674,6 @@ type RecipePreviewResult struct {
 // PreviewSection test-runs one text or moments section. Nothing is saved.
 // A refused request comes back as a *RecipeRequestError.
 func (s *PageRecipeService) PreviewSection(tenantCtx *tenant.Context, request *RecipePreviewRequest) (*RecipePreviewResult, error) {
-	marker := s.perfTracker.StartOperation("page_recipe_preview", tenantCtx.TenantID)
-	defer marker.Complete()
 
 	if !tenant.ModuleConnected(tenantCtx.Config, tenant.ModuleAAI) {
 		return nil, &RecipeRequestError{Status: 400, Message: "AssemblyAI required"}
@@ -739,11 +714,9 @@ func (s *PageRecipeService) PreviewSection(tenantCtx *tenant.Context, request *R
 
 	completion, err := s.aaiService.Complete(tenantCtx, RecipeLLMCall(llm, system, user))
 	if err != nil {
-		marker.SetError(err)
 		return nil, err
 	}
 
-	marker.SetSuccess(true)
 	return &RecipePreviewResult{
 		HTML:      StripHTMLFence(completion.Content),
 		RequestID: completion.RequestID,
@@ -790,8 +763,6 @@ func recipeRunError(err error) error {
 // video: the whole of a text section, or one moment of a moments section.
 // A refused request comes back as a *RecipeRequestError.
 func (s *PageRecipeService) RunSection(tenantCtx *tenant.Context, request *RecipeRunRequest) (*RecipeRunResult, error) {
-	marker := s.perfTracker.StartOperation("page_recipe_run_section", tenantCtx.TenantID)
-	defer marker.Complete()
 
 	if !tenant.ModuleConnected(tenantCtx.Config, tenant.ModuleAAI) {
 		return nil, &RecipeRequestError{Status: 400, Message: "AssemblyAI required"}
@@ -810,7 +781,6 @@ func (s *PageRecipeService) RunSection(tenantCtx *tenant.Context, request *Recip
 		if IsRecipeNotFound(err) {
 			return nil, &RecipeRequestError{Status: 404, Message: "recipe not found"}
 		}
-		marker.SetError(err)
 		return nil, err
 	}
 	if validation := s.Validate(tenantCtx, category, name, recipe); validation.HasErrors() {
@@ -840,7 +810,6 @@ func (s *PageRecipeService) RunSection(tenantCtx *tenant.Context, request *Recip
 
 	resource, err := tenantCtx.ResourceRepo().FindByID(tenantCtx.TenantID, request.ResourceID)
 	if err != nil {
-		marker.SetError(err)
 		return nil, err
 	}
 	if resource == nil || !IsBunnyVideoResource(resource) {
@@ -871,7 +840,6 @@ func (s *PageRecipeService) RunSection(tenantCtx *tenant.Context, request *Recip
 		}
 		stored, err := tenantCtx.TranscriptMomentRepo().FindByID(tenantCtx.TenantID, request.MomentID)
 		if err != nil {
-			marker.SetError(err)
 			return nil, err
 		}
 		if stored == nil {
@@ -911,7 +879,6 @@ func (s *PageRecipeService) RunSection(tenantCtx *tenant.Context, request *Recip
 
 	completion, err := s.aaiService.Complete(tenantCtx, RecipeLLMCall(MergeRecipeLLM(recipeLLM, section.LLM), system, user))
 	if err != nil {
-		marker.SetError(err)
 		return nil, err
 	}
 
@@ -920,7 +887,6 @@ func (s *PageRecipeService) RunSection(tenantCtx *tenant.Context, request *Recip
 		Warnings:  VerbatimWarnings(StripHTMLFence(completion.Content), verbatim),
 		RequestID: completion.RequestID,
 	}
-	marker.SetSuccess(true)
 	return result, nil
 }
 

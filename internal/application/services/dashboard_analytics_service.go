@@ -1,11 +1,11 @@
 package services
 
 import (
-	"strings"
+	"sort"
 	"time"
 
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/types"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/utilities"
 )
@@ -29,10 +29,11 @@ type LineDataSeries struct {
 	Data []LineDataPoint `json:"data"`
 }
 
-// HotItem represents a trending or popular item.
+// HotItem is one page of the hot content: Visitors is the number of distinct
+// visitors who viewed the page in the range, across every epinet.
 type HotItem struct {
-	ID          string `json:"id"`
-	TotalEvents int    `json:"totalEvents"`
+	ID       string `json:"id"`
+	Visitors int    `json:"visitors"`
 }
 
 // DashboardAnalytics contains the complete data set for the dashboard view.
@@ -56,23 +57,25 @@ type EpinetConfig struct {
 
 // DashboardAnalyticsService provides methods to aggregate and calculate data for the admin dashboard.
 type DashboardAnalyticsService struct {
-	logger      *logging.ChanneledLogger
-	perfTracker *performance.Tracker
+	logger *logging.ChanneledLogger
+	// now replaces time.Now in tests; nil means time.Now.
+	now func() time.Time
 }
 
 // NewDashboardAnalyticsService creates a new instance of DashboardAnalyticsService.
-func NewDashboardAnalyticsService(logger *logging.ChanneledLogger, perfTracker *performance.Tracker) *DashboardAnalyticsService {
+func NewDashboardAnalyticsService(logger *logging.ChanneledLogger) *DashboardAnalyticsService {
 	return &DashboardAnalyticsService{
-		logger:      logger,
-		perfTracker: perfTracker,
+		logger: logger,
 	}
 }
 
-// ComputeDashboard calculates all metrics required for the dashboard display.
+// ComputeDashboard calculates all metrics required for the dashboard display. Every
+// number is a count of distinct visitors, de-duplicated across epinets: the visitor
+// totals of the last 24, 168 and 672 hours with their known and anonymous parts, and,
+// for the requested range, the visitors per verb per hour and per viewed page. One
+// clock reading and one read of each epinet's bins serve them all.
 func (s *DashboardAnalyticsService) ComputeDashboard(tenantCtx *tenant.Context, startHour, endHour int) (*DashboardAnalytics, error) {
 	start := time.Now()
-	marker := s.perfTracker.StartOperation("compute_dashboard", tenantCtx.TenantID)
-	defer marker.Complete()
 	epinets, err := s.getEpinets(tenantCtx)
 	if err != nil {
 		return nil, err
@@ -81,35 +84,37 @@ func (s *DashboardAnalyticsService) ComputeDashboard(tenantCtx *tenant.Context, 
 		return s.createEmptyDashboardAnalytics(), nil
 	}
 
-	hourKeys := utilities.GetHourKeysForCustomRange(startHour, endHour)
-	dailyHourKeys := utilities.GetHourKeysForCustomRange(24, 0)
-	weeklyHourKeys := utilities.GetHourKeysForCustomRange(168, 0)
-	monthlyHourKeys := utilities.GetHourKeysForCustomRange(672, 0)
-
-	dailyTotal, dailyKnown, dailyAnonymous := s.computeVisitorBreakdowns(tenantCtx, epinets, dailyHourKeys)
-	weeklyTotal, weeklyKnown, weeklyAnonymous := s.computeVisitorBreakdowns(tenantCtx, epinets, weeklyHourKeys)
-	monthlyTotal, monthlyKnown, monthlyAnonymous := s.computeVisitorBreakdowns(tenantCtx, epinets, monthlyHourKeys)
-
-	stats := TimeRangeStats{
-		Daily:   dailyTotal,
-		Weekly:  weeklyTotal,
-		Monthly: monthlyTotal,
+	now := timeNow(s.now)
+	known, err := knownVisitors(tenantCtx, now)
+	if err != nil {
+		return nil, err
 	}
 
+	allHourKeys := utilities.GetHourKeysForCustomRangeAt(now, utilities.MaxAnalyticsHour, 0)
+	bins := make([]map[string]*types.HourlyEpinetBin, 0, len(epinets))
+	for _, epinet := range epinets {
+		epinetBins, _ := tenantCtx.CacheManager.GetHourlyEpinetRange(tenantCtx.TenantID, epinet.ID, allHourKeys)
+		bins = append(bins, epinetBins)
+	}
+
+	hourKeys := utilities.GetHourKeysForCustomRangeAt(now, startHour, endHour)
+	dailyTotal, dailyKnown := countVisitorsIn(bins, utilities.GetHourKeysForCustomRangeAt(now, 24, 0), known)
+	weeklyTotal, weeklyKnown := countVisitorsIn(bins, utilities.GetHourKeysForCustomRangeAt(now, 168, 0), known)
+	monthlyTotal, monthlyKnown := countVisitorsIn(bins, utilities.GetHourKeysForCustomRangeAt(now, 672, 0), known)
+
 	s.logger.Analytics().Info("Successfully computed dashboard analytics", "tenantId", tenantCtx.TenantID, "startHour", startHour, "endHour", endHour, "epinetCount", len(epinets), "duration", time.Since(start))
-	marker.SetSuccess(true)
-	s.logger.Perf().Info("Performance for ComputeDashboard", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true)
+	s.logger.Perf().Info("Performance for ComputeDashboard", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
 
 	return &DashboardAnalytics{
-		Stats:            stats,
-		Line:             s.computeLineData(tenantCtx, epinets, hourKeys),
-		HotContent:       s.computeHotContent(tenantCtx, epinets, hourKeys),
+		Stats:            TimeRangeStats{Daily: dailyTotal, Weekly: weeklyTotal, Monthly: monthlyTotal},
+		Line:             computeLineData(bins, hourKeys),
+		HotContent:       computeHotContent(bins, hourKeys),
 		DailyKnown:       dailyKnown,
-		DailyAnonymous:   dailyAnonymous,
+		DailyAnonymous:   dailyTotal - dailyKnown,
 		WeeklyKnown:      weeklyKnown,
-		WeeklyAnonymous:  weeklyAnonymous,
+		WeeklyAnonymous:  weeklyTotal - weeklyKnown,
 		MonthlyKnown:     monthlyKnown,
-		MonthlyAnonymous: monthlyAnonymous,
+		MonthlyAnonymous: monthlyTotal - monthlyKnown,
 	}, nil
 }
 
@@ -132,186 +137,110 @@ func (s *DashboardAnalyticsService) getEpinets(tenantCtx *tenant.Context) ([]Epi
 	return configs, nil
 }
 
-func (s *DashboardAnalyticsService) computeVisitorBreakdowns(tenantCtx *tenant.Context, epinets []EpinetConfig, hourKeys []string) (int, int, int) {
-	allVisitors := make(map[string]bool)
-	knownVisitors := make(map[string]bool)
-	anonymousVisitors := make(map[string]bool)
-
-	for _, epinet := range epinets {
+// countVisitorsIn counts the distinct visitors of the hours across every epinet, and
+// how many of them are known. Anonymous is the rest, so the two always add up.
+func countVisitorsIn(bins []map[string]*types.HourlyEpinetBin, hourKeys []string, known map[string]struct{}) (total, knownCount int) {
+	visitors := make(map[string]struct{})
+	for _, epinetBins := range bins {
 		for _, hourKey := range hourKeys {
-			if bin, exists := tenantCtx.CacheManager.GetHourlyEpinetBin(tenantCtx.TenantID, epinet.ID, hourKey); exists {
-				for _, stepData := range bin.Data.Steps {
-					for visitorID := range stepData.Visitors {
-						allVisitors[visitorID] = true
-					}
-					for visitorID := range stepData.KnownVisitors {
-						knownVisitors[visitorID] = true
-					}
-					for visitorID := range stepData.AnonymousVisitors {
-						anonymousVisitors[visitorID] = true
-					}
+			bin, exists := epinetBins[hourKey]
+			if !exists {
+				continue
+			}
+			for _, stepData := range bin.Data.Steps {
+				for visitorID := range stepData.Visitors {
+					visitors[visitorID] = struct{}{}
 				}
 			}
 		}
 	}
-
-	return len(allVisitors), len(knownVisitors), len(anonymousVisitors)
+	for visitorID := range visitors {
+		if _, isKnown := known[visitorID]; isKnown {
+			knownCount++
+		}
+	}
+	return len(visitors), knownCount
 }
 
-func (s *DashboardAnalyticsService) computeLineData(tenantCtx *tenant.Context, epinets []EpinetConfig, hourKeys []string) []LineDataSeries {
-	// Track events by verb type and hour
-	eventsByVerbAndHour := make(map[string]map[string]int)
-
-	for _, epinet := range epinets {
+// computeLineData gives, per verb, the distinct visitors of each hour who did it,
+// across every epinet and every content item. The series are sorted by verb.
+func computeLineData(bins []map[string]*types.HourlyEpinetBin, hourKeys []string) []LineDataSeries {
+	visitorsByVerbAndHour := make(map[string]map[string]map[string]struct{})
+	for _, epinetBins := range bins {
 		for _, hourKey := range hourKeys {
-			if bin, exists := tenantCtx.CacheManager.GetHourlyEpinetBin(tenantCtx.TenantID, epinet.ID, hourKey); exists {
-				for nodeID, stepData := range bin.Data.Steps {
-					// Parse nodeID to extract verb
-					// Format: "commitmentAction_StoryFragment_VERB_contentID"
-					parts := strings.Split(nodeID, "_")
-					if len(parts) >= 3 {
-						verb := parts[len(parts)-2]
-
-						// Initialize maps if needed
-						if eventsByVerbAndHour[verb] == nil {
-							eventsByVerbAndHour[verb] = make(map[string]int)
-						}
-
-						// Add visitor count to this verb for this hour
-						eventsByVerbAndHour[verb][hourKey] += len(stepData.Visitors)
-					}
+			bin, exists := epinetBins[hourKey]
+			if !exists {
+				continue
+			}
+			for nodeID, stepData := range bin.Data.Steps {
+				node, ok := parseNodeID(nodeID)
+				if !ok {
+					continue
+				}
+				verb := node.activityVerb()
+				if visitorsByVerbAndHour[verb] == nil {
+					visitorsByVerbAndHour[verb] = make(map[string]map[string]struct{})
+				}
+				if visitorsByVerbAndHour[verb][hourKey] == nil {
+					visitorsByVerbAndHour[verb][hourKey] = make(map[string]struct{})
+				}
+				for visitorID := range stepData.Visitors {
+					visitorsByVerbAndHour[verb][hourKey][visitorID] = struct{}{}
 				}
 			}
 		}
 	}
 
-	// Convert to LineDataSeries format
-	var lineSeriesList []LineDataSeries
-	for verb, hourData := range eventsByVerbAndHour {
-		var lineData []LineDataPoint
+	lineSeriesList := make([]LineDataSeries, 0, len(visitorsByVerbAndHour))
+	for verb, byHour := range visitorsByVerbAndHour {
+		lineData := make([]LineDataPoint, 0, len(hourKeys))
 		for _, hourKey := range hourKeys {
-			count := hourData[hourKey] // Will be 0 if key doesn't exist
-			lineData = append(lineData, LineDataPoint{X: hourKey, Y: count})
+			lineData = append(lineData, LineDataPoint{X: hourKey, Y: len(byHour[hourKey])})
 		}
-
-		if len(lineData) > 0 {
-			lineSeriesList = append(lineSeriesList, LineDataSeries{
-				ID:   verb,
-				Data: lineData,
-			})
-		}
+		lineSeriesList = append(lineSeriesList, LineDataSeries{ID: verb, Data: lineData})
 	}
-
-	// If no verb-specific data found, return empty instead of single "events" series
-	if len(lineSeriesList) == 0 {
-		return []LineDataSeries{}
-	}
-
+	sort.Slice(lineSeriesList, func(i, j int) bool { return lineSeriesList[i].ID < lineSeriesList[j].ID })
 	return lineSeriesList
 }
 
-func (s *DashboardAnalyticsService) computeHotContent(tenantCtx *tenant.Context, epinets []EpinetConfig, hourKeys []string) []HotItem {
-	contentCounts := make(map[string]int)
-
-	// ADD: Debug logging for input parameters
-	s.logger.Analytics().Debug("computeHotContent started",
-		"tenantId", tenantCtx.TenantID,
-		"epinetCount", len(epinets),
-		"hourKeyCount", len(hourKeys),
-		"hourKeys", hourKeys)
-
-	totalStepsProcessed := 0
-	storyFragmentStepsFound := 0
-	validContentIDs := 0
-
-	for _, epinet := range epinets {
+// computeHotContent gives every page with at least one visitor in the range: the
+// distinct visitors who viewed it (StoryFragment PAGEVIEWED), across every epinet.
+// ENTERED is not counted: it would only name the same visitors again. Sorted by
+// visitors, most first, then by id.
+func computeHotContent(bins []map[string]*types.HourlyEpinetBin, hourKeys []string) []HotItem {
+	visitorsByPage := make(map[string]map[string]struct{})
+	for _, epinetBins := range bins {
 		for _, hourKey := range hourKeys {
-			if bin, exists := tenantCtx.CacheManager.GetHourlyEpinetBin(tenantCtx.TenantID, epinet.ID, hourKey); exists {
-
-				s.logger.Analytics().Debug("Processing epinet bin",
-					"epinetId", epinet.ID,
-					"hourKey", hourKey,
-					"stepCount", len(bin.Data.Steps))
-
-				for stepID, stepData := range bin.Data.Steps {
-					totalStepsProcessed++
-
-					s.logger.Analytics().Debug("Processing step",
-						"stepID", stepID,
-						"visitorCount", len(stepData.Visitors))
-
-					contentID := s.extractContentIDFromNodeID(stepID)
-					isStoryFragmentStep := s.isStoryFragmentStep(stepID)
-
-					s.logger.Analytics().Debug("Step extraction results",
-						"stepID", stepID,
-						"extractedContentID", contentID,
-						"isStoryFragmentStep", isStoryFragmentStep)
-
-					if contentID != "" && isStoryFragmentStep {
-						storyFragmentStepsFound++
-						validContentIDs++
-						contentCounts[contentID] += len(stepData.Visitors)
-
-						s.logger.Analytics().Debug("Valid StoryFragment step found",
-							"stepID", stepID,
-							"contentID", contentID,
-							"visitorCount", len(stepData.Visitors),
-							"runningTotal", contentCounts[contentID])
-					}
+			bin, exists := epinetBins[hourKey]
+			if !exists {
+				continue
+			}
+			for nodeID, stepData := range bin.Data.Steps {
+				node, ok := parseNodeID(nodeID)
+				if !ok || !node.isAction() || node.ObjectType != "StoryFragment" || node.Verb != "PAGEVIEWED" {
+					continue
 				}
-			} else {
-				s.logger.Analytics().Debug("No epinet bin found",
-					"epinetId", epinet.ID,
-					"hourKey", hourKey)
+				if visitorsByPage[node.ContentID] == nil {
+					visitorsByPage[node.ContentID] = make(map[string]struct{})
+				}
+				for visitorID := range stepData.Visitors {
+					visitorsByPage[node.ContentID][visitorID] = struct{}{}
+				}
 			}
 		}
 	}
 
-	s.logger.Analytics().Debug("computeHotContent processing summary",
-		"totalStepsProcessed", totalStepsProcessed,
-		"storyFragmentStepsFound", storyFragmentStepsFound,
-		"validContentIDs", validContentIDs,
-		"uniqueContentItems", len(contentCounts),
-		"contentCounts", contentCounts)
-
-	var sortedContent []HotItem
-	for id, totalEvents := range contentCounts {
-		sortedContent = append(sortedContent, HotItem{
-			ID:          id,
-			TotalEvents: totalEvents,
-		})
+	hotContent := make([]HotItem, 0, len(visitorsByPage))
+	for id, visitors := range visitorsByPage {
+		hotContent = append(hotContent, HotItem{ID: id, Visitors: len(visitors)})
 	}
-
-	for i := 0; i < len(sortedContent)-1; i++ {
-		for j := i + 1; j < len(sortedContent); j++ {
-			if sortedContent[i].TotalEvents < sortedContent[j].TotalEvents {
-				sortedContent[i], sortedContent[j] = sortedContent[j], sortedContent[i]
-			}
+	sort.Slice(hotContent, func(i, j int) bool {
+		if hotContent[i].Visitors != hotContent[j].Visitors {
+			return hotContent[i].Visitors > hotContent[j].Visitors
 		}
-	}
-
-	if len(sortedContent) > 10 {
-		sortedContent = sortedContent[:10]
-	}
-
-	s.logger.Analytics().Debug("computeHotContent final result",
-		"resultCount", len(sortedContent),
-		"result", sortedContent)
-
-	return sortedContent
-}
-
-func (s *DashboardAnalyticsService) extractContentIDFromNodeID(nodeID string) string {
-	parts := strings.Split(nodeID, "_")
-	if len(parts) >= 1 {
-		return parts[len(parts)-1]
-	}
-	return ""
-}
-
-func (s *DashboardAnalyticsService) isStoryFragmentStep(stepID string) bool {
-	return strings.Contains(stepID, "StoryFragment")
+		return hotContent[i].ID < hotContent[j].ID
+	})
+	return hotContent
 }
 
 func (s *DashboardAnalyticsService) createEmptyDashboardAnalytics() *DashboardAnalytics {

@@ -12,6 +12,7 @@ import (
 	persistenceUser "github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/user"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/security"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
+	"github.com/golang-jwt/jwt/v5"
 	_ "github.com/mattn/go-sqlite3"
 	"golang.org/x/crypto/bcrypt"
 )
@@ -290,6 +291,57 @@ func TestConsumePasswordReset_EditorSingleUse(t *testing.T) {
 	}
 }
 
+// A reset link for the main admin stores the new hash in env.json (not the admins row),
+// through SetMainAdminPassword, and the new password signs in.
+func TestConsumePasswordReset_MainUpdatesEnvHash(t *testing.T) {
+	useResilienceBackend(t)
+	ctx, db := setupAuthTenant(t, "env-password-ok")
+	defer db.Close()
+	logger := workerTestLogger(t)
+	auth := &AuthService{configService: NewConfigService(logger)}
+
+	repo := persistenceUser.NewSQLAdminRepository(&database.DB{DB: db}, nil)
+	mainAdmin, err := repo.FindByUsername("admin")
+	if err != nil || mainAdmin == nil {
+		t.Fatal(err)
+	}
+	rowHash := mainAdmin.PasswordHash
+
+	raw := "main-reset-token-raw-value-32ch!"
+	sum := sha256.Sum256([]byte(raw))
+	tokenRepo := persistenceUser.NewSQLAdminTokenRepository(&database.DB{DB: db}, nil)
+	if err := tokenRepo.Store(&domainUser.AdminToken{
+		ID:        security.GenerateULID(),
+		AdminID:   mainAdmin.ID,
+		Purpose:   "reset",
+		TokenHash: hex.EncodeToString(sum[:]),
+		ExpiresAt: time.Now().UTC().Add(time.Hour),
+		CreatedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := auth.ConsumePasswordReset(raw, "new-main-password", ctx); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := tenant.LoadTenantConfig("default", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bcrypt.CompareHashAndPassword([]byte(stored.AdminPasswordHash), []byte("new-main-password")) != nil {
+		t.Fatal("env.json does not hold the new password's hash")
+	}
+	if after, _ := repo.FindByUsername("admin"); after == nil || after.PasswordHash != rowHash {
+		t.Fatal("the main admin's row hash changed")
+	}
+	if !auth.AuthenticateAdminUsername("admin", "new-main-password", ctx).Success {
+		t.Fatal("the new password does not sign in")
+	}
+	if auth.AuthenticateAdminUsername("admin", "env-password-ok", ctx).Success {
+		t.Fatal("the old password still signs in")
+	}
+}
+
 func TestPrincipalFromAdmin_McpAndMainTV(t *testing.T) {
 	admin := &domainUser.Admin{
 		ID: "1", Username: "admin", Role: "admin", IsMain: true,
@@ -306,5 +358,60 @@ func TestPrincipalFromAdmin_McpAndMainTV(t *testing.T) {
 	pe := principalFromAdmin(ed, "env-hash")
 	if pe.TokenVersion != "3" || !pe.MustChangePassword {
 		t.Fatalf("unexpected editor principal %+v", pe)
+	}
+}
+
+// validateClaimsWithoutDatabase signs claims with the tenant's key; the tenant has no database, so a
+// token that reached the account lookup would panic: these refusals come before it.
+func validateClaimsWithoutDatabase(t *testing.T, claims map[string]any) bool {
+	t.Helper()
+	const secret = "test-jwt-secret-at-least-32-bytes!!"
+	ctx := &tenant.Context{TenantID: "default", Config: &tenant.Config{TenantID: "default", JWTSecret: secret}}
+	// Signed directly: GenerateJWT would add a missing exp.
+	token, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims(claims)).SignedString([]byte(secret))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			t.Fatalf("claims %v reached the account lookup: %v", claims, r)
+		}
+	}()
+	_, ok := (&AuthService{}).ValidateTokenWithRolesPrincipal(token, ctx, []string{"admin", "editor"})
+	return ok
+}
+
+func baseAdminClaims() map[string]any {
+	return map[string]any{
+		"type": "admin_auth", "tenantId": "default", "role": "admin",
+		"sub": "01JADMIN000000000000000000", "tv": "0",
+		"exp": time.Now().Add(time.Hour).Unix(),
+	}
+}
+
+func TestValidateTokenRejectsMissingSub(t *testing.T) {
+	for _, role := range []string{"admin", "editor"} {
+		claims := baseAdminClaims()
+		claims["role"] = role
+		delete(claims, "sub")
+		if validateClaimsWithoutDatabase(t, claims) {
+			t.Errorf("%s token without sub accepted", role)
+		}
+	}
+}
+
+func TestValidateTokenRejectsSubWithoutTV(t *testing.T) {
+	claims := baseAdminClaims()
+	delete(claims, "tv")
+	if validateClaimsWithoutDatabase(t, claims) {
+		t.Fatal("token without tv accepted")
+	}
+}
+
+func TestValidateTokenRejectsMissingExp(t *testing.T) {
+	claims := baseAdminClaims()
+	delete(claims, "exp")
+	if validateClaimsWithoutDatabase(t, claims) {
+		t.Fatal("token without exp accepted")
 	}
 }

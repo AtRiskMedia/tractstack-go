@@ -7,21 +7,35 @@ import (
 	"regexp"
 	"strings"
 	"syscall"
+
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/utilities"
 )
 
-// StateDir is the concierge CSV trigger mailbox (t8k-concierge.sh hardcodes it).
-// Watched by t8k-build-watcher.path — must not hold durable job artifacts.
-const StateDir = "/home/t8k/state"
+// T8KHome is the host directory that holds every production install: the main
+// install lives in it, a dedicated one in sites/<site> under it. The concierge names
+// the same directory T8K_HOME. A variable so tests can point it at a temp directory.
+var T8KHome = "/home/t8k"
 
-// JobsDirPath is the machine-global rebuild job JSON/log directory (sibling of StateDir).
-const JobsDirPath = "/home/t8k/jobs"
-
-// JobsDir returns JobsDirPath (concierge job JSON + logs + latest.json).
-func JobsDir() string {
-	return JobsDirPath
+// StateDir is the concierge CSV trigger mailbox, shared by every install on the host.
+// Watched by t8k-build-watcher.path: any write there starts the concierge, so it must
+// hold nothing but trigger files.
+func StateDir() string {
+	return filepath.Join(T8KHome, "state")
 }
 
-var dedicatedSitePath = regexp.MustCompile(`^/home/t8k/sites/([a-z0-9-]{3,12})$`)
+// HeartbeatPath is the file the concierge touches every 10 s while it runs. It is
+// outside StateDir, so touching it starts nothing.
+func HeartbeatPath() string {
+	return filepath.Join(T8KHome, "log", "concierge.heartbeat")
+}
+
+// JobsDir is this install's own rebuild job directory (job JSON, logs, latest.json):
+// <T8KHome>/jobs for the main install, <T8KHome>/sites/<site>/jobs for a dedicated one.
+func JobsDir(backendPath string) string {
+	return filepath.Join(InstallBase(backendPath), "jobs")
+}
+
+var dedicatedSiteID = regexp.MustCompile(`^[a-z0-9-]{3,12}$`)
 
 // PublishTarget describes where rebuild csvs should land for this install.
 // Type is "main", "dedicated", or empty when publishing is unsupported.
@@ -48,11 +62,11 @@ func AssetRoot(backendPath, tenantID string) string {
 
 // ResolvePublishTarget maps InstallBase to a publish target or none.
 func ResolvePublishTarget(installBase string) (PublishTarget, bool) {
-	if installBase == "/home/t8k" {
+	if installBase == T8KHome {
 		return PublishTarget{Type: "main"}, true
 	}
-	if m := dedicatedSitePath.FindStringSubmatch(installBase); m != nil {
-		return PublishTarget{Type: "dedicated", Site: m[1]}, true
+	if site, ok := strings.CutPrefix(installBase, T8KHome+"/sites/"); ok && dedicatedSiteID.MatchString(site) {
+		return PublishTarget{Type: "dedicated", Site: site}, true
 	}
 	return PublishTarget{}, false
 }
@@ -73,7 +87,7 @@ func PublishEnabled(backendPath string) bool {
 	if _, ok := PublishTargetFromBackend(backendPath); !ok {
 		return false
 	}
-	return isWritableDir(StateDir)
+	return isWritableDir(StateDir())
 }
 
 // isWritableDir reports whether the process may create files in dir. It asks
@@ -89,79 +103,10 @@ func isWritableDir(dir string) bool {
 }
 
 // ResolveUnderRoot cleans relPath, rejects absolute paths and "..", EvalSymlinks the
-// root, and requires the result to stay under that root.
+// root, and requires the result to stay under that root. It is
+// utilities.ResolveUnderRoot, kept here for the extend callers.
 func ResolveUnderRoot(root, relPath string) (string, error) {
-	if relPath == "" {
-		return "", fmt.Errorf("path is empty")
-	}
-	if filepath.IsAbs(relPath) {
-		return "", fmt.Errorf("path must be relative")
-	}
-	cleaned := filepath.Clean(relPath)
-	if cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
-		return "", fmt.Errorf("path must not contain ..")
-	}
-	if strings.Contains(relPath, "..") {
-		// Catch .. before Clean collapses (e.g. foo/../bar still has .. in input intent);
-		// after Clean, only paths that still escape are rejected above.
-		parts := strings.Split(filepath.ToSlash(relPath), "/")
-		for _, p := range parts {
-			if p == ".." {
-				return "", fmt.Errorf("path must not contain ..")
-			}
-		}
-	}
-
-	resolvedRoot, err := filepath.EvalSymlinks(root)
-	if err != nil {
-		return "", fmt.Errorf("resolve root: %w", err)
-	}
-	abs := filepath.Join(resolvedRoot, cleaned)
-	// If the target exists, resolve symlinks on the full path; otherwise resolve
-	// existing parents so a symlink escape in an intermediate segment is caught.
-	resolved, err := evalExistingPrefix(abs)
-	if err != nil {
-		return "", err
-	}
-	rel, err := filepath.Rel(resolvedRoot, resolved)
-	if err != nil {
-		return "", fmt.Errorf("path escapes root")
-	}
-	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return "", fmt.Errorf("path escapes root")
-	}
-	return resolved, nil
-}
-
-func evalExistingPrefix(path string) (string, error) {
-	cur := path
-	var missing []string
-	for {
-		resolved, err := filepath.EvalSymlinks(cur)
-		if err == nil {
-			if len(missing) == 0 {
-				return resolved, nil
-			}
-			return filepath.Join(append([]string{resolved}, reverse(missing)...)...), nil
-		}
-		if !os.IsNotExist(err) {
-			return "", err
-		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return "", fmt.Errorf("resolve path: %w", err)
-		}
-		missing = append(missing, filepath.Base(cur))
-		cur = parent
-	}
-}
-
-func reverse(s []string) []string {
-	out := make([]string, len(s))
-	for i := range s {
-		out[i] = s[len(s)-1-i]
-	}
-	return out
+	return utilities.ResolveUnderRoot(root, relPath)
 }
 
 // IsDeniedSourcePath reports whether a cleaned relative source path hits a denied prefix.
@@ -242,38 +187,28 @@ func IsPlatformDirectory(name string) bool {
 	return ok
 }
 
-// CoreBladeIDs are refused for create/edit/delete (invariant 3).
+// CoreBladeIDs are the codehook blades the package ships and overwrites on every build,
+// so Extend never lists, writes, deletes, seals or restores them (invariant 3). They are
+// the unprotected src/pages/codehooks/ entries of astro-tractstack's inject-files.ts.
 var CoreBladeIDs = map[string]struct{}{
-	"featured-article": {},
-	"list-content":     {},
-	"search-widget":    {},
-	"epinet":           {},
-	"[...hookId]":      {},
+	"featured-article":     {},
+	"list-content":         {},
+	"search-widget":        {},
+	"epinet":               {},
+	"service-list":         {},
+	"shopify-product-grid": {},
+	"youtube-latest":       {},
+	"youtube-live":         {},
+	"youtube-playlist":     {},
+	"youtube-single":       {},
+	"youtube-video-grid":   {},
+	"[...hookId]":          {},
 }
 
 // IsCoreBladeID reports whether id is a core (inject-overwritten) codehook blade.
 func IsCoreBladeID(id string) bool {
 	_, ok := CoreBladeIDs[id]
 	return ok
-}
-
-// SourcePathFlag is the tree flag for a relative source path.
-// Values: "", "protected", "platform".
-func SourcePathFlag(relPath string) string {
-	p := filepath.ToSlash(filepath.Clean(relPath))
-	switch p {
-	case "src/custom/codehooks.ts",
-		"src/custom/HeaderWidget.astro",
-		"src/custom/customHelpers.ts":
-		return "protected"
-	}
-	if p == "src/pages/codehooks/shopify-product-grid.astro" ||
-		p == "src/pages/codehooks/shopify-service-list.astro" ||
-		p == "src/custom/shopify" ||
-		strings.HasPrefix(p, "src/custom/shopify/") {
-		return "platform"
-	}
-	return ""
 }
 
 // IsCoreCodehookBladePath reports whether rel is a core blade under src/pages/codehooks/.

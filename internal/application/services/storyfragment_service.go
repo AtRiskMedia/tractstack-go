@@ -9,7 +9,6 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/entities/content"
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/repositories"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/security"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 )
@@ -25,8 +24,6 @@ type StoryFragmentFullPayload struct {
 // StoryFragmentService orchestrates storyfragment operations with cache-first repository pattern
 type StoryFragmentService struct {
 	logger                *logging.ChanneledLogger
-	perfTracker           *performance.Tracker
-	contentMapService     *ContentMapService
 	sessionBeliefService  *SessionBeliefService
 	beliefRegistryService *BeliefRegistryService
 }
@@ -34,15 +31,11 @@ type StoryFragmentService struct {
 // NewStoryFragmentService creates a new storyfragment service singleton
 func NewStoryFragmentService(
 	logger *logging.ChanneledLogger,
-	perfTracker *performance.Tracker,
-	contentMapService *ContentMapService,
 	sessionBeliefService *SessionBeliefService,
 	beliefRegistryService *BeliefRegistryService,
 ) *StoryFragmentService {
 	return &StoryFragmentService{
 		logger:                logger,
-		perfTracker:           perfTracker,
-		contentMapService:     contentMapService,
 		sessionBeliefService:  sessionBeliefService,
 		beliefRegistryService: beliefRegistryService,
 	}
@@ -51,8 +44,6 @@ func NewStoryFragmentService(
 // GetAllIDs returns all storyfragment IDs for a tenant by leveraging the robust repository.
 func (s *StoryFragmentService) GetAllIDs(tenantCtx *tenant.Context) ([]string, error) {
 	start := time.Now()
-	marker := s.perfTracker.StartOperation("get_all_storyfragment_ids", tenantCtx.TenantID)
-	defer marker.Complete()
 	storyFragmentRepo := tenantCtx.StoryFragmentRepo()
 
 	// The repository's FindAll method is now the cache-aware entry point.
@@ -68,8 +59,7 @@ func (s *StoryFragmentService) GetAllIDs(tenantCtx *tenant.Context) ([]string, e
 	}
 
 	s.logger.Content().Info("Successfully retrieved all storyfragment IDs", "tenantId", tenantCtx.TenantID, "count", len(ids), "duration", time.Since(start))
-	marker.SetSuccess(true)
-	s.logger.Perf().Info("Performance for GetAllStoryFragmentIDs", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true)
+	s.logger.Perf().Info("Performance for GetAllStoryFragmentIDs", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
 
 	return ids, nil
 }
@@ -77,8 +67,6 @@ func (s *StoryFragmentService) GetAllIDs(tenantCtx *tenant.Context) ([]string, e
 // GetByID returns a storyfragment by ID (cache-first via repository)
 func (s *StoryFragmentService) GetByID(tenantCtx *tenant.Context, id string) (*content.StoryFragmentNode, error) {
 	start := time.Now()
-	marker := s.perfTracker.StartOperation("get_storyfragment_by_id", tenantCtx.TenantID)
-	defer marker.Complete()
 	if id == "" {
 		return nil, fmt.Errorf("storyfragment ID cannot be empty")
 	}
@@ -90,8 +78,7 @@ func (s *StoryFragmentService) GetByID(tenantCtx *tenant.Context, id string) (*c
 	}
 
 	s.logger.Content().Info("Successfully retrieved storyfragment by ID", "tenantId", tenantCtx.TenantID, "storyfragmentId", id, "found", storyFragment != nil, "duration", time.Since(start))
-	marker.SetSuccess(true)
-	s.logger.Perf().Info("Performance for GetStoryFragmentByID", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true, "storyFragmentId", id)
+	s.logger.Perf().Info("Performance for GetStoryFragmentByID", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "storyFragmentId", id)
 
 	return storyFragment, nil
 }
@@ -99,8 +86,6 @@ func (s *StoryFragmentService) GetByID(tenantCtx *tenant.Context, id string) (*c
 // GetByIDs returns multiple storyfragments by IDs (cache-first with bulk loading via repository)
 func (s *StoryFragmentService) GetByIDs(tenantCtx *tenant.Context, ids []string) ([]*content.StoryFragmentNode, error) {
 	start := time.Now()
-	marker := s.perfTracker.StartOperation("get_storyfragments_by_ids", tenantCtx.TenantID)
-	defer marker.Complete()
 	if len(ids) == 0 {
 		return []*content.StoryFragmentNode{}, nil
 	}
@@ -112,8 +97,7 @@ func (s *StoryFragmentService) GetByIDs(tenantCtx *tenant.Context, ids []string)
 	}
 
 	s.logger.Content().Info("Successfully retrieved storyfragments by IDs", "tenantId", tenantCtx.TenantID, "requestedCount", len(ids), "foundCount", len(storyFragments), "duration", time.Since(start))
-	marker.SetSuccess(true)
-	s.logger.Perf().Info("Performance for GetStoryFragmentsByIDs", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true, "requestedCount", len(ids))
+	s.logger.Perf().Info("Performance for GetStoryFragmentsByIDs", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "requestedCount", len(ids))
 
 	return storyFragments, nil
 }
@@ -121,8 +105,6 @@ func (s *StoryFragmentService) GetByIDs(tenantCtx *tenant.Context, ids []string)
 // GetBySlug returns a storyfragment by slug (cache-first via repository)
 func (s *StoryFragmentService) GetBySlug(tenantCtx *tenant.Context, slug string) (*content.StoryFragmentNode, error) {
 	start := time.Now()
-	marker := s.perfTracker.StartOperation("get_storyfragment_by_slug", tenantCtx.TenantID)
-	defer marker.Complete()
 	if slug == "" {
 		return nil, fmt.Errorf("storyfragment slug cannot be empty")
 	}
@@ -134,8 +116,7 @@ func (s *StoryFragmentService) GetBySlug(tenantCtx *tenant.Context, slug string)
 	}
 
 	s.logger.Content().Info("Successfully retrieved storyfragment by slug", "tenantId", tenantCtx.TenantID, "slug", slug, "found", storyFragment != nil, "duration", time.Since(start))
-	marker.SetSuccess(true)
-	s.logger.Perf().Info("Performance for GetStoryFragmentBySlug", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true, "slug", slug)
+	s.logger.Perf().Info("Performance for GetStoryFragmentBySlug", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "slug", slug)
 
 	return storyFragment, nil
 }
@@ -143,8 +124,6 @@ func (s *StoryFragmentService) GetBySlug(tenantCtx *tenant.Context, slug string)
 // GetFullPayloadBySlug returns a storyfragment with full editorial payload (cache-first)
 func (s *StoryFragmentService) GetFullPayloadBySlug(tenantCtx *tenant.Context, slug string) (*StoryFragmentFullPayload, error) {
 	start := time.Now()
-	marker := s.perfTracker.StartOperation("get_storyfragment_full_payload", tenantCtx.TenantID)
-	defer marker.Complete()
 	if slug == "" {
 		return nil, fmt.Errorf("storyfragment slug cannot be empty")
 	}
@@ -196,8 +175,7 @@ func (s *StoryFragmentService) GetFullPayloadBySlug(tenantCtx *tenant.Context, s
 	}
 
 	s.logger.Content().Info("Successfully retrieved storyfragment full payload by slug", "tenantId", tenantCtx.TenantID, "slug", slug, "hasMenu", payload.Menu != nil, "hasTractStack", payload.TractStack != nil, "paneCount", len(payload.Panes), "duration", time.Since(start))
-	marker.SetSuccess(true)
-	s.logger.Perf().Info("Performance for GetFullPayloadBySlug", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true, "slug", slug)
+	s.logger.Perf().Info("Performance for GetFullPayloadBySlug", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "slug", slug)
 
 	return payload, nil
 }
@@ -208,8 +186,6 @@ func (s *StoryFragmentService) GetHome(tenantCtx *tenant.Context, sessionID stri
 		return nil, fmt.Errorf("tenant context or configuration is not available")
 	}
 	start := time.Now()
-	marker := s.perfTracker.StartOperation("get_home_storyfragment", tenantCtx.TenantID)
-	defer marker.Complete()
 
 	homeSlug := tenantCtx.Config.BrandConfig.HomeSlug
 	if homeSlug == "" {
@@ -223,14 +199,12 @@ func (s *StoryFragmentService) GetHome(tenantCtx *tenant.Context, sessionID stri
 	}
 
 	// Enrich with metadata (menu, isHome flag, etc.)
-	err = s.EnrichWithMetadata(tenantCtx, storyFragment, sessionID)
-	if err != nil {
-		s.logger.Content().Debug("Failed to enrich home storyfragment metadata", "error", err)
+	if storyFragment != nil {
+		storyFragment = s.EnrichWithMetadata(tenantCtx, storyFragment, sessionID)
 	}
 
 	s.logger.Content().Info("Successfully retrieved home storyfragment", "tenantId", tenantCtx.TenantID, "homeSlug", homeSlug, "found", storyFragment != nil, "duration", time.Since(start))
-	marker.SetSuccess(true)
-	s.logger.Perf().Info("Performance for GetHomeStoryFragment", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true)
+	s.logger.Perf().Info("Performance for GetHomeStoryFragment", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
 
 	return storyFragment, nil
 }
@@ -238,8 +212,6 @@ func (s *StoryFragmentService) GetHome(tenantCtx *tenant.Context, sessionID stri
 // Create creates a new storyfragment
 func (s *StoryFragmentService) Create(tenantCtx *tenant.Context, sf *content.StoryFragmentNode) error {
 	start := time.Now()
-	marker := s.perfTracker.StartOperation("create_storyfragment", tenantCtx.TenantID)
-	defer marker.Complete()
 	if sf.ID == "" {
 		sf.ID = security.GenerateULID()
 	}
@@ -256,93 +228,13 @@ func (s *StoryFragmentService) Create(tenantCtx *tenant.Context, sf *content.Sto
 		return fmt.Errorf("tractstack ID cannot be empty")
 	}
 
-	storyFragmentRepo := tenantCtx.StoryFragmentRepo()
-	err := storyFragmentRepo.Store(tenantCtx.TenantID, sf)
-	if err != nil {
+	if err := tenantCtx.StoryFragmentRepo().StoreWithPanes(tenantCtx.TenantID, sf); err != nil {
 		return fmt.Errorf("failed to create storyfragment %s: %w", sf.ID, err)
 	}
-
-	s.logger.Content().Debug("About to call UpdatePaneRelationships",
-		"storyFragmentId", sf.ID,
-		"paneIDsCount", len(sf.PaneIDs),
-		"paneIDs", sf.PaneIDs)
-
-	// Update pane relationships
-	if err := storyFragmentRepo.UpdatePaneRelationships(tenantCtx.TenantID, sf.ID, sf.PaneIDs); err != nil {
-		return fmt.Errorf("failed to update pane relationships for storyfragment %s: %w", sf.ID, err)
-	}
-
-	if err := s.beliefRegistryService.RebuildForStoryFragment(tenantCtx, sf.ID, sf.PaneIDs); err != nil {
-		s.logger.Content().Error("Failed to rebuild belief registry after storyfragment create",
-			"error", err, "storyFragmentId", sf.ID, "tenantId", tenantCtx.TenantID)
-	}
-
-	// Surgically add the new item to the item cache and the master ID list
-	tenantCtx.CacheManager.SetStoryFragment(tenantCtx.TenantID, sf)
-	tenantCtx.CacheManager.AddStoryFragmentID(tenantCtx.TenantID, sf.ID)
-	if err := s.contentMapService.RefreshContentMap(tenantCtx, tenantCtx.GetCacheManager()); err != nil {
-		s.logger.Content().Error("Failed to refresh content map after storyfragment creation",
-			"error", err, "storyFragmentId", sf.ID, "tenantId", tenantCtx.TenantID)
-	}
+	s.refreshRegistry(tenantCtx, sf.ID)
 
 	s.logger.Content().Info("Successfully created storyfragment", "tenantId", tenantCtx.TenantID, "storyfragmentId", sf.ID, "title", sf.Title, "slug", sf.Slug, "duration", time.Since(start))
-	marker.SetSuccess(true)
-	s.logger.Perf().Info("Performance for CreateStoryFragment", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true, "storyFragmentId", sf.ID)
-
-	return nil
-}
-
-// Update updates an existing storyfragment
-func (s *StoryFragmentService) Update(tenantCtx *tenant.Context, sf *content.StoryFragmentNode) error {
-	start := time.Now()
-	marker := s.perfTracker.StartOperation("update_storyfragment", tenantCtx.TenantID)
-	defer marker.Complete()
-	if sf == nil {
-		return fmt.Errorf("storyfragment cannot be nil")
-	}
-	if sf.ID == "" {
-		return fmt.Errorf("storyfragment ID cannot be empty")
-	}
-	if sf.Title == "" {
-		return fmt.Errorf("storyfragment title cannot be empty")
-	}
-	if sf.Slug == "" {
-		return fmt.Errorf("storyfragment slug cannot be empty")
-	}
-	if sf.TractStackID == "" {
-		return fmt.Errorf("tractstack ID cannot be empty")
-	}
-
-	storyFragmentRepo := tenantCtx.StoryFragmentRepo()
-
-	existing, err := storyFragmentRepo.FindByID(tenantCtx.TenantID, sf.ID)
-	if err != nil {
-		return fmt.Errorf("failed to verify storyfragment %s exists: %w", sf.ID, err)
-	}
-	if existing == nil {
-		return fmt.Errorf("storyfragment %s not found", sf.ID)
-	}
-
-	err = storyFragmentRepo.Update(tenantCtx.TenantID, sf)
-	if err != nil {
-		return fmt.Errorf("failed to update storyfragment %s: %w", sf.ID, err)
-	}
-
-	// Surgically update the item in the item cache. The ID list is not affected.
-	tenantCtx.CacheManager.SetStoryFragment(tenantCtx.TenantID, sf)
-	if err := s.contentMapService.RefreshContentMap(tenantCtx, tenantCtx.GetCacheManager()); err != nil {
-		s.logger.Content().Error("Failed to refresh content map after storyfragment update",
-			"error", err, "storyFragmentId", sf.ID, "tenantId", tenantCtx.TenantID)
-	}
-
-	s.logger.Content().Info("Successfully updated storyfragment", "tenantId", tenantCtx.TenantID, "storyfragmentId", sf.ID, "title", sf.Title, "slug", sf.Slug, "duration", time.Since(start))
-	marker.SetSuccess(true)
-	s.logger.Perf().Info("Performance for UpdateStoryFragment", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true, "storyFragmentId", sf.ID)
-
-	s.logger.Content().Debug("Update service called",
-		"storyFragmentId", sf.ID,
-		"paneIDsCount", len(sf.PaneIDs),
-		"paneIDs", sf.PaneIDs)
+	s.logger.Perf().Info("Performance for CreateStoryFragment", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "storyFragmentId", sf.ID)
 
 	return nil
 }
@@ -350,8 +242,6 @@ func (s *StoryFragmentService) Update(tenantCtx *tenant.Context, sf *content.Sto
 // Delete deletes a storyfragment
 func (s *StoryFragmentService) Delete(tenantCtx *tenant.Context, id string) error {
 	start := time.Now()
-	marker := s.perfTracker.StartOperation("delete_storyfragment", tenantCtx.TenantID)
-	defer marker.Complete()
 	if id == "" {
 		return fmt.Errorf("storyfragment ID cannot be empty")
 	}
@@ -370,28 +260,19 @@ func (s *StoryFragmentService) Delete(tenantCtx *tenant.Context, id string) erro
 	if err != nil {
 		return fmt.Errorf("failed to delete storyfragment %s: %w", id, err)
 	}
-
-	// Surgically remove the single item from the item cache.
-	tenantCtx.CacheManager.InvalidateStoryFragment(tenantCtx.TenantID, id)
-	// Surgically remove the ID from the master ID list.
-	tenantCtx.CacheManager.RemoveStoryFragmentID(tenantCtx.TenantID, id)
-	if err := s.contentMapService.RefreshContentMap(tenantCtx, tenantCtx.GetCacheManager()); err != nil {
-		s.logger.Content().Error("Failed to refresh content map after storyfragment deletion",
-			"error", err, "storyFragmentId", id, "tenantId", tenantCtx.TenantID)
-	}
+	tenantCtx.CacheManager.InvalidateStoryfragmentBeliefRegistry(tenantCtx.TenantID, id)
 
 	s.logger.Content().Info("Successfully deleted storyfragment", "tenantId", tenantCtx.TenantID, "storyfragmentId", id, "duration", time.Since(start))
-	marker.SetSuccess(true)
-	s.logger.Perf().Info("Performance for DeleteStoryFragment", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true, "storyFragmentId", id)
+	s.logger.Perf().Info("Performance for DeleteStoryFragment", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "storyFragmentId", id)
 
 	return nil
 }
 
-// EnrichWithMetadata populates a story fragment node with session-specific context and SEO metadata.
-func (s *StoryFragmentService) EnrichWithMetadata(tenantCtx *tenant.Context, storyFragment *content.StoryFragmentNode, sessionID string) error {
-	if storyFragment == nil {
-		return fmt.Errorf("storyFragment cannot be nil")
-	}
+// EnrichWithMetadata returns a copy of a page with its menu, home flag and code hooks as they
+// are now. The page it is given is the cached one, which all requests share.
+func (s *StoryFragmentService) EnrichWithMetadata(tenantCtx *tenant.Context, cached *content.StoryFragmentNode, sessionID string) *content.StoryFragmentNode {
+	enriched := *cached
+	storyFragment := &enriched
 
 	// 1. Set IsHome flag
 	homeSlug := ""
@@ -404,7 +285,7 @@ func (s *StoryFragmentService) EnrichWithMetadata(tenantCtx *tenant.Context, sto
 	storyFragment.IsHome = (storyFragment.Slug == homeSlug)
 
 	// 2. Load and attach Menu
-	if storyFragment.MenuID != nil && storyFragment.Menu == nil {
+	if storyFragment.MenuID != nil {
 		menuRepo := tenantCtx.MenuRepo()
 		menu, err := menuRepo.FindByID(tenantCtx.TenantID, *storyFragment.MenuID)
 		if err != nil {
@@ -451,14 +332,37 @@ func (s *StoryFragmentService) EnrichWithMetadata(tenantCtx *tenant.Context, sto
 		}
 	}
 
-	return nil
+	return storyFragment
+}
+
+// impressionFromNode reads one stored pane node as an impression for the visitor. A
+// node counts only when it is an impression and its id and four fields are non-empty
+// strings, so a missing or non-string field never reaches the visitor as null.
+func impressionFromNode(paneID string, node map[string]any) (map[string]any, bool) {
+	if nodeType, _ := node["nodeType"].(string); nodeType != "Impression" {
+		return nil, false
+	}
+	if tagName, _ := node["tagName"].(string); tagName != "impression" {
+		return nil, false
+	}
+	impression := map[string]any{
+		"nodeType": "Impression",
+		"tagName":  "impression",
+		"parentId": paneID,
+	}
+	for _, field := range []string{"id", "title", "body", "buttonText", "actionsLisp"} {
+		value, _ := node[field].(string)
+		if value == "" {
+			return nil, false
+		}
+		impression[field] = value
+	}
+	return impression, true
 }
 
 // GetImpressionsByPaneIDs retrieves interaction metrics for a specific set of panes.
 func (s *StoryFragmentService) GetImpressionsByPaneIDs(tenantCtx *tenant.Context, paneIDs []string) ([]map[string]any, error) {
 	start := time.Now()
-	marker := s.perfTracker.StartOperation("get_impressions_by_pane_ids", tenantCtx.TenantID)
-	defer marker.Complete()
 
 	s.logger.Content().Debug("=== IMPRESSIONS DEBUG START ===", "paneIDsCount", len(paneIDs), "paneIDs", paneIDs)
 
@@ -499,73 +403,18 @@ func (s *StoryFragmentService) GetImpressionsByPaneIDs(tenantCtx *tenant.Context
 
 				// Iterate through nodes looking for impressions
 				for j, nodeInterface := range nodesArray {
-					if nodeMap, ok := nodeInterface.(map[string]any); ok {
-						nodeType, hasNodeType := nodeMap["nodeType"]
-						tagName, hasTagName := nodeMap["tagName"]
-
-						s.logger.Content().Debug("Processing node",
-							"paneID", pane.ID,
-							"nodeIndex", j,
-							"hasNodeType", hasNodeType,
-							"nodeType", nodeType,
-							"hasTagName", hasTagName,
-							"tagName", tagName)
-
-						// Check if this node is an impression
-						if nodeType, exists := nodeMap["nodeType"]; exists {
-							if nodeTypeStr, ok := nodeType.(string); ok && nodeTypeStr == "Impression" {
-								if tagName, exists := nodeMap["tagName"]; exists {
-									if tagNameStr, ok := tagName.(string); ok && tagNameStr == "impression" {
-
-										s.logger.Content().Debug("FOUND IMPRESSION NODE!",
-											"paneID", pane.ID,
-											"nodeID", nodeMap["id"],
-											"title", nodeMap["title"],
-											"body", nodeMap["body"],
-											"buttonText", nodeMap["buttonText"],
-											"actionsLisp", nodeMap["actionsLisp"])
-
-										// Create impression object with all required fields
-										impression := map[string]any{
-											"id":          nodeMap["id"],
-											"nodeType":    "Impression",
-											"tagName":     "impression",
-											"parentId":    pane.ID,
-											"title":       nodeMap["title"],
-											"body":        nodeMap["body"],
-											"buttonText":  nodeMap["buttonText"],
-											"actionsLisp": nodeMap["actionsLisp"],
-										}
-
-										// Only add if required fields are present
-										if impression["id"] != "" && impression["title"] != "" &&
-											impression["body"] != "" && impression["buttonText"] != "" &&
-											impression["actionsLisp"] != "" {
-											s.logger.Content().Debug("Adding impression to results", "impressionID", impression["id"])
-											impressions = append(impressions, impression)
-										} else {
-											s.logger.Content().Debug("Skipping incomplete impression",
-												"impressionID", impression["id"],
-												"hasTitle", impression["title"] != "",
-												"hasBody", impression["body"] != "",
-												"hasButtonText", impression["buttonText"] != "",
-												"hasActionsLisp", impression["actionsLisp"] != "")
-										}
-									} else {
-										s.logger.Content().Debug("Node has Impression type but wrong tagName", "paneID", pane.ID, "tagName", tagName)
-									}
-								} else {
-									s.logger.Content().Debug("Node has Impression type but no tagName", "paneID", pane.ID)
-								}
-							} else {
-								s.logger.Content().Debug("Node type not Impression", "paneID", pane.ID, "nodeType", nodeType)
-							}
-						} else {
-							s.logger.Content().Debug("Node has no nodeType field", "paneID", pane.ID)
-						}
-					} else {
+					nodeMap, ok := nodeInterface.(map[string]any)
+					if !ok {
 						s.logger.Content().Debug("Node is not a map", "paneID", pane.ID, "nodeIndex", j, "nodeType", fmt.Sprintf("%T", nodeInterface))
+						continue
 					}
+					impression, ok := impressionFromNode(pane.ID, nodeMap)
+					if !ok {
+						s.logger.Content().Debug("Node is not a complete impression", "paneID", pane.ID, "nodeIndex", j, "nodeType", nodeMap["nodeType"], "tagName", nodeMap["tagName"])
+						continue
+					}
+					s.logger.Content().Debug("Adding impression to results", "paneID", pane.ID, "impressionID", impression["id"])
+					impressions = append(impressions, impression)
 				}
 			} else {
 				s.logger.Content().Debug("Nodes is not an array", "paneID", pane.ID, "nodesType", fmt.Sprintf("%T", nodes))
@@ -585,15 +434,19 @@ func (s *StoryFragmentService) GetImpressionsByPaneIDs(tenantCtx *tenant.Context
 		"finalImpressionCount", len(impressions),
 		"duration", time.Since(start))
 
-	marker.SetSuccess(true)
 	return impressions, nil
+}
+
+// refreshRegistry rebuilds a saved page's belief registry.
+func (s *StoryFragmentService) refreshRegistry(tenantCtx *tenant.Context, id string) {
+	if _, err := s.beliefRegistryService.Refresh(tenantCtx, id); err != nil {
+		s.logger.Content().Error("Failed to rebuild belief registry after a page save", "error", err, "storyFragmentId", id, "tenantId", tenantCtx.TenantID)
+	}
 }
 
 // UpdateComplete updates a storyfragment with complete payload including topics and description
 func (s *StoryFragmentService) UpdateComplete(tenantCtx *tenant.Context, payload *content.StoryFragmentCompletePayload) error {
 	start := time.Now()
-	marker := s.perfTracker.StartOperation("update_storyfragment_complete", tenantCtx.TenantID)
-	defer marker.Complete()
 
 	if payload == nil {
 		return fmt.Errorf("payload cannot be nil")
@@ -622,49 +475,13 @@ func (s *StoryFragmentService) UpdateComplete(tenantCtx *tenant.Context, payload
 		return fmt.Errorf("storyfragment %s not found", payload.ID)
 	}
 
-	// Update base storyfragment first
-	err = storyFragmentRepo.Update(tenantCtx.TenantID, &payload.StoryFragmentNode)
-	if err != nil {
-		return fmt.Errorf("failed to update base storyfragment %s: %w", payload.ID, err)
+	if err := storyFragmentRepo.UpdateComplete(tenantCtx.TenantID, &payload.StoryFragmentNode, payload.Topics, payload.Description); err != nil {
+		return fmt.Errorf("failed to update storyfragment %s: %w", payload.ID, err)
 	}
-
-	// Update pane relationships
-	err = storyFragmentRepo.UpdatePaneRelationships(tenantCtx.TenantID, payload.ID, payload.PaneIDs)
-	if err != nil {
-		return fmt.Errorf("failed to update pane relationships for storyfragment %s: %w", payload.ID, err)
-	}
-
-	if err := s.beliefRegistryService.RebuildForStoryFragment(tenantCtx, payload.ID, payload.PaneIDs); err != nil {
-		s.logger.Content().Error("Failed to rebuild belief registry after storyfragment complete update",
-			"error", err, "storyFragmentId", payload.ID, "tenantId", tenantCtx.TenantID)
-	}
-
-	// Update topics if provided
-	if payload.Topics != nil {
-		err = storyFragmentRepo.UpdateTopics(tenantCtx.TenantID, payload.ID, payload.Topics)
-		if err != nil {
-			return fmt.Errorf("failed to update topics for storyfragment %s: %w", payload.ID, err)
-		}
-	}
-
-	// Update description if provided
-	if payload.Description != nil {
-		err = storyFragmentRepo.UpdateDescription(tenantCtx.TenantID, payload.ID, payload.Description)
-		if err != nil {
-			return fmt.Errorf("failed to update description for storyfragment %s: %w", payload.ID, err)
-		}
-	}
-
-	// Update cache and refresh content map
-	tenantCtx.CacheManager.SetStoryFragment(tenantCtx.TenantID, &payload.StoryFragmentNode)
-	if err := s.contentMapService.RefreshContentMap(tenantCtx, tenantCtx.GetCacheManager()); err != nil {
-		s.logger.Content().Error("Failed to refresh content map after storyfragment complete update",
-			"error", err, "storyFragmentId", payload.ID, "tenantId", tenantCtx.TenantID)
-	}
+	s.refreshRegistry(tenantCtx, payload.ID)
 
 	s.logger.Content().Info("Successfully updated storyfragment complete", "tenantId", tenantCtx.TenantID, "storyfragmentId", payload.ID, "title", payload.Title, "slug", payload.Slug, "duration", time.Since(start))
-	marker.SetSuccess(true)
-	s.logger.Perf().Info("Performance for UpdateStoryFragmentComplete", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true, "storyFragmentId", payload.ID)
+	s.logger.Perf().Info("Performance for UpdateStoryFragmentComplete", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "storyFragmentId", payload.ID)
 
 	return nil
 }

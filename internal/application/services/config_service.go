@@ -2,10 +2,10 @@
 package services
 
 import (
-	"database/sql"
-	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"net/mail"
 	"os"
 	"path/filepath"
@@ -14,11 +14,11 @@ import (
 	"time"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/types"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/media"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/tursoretry"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/security"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/utilities"
 	pkgconfig "github.com/AtRiskMedia/tractstack-go/pkg/config"
 
 	"golang.org/x/crypto/bcrypt"
@@ -26,15 +26,13 @@ import (
 
 // ConfigService handles configuration management operations
 type ConfigService struct {
-	logger      *logging.ChanneledLogger
-	perfTracker *performance.Tracker
+	logger *logging.ChanneledLogger
 }
 
 // NewConfigService creates a new configuration service
-func NewConfigService(logger *logging.ChanneledLogger, perfTracker *performance.Tracker) *ConfigService {
+func NewConfigService(logger *logging.ChanneledLogger) *ConfigService {
 	return &ConfigService{
-		logger:      logger,
-		perfTracker: perfTracker,
+		logger: logger,
 	}
 }
 
@@ -63,12 +61,13 @@ type BrandConfigUpdateRequest struct {
 	GTag     string `json:"GTAG,omitempty"`
 	Socials  string `json:"SOCIALS,omitempty"`
 
-	// Existing Asset URL Fields (when not uploading new)
-	Logo     string `json:"LOGO,omitempty"`
-	Wordmark string `json:"WORDMARK,omitempty"`
-	OG       string `json:"OG,omitempty"`
-	OGLogo   string `json:"OGLOGO,omitempty"`
-	Favicon  string `json:"FAVICON,omitempty"`
+	// Existing Asset URL Fields (when not uploading new). Omitted (nil) keeps the
+	// asset, "" removes it, and any other value must equal the stored one.
+	Logo     *string `json:"LOGO,omitempty"`
+	Wordmark *string `json:"WORDMARK,omitempty"`
+	OG       *string `json:"OG,omitempty"`
+	OGLogo   *string `json:"OGLOGO,omitempty"`
+	Favicon  *string `json:"FAVICON,omitempty"`
 
 	// Base64 Upload Fields (new uploads)
 	LogoBase64     string `json:"LOGO_BASE64,omitempty"`
@@ -88,18 +87,16 @@ type BrandConfigUpdateRequest struct {
 
 	// Shopify booking sub-system
 	Scheduling *types.Scheduling `json:"SCHEDULING,omitempty"`
+
+	// The Shopify page's setup helper; "dismiss" stores false
+	ShowShopifyHelper *bool `json:"SHOW_SHOPIFY_HELPER,omitempty"`
 }
 
-// AdvancedConfigUpdateRequest holds the request structure for advanced config updates
+// AdvancedConfigUpdateRequest is the body of PUT /config/advanced. An omitted or empty
+// field keeps what is stored. The database settings, the main admin's password and the
+// Google OAuth tokens are not part of it: they are set by setup, the account page and
+// the OAuth flow.
 type AdvancedConfigUpdateRequest struct {
-	TursoDatabaseURL        string `json:"turso_database_url,omitempty"`
-	TursoAuthToken          string `json:"turso_auth_token,omitempty"`
-	EmailHost               string `json:"email_host,omitempty"`
-	EmailPort               int    `json:"email_port,omitempty"`
-	EmailUser               string `json:"email_user,omitempty"`
-	EmailPass               string `json:"email_pass,omitempty"`
-	EmailFrom               string `json:"email_from,omitempty"`
-	AdminPassword           string `json:"admin_password,omitempty"`
 	AAIAPIKey               string `json:"aai_api_key,omitempty"`
 	ShopifyStorefrontToken  string `json:"SHOPIFY_STOREFRONT_TOKEN,omitempty"`
 	ShopifyAPISecret        string `json:"SHOPIFY_API_SECRET,omitempty"`
@@ -107,16 +104,27 @@ type AdvancedConfigUpdateRequest struct {
 	ShopifyAPIVersion       string `json:"SHOPIFY_API_VERSION,omitempty"`
 	ShopifyAdminSlug        string `json:"SHOPIFY_ADMIN_SLUG,omitempty"`
 	UserSetupWebhooks       *bool  `json:"USER_SETUP_WEBHOOKS,omitempty"`
+	YouTubePrivacyAccepted  *bool  `json:"YOUTUBE_PRIVACY_ACCEPTED,omitempty"`
 	ResendAPIKey            string `json:"RESEND_API_KEY,omitempty"`
 	GoogleOAuthClientID     string `json:"GOOGLE_OAUTH_CLIENT_ID,omitempty"`
 	GoogleOAuthClientSecret string `json:"GOOGLE_OAUTH_CLIENT_SECRET,omitempty"`
 	GoogleCalendarID        string `json:"GOOGLE_CALENDAR_ID,omitempty"`
-	GoogleAccessToken       string `json:"GOOGLE_ACCESS_TOKEN,omitempty"`
-	GoogleRefreshToken      string `json:"GOOGLE_REFRESH_TOKEN,omitempty"`
-	GoogleTokenExpiry       string `json:"GOOGLE_TOKEN_EXPIRY,omitempty"`
 	BunnyAPIKey             string `json:"BUNNY_API_KEY,omitempty"`
 	BunnyLibraryID          string `json:"BUNNY_LIBRARY_ID,omitempty"`
-	TursoEnabled            *bool  `json:"turso_enabled,omitempty"`
+}
+
+// MainOnlyFieldSet reports whether the request changes a key, a credential or a field
+// that decides where one is sent. Only the main admin may change those.
+func (r *AdvancedConfigUpdateRequest) MainOnlyFieldSet() bool {
+	return r.AAIAPIKey != "" ||
+		r.ShopifyStorefrontToken != "" ||
+		r.ShopifyAPISecret != "" ||
+		r.ShopifyStoreDomain != "" ||
+		r.ResendAPIKey != "" ||
+		r.GoogleOAuthClientID != "" ||
+		r.GoogleOAuthClientSecret != "" ||
+		r.BunnyAPIKey != "" ||
+		r.BunnyLibraryID != ""
 }
 
 // NormalizeBrandSender trims the From email and From name of a brand update and refuses
@@ -137,25 +145,33 @@ func NormalizeBrandSender(request *BrandConfigUpdateRequest) error {
 	return nil
 }
 
-// ProcessBrandConfigUpdate processes brand configuration updates including base64 assets
+var hexColourPattern = regexp.MustCompile("^[a-fA-F0-9]{6}$")
+
+// ErrBrandAssetValue marks a brand asset field whose value is neither empty nor the
+// stored one: stored asset paths are only ever the ones the server wrote.
+var ErrBrandAssetValue = errors.New("must be empty or the stored value")
+
+// ProcessBrandConfigUpdate processes brand configuration updates including base64
+// assets. It also returns the media paths of assets the update replaced or removed;
+// the caller removes them with RemoveBrandAssets once the new config is saved.
 func (c *ConfigService) ProcessBrandConfigUpdate(
 	mediaPath string,
 	request *BrandConfigUpdateRequest,
 	currentConfig *types.BrandConfig,
-) (*types.BrandConfig, error) {
+) (*types.BrandConfig, []string, error) {
 	updatedConfig := *currentConfig
 
 	// Process base64 assets
-	processedConfig, err := c.processBase64Assets(mediaPath, request, &updatedConfig)
+	processedConfig, replaced, err := c.processBase64Assets(mediaPath, request, &updatedConfig)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	// Update custom CSS if brand colors changed
 	colorsChanged := request.BrandColours != "" && request.BrandColours != currentConfig.BrandColours
 	if colorsChanged {
 		if err := c.updateBrandColorsInCustomCSS(mediaPath, request.BrandColours); err != nil {
-			return nil, fmt.Errorf("failed to update brand colors in CSS: %w", err)
+			return nil, nil, fmt.Errorf("failed to update brand colors in CSS: %w", err)
 		}
 	}
 
@@ -187,80 +203,77 @@ func (c *ConfigService) ProcessBrandConfigUpdate(
 		finalConfig.SiteInit = true
 	}
 
-	return finalConfig, nil
+	return finalConfig, replaced, nil
 }
 
-// ProcessAdvancedConfigUpdate processes advanced configuration updates
+// ProcessAdvancedConfigUpdate applies advanced configuration updates to cfg. It is
+// the body of an UpdateAdvanced apply.
 func (c *ConfigService) ProcessAdvancedConfigUpdate(
 	request *AdvancedConfigUpdateRequest,
-	tenantCtx *tenant.Context,
+	cfg *tenant.Config,
 ) error {
-	if request.TursoDatabaseURL != "" {
-		tenantCtx.Config.TursoDatabase = request.TursoDatabaseURL
-	}
-	if request.TursoAuthToken != "" {
-		tenantCtx.Config.TursoToken = request.TursoAuthToken
-	}
-	if request.AdminPassword != "" {
-		hash, err := bcrypt.GenerateFromPassword([]byte(request.AdminPassword), bcrypt.DefaultCost)
-		if err != nil {
-			return fmt.Errorf("failed to hash admin password: %w", err)
-		}
-		tenantCtx.Config.AdminPasswordHash = string(hash)
-	}
 	if request.AAIAPIKey != "" {
-		tenantCtx.Config.AAIAPIKey = request.AAIAPIKey
+		cfg.AAIAPIKey = request.AAIAPIKey
 	}
 	if request.ShopifyStorefrontToken != "" {
-		tenantCtx.Config.ShopifyStorefrontToken = request.ShopifyStorefrontToken
+		cfg.ShopifyStorefrontToken = request.ShopifyStorefrontToken
 	}
 	if request.ShopifyAPISecret != "" {
-		tenantCtx.Config.ShopifyAPISecret = request.ShopifyAPISecret
+		cfg.ShopifyAPISecret = request.ShopifyAPISecret
 	}
 	if request.ShopifyStoreDomain != "" {
-		tenantCtx.Config.ShopifyStoreDomain = request.ShopifyStoreDomain
+		cfg.ShopifyStoreDomain = request.ShopifyStoreDomain
 	}
 	if request.ShopifyAPIVersion != "" {
-		tenantCtx.Config.ShopifyAPIVersion = request.ShopifyAPIVersion
+		cfg.ShopifyAPIVersion = request.ShopifyAPIVersion
+	}
+	if request.ShopifyAdminSlug != "" {
+		cfg.ShopifyAdminSlug = request.ShopifyAdminSlug
+	}
+	if request.UserSetupWebhooks != nil {
+		cfg.UserSetupWebhooks = *request.UserSetupWebhooks
+	}
+	// The acceptance cannot be withdrawn while a channel is stored; Disconnect YouTube
+	// clears it together with everything else.
+	if request.YouTubePrivacyAccepted != nil && cfg.YouTubeChannelID == "" {
+		cfg.YouTubePrivacyAccepted = *request.YouTubePrivacyAccepted
 	}
 	if request.ResendAPIKey != "" {
-		tenantCtx.Config.ResendAPIKey = request.ResendAPIKey
+		cfg.ResendAPIKey = request.ResendAPIKey
 	}
 	if request.GoogleOAuthClientID != "" {
-		tenantCtx.Config.GoogleOAuthClientID = request.GoogleOAuthClientID
+		cfg.GoogleOAuthClientID = request.GoogleOAuthClientID
 	}
 	if request.GoogleOAuthClientSecret != "" {
-		tenantCtx.Config.GoogleOAuthClientSecret = request.GoogleOAuthClientSecret
+		cfg.GoogleOAuthClientSecret = request.GoogleOAuthClientSecret
 	}
 	if request.GoogleCalendarID != "" {
-		tenantCtx.Config.GoogleCalendarID = request.GoogleCalendarID
-	}
-	if request.GoogleAccessToken != "" {
-		tenantCtx.Config.GoogleAccessToken = request.GoogleAccessToken
-	}
-	if request.GoogleRefreshToken != "" {
-		tenantCtx.Config.GoogleRefreshToken = request.GoogleRefreshToken
-	}
-	if request.GoogleTokenExpiry != "" {
-		tenantCtx.Config.GoogleTokenExpiry = request.GoogleTokenExpiry
+		cfg.GoogleCalendarID = request.GoogleCalendarID
 	}
 	if request.BunnyAPIKey != "" {
-		tenantCtx.Config.BunnyAPIKey = request.BunnyAPIKey
+		cfg.BunnyAPIKey = request.BunnyAPIKey
 	}
 	if request.BunnyLibraryID != "" {
-		tenantCtx.Config.BunnyLibraryID = request.BunnyLibraryID
-	}
-	if request.TursoEnabled != nil {
-		tenantCtx.Config.TursoEnabled = *request.TursoEnabled
+		cfg.BunnyLibraryID = request.BunnyLibraryID
 	}
 	return nil
 }
 
+// SetMainAdminPassword stores the bcrypt hash of the main admin's new password in cfg.
+// It is the body of an UpdateAdvanced apply; the caller has checked the password.
+func (c *ConfigService) SetMainAdminPassword(cfg *tenant.Config, password string) error {
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	if err != nil {
+		return fmt.Errorf("failed to hash admin password: %w", err)
+	}
+	cfg.AdminPasswordHash = string(hash)
+	return nil
+}
+
 // EnsureAAIWebhookSecret creates the secret AssemblyAI sends back on its webhook, once,
-// when the tenant has a Bunny library and no secret yet. It only changes the in-memory
-// config; the caller saves it with SaveAdvancedConfig. No endpoint returns the secret.
-func (c *ConfigService) EnsureAAIWebhookSecret(tenantCtx *tenant.Context) error {
-	cfg := tenantCtx.Config
+// when the tenant has a Bunny library and no secret yet. It is the body of an
+// UpdateAdvanced apply. No endpoint returns the secret.
+func (c *ConfigService) EnsureAAIWebhookSecret(cfg *tenant.Config) error {
 	if cfg.AAIWebhookSecret != "" {
 		return nil
 	}
@@ -275,42 +288,24 @@ func (c *ConfigService) EnsureAAIWebhookSecret(tenantCtx *tenant.Context) error 
 	return nil
 }
 
-// TestTursoConnection tests connectivity to a Turso database
-func (c *ConfigService) TestTursoConnection(databaseURL, authToken string) error {
-	if databaseURL == "" || authToken == "" {
-		return fmt.Errorf("database URL and auth token are required")
-	}
-
-	// Create connection string
-	connectionString := fmt.Sprintf("%s?authToken=%s", databaseURL, authToken)
-
-	// Test connection
-	db, err := sql.Open(tursoretry.DriverName, connectionString)
-	if err != nil {
-		return fmt.Errorf("failed to open database connection: %w", err)
-	}
-	defer func() {
-		if err := db.Close(); err != nil {
-			c.logger.Database().Error("Failed to close Turso connection test", "error", err)
-		}
-	}()
-
-	// Test with simple query
-	var result int
-	err = db.QueryRow("SELECT 1").Scan(&result)
-	if err != nil {
-		return fmt.Errorf("connection test failed: %w", err)
-	}
-
-	if result != 1 {
-		return fmt.Errorf("unexpected test result: %d", result)
-	}
-
-	return nil
+// UpdateAdvanced changes the tenant's env.json settings through Context.UpdateConfig:
+// apply runs on a copy of the published config, the copy is written whole to env.json,
+// and only then published. It returns the stored config.
+func (c *ConfigService) UpdateAdvanced(tenantCtx *tenant.Context, apply func(*tenant.Config) error) (*tenant.Config, error) {
+	return tenantCtx.UpdateConfig(apply, c.saveAdvancedConfig)
 }
 
-// SaveBrandConfig saves brand configuration to disk
-func (c *ConfigService) SaveBrandConfig(tenantID string, config *types.BrandConfig) error {
+// UpdateBrand changes the tenant's brand config through Context.UpdateConfig: apply
+// sets the copy's BrandConfig, which is written to brand.json, knownResources.json and
+// designLibrary.json, and only then published. It returns the stored config.
+func (c *ConfigService) UpdateBrand(tenantCtx *tenant.Context, apply func(*tenant.Config) error) (*tenant.Config, error) {
+	return tenantCtx.UpdateConfig(apply, func(cfg *tenant.Config) error {
+		return c.saveBrandConfig(cfg.TenantID, cfg.BrandConfig)
+	})
+}
+
+// saveBrandConfig saves brand configuration to disk. Callers go through UpdateBrand.
+func (c *ConfigService) saveBrandConfig(tenantID string, config *types.BrandConfig) error {
 	configPath := filepath.Join(pkgconfig.BackendPath, "config", tenantID)
 
 	// Ensure config directory exists
@@ -340,16 +335,16 @@ func (c *ConfigService) SaveBrandConfig(tenantID string, config *types.BrandConf
 		return fmt.Errorf("failed to marshal brand config: %w", err)
 	}
 
-	if err := os.WriteFile(brandPath, data, 0o644); err != nil {
+	if err := utilities.WriteFileAtomic(brandPath, data, 0o644); err != nil {
 		return fmt.Errorf("failed to write brand config: %w", err)
 	}
 
 	return nil
 }
 
-// SaveAdvancedConfig saves advanced configuration to disk
-func (c *ConfigService) SaveAdvancedConfig(tenantCtx *tenant.Context) error {
-	configPath := filepath.Join(pkgconfig.BackendPath, "config", tenantCtx.Config.TenantID, "env.json")
+// saveAdvancedConfig writes cfg whole to env.json. Callers go through UpdateAdvanced.
+func (c *ConfigService) saveAdvancedConfig(cfg *tenant.Config) error {
+	configPath := filepath.Join(pkgconfig.BackendPath, "config", cfg.TenantID, "env.json")
 
 	// Ensure config directory exists
 	if err := os.MkdirAll(filepath.Dir(configPath), 0o755); err != nil {
@@ -358,57 +353,57 @@ func (c *ConfigService) SaveAdvancedConfig(tenantCtx *tenant.Context) error {
 
 	// This matches the legacy pattern and prevents accidental exposure of computed fields
 	configData := map[string]any{
-		"TURSO_DATABASE_URL":                  tenantCtx.Config.TursoDatabase,
-		"TURSO_AUTH_TOKEN":                    tenantCtx.Config.TursoToken,
-		"ADMIN_PASSWORD_HASH":                 tenantCtx.Config.AdminPasswordHash,
-		"AAI_API_KEY":                         tenantCtx.Config.AAIAPIKey,
-		"AAI_WEBHOOK_SECRET":                  tenantCtx.Config.AAIWebhookSecret,
-		"JWT_SECRET":                          tenantCtx.Config.JWTSecret,
-		"AES_KEY":                             tenantCtx.Config.AESKey,
-		"TURSO_ENABLED":                       tenantCtx.Config.TursoEnabled,
-		"SHOPIFY_STOREFRONT_TOKEN":            tenantCtx.Config.ShopifyStorefrontToken,
-		"SHOPIFY_API_SECRET":                  tenantCtx.Config.ShopifyAPISecret,
-		"SHOPIFY_STORE_DOMAIN":                tenantCtx.Config.ShopifyStoreDomain,
-		"SHOPIFY_API_VERSION":                 tenantCtx.Config.ShopifyAPIVersion,
-		"SHOPIFY_ADMIN_SLUG":                  tenantCtx.Config.ShopifyAdminSlug,
-		"USER_SETUP_WEBHOOKS":                 tenantCtx.Config.UserSetupWebhooks,
-		"RESEND_API_KEY":                      tenantCtx.Config.ResendAPIKey,
-		"GOOGLE_OAUTH_CLIENT_ID":              tenantCtx.Config.GoogleOAuthClientID,
-		"GOOGLE_OAUTH_CLIENT_SECRET":          tenantCtx.Config.GoogleOAuthClientSecret,
-		"GOOGLE_CALENDAR_ID":                  tenantCtx.Config.GoogleCalendarID,
-		"GOOGLE_ACCESS_TOKEN":                 tenantCtx.Config.GoogleAccessToken,
-		"GOOGLE_REFRESH_TOKEN":                tenantCtx.Config.GoogleRefreshToken,
-		"GOOGLE_TOKEN_EXPIRY":                 tenantCtx.Config.GoogleTokenExpiry,
-		"YOUTUBE_ACCESS_TOKEN":                tenantCtx.Config.YouTubeAccessToken,
-		"YOUTUBE_REFRESH_TOKEN":               tenantCtx.Config.YouTubeRefreshToken,
-		"YOUTUBE_TOKEN_EXPIRY":                tenantCtx.Config.YouTubeTokenExpiry,
-		"YOUTUBE_CHANNEL_ID":                  tenantCtx.Config.YouTubeChannelID,
-		"YOUTUBE_UPLOADS_PLAYLIST_ID":         tenantCtx.Config.YouTubeUploadsPlaylist,
-		"YOUTUBE_CHANNEL_TITLE":               tenantCtx.Config.YouTubeChannelTitle,
-		"YOUTUBE_CHANNEL_AVATAR":              tenantCtx.Config.YouTubeChannelAvatar,
-		"YOUTUBE_PRIVACY_ACCEPTED":            tenantCtx.Config.YouTubePrivacyAccepted,
-		"YOUTUBE_DISCONNECTED_AT":             tenantCtx.Config.YouTubeDisconnectedAt,
-		"YOUTUBE_HUB_SECRET":                  tenantCtx.Config.YouTubeHubSecret,
-		"YOUTUBE_WEBHOOK_BASE":                tenantCtx.Config.YouTubeWebhookBase,
-		"YOUTUBE_WEBSUB_EXPIRES_AT":           tenantCtx.Config.YouTubeWebSubExpiresAt,
-		"YOUTUBE_WEBSUB_LAST_NOTIFICATION_AT": tenantCtx.Config.YouTubeWebSubLastNotice,
-		"YOUTUBE_AUTO_IMPORT":                 tenantCtx.Config.YouTubeAutoImport,
-		"YOUTUBE_AUTO_IMPORT_GROUP":           tenantCtx.Config.YouTubeAutoImportGroup,
-		"YOUTUBE_TRACK_BROADCASTS":            tenantCtx.Config.YouTubeTrackBroadcasts,
-		"BUNNY_API_KEY":                       tenantCtx.Config.BunnyAPIKey,
-		"BUNNY_LIBRARY_ID":                    tenantCtx.Config.BunnyLibraryID,
-		"BUNNY_LIBRARY_NAME":                  tenantCtx.Config.BunnyLibraryName,
-		"BUNNY_LIBRARY_API_KEY":               tenantCtx.Config.BunnyLibraryAPIKey,
-		"BUNNY_READONLY_API_KEY":              tenantCtx.Config.BunnyReadOnlyAPIKey,
-		"BUNNY_CDN_HOSTNAME":                  tenantCtx.Config.BunnyCDNHostname,
-		"ENABLE_STORE":                        tenantCtx.Config.EnableStore,
-		"ENABLE_BOOKINGS":                     tenantCtx.Config.EnableBookings,
-		"ENABLE_VIDEO":                        tenantCtx.Config.EnableVideo,
-		"ENABLE_YOUTUBE":                      tenantCtx.Config.EnableYouTube,
+		"TURSO_DATABASE_URL":                  cfg.TursoDatabase,
+		"TURSO_AUTH_TOKEN":                    cfg.TursoToken,
+		"ADMIN_PASSWORD_HASH":                 cfg.AdminPasswordHash,
+		"AAI_API_KEY":                         cfg.AAIAPIKey,
+		"AAI_WEBHOOK_SECRET":                  cfg.AAIWebhookSecret,
+		"JWT_SECRET":                          cfg.JWTSecret,
+		"AES_KEY":                             cfg.AESKey,
+		"TURSO_ENABLED":                       cfg.TursoEnabled,
+		"SHOPIFY_STOREFRONT_TOKEN":            cfg.ShopifyStorefrontToken,
+		"SHOPIFY_API_SECRET":                  cfg.ShopifyAPISecret,
+		"SHOPIFY_STORE_DOMAIN":                cfg.ShopifyStoreDomain,
+		"SHOPIFY_API_VERSION":                 cfg.ShopifyAPIVersion,
+		"SHOPIFY_ADMIN_SLUG":                  cfg.ShopifyAdminSlug,
+		"USER_SETUP_WEBHOOKS":                 cfg.UserSetupWebhooks,
+		"RESEND_API_KEY":                      cfg.ResendAPIKey,
+		"GOOGLE_OAUTH_CLIENT_ID":              cfg.GoogleOAuthClientID,
+		"GOOGLE_OAUTH_CLIENT_SECRET":          cfg.GoogleOAuthClientSecret,
+		"GOOGLE_CALENDAR_ID":                  cfg.GoogleCalendarID,
+		"GOOGLE_ACCESS_TOKEN":                 cfg.GoogleAccessToken,
+		"GOOGLE_REFRESH_TOKEN":                cfg.GoogleRefreshToken,
+		"GOOGLE_TOKEN_EXPIRY":                 cfg.GoogleTokenExpiry,
+		"YOUTUBE_ACCESS_TOKEN":                cfg.YouTubeAccessToken,
+		"YOUTUBE_REFRESH_TOKEN":               cfg.YouTubeRefreshToken,
+		"YOUTUBE_TOKEN_EXPIRY":                cfg.YouTubeTokenExpiry,
+		"YOUTUBE_CHANNEL_ID":                  cfg.YouTubeChannelID,
+		"YOUTUBE_UPLOADS_PLAYLIST_ID":         cfg.YouTubeUploadsPlaylist,
+		"YOUTUBE_CHANNEL_TITLE":               cfg.YouTubeChannelTitle,
+		"YOUTUBE_CHANNEL_AVATAR":              cfg.YouTubeChannelAvatar,
+		"YOUTUBE_PRIVACY_ACCEPTED":            cfg.YouTubePrivacyAccepted,
+		"YOUTUBE_DISCONNECTED_AT":             cfg.YouTubeDisconnectedAt,
+		"YOUTUBE_HUB_SECRET":                  cfg.YouTubeHubSecret,
+		"YOUTUBE_WEBHOOK_BASE":                cfg.YouTubeWebhookBase,
+		"YOUTUBE_WEBSUB_EXPIRES_AT":           cfg.YouTubeWebSubExpiresAt,
+		"YOUTUBE_WEBSUB_LAST_NOTIFICATION_AT": cfg.YouTubeWebSubLastNotice,
+		"YOUTUBE_AUTO_IMPORT":                 cfg.YouTubeAutoImport,
+		"YOUTUBE_AUTO_IMPORT_GROUP":           cfg.YouTubeAutoImportGroup,
+		"YOUTUBE_TRACK_BROADCASTS":            cfg.YouTubeTrackBroadcasts,
+		"BUNNY_API_KEY":                       cfg.BunnyAPIKey,
+		"BUNNY_LIBRARY_ID":                    cfg.BunnyLibraryID,
+		"BUNNY_LIBRARY_NAME":                  cfg.BunnyLibraryName,
+		"BUNNY_LIBRARY_API_KEY":               cfg.BunnyLibraryAPIKey,
+		"BUNNY_READONLY_API_KEY":              cfg.BunnyReadOnlyAPIKey,
+		"BUNNY_CDN_HOSTNAME":                  cfg.BunnyCDNHostname,
+		"ENABLE_STORE":                        cfg.EnableStore,
+		"ENABLE_BOOKINGS":                     cfg.EnableBookings,
+		"ENABLE_VIDEO":                        cfg.EnableVideo,
+		"ENABLE_YOUTUBE":                      cfg.EnableYouTube,
 	}
 	// HYDRATION_TOKEN is loaded with omitempty, so it is only written while it is set.
-	if tenantCtx.Config.HydrationToken != "" {
-		configData["HYDRATION_TOKEN"] = tenantCtx.Config.HydrationToken
+	if cfg.HydrationToken != "" {
+		configData["HYDRATION_TOKEN"] = cfg.HydrationToken
 	}
 
 	data, err := json.MarshalIndent(configData, "", "  ")
@@ -416,7 +411,7 @@ func (c *ConfigService) SaveAdvancedConfig(tenantCtx *tenant.Context) error {
 		return fmt.Errorf("failed to marshal config: %w", err)
 	}
 
-	if err := os.WriteFile(configPath, data, 0o600); err != nil {
+	if err := utilities.WriteFileAtomic(configPath, data, 0o600); err != nil {
 		return fmt.Errorf("failed to write config: %w", err)
 	}
 
@@ -425,215 +420,107 @@ func (c *ConfigService) SaveAdvancedConfig(tenantCtx *tenant.Context) error {
 
 // Private helper methods
 
-func (c *ConfigService) processBase64Assets(mediaPath string, request *BrandConfigUpdateRequest, currentConfig *types.BrandConfig) (*types.BrandConfig, error) {
+// brandAsset is one of the five brand asset fields of an update.
+type brandAsset struct {
+	key      string  // JSON name, for errors
+	value    *string // the URL field: nil keeps, "" removes, else must equal current
+	upload   string  // the base64 twin
+	current  *string // the field in the config being built
+	filename func(ext string) string
+	versions bool // OG and OG logo: a new upload bumps STYLES_VER
+	mime     string
+	raw      []byte
+}
+
+// processBase64Assets applies the five asset fields to the config. It checks every
+// URL field and every upload (media.ParseImageDataURL) before writing anything, writes
+// the uploads (an SVG sanitised, whichever field it is), and returns the media paths
+// of the assets they replaced (unless the same path was written) and of the assets set
+// to "". Nothing is removed here: the caller removes them once the config is saved.
+func (c *ConfigService) processBase64Assets(mediaPath string, request *BrandConfigUpdateRequest, currentConfig *types.BrandConfig) (*types.BrandConfig, []string, error) {
 	config := *currentConfig
 
-	if err := os.MkdirAll(filepath.Join(mediaPath, "images/brand"), 0o755); err != nil {
-		return nil, fmt.Errorf("failed to create media directory: %w", err)
+	newVersion := time.Now().Unix()
+	assets := []*brandAsset{
+		{key: "LOGO", value: request.Logo, upload: request.LogoBase64, current: &config.Logo,
+			filename: func(ext string) string { return "logo." + ext }},
+		{key: "WORDMARK", value: request.Wordmark, upload: request.WordmarkBase64, current: &config.Wordmark,
+			filename: func(ext string) string { return "wordmark." + ext }},
+		{key: "FAVICON", value: request.Favicon, upload: request.FaviconBase64, current: &config.Favicon,
+			filename: func(ext string) string { return "favicon." + ext }},
+		{key: "OG", value: request.OG, upload: request.OGBase64, current: &config.OG, versions: true,
+			filename: func(ext string) string { return fmt.Sprintf("og-v%d.%s", newVersion, ext) }},
+		{key: "OGLOGO", value: request.OGLogo, upload: request.OGLogoBase64, current: &config.OGLogo, versions: true,
+			filename: func(ext string) string { return fmt.Sprintf("oglogo-v%d.%s", newVersion, ext) }},
 	}
 
-	// Logo processing
-	if request.LogoBase64 == "" && request.Logo == "" {
-		// Remove file
-		if config.Logo != "" {
-			oldPath := filepath.Join(mediaPath, strings.TrimPrefix(config.Logo, "/media/"))
-			go func() { _ = os.Remove(oldPath) }()
-		}
-		config.Logo = ""
-	} else if request.LogoBase64 != "" {
-		// Add file (remove old if exists)
-		if config.Logo != "" {
-			oldPath := filepath.Join(mediaPath, strings.TrimPrefix(config.Logo, "/media/"))
-			go func() { _ = os.Remove(oldPath) }()
-		}
-		filename := "logo" + c.getExtensionFromBase64(request.LogoBase64)
-		targetDir := filepath.Join(mediaPath, "images/brand")
-
-		if strings.Contains(request.LogoBase64, "data:image/svg+xml") {
-			relativePath, err := c.processSVG(request.LogoBase64, filename, targetDir)
+	// Check every URL field and every upload before writing anything.
+	for _, asset := range assets {
+		if asset.upload != "" {
+			mime, raw, err := media.ParseImageDataURL(asset.upload)
 			if err != nil {
-				return nil, fmt.Errorf("failed to process logo SVG: %w", err)
+				return nil, nil, fmt.Errorf("%s: %w", asset.key, err)
 			}
-			config.Logo = relativePath
-		} else {
-			relativePath, err := c.processBinaryImage(request.LogoBase64, filename, targetDir)
-			if err != nil {
-				return nil, fmt.Errorf("failed to process logo: %w", err)
+			asset.mime, asset.raw = mime, raw
+			continue
+		}
+		if asset.value != nil && *asset.value != "" && *asset.value != *asset.current {
+			return nil, nil, fmt.Errorf("%s %w", asset.key, ErrBrandAssetValue)
+		}
+	}
+
+	targetDir := filepath.Join(mediaPath, "images/brand")
+	if err := os.MkdirAll(targetDir, 0o755); err != nil {
+		return nil, nil, fmt.Errorf("failed to create media directory: %w", err)
+	}
+
+	var replaced []string
+	for _, asset := range assets {
+		old := *asset.current
+		switch {
+		case asset.upload != "":
+			filename := asset.filename(media.ExtensionForMIME(asset.mime))
+			if _, err := media.WriteImageFile(targetDir, filename, asset.mime, asset.raw); err != nil {
+				return nil, nil, fmt.Errorf("failed to process %s: %w", asset.key, err)
 			}
-			config.Logo = relativePath
-		}
-	}
-
-	// Wordmark processing
-	if request.WordmarkBase64 == "" && request.Wordmark == "" {
-		// Remove file
-		if config.Wordmark != "" {
-			oldPath := filepath.Join(mediaPath, strings.TrimPrefix(config.Wordmark, "/media/"))
-			go func() { _ = os.Remove(oldPath) }()
-		}
-		config.Wordmark = ""
-	} else if request.WordmarkBase64 != "" {
-		// Add file (remove old if exists)
-		if config.Wordmark != "" {
-			oldPath := filepath.Join(mediaPath, strings.TrimPrefix(config.Wordmark, "/media/"))
-			go func() { _ = os.Remove(oldPath) }()
-		}
-		filename := "wordmark" + c.getExtensionFromBase64(request.WordmarkBase64)
-		targetDir := filepath.Join(mediaPath, "images/brand")
-
-		if strings.Contains(request.WordmarkBase64, "data:image/svg+xml") {
-			relativePath, err := c.processSVG(request.WordmarkBase64, filename, targetDir)
-			if err != nil {
-				return nil, fmt.Errorf("failed to process wordmark SVG: %w", err)
+			relativePath := "/media/" + filepath.ToSlash(filepath.Join("images/brand", filename))
+			*asset.current = relativePath
+			if asset.versions {
+				config.StylesVer = newVersion
 			}
-			config.Wordmark = relativePath
-		} else {
-			relativePath, err := c.processBinaryImage(request.WordmarkBase64, filename, targetDir)
-			if err != nil {
-				return nil, fmt.Errorf("failed to process wordmark: %w", err)
+			// The old file goes unless the upload was written over it (same name and
+			// extension).
+			if old != "" && old != relativePath {
+				replaced = append(replaced, old)
 			}
-			config.Wordmark = relativePath
+		case asset.value != nil && *asset.value == "":
+			*asset.current = ""
+			if old != "" {
+				replaced = append(replaced, old)
+			}
 		}
 	}
 
-	// Favicon processing
-	if request.FaviconBase64 == "" && request.Favicon == "" {
-		// Remove file
-		if config.Favicon != "" {
-			oldPath := filepath.Join(mediaPath, strings.TrimPrefix(config.Favicon, "/media/"))
-			go func() { _ = os.Remove(oldPath) }()
-		}
-		config.Favicon = ""
-	} else if request.FaviconBase64 != "" {
-		// Add file (remove old if exists)
-		if config.Favicon != "" {
-			oldPath := filepath.Join(mediaPath, strings.TrimPrefix(config.Favicon, "/media/"))
-			go func() { _ = os.Remove(oldPath) }()
-		}
-		filename := "favicon" + c.getExtensionFromBase64(request.FaviconBase64)
-		targetDir := filepath.Join(mediaPath, "images/brand")
-
-		relativePath, err := c.processBinaryImage(request.FaviconBase64, filename, targetDir)
-		if err != nil {
-			return nil, fmt.Errorf("failed to process favicon: %w", err)
-		}
-		config.Favicon = relativePath
-	}
-
-	// OG Image processing
-	if request.OGBase64 == "" && request.OG == "" {
-		// Remove file
-		if config.OG != "" {
-			oldPath := filepath.Join(mediaPath, strings.TrimPrefix(config.OG, "/media/"))
-			go func() { _ = os.Remove(oldPath) }()
-		}
-		config.OG = ""
-	} else if request.OGBase64 != "" {
-		// Add file (remove old if exists)
-		if config.OG != "" {
-			oldPath := filepath.Join(mediaPath, strings.TrimPrefix(config.OG, "/media/"))
-			go func() { _ = os.Remove(oldPath) }()
-		}
-		newVersion := time.Now().Unix()
-		filename := fmt.Sprintf("og-v%d%s", newVersion, c.getExtensionFromBase64(request.OGBase64))
-		targetDir := filepath.Join(mediaPath, "images/brand")
-
-		relativePath, err := c.processBinaryImage(request.OGBase64, filename, targetDir)
-		if err != nil {
-			return nil, fmt.Errorf("failed to process OG image: %w", err)
-		}
-		config.OG = relativePath
-		config.StylesVer = newVersion
-	}
-
-	// OG Logo processing
-	if request.OGLogoBase64 == "" && request.OGLogo == "" {
-		// Remove file
-		if config.OGLogo != "" {
-			oldPath := filepath.Join(mediaPath, strings.TrimPrefix(config.OGLogo, "/media/"))
-			go func() { _ = os.Remove(oldPath) }()
-		}
-		config.OGLogo = ""
-	} else if request.OGLogoBase64 != "" {
-		// Add file (remove old if exists)
-		if config.OGLogo != "" {
-			oldPath := filepath.Join(mediaPath, strings.TrimPrefix(config.OGLogo, "/media/"))
-			go func() { _ = os.Remove(oldPath) }()
-		}
-		newVersion := time.Now().Unix()
-		filename := fmt.Sprintf("oglogo-v%d%s", newVersion, c.getExtensionFromBase64(request.OGLogoBase64))
-		targetDir := filepath.Join(mediaPath, "images/brand")
-
-		relativePath, err := c.processBinaryImage(request.OGLogoBase64, filename, targetDir)
-		if err != nil {
-			return nil, fmt.Errorf("failed to process OG logo: %w", err)
-		}
-		config.OGLogo = relativePath
-		config.StylesVer = newVersion
-	}
-
-	return &config, nil
+	return &config, replaced, nil
 }
 
-func (c *ConfigService) getExtensionFromBase64(data string) string {
-	switch {
-	case strings.Contains(data, "data:image/svg+xml"):
-		return ".svg"
-	case strings.Contains(data, "data:image/png"):
-		return ".png"
-	case strings.Contains(data, "data:image/jpeg") || strings.Contains(data, "data:image/jpg"):
-		return ".jpg"
-	case strings.Contains(data, "data:image/x-icon") || strings.Contains(data, "data:image/vnd.microsoft.icon"):
-		return ".ico"
-	case strings.Contains(data, "data:image/webp"):
-		return ".webp"
-	default:
-		return ".png" // Fallback
+// RemoveBrandAssets deletes brand asset files that a saved update replaced or removed.
+// Each media path must lie under images/brand of mediaPath; anything else is left in
+// place and logged. A file already gone counts as removed; any other failure is
+// logged at Warn.
+func (c *ConfigService) RemoveBrandAssets(mediaPath string, mediaURLs []string) {
+	for _, mediaURL := range mediaURLs {
+		path, err := utilities.ResolveMediaURL(mediaPath, mediaURL, "images/brand")
+		if err != nil {
+			if !errors.Is(err, fs.ErrNotExist) {
+				c.logger.Content().Warn("Refused to remove brand asset outside the brand images directory", "path", mediaURL, "error", err)
+			}
+			continue
+		}
+		if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			c.logger.Content().Warn("Failed to remove old brand asset", "path", path, "error", err)
+		}
 	}
-}
-
-func (c *ConfigService) processSVG(data, filename, targetDir string) (string, error) {
-	svgPattern := regexp.MustCompile(`^data:image/svg\+xml;base64,`)
-	if !svgPattern.MatchString(data) {
-		return "", fmt.Errorf("invalid SVG base64 format")
-	}
-
-	// Strip prefix and decode
-	b64Data := svgPattern.ReplaceAllString(data, "")
-	decoded, err := base64.StdEncoding.DecodeString(b64Data)
-	if err != nil {
-		return "", fmt.Errorf("failed to decode base64: %w", err)
-	}
-
-	// Write as UTF-8 text
-	fullPath := filepath.Join(targetDir, filename)
-	if err := os.WriteFile(fullPath, decoded, 0o644); err != nil {
-		return "", fmt.Errorf("failed to write SVG file: %w", err)
-	}
-
-	return "/media/" + filepath.Join("images/brand", filename), nil
-}
-
-func (c *ConfigService) processBinaryImage(data, filename, targetDir string) (string, error) {
-	binaryPattern := regexp.MustCompile(`^data:image/[^;]+;base64,`)
-	if !binaryPattern.MatchString(data) {
-		return "", fmt.Errorf("invalid binary image base64 format")
-	}
-
-	// Strip prefix and decode
-	b64Data := binaryPattern.ReplaceAllString(data, "")
-	decoded, err := base64.StdEncoding.DecodeString(b64Data)
-	if err != nil {
-		return "", fmt.Errorf("failed to decode base64: %w", err)
-	}
-
-	// Write as binary
-	fullPath := filepath.Join(targetDir, filename)
-	if err := os.WriteFile(fullPath, decoded, 0o644); err != nil {
-		return "", fmt.Errorf("failed to write binary file: %w", err)
-	}
-
-	return "/media/" + filepath.Join("images/brand", filename), nil
 }
 
 func (c *ConfigService) updateBrandConfigFields(config *types.BrandConfig, request *BrandConfigUpdateRequest) *types.BrandConfig {
@@ -688,28 +575,15 @@ func (c *ConfigService) updateBrandConfigFields(config *types.BrandConfig, reque
 		config.Socials = request.Socials
 	}
 
-	// Handle asset URLs only when not uploading new files (strings protected with != "")
-	if request.Logo != "" && request.LogoBase64 == "" {
-		config.Logo = request.Logo
-	}
-	if request.Wordmark != "" && request.WordmarkBase64 == "" {
-		config.Wordmark = request.Wordmark
-	}
-	if request.OG != "" && request.OGBase64 == "" {
-		config.OG = request.OG
-	}
-	if request.OGLogo != "" && request.OGLogoBase64 == "" {
-		config.OGLogo = request.OGLogo
-	}
-	if request.Favicon != "" && request.FaviconBase64 == "" {
-		config.Favicon = request.Favicon
-	}
+	// The five asset fields are applied by processBase64Assets.
 
-	if request.SiteInit != nil {
-		config.SiteInit = *request.SiteInit
-	}
+	// SITE_INIT is one-way: ProcessBrandConfigUpdate sets it when the request sends
+	// true, and false is ignored (the hydration home-slug step echoes it).
 	if request.OpenDemo != nil {
 		config.OpenDemo = *request.OpenDemo
+	}
+	if request.ShowShopifyHelper != nil {
+		config.ShowShopifyHelper = *request.ShowShopifyHelper
 	}
 
 	// Update known resources (already properly protected with != nil)
@@ -752,7 +626,7 @@ func (c *ConfigService) saveKnownResources(tenantID string, knownResources *type
 		return fmt.Errorf("failed to marshal known resources config: %w", err)
 	}
 
-	if err := os.WriteFile(knownResourcesPath, data, 0o644); err != nil {
+	if err := utilities.WriteFileAtomic(knownResourcesPath, data, 0o644); err != nil {
 		return fmt.Errorf("failed to write known resources config: %w", err)
 	}
 
@@ -778,7 +652,7 @@ func (c *ConfigService) saveDesignLibrary(tenantID string, designLibrary *types.
 		return fmt.Errorf("failed to marshal design library config: %w", err)
 	}
 
-	if err := os.WriteFile(designLibraryPath, data, 0o644); err != nil {
+	if err := utilities.WriteFileAtomic(designLibraryPath, data, 0o644); err != nil {
 		return fmt.Errorf("failed to write design library config: %w", err)
 	}
 
@@ -786,30 +660,19 @@ func (c *ConfigService) saveDesignLibrary(tenantID string, designLibrary *types.
 }
 
 func (c *ConfigService) updateBrandColorsInCustomCSS(mediaPath, brandColours string) error {
-	// Parse comma-separated colors
-	colors := strings.Split(brandColours, ",")
-	if len(colors) != 8 {
-		return fmt.Errorf("expected 8 brand colors, got %d", len(colors))
-	}
-
-	// Validate colors are valid hex
-	hexPattern := regexp.MustCompile("^[a-fA-F0-9]{6}$")
-	for i, color := range colors {
-		color = strings.TrimSpace(color)
-		if len(color) != 6 {
-			return fmt.Errorf("invalid hex color at position %d: %s", i+1, color)
-		}
-		// Validate hex characters
-		if !hexPattern.MatchString(color) {
-			return fmt.Errorf("invalid hex color at position %d: %s", i+1, color)
-		}
-		colors[i] = color
+	// AuthoriseBrandUpdate has already refused an invalid value with a 400; this
+	// parse only trims the eight colours.
+	colors, err := parseBrandColours(brandColours)
+	if err != nil {
+		return err
 	}
 
 	// CSS file paths
 	cssPath := filepath.Join(mediaPath, "css", "custom.css")
-	tmpPath := cssPath + ".tmp"
-	goodPath := cssPath + ".good"
+	// The same lock ExtendCustomCSSService and a site restore take for this file.
+	lock := pathLock(cssPath)
+	lock.RLock()
+	defer lock.RUnlock()
 
 	// Read current CSS
 	content, err := os.ReadFile(cssPath)
@@ -826,28 +689,8 @@ func (c *ConfigService) updateBrandColorsInCustomCSS(mediaPath, brandColours str
 		updatedContent = re.ReplaceAllString(updatedContent, replacement)
 	}
 
-	// Write to temp file
-	if err := os.WriteFile(tmpPath, []byte(updatedContent), 0o644); err != nil {
-		return fmt.Errorf("failed to write temp CSS: %w", err)
-	}
-
-	// Verify temp file can be read
-	if _, err := os.ReadFile(tmpPath); err != nil {
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("failed to verify temp CSS: %w", err)
-	}
-
-	// Atomic replacement: backup original, activate new
-	if err := os.Rename(cssPath, goodPath); err != nil {
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("failed to backup CSS: %w", err)
-	}
-
-	if err := os.Rename(tmpPath, cssPath); err != nil {
-		// Restore from backup on failure. This MUST be synchronous.
-		_ = os.Rename(goodPath, cssPath)
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("failed to activate new CSS: %w", err)
+	if err := utilities.WriteFileAtomic(cssPath, []byte(updatedContent), 0o644); err != nil {
+		return fmt.Errorf("failed to write custom.css: %w", err)
 	}
 
 	return nil

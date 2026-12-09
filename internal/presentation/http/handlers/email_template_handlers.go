@@ -2,12 +2,12 @@
 package handlers
 
 import (
+	"errors"
 	"html/template"
 	"net/http"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/application/services"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/internal/presentation/http/middleware"
 	"github.com/gin-gonic/gin"
 )
@@ -16,19 +16,16 @@ import (
 type EmailTemplateHandlers struct {
 	emailTemplateService *services.EmailTemplateService
 	logger               *logging.ChanneledLogger
-	perfTracker          *performance.Tracker
 }
 
 // NewEmailTemplateHandlers creates a new instance of EmailTemplateHandlers.
 func NewEmailTemplateHandlers(
 	emailTemplateService *services.EmailTemplateService,
 	logger *logging.ChanneledLogger,
-	perfTracker *performance.Tracker,
 ) *EmailTemplateHandlers {
 	return &EmailTemplateHandlers{
 		emailTemplateService: emailTemplateService,
 		logger:               logger,
-		perfTracker:          perfTracker,
 	}
 }
 
@@ -41,9 +38,6 @@ func (h *EmailTemplateHandlers) HandleListTemplates(c *gin.Context) {
 		return
 	}
 
-	marker := h.perfTracker.StartOperation("handler_email_list", tenantCtx.TenantID)
-	defer marker.Complete()
-
 	templates, err := h.emailTemplateService.ListTemplates(tenantCtx.TenantID)
 	if err != nil {
 		h.logger.System().Error("Failed to list email templates", "error", err, "tenantId", tenantCtx.TenantID)
@@ -51,7 +45,6 @@ func (h *EmailTemplateHandlers) HandleListTemplates(c *gin.Context) {
 		return
 	}
 
-	marker.SetSuccess(true)
 	c.JSON(http.StatusOK, gin.H{"data": templates})
 }
 
@@ -63,11 +56,10 @@ func (h *EmailTemplateHandlers) HandleGetTemplate(c *gin.Context) {
 		return
 	}
 
-	category := c.Param("category")
-	templateName := c.Param("template")
-
-	marker := h.perfTracker.StartOperation("handler_email_get", tenantCtx.TenantID)
-	defer marker.Complete()
+	category, templateName, ok := emailTemplatePathParams(c)
+	if !ok {
+		return
+	}
 
 	template, err := h.emailTemplateService.GetTemplate(tenantCtx.TenantID, category, templateName)
 	if err != nil {
@@ -76,7 +68,6 @@ func (h *EmailTemplateHandlers) HandleGetTemplate(c *gin.Context) {
 		return
 	}
 
-	marker.SetSuccess(true)
 	c.JSON(http.StatusOK, gin.H{"data": template})
 }
 
@@ -88,11 +79,10 @@ func (h *EmailTemplateHandlers) HandleSaveTemplate(c *gin.Context) {
 		return
 	}
 
-	category := c.Param("category")
-	templateName := c.Param("template")
-
-	marker := h.perfTracker.StartOperation("handler_email_save", tenantCtx.TenantID)
-	defer marker.Complete()
+	category, templateName, ok := emailTemplatePathParams(c)
+	if !ok {
+		return
+	}
 
 	var templateData services.EmailTemplate // Renamed to templateData to avoid shadowing the "html/template" package
 	if err := c.ShouldBindJSON(&templateData); err != nil {
@@ -101,7 +91,7 @@ func (h *EmailTemplateHandlers) HandleSaveTemplate(c *gin.Context) {
 		return
 	}
 
-	siteURL := tenantCtx.Config.BrandConfig.SiteURL
+	siteURL := services.TenantSiteBase(tenantCtx)
 	rawHTML, err := services.ParseEmailBlocks(templateData.Blocks, siteURL, map[string]any{})
 	if err != nil {
 		h.logger.System().Warn("Pre-flight validation failed: invalid blocks", "error", err, "tenantId", tenantCtx.TenantID)
@@ -115,13 +105,22 @@ func (h *EmailTemplateHandlers) HandleSaveTemplate(c *gin.Context) {
 		return
 	}
 
+	if err := h.emailTemplateService.CheckImages(&templateData, map[string]any{}, siteURL); err != nil {
+		if errors.Is(err, services.ErrEmailImageVariable) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "An image cannot use a variable. Remove the variable from the image, or put the link in a button."})
+			return
+		}
+		h.logger.System().Warn("Pre-flight validation failed: image check", "error", err, "tenantId", tenantCtx.TenantID)
+		c.JSON(http.StatusBadRequest, gin.H{"error": "template compilation error"})
+		return
+	}
+
 	if err := h.emailTemplateService.SaveTemplate(tenantCtx.TenantID, category, templateName, &templateData); err != nil {
 		h.logger.System().Error("Failed to save email template", "error", err, "tenantId", tenantCtx.TenantID)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to persist template"})
 		return
 	}
 
-	marker.SetSuccess(true)
 	c.JSON(http.StatusOK, gin.H{"success": true})
 }
 
@@ -132,9 +131,6 @@ func (h *EmailTemplateHandlers) HandlePreviewTemplate(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
 		return
 	}
-
-	marker := h.perfTracker.StartOperation("handler_email_preview", tenantCtx.TenantID)
-	defer marker.Complete()
 
 	var req struct {
 		Template services.EmailTemplate `json:"template"`
@@ -147,18 +143,34 @@ func (h *EmailTemplateHandlers) HandlePreviewTemplate(c *gin.Context) {
 		return
 	}
 
-	subject, body, err := h.emailTemplateService.Compile(&req.Template, req.Data, tenantCtx.Config.BrandConfig)
+	subject, body, err := h.emailTemplateService.Compile(&req.Template, req.Data, tenantCtx.Config.BrandConfig, services.TenantSiteBase(tenantCtx))
+	if errors.Is(err, services.ErrEmailImageVariable) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "An image cannot use a variable. Remove the variable from the image, or put the link in a button."})
+		return
+	}
 	if err != nil {
 		h.logger.System().Error("Failed to compile email preview", "error", err, "tenantId", tenantCtx.TenantID)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to compile preview"})
 		return
 	}
 
-	marker.SetSuccess(true)
 	c.JSON(http.StatusOK, gin.H{
 		"data": gin.H{
 			"subject": subject,
 			"html":    body,
 		},
 	})
+}
+
+// emailTemplatePathParams reads and validates :category and :template before they
+// reach the file system, as the recipe routes do. It answers 400 and returns false
+// for a value that is not lowercase letters, digits and hyphens.
+func emailTemplatePathParams(c *gin.Context) (string, string, bool) {
+	category := c.Param("category")
+	templateName := c.Param("template")
+	if !services.IsValidRecipePathParam(category) || !services.IsValidRecipePathParam(templateName) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid template category or name"})
+		return "", "", false
+	}
+	return category, templateName, true
 }

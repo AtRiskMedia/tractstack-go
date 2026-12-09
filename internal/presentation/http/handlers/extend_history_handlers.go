@@ -1,15 +1,11 @@
 package handlers
 
 import (
-	"encoding/json"
 	"errors"
 	"net/http"
-	"os"
-	"path/filepath"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/application/services"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/AtRiskMedia/tractstack-go/internal/presentation/http/middleware"
 	"github.com/gin-gonic/gin"
@@ -19,25 +15,25 @@ import (
 type ExtendHistoryHandlers struct {
 	historyService  *services.ExtendHistoryService
 	registryService *services.ExtendRegistryService
+	rebuildService  *services.ExtendRebuildService
 	tenantManager   *tenant.Manager
 	logger          *logging.ChanneledLogger
-	perfTracker     *performance.Tracker
 }
 
 // NewExtendHistoryHandlers constructs history handlers.
 func NewExtendHistoryHandlers(
 	historyService *services.ExtendHistoryService,
 	registryService *services.ExtendRegistryService,
+	rebuildService *services.ExtendRebuildService,
 	tenantManager *tenant.Manager,
 	logger *logging.ChanneledLogger,
-	perfTracker *performance.Tracker,
 ) *ExtendHistoryHandlers {
 	return &ExtendHistoryHandlers{
 		historyService:  historyService,
 		registryService: registryService,
+		rebuildService:  rebuildService,
 		tenantManager:   tenantManager,
 		logger:          logger,
-		perfTracker:     perfTracker,
 	}
 }
 
@@ -62,7 +58,7 @@ func (h *ExtendHistoryHandlers) writeError(c *gin.Context, err error) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 	default:
 		h.logger.System().Error("extend history error", "error", err.Error(), "path", c.Request.URL.Path)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "internal error"})
 	}
 }
 
@@ -111,7 +107,11 @@ func (h *ExtendHistoryHandlers) GetSourceSlots(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "path required"})
 		return
 	}
-	ns := services.HistoryNsSource(path)
+	ns, err := services.HistoryNsSource(path)
+	if err != nil {
+		h.writeError(c, err)
+		return
+	}
 	slots, err := h.historyService.ListFileSlots(tenantCtx.TenantID, ns)
 	if err != nil {
 		h.writeError(c, err)
@@ -131,7 +131,11 @@ func (h *ExtendHistoryHandlers) RestoreSource(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "path and jobId required"})
 		return
 	}
-	ns := services.HistoryNsSource(body.Path)
+	ns, err := services.HistoryNsSource(body.Path)
+	if err != nil {
+		h.writeError(c, err)
+		return
+	}
 	if err := h.historyService.RestoreFileSlot(tenantCtx, ns, body.JobID); err != nil {
 		h.writeError(c, err)
 		return
@@ -154,7 +158,11 @@ func (h *ExtendHistoryHandlers) GetAssetSlots(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "path required"})
 		return
 	}
-	ns := services.HistoryNsAsset(path)
+	ns, err := services.HistoryNsAsset(path)
+	if err != nil {
+		h.writeError(c, err)
+		return
+	}
 	slots, err := h.historyService.ListFileSlots(tenantCtx.TenantID, ns)
 	if err != nil {
 		h.writeError(c, err)
@@ -174,7 +182,11 @@ func (h *ExtendHistoryHandlers) RestoreAsset(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "path and jobId required"})
 		return
 	}
-	ns := services.HistoryNsAsset(body.Path)
+	ns, err := services.HistoryNsAsset(body.Path)
+	if err != nil {
+		h.writeError(c, err)
+		return
+	}
 	if err := h.historyService.RestoreFileSlot(tenantCtx, ns, body.JobID); err != nil {
 		h.writeError(c, err)
 		return
@@ -220,25 +232,13 @@ func (h *ExtendHistoryHandlers) GetSitePoints(c *gin.Context) {
 	if !ok {
 		return
 	}
+	// A finished build whose rebuild window was closed becomes a listed point here.
+	h.rebuildService.Settle(tenantCtx.TenantID)
 	stamp := h.historyService.CurrentStamp()
 	points, err := h.historyService.ListSitePoints(tenantCtx.TenantID)
 	if err != nil {
 		h.writeError(c, err)
 		return
-	}
-	// Join optional builtAt/status from jobs/<jobId>.json when present.
-	for i := range points {
-		jobPath := filepath.Join(services.JobsDir(), points[i].JobID+".json")
-		b, err := os.ReadFile(jobPath)
-		if err != nil {
-			continue
-		}
-		var job services.RebuildJob
-		if json.Unmarshal(b, &job) != nil {
-			continue
-		}
-		points[i].BuiltAt = job.BuiltAt
-		points[i].Status = job.Status
 	}
 	c.JSON(http.StatusOK, gin.H{
 		"stamp":  gin.H{"jobId": stamp.JobID, "builtAt": stamp.BuiltAt},

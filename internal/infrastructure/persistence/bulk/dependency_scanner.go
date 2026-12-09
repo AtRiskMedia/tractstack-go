@@ -1,6 +1,7 @@
 package bulk
 
 import (
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"slices"
@@ -39,6 +40,9 @@ func (b *BrandConfigAdapter) GetHomeSlug() string {
 
 // ScanAllContentIDs retrieves all content identifiers for a specific tenant.
 func (ds *DependencyScanner) ScanAllContentIDs(tenantID string) (*admin.ContentIDMap, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	start := time.Now()
 	ds.logger.Database().Debug("Starting content IDs scan", "tenantID", tenantID)
 
@@ -63,7 +67,7 @@ func (ds *DependencyScanner) ScanAllContentIDs(tenantID string) (*admin.ContentI
 		queryStart := time.Now()
 		ds.logger.Database().Debug("Executing content ID query", "query", query)
 
-		rows, err := ds.db.Query(query)
+		rows, err := ds.db.QueryContext(ctx, query)
 		if err != nil {
 			ds.logger.Database().Error("Content ID query failed", "error", err.Error(), "query", query)
 			return nil, err
@@ -83,6 +87,9 @@ func (ds *DependencyScanner) ScanAllContentIDs(tenantID string) (*admin.ContentI
 				totalItems++
 			}
 		}
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
 
 		ds.logger.Database().Info("Content ID query completed", "query", query, "count", count, "duration", time.Since(queryStart))
 	}
@@ -93,6 +100,9 @@ func (ds *DependencyScanner) ScanAllContentIDs(tenantID string) (*admin.ContentI
 
 // ScanStoryFragmentDependencies identifies dependencies between StoryFragments and other content items.
 func (ds *DependencyScanner) ScanStoryFragmentDependencies(tenantID string) (map[string][]string, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	start := time.Now()
 	ds.logger.Database().Debug("Starting story fragment dependencies scan", "tenantID", tenantID)
 
@@ -102,7 +112,7 @@ func (ds *DependencyScanner) ScanStoryFragmentDependencies(tenantID string) (map
 	query := "SELECT id FROM storyfragments"
 	ds.logger.Database().Debug("Executing story fragment dependency query", "query", query)
 
-	rows, err := ds.db.Query(query)
+	rows, err := ds.db.QueryContext(ctx, query)
 	if err != nil {
 		ds.logger.Database().Error("Story fragment dependency query failed", "error", err.Error(), "query", query)
 		return nil, err
@@ -121,15 +131,18 @@ func (ds *DependencyScanner) ScanStoryFragmentDependencies(tenantID string) (map
 			count++
 		}
 	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 
 	ds.logger.Database().Info("Story fragment IDs loaded", "sfCount", count)
 
 	// Step 2: Get home slug from brand config (simplified - in real implementation this would come from tenant context)
 	// For now, we'll mark home page if it exists
 	var homeSlug string
-	if err := ds.db.QueryRow("SELECT value FROM config WHERE key = 'homeSlug' LIMIT 1").Scan(&homeSlug); err == nil && homeSlug != "" {
+	if err := ds.db.QueryRowContext(ctx, "SELECT value FROM config WHERE key = 'homeSlug' LIMIT 1").Scan(&homeSlug); err == nil && homeSlug != "" {
 		var homeID string
-		if err := ds.db.QueryRow("SELECT id FROM storyfragments WHERE slug = ?", homeSlug).Scan(&homeID); err == nil {
+		if err := ds.db.QueryRowContext(ctx, "SELECT id FROM storyfragments WHERE slug = ?", homeSlug).Scan(&homeID); err == nil {
 			if _, exists := dependencies[homeID]; exists {
 				dependencies[homeID] = append(dependencies[homeID], "Home Page")
 			}
@@ -138,55 +151,70 @@ func (ds *DependencyScanner) ScanStoryFragmentDependencies(tenantID string) (map
 
 	// Step 3: Menu ActionLisp references - PORT THE ACTUAL WORKING LOGIC
 	brandConfig := &BrandConfigAdapter{homeSlug: homeSlug}
-	menuRows, err := ds.db.Query("SELECT id, options_payload FROM menus")
+	menuRows, err := ds.db.QueryContext(ctx, "SELECT id, options_payload FROM menus")
 	if err != nil {
 		ds.logger.Database().Error("Menu query failed", "error", err.Error())
-		return dependencies, nil // Continue with what we have
+		return nil, err
 	}
-	defer func() {
-		if err := menuRows.Close(); err != nil {
-			ds.logger.Database().Error("Failed to close menu rows", "error", err)
-		}
-	}()
-
-	menuDepCount := 0
+	// The menus are read in full and the query closed before any page lookup, so the
+	// scan never holds one pooled connection while it waits for another.
+	type menuTarget struct {
+		menuID string
+		slug   string
+	}
+	var targets []menuTarget
 	for menuRows.Next() {
 		var menuID, optionsPayload string
 		if err := menuRows.Scan(&menuID, &optionsPayload); err != nil {
 			continue
 		}
-
-		if optionsPayload != "" {
-			var options []map[string]any
-			if err := json.Unmarshal([]byte(optionsPayload), &options); err == nil {
-				for _, option := range options {
-					if actionLisp, ok := option["actionLisp"].(string); ok && actionLisp != "" {
-						// Parse ActionLisp using full legacy logic
-						tokens, _, err := lisp.Lexer(actionLisp, false)
-						if err != nil {
-							continue
-						}
-
-						targetURL := lisp.PreParseAction(tokens, "", false, brandConfig)
-						if targetURL == "" {
-							continue
-						}
-
-						// Extract slug from URL
-						slug := ds.extractSlugFromURL(targetURL, homeSlug)
-						if slug != "" {
-							// Find story fragment ID by slug
-							var sfID string
-							if err := ds.db.QueryRow("SELECT id FROM storyfragments WHERE slug = ?", slug).Scan(&sfID); err == nil {
-								if _, exists := dependencies[sfID]; exists {
-									dependencies[sfID] = append(dependencies[sfID], menuID)
-									menuDepCount++
-								}
-							}
-						}
-					}
-				}
+		if optionsPayload == "" {
+			continue
+		}
+		var options []map[string]any
+		if err := json.Unmarshal([]byte(optionsPayload), &options); err != nil {
+			continue
+		}
+		for _, option := range options {
+			actionLisp, ok := option["actionLisp"].(string)
+			if !ok || actionLisp == "" {
+				continue
 			}
+			// Parse ActionLisp using full legacy logic
+			tokens, _, err := lisp.Lexer(actionLisp, false)
+			if err != nil {
+				continue
+			}
+			targetURL := lisp.PreParseAction(tokens, "", false, brandConfig)
+			if targetURL == "" {
+				continue
+			}
+			if slug := ds.extractSlugFromURL(targetURL, homeSlug); slug != "" {
+				targets = append(targets, menuTarget{menuID: menuID, slug: slug})
+			}
+		}
+	}
+	if err := menuRows.Err(); err != nil {
+		_ = menuRows.Close()
+		return nil, err
+	}
+	if err := menuRows.Close(); err != nil {
+		ds.logger.Database().Error("Failed to close menu rows", "error", err)
+	}
+
+	menuDepCount := 0
+	for _, target := range targets {
+		var sfID string
+		err := ds.db.QueryRowContext(ctx, "SELECT id FROM storyfragments WHERE slug = ?", target.slug).Scan(&sfID)
+		if err == sql.ErrNoRows {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if _, exists := dependencies[sfID]; exists {
+			dependencies[sfID] = append(dependencies[sfID], target.menuID)
+			menuDepCount++
 		}
 	}
 
@@ -196,6 +224,9 @@ func (ds *DependencyScanner) ScanStoryFragmentDependencies(tenantID string) (map
 
 // ScanPaneDependencies identifies dependencies between Panes and other content.
 func (ds *DependencyScanner) ScanPaneDependencies(tenantID string) (map[string][]string, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	start := time.Now()
 	ds.logger.Database().Debug("Starting pane dependencies scan", "tenantID", tenantID)
 
@@ -205,7 +236,7 @@ func (ds *DependencyScanner) ScanPaneDependencies(tenantID string) (map[string][
 	query1 := "SELECT id FROM panes"
 	ds.logger.Database().Debug("Executing pane IDs query", "query", query1)
 
-	rows, err := ds.db.Query(query1)
+	rows, err := ds.db.QueryContext(ctx, query1)
 	if err != nil {
 		ds.logger.Database().Error("Pane IDs query failed", "error", err.Error(), "query", query1)
 		return nil, err
@@ -224,6 +255,9 @@ func (ds *DependencyScanner) ScanPaneDependencies(tenantID string) (map[string][
 			paneCount++
 		}
 	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 
 	ds.logger.Database().Info("Pane IDs loaded", "paneCount", paneCount)
 
@@ -231,7 +265,7 @@ func (ds *DependencyScanner) ScanPaneDependencies(tenantID string) (map[string][
 	query2 := "SELECT pane_id, storyfragment_id FROM storyfragment_panes"
 	ds.logger.Database().Debug("Executing pane dependencies query", "query", query2)
 
-	sfPaneRows, err := ds.db.Query(query2)
+	sfPaneRows, err := ds.db.QueryContext(ctx, query2)
 	if err != nil {
 		ds.logger.Database().Error("Pane dependencies query failed", "error", err.Error(), "query", query2)
 		return nil, err
@@ -252,6 +286,9 @@ func (ds *DependencyScanner) ScanPaneDependencies(tenantID string) (map[string][
 			}
 		}
 	}
+	if err := sfPaneRows.Err(); err != nil {
+		return nil, err
+	}
 
 	ds.logger.Database().Info("Pane dependencies scan completed", "tenantID", tenantID, "paneCount", paneCount, "depCount", depCount, "duration", time.Since(start))
 	return dependencies, nil
@@ -259,6 +296,9 @@ func (ds *DependencyScanner) ScanPaneDependencies(tenantID string) (map[string][
 
 // ScanMenuDependencies identifies dependencies within Menus.
 func (ds *DependencyScanner) ScanMenuDependencies(tenantID string) (map[string][]string, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	start := time.Now()
 	ds.logger.Database().Debug("Starting menu dependencies scan", "tenantID", tenantID)
 
@@ -268,7 +308,7 @@ func (ds *DependencyScanner) ScanMenuDependencies(tenantID string) (map[string][
 	query1 := "SELECT id FROM menus"
 	ds.logger.Database().Debug("Executing menu IDs query", "query", query1)
 
-	rows, err := ds.db.Query(query1)
+	rows, err := ds.db.QueryContext(ctx, query1)
 	if err != nil {
 		ds.logger.Database().Error("Menu IDs query failed", "error", err.Error(), "query", query1)
 		return nil, err
@@ -287,6 +327,9 @@ func (ds *DependencyScanner) ScanMenuDependencies(tenantID string) (map[string][
 			menuCount++
 		}
 	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 
 	ds.logger.Database().Info("Menu IDs loaded", "menuCount", menuCount)
 
@@ -294,7 +337,7 @@ func (ds *DependencyScanner) ScanMenuDependencies(tenantID string) (map[string][
 	query2 := "SELECT menu_id, id FROM storyfragments WHERE menu_id IS NOT NULL"
 	ds.logger.Database().Debug("Executing menu dependencies query", "query", query2)
 
-	sfMenuRows, err := ds.db.Query(query2)
+	sfMenuRows, err := ds.db.QueryContext(ctx, query2)
 	if err != nil {
 		ds.logger.Database().Error("Menu dependencies query failed", "error", err.Error(), "query", query2)
 		return nil, err
@@ -315,6 +358,9 @@ func (ds *DependencyScanner) ScanMenuDependencies(tenantID string) (map[string][
 			}
 		}
 	}
+	if err := sfMenuRows.Err(); err != nil {
+		return nil, err
+	}
 
 	ds.logger.Database().Info("Menu dependencies scan completed", "tenantID", tenantID, "menuCount", menuCount, "depCount", depCount, "duration", time.Since(start))
 	return dependencies, nil
@@ -322,6 +368,9 @@ func (ds *DependencyScanner) ScanMenuDependencies(tenantID string) (map[string][
 
 // ScanFileDependencies identifies where specific files are used across the content.
 func (ds *DependencyScanner) ScanFileDependencies(tenantID string) (map[string][]string, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	start := time.Now()
 	ds.logger.Database().Debug("Starting file dependencies scan", "tenantID", tenantID)
 
@@ -331,7 +380,7 @@ func (ds *DependencyScanner) ScanFileDependencies(tenantID string) (map[string][
 	query1 := "SELECT id FROM files"
 	ds.logger.Database().Debug("Executing file IDs query", "query", query1)
 
-	rows, err := ds.db.Query(query1)
+	rows, err := ds.db.QueryContext(ctx, query1)
 	if err != nil {
 		ds.logger.Database().Error("File IDs query failed", "error", err.Error(), "query", query1)
 		return nil, err
@@ -350,6 +399,9 @@ func (ds *DependencyScanner) ScanFileDependencies(tenantID string) (map[string][
 			fileCount++
 		}
 	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 
 	ds.logger.Database().Info("File IDs loaded", "fileCount", fileCount)
 
@@ -357,7 +409,7 @@ func (ds *DependencyScanner) ScanFileDependencies(tenantID string) (map[string][
 	query2 := "SELECT file_id, pane_id FROM file_panes"
 	ds.logger.Database().Debug("Executing file dependencies query", "query", query2)
 
-	filePaneRows, err := ds.db.Query(query2)
+	filePaneRows, err := ds.db.QueryContext(ctx, query2)
 	if err != nil {
 		ds.logger.Database().Error("File dependencies query failed", "error", err.Error(), "query", query2)
 		return nil, err
@@ -378,12 +430,15 @@ func (ds *DependencyScanner) ScanFileDependencies(tenantID string) (map[string][
 			}
 		}
 	}
+	if err := filePaneRows.Err(); err != nil {
+		return nil, err
+	}
 
 	// Query for file_resources dependencies
 	query3 := "SELECT file_id, resource_id FROM file_resources"
 	ds.logger.Database().Debug("Executing file dependencies query (resources)", "query", query3)
 
-	fileResourceRows, err := ds.db.Query(query3)
+	fileResourceRows, err := ds.db.QueryContext(ctx, query3)
 	if err != nil {
 		ds.logger.Database().Error("File resource dependencies query failed", "error", err.Error(), "query", query3)
 		return nil, err
@@ -406,12 +461,15 @@ func (ds *DependencyScanner) ScanFileDependencies(tenantID string) (map[string][
 			}
 		}
 	}
+	if err := fileResourceRows.Err(); err != nil {
+		return nil, err
+	}
 
 	// Third query: pane options_payload fileId references
-	paneRows, err := ds.db.Query("SELECT id, options_payload FROM panes WHERE options_payload LIKE '%fileId%'")
+	paneRows, err := ds.db.QueryContext(ctx, "SELECT id, options_payload FROM panes WHERE options_payload LIKE '%fileId%'")
 	if err != nil {
 		ds.logger.Database().Error("Pane fileId query failed", "error", err.Error())
-		return dependencies, nil // Continue with what we have
+		return nil, err
 	}
 	defer func() {
 		if err := paneRows.Close(); err != nil {
@@ -444,6 +502,9 @@ func (ds *DependencyScanner) ScanFileDependencies(tenantID string) (map[string][
 			}
 		}
 	}
+	if err := paneRows.Err(); err != nil {
+		return nil, err
+	}
 
 	ds.logger.Database().Info("File dependencies scan completed", "tenantID", tenantID, "fileCount", fileCount, "depCount", depCount, "duration", time.Since(start))
 	return dependencies, nil
@@ -451,6 +512,9 @@ func (ds *DependencyScanner) ScanFileDependencies(tenantID string) (map[string][
 
 // ScanBeliefDependencies identifies which content items rely on specific beliefs.
 func (ds *DependencyScanner) ScanBeliefDependencies(tenantID string) (map[string][]string, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	start := time.Now()
 	ds.logger.Database().Debug("Starting belief dependencies scan", "tenantID", tenantID)
 
@@ -460,7 +524,7 @@ func (ds *DependencyScanner) ScanBeliefDependencies(tenantID string) (map[string
 	query := "SELECT id FROM beliefs"
 	ds.logger.Database().Debug("Executing belief IDs query", "query", query)
 
-	rows, err := ds.db.Query(query)
+	rows, err := ds.db.QueryContext(ctx, query)
 	if err != nil {
 		ds.logger.Database().Error("Belief IDs query failed", "error", err.Error(), "query", query)
 		return nil, err
@@ -479,14 +543,17 @@ func (ds *DependencyScanner) ScanBeliefDependencies(tenantID string) (map[string
 			beliefCount++
 		}
 	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 
 	ds.logger.Database().Info("Belief IDs loaded", "beliefCount", beliefCount)
 
 	// Second query: PORT THE COMPREHENSIVE BELIEF DETECTION LOGIC
-	paneRows, err := ds.db.Query("SELECT id, options_payload FROM panes")
+	paneRows, err := ds.db.QueryContext(ctx, "SELECT id, options_payload FROM panes")
 	if err != nil {
 		ds.logger.Database().Error("Pane belief query failed", "error", err.Error())
-		return dependencies, nil
+		return nil, err
 	}
 	defer func() {
 		if err := paneRows.Close(); err != nil {
@@ -540,11 +607,14 @@ func (ds *DependencyScanner) ScanBeliefDependencies(tenantID string) (map[string
 			}
 		}
 	}
+	if err := paneRows.Err(); err != nil {
+		return nil, err
+	}
 
 	// Convert belief slugs to IDs and add dependencies
 	for beliefSlug, paneIDs := range beliefSlugs {
 		var beliefID string
-		if err := ds.db.QueryRow("SELECT id FROM beliefs WHERE slug = ?", beliefSlug).Scan(&beliefID); err == nil {
+		if err := ds.db.QueryRowContext(ctx, "SELECT id FROM beliefs WHERE slug = ?", beliefSlug).Scan(&beliefID); err == nil {
 			if _, exists := dependencies[beliefID]; exists {
 				// Add all pane dependencies for this belief
 				for _, paneID := range paneIDs {

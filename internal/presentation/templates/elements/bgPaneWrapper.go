@@ -25,7 +25,7 @@ func NewBgPaneWrapperRenderer(ctx *rendering.RenderContext) *BgPaneWrapperRender
 type bgImageTemplateData struct {
 	Src             string
 	SrcSet          string
-	ObjectFit       string
+	ObjectFit       template.CSS
 	ResponsiveClass string
 	AltText         string
 }
@@ -33,7 +33,7 @@ type bgImageTemplateData struct {
 type bgDivTemplateData struct {
 	ResponsiveClass string
 	BackgroundURL   template.CSS
-	ObjectFit       string
+	BackgroundSize  template.CSS
 	AltText         string
 }
 
@@ -50,9 +50,9 @@ type visualBreakTemplateData struct {
 }
 
 var (
-	bgImageTemplate = template.Must(template.New("bgImage").Parse(`<img src="{{.Src}}"{{if .SrcSet}} srcset="{{.SrcSet}}"{{end}} class="w-full h-full object-{{.ObjectFit}} {{.ResponsiveClass}}" alt="{{.AltText}}" />`))
+	bgImageTemplate = template.Must(template.New("bgImage").Parse(`<img src="{{.Src}}"{{if .SrcSet}} srcset="{{.SrcSet}}"{{end}} class="w-full h-full {{.ResponsiveClass}}" style="object-fit:{{.ObjectFit}}" alt="{{.AltText}}" />`))
 
-	bgDivTemplate = template.Must(template.New("bgDiv").Parse(`<div class="w-full h-full absolute top-0 left-0 {{.ResponsiveClass}}" style="{{.BackgroundURL}}background-size:{{.ObjectFit}};background-repeat:no-repeat;background-position:center;z-index:0" role="img" aria-label="{{.AltText}}"></div>`))
+	bgDivTemplate = template.Must(template.New("bgDiv").Parse(`<div class="w-full h-full absolute top-0 left-0 {{.ResponsiveClass}}" style="{{.BackgroundURL}}background-size:{{.BackgroundSize}};background-repeat:no-repeat;background-position:center;z-index:0" role="img" aria-label="{{.AltText}}"></div>`))
 
 	visualBreakTemplate = template.Must(template.New("visualBreak").Parse(`{{if .HasShape}}<div class="grid {{.ResponsiveClass}}" style="fill: {{.SvgFill}};">
   <svg id="svg__{{.ID}}" 
@@ -113,13 +113,13 @@ func (bpwr *BgPaneWrapperRenderer) renderBgImage(nodeData *rendering.NodeRenderD
 		altText = *nodeData.AltText
 	}
 
-	objectFit := "cover"
+	objectFit := bpwr.objectFit(bgData)
 
 	if isFlexImage {
 		templateData := bgImageTemplateData{
 			Src:             src,
 			SrcSet:          srcSet,
-			ObjectFit:       objectFit,
+			ObjectFit:       template.CSS(objectFit),
 			ResponsiveClass: responsiveClass,
 			AltText:         altText,
 		}
@@ -141,7 +141,7 @@ func (bpwr *BgPaneWrapperRenderer) renderBgImage(nodeData *rendering.NodeRenderD
 	templateData := bgDivTemplateData{
 		ResponsiveClass: responsiveClass,
 		BackgroundURL:   template.CSS(backgroundCSS),
-		ObjectFit:       objectFit,
+		BackgroundSize:  template.CSS(backgroundSize(objectFit)),
 		AltText:         altText,
 	}
 
@@ -169,23 +169,29 @@ func (bpwr *BgPaneWrapperRenderer) sanitizeBackgroundURL(rawURL string) string {
 	return rawURL
 }
 
-func (bpwr *BgPaneWrapperRenderer) buildResponsiveClass(nodeData *rendering.NodeRenderData) string {
-	isHiddenOnViewport := func(viewport string) bool {
-		if nodeData.CustomData == nil {
-			return false
-		}
-		key := fmt.Sprintf("hiddenViewport%s", viewport)
-		if val, exists := nodeData.CustomData[key]; exists {
-			if hidden, ok := val.(bool); ok {
-				return hidden
-			}
-		}
-		return false
+// objectFit is the image's stored "Object Fit" choice; anything else is cover.
+func (bpwr *BgPaneWrapperRenderer) objectFit(bgData *rendering.BackgroundImageData) string {
+	switch bgData.ObjectFit {
+	case "contain", "fill":
+		return bgData.ObjectFit
+	default:
+		return "cover"
 	}
+}
 
-	hiddenMobile := isHiddenOnViewport("Mobile")
-	hiddenTablet := isHiddenOnViewport("Tablet")
-	hiddenDesktop := isHiddenOnViewport("Desktop")
+// backgroundSize is the CSS background-size for an object-fit choice: "fill" is not a
+// background size, so it stretches to both edges.
+func backgroundSize(objectFit string) string {
+	if objectFit == "fill" {
+		return "100% 100%"
+	}
+	return objectFit
+}
+
+func (bpwr *BgPaneWrapperRenderer) buildResponsiveClass(nodeData *rendering.NodeRenderData) string {
+	hiddenMobile := nodeData.HiddenViewportMobile
+	hiddenTablet := nodeData.HiddenViewportTablet
+	hiddenDesktop := nodeData.HiddenViewportDesktop
 
 	var classes []string
 

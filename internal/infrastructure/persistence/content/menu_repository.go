@@ -11,6 +11,7 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/entities/content"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/interfaces"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/database"
 	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 )
 
@@ -36,6 +37,7 @@ func (r *MenuRepository) FindByID(tenantID, id string) (*content.MenuNode, error
 		return menu, nil
 	}
 
+	since := r.cache.ContentVersion(tenantID)
 	menu, err := r.loadFromDB(id)
 	if err != nil {
 		return nil, err
@@ -44,7 +46,7 @@ func (r *MenuRepository) FindByID(tenantID, id string) (*content.MenuNode, error
 		return nil, nil
 	}
 
-	r.cache.SetMenu(tenantID, menu)
+	r.cache.SetMenu(tenantID, menu, since)
 	return menu, nil
 }
 
@@ -58,6 +60,7 @@ func (r *MenuRepository) FindAll(tenantID string) ([]*content.MenuNode, error) {
 
 	// --- CACHE MISS FALLBACK ---
 	// 2. The master ID list is not in the cache. Load all IDs from the database.
+	since := r.cache.ContentVersion(tenantID)
 	ids, err := r.loadAllIDsFromDB()
 	if err != nil {
 		return nil, err
@@ -67,7 +70,7 @@ func (r *MenuRepository) FindAll(tenantID string) ([]*content.MenuNode, error) {
 	}
 
 	// 3. Set the master ID list in the cache immediately.
-	r.cache.SetAllMenuIDs(tenantID, ids)
+	r.cache.SetAllMenuIDs(tenantID, ids, since)
 
 	// 4. Use the robust FindByIDs method to load the actual objects.
 	return r.FindByIDs(tenantID, ids)
@@ -87,13 +90,14 @@ func (r *MenuRepository) FindByIDs(tenantID string, ids []string) ([]*content.Me
 	}
 
 	if len(missingIDs) > 0 {
+		since := r.cache.ContentVersion(tenantID)
 		missingMenus, err := r.loadMultipleFromDB(missingIDs)
 		if err != nil {
 			return nil, err
 		}
 
 		for _, menu := range missingMenus {
-			r.cache.SetMenu(tenantID, menu)
+			r.cache.SetMenu(tenantID, menu, since)
 			result = append(result, menu)
 		}
 	}
@@ -103,6 +107,9 @@ func (r *MenuRepository) FindByIDs(tenantID string, ids []string) ([]*content.Me
 
 // Store saves a new menu node into the persistence layer.
 func (r *MenuRepository) Store(tenantID string, menu *content.MenuNode) error {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	optionsJSON, _ := json.Marshal(menu.OptionsPayload)
 
 	query := `INSERT INTO menus (id, title, theme, options_payload) VALUES (?, ?, ?, ?)`
@@ -110,7 +117,8 @@ func (r *MenuRepository) Store(tenantID string, menu *content.MenuNode) error {
 	start := time.Now()
 	r.logger.Database().Debug("Executing menu insert", "id", menu.ID)
 
-	_, err := r.db.Exec(query, menu.ID, menu.Title, menu.Theme, string(optionsJSON))
+	_, err := r.db.ExecContext(ctx, query, menu.ID, menu.Title, menu.Theme, string(optionsJSON))
+	r.cache.InvalidateMenu(tenantID, menu.ID) // whatever the answer: a write may land unanswered
 	if err != nil {
 		r.logger.Database().Error("Menu insert failed", "error", err.Error(), "id", menu.ID)
 		return fmt.Errorf("failed to insert menu: %w", err)
@@ -121,12 +129,14 @@ func (r *MenuRepository) Store(tenantID string, menu *content.MenuNode) error {
 	if duration > config.SlowQueryThreshold {
 		r.logger.LogSlowQuery(query, duration, tenantID)
 	}
-	r.cache.SetMenu(tenantID, menu)
 	return nil
 }
 
 // Update modifies an existing menu node in the persistence layer.
 func (r *MenuRepository) Update(tenantID string, menu *content.MenuNode) error {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	optionsJSON, _ := json.Marshal(menu.OptionsPayload)
 
 	query := `UPDATE menus SET title = ?, theme = ?, options_payload = ? WHERE id = ?`
@@ -134,7 +144,8 @@ func (r *MenuRepository) Update(tenantID string, menu *content.MenuNode) error {
 	start := time.Now()
 	r.logger.Database().Debug("Executing menu update", "id", menu.ID)
 
-	_, err := r.db.Exec(query, menu.Title, menu.Theme, string(optionsJSON), menu.ID)
+	_, err := r.db.ExecContext(ctx, query, menu.Title, menu.Theme, string(optionsJSON), menu.ID)
+	r.cache.InvalidateMenu(tenantID, menu.ID) // whatever the answer: a write may land unanswered
 	if err != nil {
 		r.logger.Database().Error("Menu update failed", "error", err.Error(), "id", menu.ID)
 		return fmt.Errorf("failed to update menu: %w", err)
@@ -145,18 +156,20 @@ func (r *MenuRepository) Update(tenantID string, menu *content.MenuNode) error {
 	if duration > config.SlowQueryThreshold {
 		r.logger.LogSlowQuery(query, duration, tenantID)
 	}
-	r.cache.SetMenu(tenantID, menu)
 	return nil
 }
 
-// Delete removes a menu node from the persistence layer by its ID.
+// Delete removes a menu by its ID, unless a page still uses it: then it returns an
+// InUseError listing those pages and deletes nothing.
 func (r *MenuRepository) Delete(tenantID, id string) error {
 	query := `DELETE FROM menus WHERE id = ?`
 
 	start := time.Now()
 	r.logger.Database().Debug("Executing menu delete", "id", id)
 
-	_, err := r.db.Exec(query, id)
+	err := deleteUnlessUsed(r.db, "menus", "menu", id,
+		[]string{`SELECT id, title FROM storyfragments WHERE menu_id = ? ORDER BY title`}, nil)
+	r.cache.InvalidateMenu(tenantID, id) // whatever the answer: a write may land unanswered
 	if err != nil {
 		r.logger.Database().Error("Menu delete failed", "error", err.Error(), "id", id)
 		return fmt.Errorf("failed to delete menu: %w", err)
@@ -171,12 +184,15 @@ func (r *MenuRepository) Delete(tenantID, id string) error {
 }
 
 func (r *MenuRepository) loadAllIDsFromDB() ([]string, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	query := `SELECT id FROM menus ORDER BY title`
 
 	start := time.Now()
 	r.logger.Database().Debug("Loading all menu IDs from database")
 
-	rows, err := r.db.Query(query)
+	rows, err := r.db.QueryContext(ctx, query)
 	if err != nil {
 		r.logger.Database().Error("Failed to query menu IDs", "error", err.Error())
 		return nil, fmt.Errorf("failed to query menus: %w", err)
@@ -205,12 +221,15 @@ func (r *MenuRepository) loadAllIDsFromDB() ([]string, error) {
 }
 
 func (r *MenuRepository) loadFromDB(id string) (*content.MenuNode, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	query := `SELECT id, title, theme, options_payload FROM menus WHERE id = ?`
 
 	start := time.Now()
 	r.logger.Database().Debug("Loading menu from database", "id", id)
 
-	row := r.db.QueryRow(query, id)
+	row := r.db.QueryRowContext(ctx, query, id)
 
 	var menu content.MenuNode
 	var optionsPayloadStr string
@@ -241,6 +260,9 @@ func (r *MenuRepository) loadFromDB(id string) (*content.MenuNode, error) {
 }
 
 func (r *MenuRepository) loadMultipleFromDB(ids []string) ([]*content.MenuNode, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	if len(ids) == 0 {
 		return []*content.MenuNode{}, nil
 	}
@@ -258,7 +280,7 @@ func (r *MenuRepository) loadMultipleFromDB(ids []string) ([]*content.MenuNode, 
 	start := time.Now()
 	r.logger.Database().Debug("Loading multiple menus from database", "count", len(ids))
 
-	rows, err := r.db.Query(query, args...)
+	rows, err := r.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		r.logger.Database().Error("Failed to query multiple menus", "error", err.Error(), "count", len(ids))
 		return nil, fmt.Errorf("failed to query menus: %w", err)

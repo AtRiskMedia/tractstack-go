@@ -5,21 +5,19 @@ import (
 
 	"github.com/AtRiskMedia/tractstack-go/internal/application/services"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/internal/presentation/http/middleware"
 	"github.com/gin-gonic/gin"
 )
 
 // AdminAccountHandlers serves /api/v1/admins.
 type AdminAccountHandlers struct {
-	svc         *services.AdminAccountService
-	logger      *logging.ChanneledLogger
-	perfTracker *performance.Tracker
+	svc    *services.AdminAccountService
+	logger *logging.ChanneledLogger
 }
 
 // NewAdminAccountHandlers creates handlers.
-func NewAdminAccountHandlers(svc *services.AdminAccountService, logger *logging.ChanneledLogger, perfTracker *performance.Tracker) *AdminAccountHandlers {
-	return &AdminAccountHandlers{svc: svc, logger: logger, perfTracker: perfTracker}
+func NewAdminAccountHandlers(svc *services.AdminAccountService, logger *logging.ChanneledLogger) *AdminAccountHandlers {
+	return &AdminAccountHandlers{svc: svc, logger: logger}
 }
 
 func (h *AdminAccountHandlers) List(c *gin.Context) {

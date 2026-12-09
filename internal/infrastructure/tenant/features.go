@@ -3,6 +3,7 @@ package tenant
 import (
 	"fmt"
 	"strings"
+	"time"
 )
 
 // Module is something the owner connects: an outside service whose keys or grant are
@@ -96,6 +97,36 @@ func MissingModules(cfg *Config, f Feature) []Module {
 	return missing
 }
 
+// Setting is something the owner sets for a feature to work, besides its modules.
+type Setting string
+
+// SettingTimezone is the booking time zone (SCHEDULING.timezone): bookings are offered
+// in it, so Bookings works only once one is stored.
+const SettingTimezone Setting = "timezone"
+
+// ScheduleTimezoneSet reports whether the brand config stores a booking time zone that
+// loads.
+func ScheduleTimezoneSet(cfg *Config) bool {
+	if cfg == nil || cfg.BrandConfig == nil {
+		return false
+	}
+	tz := strings.TrimSpace(cfg.BrandConfig.Scheduling.Timezone)
+	if tz == "" {
+		return false
+	}
+	_, err := time.LoadLocation(tz)
+	return err == nil
+}
+
+// MissingSettings returns the settings a feature needs that are not set. It is never nil.
+func MissingSettings(cfg *Config, f Feature) []Setting {
+	missing := make([]Setting, 0)
+	if f == FeatureBookings && !ScheduleTimezoneSet(cfg) {
+		missing = append(missing, SettingTimezone)
+	}
+	return missing
+}
+
 // featureSwitch returns the stored switch of a feature, or nil for a name that is not a
 // feature.
 func featureSwitch(cfg *Config, f Feature) *bool {
@@ -122,8 +153,8 @@ func FeatureSwitchOn(cfg *Config, f Feature) bool {
 	return stored != nil && *stored
 }
 
-// SetFeatureSwitch sets the stored switch of a feature in the in-memory config. The
-// caller persists it with ConfigService.SaveAdvancedConfig.
+// SetFeatureSwitch sets the stored switch of a feature in cfg. It is the body of a
+// ConfigService.UpdateAdvanced apply, which persists and publishes it.
 func SetFeatureSwitch(cfg *Config, f Feature, on bool) error {
 	stored := featureSwitch(cfg, f)
 	if stored == nil {
@@ -133,8 +164,8 @@ func SetFeatureSwitch(cfg *Config, f Feature, on bool) error {
 	return nil
 }
 
-// FeatureEnabled reports whether a feature is in use: its switch is on and every module
-// it needs is connected.
+// FeatureEnabled reports whether a feature is in use: its switch is on, every module it
+// needs is connected and every setting it needs is set.
 func FeatureEnabled(cfg *Config, f Feature) bool {
-	return FeatureSwitchOn(cfg, f) && len(MissingModules(cfg, f)) == 0
+	return FeatureSwitchOn(cfg, f) && len(MissingModules(cfg, f)) == 0 && len(MissingSettings(cfg, f)) == 0
 }

@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	htmltemplate "html/template"
 	"strings"
 	texttemplate "text/template"
 
@@ -40,8 +41,15 @@ type DividerBlock struct {
 
 // ParseEmailBlocks maps a generic array of json.RawMessage JSON objects
 // into strict, compiled Go HTML layout strings.
+//
+// Data values are plain text, never markup: in text blocks and button labels every
+// string value is HTML-escaped and each line break becomes <br> (htmlDataValues), and
+// every string value has its braces broken up first, so a value cannot become a
+// template action when Compile parses the result again. Button URLs get the plain value.
 func ParseEmailBlocks(blocks []json.RawMessage, siteURL string, data map[string]any) (string, error) {
 	var builder strings.Builder
+	urlData := neutraliseTemplateBraces(data)
+	textData := htmlDataValues(urlData)
 
 	for _, rawBlock := range blocks {
 		var base BaseBlock
@@ -55,7 +63,7 @@ func ParseEmailBlocks(blocks []json.RawMessage, siteURL string, data map[string]
 			if err := json.Unmarshal(rawBlock, &textBlock); err != nil {
 				return "", fmt.Errorf("failed to parse text block: %w", err)
 			}
-			content, err := renderTemplateFragment("text", textBlock.Content, data)
+			content, err := renderHTMLFragment("text", textBlock.Content, textData)
 			if err != nil {
 				// Optional tokens in body blocks are allowed to fail by omission.
 				continue
@@ -75,11 +83,11 @@ func ParseEmailBlocks(blocks []json.RawMessage, siteURL string, data map[string]
 			if err := json.Unmarshal(rawBlock, &buttonBlock); err != nil {
 				return "", fmt.Errorf("failed to parse button block: %w", err)
 			}
-			label, err := renderTemplateFragment("button_label", buttonBlock.Label, data)
+			label, err := renderHTMLFragment("button_label", buttonBlock.Label, textData)
 			if err != nil {
 				continue
 			}
-			buttonURL, err := renderTemplateFragment("button_url", buttonBlock.URL, data)
+			buttonURL, err := renderTemplateFragment("button_url", buttonBlock.URL, urlData)
 			if err != nil {
 				continue
 			}
@@ -110,6 +118,56 @@ func ParseEmailBlocks(blocks []json.RawMessage, siteURL string, data map[string]
 	return builder.String(), nil
 }
 
+// neutraliseTemplateBraces returns a copy of data whose string values have "{{" and "}}"
+// written as "{ {" and "} }".
+func neutraliseTemplateBraces(data map[string]any) map[string]any {
+	if data == nil {
+		return nil
+	}
+	out := make(map[string]any, len(data))
+	for key, value := range data {
+		if text, ok := value.(string); ok {
+			text = strings.ReplaceAll(text, "{{", "{ {")
+			value = strings.ReplaceAll(text, "}}", "} }")
+		}
+		out[key] = value
+	}
+	return out
+}
+
+// htmlDataValues returns a copy of data whose string values are HTML-escaped, with each
+// line break as <br>, typed as safe HTML so html/template inserts them as they are.
+func htmlDataValues(data map[string]any) map[string]any {
+	if data == nil {
+		return nil
+	}
+	out := make(map[string]any, len(data))
+	for key, value := range data {
+		if text, ok := value.(string); ok {
+			escaped := htmltemplate.HTMLEscapeString(strings.ReplaceAll(text, "\r\n", "\n"))
+			value = htmltemplate.HTML(strings.ReplaceAll(escaped, "\n", "<br>"))
+		}
+		out[key] = value
+	}
+	return out
+}
+
+// renderHTMLFragment renders a block's text with html/template: the block's own basic
+// HTML stays, and any value that is not already escaped (htmlDataValues) is escaped.
+func renderHTMLFragment(name, value string, data map[string]any) (string, error) {
+	tmpl, err := htmltemplate.New(name).Option("missingkey=error").Parse(value)
+	if err != nil {
+		return "", err
+	}
+	var out bytes.Buffer
+	if err := tmpl.Execute(&out, data); err != nil {
+		return "", err
+	}
+	return out.String(), nil
+}
+
+// renderTemplateFragment renders a button URL with text/template; GetButton escapes the
+// attribute.
 func renderTemplateFragment(name, value string, data map[string]any) (string, error) {
 	tmpl, err := texttemplate.New(name).Option("missingkey=error").Parse(value)
 	if err != nil {

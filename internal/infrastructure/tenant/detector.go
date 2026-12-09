@@ -5,17 +5,18 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
+	"sync/atomic"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
 	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 	"github.com/gin-gonic/gin"
 )
 
-// Detector handles tenant detection from HTTP requests
+// Detector handles tenant detection from HTTP requests. Its registry is published
+// through an atomic pointer and never changed in place: a change stores a new Registry.
 type Detector struct {
-	registry    *Registry
+	registry    atomic.Pointer[Registry]
 	multiTenant bool
 	logger      *logging.ChanneledLogger
 }
@@ -27,16 +28,12 @@ func NewDetector(logger *logging.ChanneledLogger) (*Detector, error) {
 		return nil, fmt.Errorf("failed to load tenant registry: %w", err)
 	}
 
-	multiTenant := false
-	if val := os.Getenv("ENABLE_MULTI_TENANT"); val != "" {
-		multiTenant, _ = strconv.ParseBool(val)
-	}
-
-	return &Detector{
-		registry:    registry,
-		multiTenant: multiTenant,
+	d := &Detector{
+		multiTenant: config.EnableMultiTenant,
 		logger:      logger,
-	}, nil
+	}
+	d.registry.Store(registry)
+	return d, nil
 }
 
 // DetectTenant extracts the tenant ID from the request and verifies it against
@@ -68,7 +65,7 @@ func (d *Detector) DetectTenant(c *gin.Context) (string, error) {
 	// not register here. A config directory without a registry row indicates a
 	// desync (the tenant was not created through the provisioning flow), which
 	// we surface explicitly instead of masking it.
-	if _, exists := d.registry.Tenants[tenantID]; !exists {
+	if _, exists := d.registry.Load().Tenants[tenantID]; !exists {
 		if d.hasConfigDirectory(tenantID) {
 			return "", fmt.Errorf("tenant %s has a config directory but no registry entry (registry/config desync)", tenantID)
 		}
@@ -87,43 +84,12 @@ func (d *Detector) hasConfigDirectory(tenantID string) bool {
 	return false
 }
 
-// ValidateDomain checks if the request domain is allowed for the tenant
-func (d *Detector) ValidateDomain(tenantID, domain string) bool {
-	tenantInfo, exists := d.registry.Tenants[tenantID]
-	if !exists {
-		return false
-	}
-
-	// Check if any domain is allowed
-	for _, allowedDomain := range tenantInfo.Domains {
-		if allowedDomain == "*" {
-			return true
-		}
-		if strings.EqualFold(allowedDomain, domain) {
-			return true
-		}
-	}
-
-	return false
-}
-
 // GetTenantStatus returns the current status of a tenant
 func (d *Detector) GetTenantStatus(tenantID string) string {
-	if tenantInfo, exists := d.registry.Tenants[tenantID]; exists {
+	if tenantInfo, exists := d.registry.Load().Tenants[tenantID]; exists {
 		return tenantInfo.Status
 	}
 	return "unknown"
-}
-
-// UpdateTenantStatus updates the cached registry status
-func (d *Detector) UpdateTenantStatus(tenantID, status, dbType string) {
-	if tenantInfo, exists := d.registry.Tenants[tenantID]; exists {
-		tenantInfo.Status = status
-		if dbType != "" {
-			tenantInfo.DatabaseType = dbType
-		}
-		d.registry.Tenants[tenantID] = tenantInfo
-	}
 }
 
 // RefreshRegistry reloads the tenant registry from disk
@@ -132,13 +98,20 @@ func (d *Detector) RefreshRegistry() error {
 	if err != nil {
 		return fmt.Errorf("failed to refresh tenant registry: %w", err)
 	}
-	d.registry = registry
+	d.registry.Store(registry)
 	return nil
 }
 
-// GetRegistry returns the current registry (for external access)
+// SetRegistry publishes a registry the caller has just written (UpdateRegistry's
+// result). The caller must not change it afterwards.
+func (d *Detector) SetRegistry(registry *Registry) {
+	d.registry.Store(registry)
+}
+
+// GetRegistry returns the current registry (for external access). It must be treated
+// as read-only.
 func (d *Detector) GetRegistry() *Registry {
-	return d.registry
+	return d.registry.Load()
 }
 
 // ResolveTenantByDomain finds a tenant ID that claims the given domain
@@ -149,7 +122,7 @@ func (d *Detector) ResolveTenantByDomain(domain string) (string, error) {
 	// Normalize domain for consistent comparison
 	targetDomain := strings.ToLower(domain)
 
-	for tenantID, info := range d.registry.Tenants {
+	for tenantID, info := range d.registry.Load().Tenants {
 		// 1. Check if this tenant explicitly claims the domain
 		claimsDomain := false
 		for _, allowedDomain := range info.Domains {

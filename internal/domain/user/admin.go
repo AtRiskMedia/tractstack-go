@@ -35,7 +35,6 @@ type AdminRepository interface {
 	FindByID(id string) (*Admin, error)
 	FindByUsername(username string) (*Admin, error)
 	FindByEmail(email string) (*Admin, error)
-	FindMain() (*Admin, error)
 	List() ([]*Admin, error)
 	Store(admin *Admin) error
 	Update(admin *Admin) error

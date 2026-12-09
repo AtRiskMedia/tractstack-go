@@ -10,8 +10,8 @@ import (
 	"time"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/utilities"
 	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 )
 
@@ -20,7 +20,6 @@ type TailwindService struct {
 	paneService   *PaneService
 	configService *ConfigService
 	logger        *logging.ChanneledLogger
-	perfTracker   *performance.Tracker
 }
 
 // NewTailwindService creates a new tailwind service
@@ -28,21 +27,17 @@ func NewTailwindService(
 	paneService *PaneService,
 	configService *ConfigService,
 	logger *logging.ChanneledLogger,
-	perfTracker *performance.Tracker,
 ) *TailwindService {
 	return &TailwindService{
 		paneService:   paneService,
 		configService: configService,
 		logger:        logger,
-		perfTracker:   perfTracker,
 	}
 }
 
 // GetTailwindClasses extracts Tailwind classes from non-excluded panes plus static whitelist
 func (s *TailwindService) GetTailwindClasses(tenantCtx *tenant.Context, excludePaneIDs []string) ([]string, error) {
 	start := time.Now()
-	marker := s.perfTracker.StartOperation("get_tailwind_classes", tenantCtx.TenantID)
-	defer marker.Complete()
 
 	// Get all pane IDs
 	allPaneIDs, err := s.paneService.GetAllIDs(tenantCtx)
@@ -111,8 +106,7 @@ func (s *TailwindService) GetTailwindClasses(tenantCtx *tenant.Context, excludeP
 		"processedPanes", len(panes),
 		"extractedClasses", len(result),
 		"duration", time.Since(start))
-	marker.SetSuccess(true)
-	s.logger.Perf().Info("Performance for GetTailwindClasses", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true)
+	s.logger.Perf().Info("Performance for GetTailwindClasses", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
 
 	return result, nil
 }
@@ -120,11 +114,9 @@ func (s *TailwindService) GetTailwindClasses(tenantCtx *tenant.Context, excludeP
 // UpdateTailwindCSS writes frontend CSS file and updates styles version in brand config
 func (s *TailwindService) UpdateTailwindCSS(tenantCtx *tenant.Context, frontendCSS string) (int64, error) {
 	start := time.Now()
-	marker := s.perfTracker.StartOperation("update_tailwind_css", tenantCtx.TenantID)
-	defer marker.Complete()
 
 	// Get media path
-	mediaPath := filepath.Join(config.BackendPath, "config", tenantCtx.TenantID, "media")
+	mediaPath := tenant.MediaPath(tenantCtx.TenantID)
 	stylesDir := filepath.Join(mediaPath, "css")
 
 	// Ensure styles directory exists
@@ -135,38 +127,30 @@ func (s *TailwindService) UpdateTailwindCSS(tenantCtx *tenant.Context, frontendC
 	// Write frontend CSS file
 	frontendPath := filepath.Join(stylesDir, "frontend.css")
 
-	if err := os.WriteFile(frontendPath, []byte(frontendCSS), 0o644); err != nil {
+	if err := utilities.WriteFileAtomic(frontendPath, []byte(frontendCSS), 0o644); err != nil {
 		return 0, fmt.Errorf("failed to write frontend.css: %w", err)
 	}
 
 	// Update styles version in brand config
 	newVersion := time.Now().Unix()
 
-	// Get current brand config
-	currentConfig := tenantCtx.Config.BrandConfig
-	if currentConfig == nil {
-		return 0, fmt.Errorf("brand configuration not loaded")
-	}
-
-	// Update version
-	updatedConfig := *currentConfig
-	updatedConfig.StylesVer = newVersion
-
-	// Save updated config
-	if err := s.configService.SaveBrandConfig(tenantCtx.TenantID, &updatedConfig); err != nil {
+	// Bump the version on the published brand config (UpdateBrand copies it)
+	if _, err := s.configService.UpdateBrand(tenantCtx, func(cfg *tenant.Config) error {
+		if cfg.BrandConfig == nil {
+			return fmt.Errorf("brand configuration not loaded")
+		}
+		cfg.BrandConfig.StylesVer = newVersion
+		return nil
+	}); err != nil {
 		return 0, fmt.Errorf("failed to update brand config: %w", err)
 	}
-
-	// Update in-memory config
-	tenantCtx.Config.BrandConfig = &updatedConfig
 
 	s.logger.System().Info("Successfully updated Tailwind CSS",
 		"tenantId", tenantCtx.TenantID,
 		"frontendSize", len(frontendCSS),
 		"newStylesVer", newVersion,
 		"duration", time.Since(start))
-	marker.SetSuccess(true)
-	s.logger.Perf().Info("Performance for UpdateTailwindCSS", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true)
+	s.logger.Perf().Info("Performance for UpdateTailwindCSS", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
 
 	return newVersion, nil
 }

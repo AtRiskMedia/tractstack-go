@@ -6,26 +6,27 @@ import (
 	"time"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/database"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 )
 
 // DBService handles database connectivity and health checking
 type DBService struct {
-	logger      *logging.ChanneledLogger
-	perfTracker *performance.Tracker
+	logger *logging.ChanneledLogger
 }
 
 // NewDBService creates a new database service
-func NewDBService(logger *logging.ChanneledLogger, perfTracker *performance.Tracker) *DBService {
+func NewDBService(logger *logging.ChanneledLogger) *DBService {
 	return &DBService{
-		logger:      logger,
-		perfTracker: perfTracker,
+		logger: logger,
 	}
 }
 
 // CheckStatus performs basic database health check
 func (d *DBService) CheckStatus(tenantCtx *tenant.Context) map[string]any {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	result := map[string]any{
 		"tenantId":  tenantCtx.TenantID,
 		"status":    "checking",
@@ -41,7 +42,7 @@ func (d *DBService) CheckStatus(tenantCtx *tenant.Context) map[string]any {
 
 	// Test with simple query
 	var testResult int
-	err := tenantCtx.Database.Conn.QueryRow("SELECT 1").Scan(&testResult)
+	err := tenantCtx.Database.Conn.QueryRowContext(ctx, "SELECT 1").Scan(&testResult)
 	if err != nil {
 		result["status"] = "error"
 		result["error"] = fmt.Sprintf("connection test failed: %v", err)
@@ -137,9 +138,12 @@ func (d *DBService) GetConnectionStats(tenantCtx *tenant.Context) map[string]any
 
 // tableExists checks if a table exists
 func (d *DBService) tableExists(tenantCtx *tenant.Context, tableName string) bool {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	query := `SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?`
 	var count int
-	err := tenantCtx.Database.Conn.QueryRow(query, tableName).Scan(&count)
+	err := tenantCtx.Database.Conn.QueryRowContext(ctx, query, tableName).Scan(&count)
 	if err != nil {
 		return false
 	}

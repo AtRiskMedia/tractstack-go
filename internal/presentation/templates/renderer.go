@@ -58,15 +58,23 @@ type NodeRenderer interface {
 	GetChildNodeIDs(nodeID string) []string
 }
 
+// MaxRenderDepth is the deepest a node may sit below the pane; deeper nodes render empty.
+const MaxRenderDepth = 64
+
 // NodeRendererImpl handles the core Node.astro switch logic
 type NodeRendererImpl struct {
 	ctx          *rendering.RenderContext
 	cssProcessor *CSSProcessorImpl
+	// onPath holds the ids being rendered from the root down to the current node. A node
+	// may render more than once (a pane's BgPane renders once per Markdown), but never
+	// inside itself.
+	onPath map[string]bool
+	cuts   []TreeCut
 }
 
 // NewNodeRenderer creates a new node renderer with context
 func NewNodeRenderer(ctx *rendering.RenderContext) *NodeRendererImpl {
-	renderer := &NodeRendererImpl{ctx: ctx}
+	renderer := &NodeRendererImpl{ctx: ctx, onPath: make(map[string]bool)}
 	renderer.cssProcessor = NewCSSProcessorImpl(ctx)
 	return renderer
 }
@@ -81,6 +89,17 @@ func (nr *NodeRendererImpl) RenderNode(nodeID string) string {
 	if nodeData == nil {
 		return nr.renderEmptyNode()
 	}
+
+	if nr.onPath[nodeID] {
+		nr.cuts = append(nr.cuts, TreeCut{NodeID: nodeID, Reason: "node is its own ancestor"})
+		return nr.renderEmptyNode()
+	}
+	if len(nr.onPath) >= MaxRenderDepth {
+		nr.cuts = append(nr.cuts, TreeCut{NodeID: nodeID, Reason: fmt.Sprintf("deeper than %d levels", MaxRenderDepth)})
+		return nr.renderEmptyNode()
+	}
+	nr.onPath[nodeID] = true
+	defer delete(nr.onPath, nodeID)
 
 	nodeType := nodeData.NodeType
 	if nodeData.TagName != nil {
@@ -104,7 +123,7 @@ func (nr *NodeRendererImpl) RenderNode(nodeID string) string {
 		return nr.renderBgPaneWrapper(nodeID)
 	case "TagElement":
 		return nr.renderTagElement(nodeID)
-	case "h2", "h3", "h4", "p", "em", "strong", "li", "ol", "ul", "aside", "span":
+	case "h1", "h2", "h3", "h4", "h5", "h6", "p", "em", "strong", "li", "ol", "ul", "aside", "span":
 		return nr.renderNodeBasicTag(nodeID)
 	case "text":
 		return nr.renderNodeText(nodeID)

@@ -1,7 +1,14 @@
 // Package stores provides concrete cache store implementations
 package stores
 
+// Lock order for TenantUserStateCache: a method that holds more than one of
+// these locks takes them in this order, and never the reverse:
+// FingerprintsMu, SessionsMu, VisitsMu, BeliefRegistriesMu, BeliefContextsMu,
+// with MetadataMu always last. The cleanup worker's full clear nests them in
+// the same order; other code uses the single-lock getters.
+
 import (
+	"maps"
 	"sync"
 	"time"
 
@@ -374,7 +381,9 @@ func (ss *SessionsStore) SetStoryfragmentBeliefRegistry(tenantID string, registr
 	}
 
 	cache.BeliefRegistriesMu.Lock()
-	cache.StoryfragmentBeliefRegistries[registry.StoryfragmentID] = registry
+	if old := cache.StoryfragmentBeliefRegistries[registry.StoryfragmentID]; old == nil || old.Ticket <= registry.Ticket {
+		cache.StoryfragmentBeliefRegistries[registry.StoryfragmentID] = registry // a build that began later is kept
+	}
 	cache.BeliefRegistriesMu.Unlock()
 
 	cache.MetadataMu.Lock()
@@ -590,7 +599,9 @@ func (ss *SessionsStore) SetVisitState(tenantID string, state *types.VisitState)
 // Fingerprint State Operations
 // =============================================================================
 
-// GetFingerprintState retrieves a fingerprint state by fingerprint ID
+// GetFingerprintState retrieves a fingerprint state by fingerprint ID.
+// The returned state is shared and read-only: never edit it or its maps.
+// Use UpdateFingerprintState to change a cached state.
 func (ss *SessionsStore) GetFingerprintState(tenantID, fingerprintID string) (*types.FingerprintState, bool) {
 	start := time.Now()
 	cache, exists := ss.GetTenantCache(tenantID)
@@ -642,6 +653,63 @@ func (ss *SessionsStore) SetFingerprintState(tenantID string, state *types.Finge
 	if ss.logger != nil {
 		ss.logger.Cache().Debug("Cache operation", "operation", "set", "type", "fingerprint_state", "tenantId", tenantID, "fingerprintId", state.FingerprintID, "duration", time.Since(start))
 	}
+}
+
+// UpdateFingerprintState changes a cached fingerprint state by copy and swap.
+// Under FingerprintsMu it copies the current state, with a fresh copy of
+// HeldBeliefs, and passes the copy to fn. If fn returns true the copy replaces
+// the cached state; the old state is never modified, so readers holding it
+// stay safe. It returns false, without calling fn, when the state is missing
+// or the tenant cache has expired (as GetFingerprintState reports it).
+//
+// The HeldBeliefs copy is shallow: writers always assign a fresh []string and
+// never append in place. HeldBadges is never written after creation, so the
+// copy shares it.
+//
+// fn runs under the store lock: it must not call the cache manager, the
+// database or anything else that takes store locks.
+func (ss *SessionsStore) UpdateFingerprintState(tenantID, fingerprintID string, fn func(next *types.FingerprintState) bool) bool {
+	start := time.Now()
+	cache, exists := ss.GetTenantCache(tenantID)
+	if !exists {
+		return false
+	}
+
+	cache.FingerprintsMu.Lock()
+	cache.MetadataMu.RLock()
+	expired := time.Since(cache.LastLoaded) > 24*time.Hour
+	cache.MetadataMu.RUnlock()
+
+	cur, found := cache.FingerprintStates[fingerprintID]
+	if expired || !found {
+		cache.FingerprintsMu.Unlock()
+		return false
+	}
+
+	next := *cur
+	next.HeldBeliefs = maps.Clone(cur.HeldBeliefs)
+	if next.HeldBeliefs == nil {
+		next.HeldBeliefs = make(map[string][]string)
+	}
+
+	stored := fn(&next)
+	if stored {
+		cache.FingerprintStates[fingerprintID] = &next
+	}
+	cache.FingerprintsMu.Unlock()
+
+	if !stored {
+		return false
+	}
+
+	cache.MetadataMu.Lock()
+	cache.LastLoaded = time.Now().UTC()
+	cache.MetadataMu.Unlock()
+
+	if ss.logger != nil {
+		ss.logger.Cache().Debug("Cache operation", "operation", "update", "type", "fingerprint_state", "tenantId", tenantID, "fingerprintId", fingerprintID, "duration", time.Since(start))
+	}
+	return true
 }
 
 // =============================================================================

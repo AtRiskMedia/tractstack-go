@@ -2,14 +2,12 @@ package services
 
 import (
 	"encoding/json"
-	"fmt"
+	"regexp"
 	"strings"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/lisp"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
-	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 )
 
 // HookUsageRow is one pane that targets a hook id (§7).
@@ -50,48 +48,37 @@ func (e *ErrRouteInUse) Error() string { return "route is in use" }
 type ExtendUsageService struct {
 	tenantManager *tenant.Manager
 	logger        *logging.ChanneledLogger
-	perfTracker   *performance.Tracker
 }
 
 // NewExtendUsageService constructs the usage scanner.
 func NewExtendUsageService(
 	tenantManager *tenant.Manager,
 	logger *logging.ChanneledLogger,
-	perfTracker *performance.Tracker,
 ) *ExtendUsageService {
 	return &ExtendUsageService{
 		tenantManager: tenantManager,
 		logger:        logger,
-		perfTracker:   perfTracker,
 	}
 }
 
+// tenantIDsForScan is the request's tenant. Its callers are the Extend source routes,
+// which multi-tenant installs refuse, so the scan never needs another tenant's content.
 func (s *ExtendUsageService) tenantIDsForScan(requestTenantID string) ([]string, error) {
-	if !config.EnableMultiTenant {
-		if requestTenantID == "" {
-			requestTenantID = "default"
-		}
-		return []string{requestTenantID}, nil
+	if requestTenantID == "" {
+		requestTenantID = "default"
 	}
-	registry := s.tenantManager.GetDetector().GetRegistry()
-	if registry == nil {
-		return nil, fmt.Errorf("tenant registry unavailable")
-	}
-	var ids []string
-	for id, info := range registry.Tenants {
-		if info.Status == "active" {
-			ids = append(ids, id)
-		}
-	}
-	return ids, nil
+	return []string{requestTenantID}, nil
 }
 
-// FindHookUsages returns panes targeting id across the §7 tenant set.
+// FindHookUsages returns the panes that use hook id across the §7 tenant set: a pane that
+// shows the hook, and a pane with an action that opens it in a window, stored as
+// (modal (codehook <id>)).
 func (s *ExtendUsageService) FindHookUsages(requestTenantID, id string) ([]HookUsageRow, error) {
 	tenantIDs, err := s.tenantIDsForScan(requestTenantID)
 	if err != nil {
 		return nil, err
 	}
+	opensHook := regexp.MustCompile(`\(codehook\s+` + regexp.QuoteMeta(id) + `\s*\)`)
 	var rows []HookUsageRow
 	for _, tid := range tenantIDs {
 		ctx, err := s.tenantManager.NewContextFromID(tid)
@@ -107,8 +94,17 @@ func (s *ExtendUsageService) FindHookUsages(requestTenantID, id string) ([]HookU
 			return nil, err
 		}
 		for _, pane := range panes {
-			if pane == nil || pane.CodeHookTarget == nil || *pane.CodeHookTarget != id {
+			if pane == nil {
 				continue
+			}
+			if pane.CodeHookTarget == nil || *pane.CodeHookTarget != id {
+				payload, err := json.Marshal(pane.OptionsPayload)
+				if err != nil {
+					return nil, err
+				}
+				if !opensHook.Match(payload) {
+					continue
+				}
 			}
 			row := HookUsageRow{
 				PaneID:        pane.ID,

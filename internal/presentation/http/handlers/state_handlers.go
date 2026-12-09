@@ -5,12 +5,12 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/application/services"
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/events"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/messaging"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/internal/presentation/http/middleware"
 	"github.com/gin-gonic/gin"
 )
@@ -20,7 +20,6 @@ type StateHandlers struct {
 	eventProcessor *services.EventProcessingService
 	broadcaster    messaging.Broadcaster
 	logger         *logging.ChanneledLogger
-	perfTracker    *performance.Tracker
 }
 
 // NewStateHandlers creates state handlers with injected dependencies including broadcaster
@@ -28,13 +27,11 @@ func NewStateHandlers(
 	eventProcessor *services.EventProcessingService,
 	broadcaster messaging.Broadcaster,
 	logger *logging.ChanneledLogger,
-	perfTracker *performance.Tracker,
 ) *StateHandlers {
 	return &StateHandlers{
 		eventProcessor: eventProcessor,
 		broadcaster:    broadcaster,
 		logger:         logger,
-		perfTracker:    perfTracker,
 	}
 }
 
@@ -46,16 +43,23 @@ func (h *StateHandlers) PostState(c *gin.Context) {
 		return
 	}
 
-	marker := h.perfTracker.StartOperation("post_state_request", tenantCtx.TenantID)
-	defer marker.Complete()
+	start := time.Now()
 
+	// The event a page sends as it closes is a plain form request: custom headers would
+	// need a CORS preflight while the page is going away. It carries the ids as fields.
 	sessionID := c.GetHeader("X-TractStack-Session-ID")
+	if sessionID == "" {
+		sessionID = c.PostForm("sessionId")
+	}
 	if sessionID == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Session ID required"})
 		return
 	}
 
 	storyFragmentID := c.GetHeader("X-StoryFragment-ID")
+	if storyFragmentID == "" {
+		storyFragmentID = c.PostForm("storyfragmentId")
+	}
 	h.logger.System().Debug("UNSET DEBUG: Headers received",
 		"sessionId", sessionID,
 		"storyFragmentId", storyFragmentID,
@@ -79,7 +83,9 @@ func (h *StateHandlers) PostState(c *gin.Context) {
 			}
 		}
 		paneID = c.PostForm("paneId")
-		gotoPaneID = c.PostForm("gotoPaneID")
+		if c.PostForm("goBack") != "" {
+			gotoPaneID = h.eventProcessor.GoBackTarget(tenantCtx, sessionID, storyFragmentID, paneID, beliefIDs)
+		}
 	} else { // Handle single belief or action event
 		var req struct {
 			BeliefID     string `form:"beliefId"`
@@ -114,13 +120,11 @@ func (h *StateHandlers) PostState(c *gin.Context) {
 
 	if err := h.eventProcessor.ProcessEventsWithSSE(tenantCtx, sessionID, storyFragmentID, eventList, paneID, gotoPaneID, h.broadcaster); err != nil {
 		h.logger.System().Error("State processing failed", "error", err, "tenantId", tenantCtx.TenantID)
-		marker.SetError(err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Event processing failed"})
 		return
 	}
 
-	marker.SetSuccess(true)
-	h.logger.Perf().Info("Performance for PostState request", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true)
+	h.logger.Perf().Info("Performance for PostState request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
 
 	c.JSON(http.StatusOK, gin.H{"status": "ok", "tenantId": tenantCtx.TenantID})
 }

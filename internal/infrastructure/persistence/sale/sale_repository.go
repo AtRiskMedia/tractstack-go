@@ -5,13 +5,16 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
-	"strconv"
+	"sort"
 	"strings"
 	"time"
 
 	bookingEntity "github.com/AtRiskMedia/tractstack-go/internal/domain/entities/booking"
+	outbox "github.com/AtRiskMedia/tractstack-go/internal/domain/entities/emailoutbox"
 	saleEntity "github.com/AtRiskMedia/tractstack-go/internal/domain/entities/sale"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/database"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/emailoutbox"
 )
 
 // SQLSaleRepository implements the sale repository interface using SQLite.
@@ -28,8 +31,14 @@ func NewSaleRepository(db *sql.DB, logger *logging.ChanneledLogger) *SQLSaleRepo
 	}
 }
 
-// UpsertByShopifyOrderID creates or refreshes a receipt row for a Shopify order.
-func (r *SQLSaleRepository) UpsertByShopifyOrderID(tenantID string, s *saleEntity.Sale) error {
+// UpsertByShopifyOrderID creates or refreshes a receipt row for a Shopify order. The id
+// is written only by the insert: an older row (id = trace id) redelivered under the
+// order-id scheme keeps its id and is updated in place. A refunded or cancelled sale
+// keeps its status. The emails are queued in the same transaction.
+func (r *SQLSaleRepository) UpsertByShopifyOrderID(tenantID string, s *saleEntity.Sale, emails ...*outbox.Message) error {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	productsJSON, err := json.Marshal(s.Products)
 	if err != nil {
 		return fmt.Errorf("failed to marshal sale products: %w", err)
@@ -39,21 +48,33 @@ func (r *SQLSaleRepository) UpsertByShopifyOrderID(tenantID string, s *saleEntit
 	if s.BookingID != nil && *s.BookingID != "" {
 		bookingID = *s.BookingID
 	}
+	var traceID any
+	if s.TraceID != "" {
+		traceID = s.TraceID
+	}
 
 	query := `
-		INSERT INTO sales (id, lead_id, booking_id, shopify_order_id, total_amount, status, products, appointment_intent, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+		INSERT INTO sales (id, trace_id, lead_id, booking_id, shopify_order_id, total_amount, status, products, appointment_intent, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
 		ON CONFLICT(shopify_order_id) DO UPDATE SET
+			trace_id = excluded.trace_id,
 			lead_id = excluded.lead_id,
 			booking_id = excluded.booking_id,
 			total_amount = excluded.total_amount,
-			status = excluded.status,
+			status = CASE WHEN sales.status IN (` + finalStatusList() + `) THEN sales.status ELSE excluded.status END,
 			products = excluded.products,
 			appointment_intent = excluded.appointment_intent`
 
-	if _, err := r.db.Exec(
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("failed to begin transaction for sale: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx,
 		query,
 		s.ID,
+		traceID,
 		s.LeadID,
 		bookingID,
 		s.ShopifyOrderID,
@@ -64,30 +85,59 @@ func (r *SQLSaleRepository) UpsertByShopifyOrderID(tenantID string, s *saleEntit
 	); err != nil {
 		return fmt.Errorf("failed to upsert sale: %w", err)
 	}
-
+	for _, message := range emails {
+		if err := emailoutbox.Insert(ctx, tx, message); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("failed to commit sale: %w", err)
+	}
 	return nil
 }
 
-// FindByID retrieves a sale by its trace ID.
-func (r *SQLSaleRepository) FindByID(tenantID, id string) (*saleEntity.Sale, error) {
-	query := `
-		SELECT id, lead_id, booking_id, shopify_order_id, total_amount, status, products, appointment_intent, created_at
-		FROM sales
-		WHERE id = ?`
+// finalStatusList is FinalSaleStatuses as an SQL list of string literals.
+func finalStatusList() string {
+	quoted := make([]string, 0, len(saleEntity.FinalSaleStatuses))
+	for _, status := range saleEntity.FinalSaleStatuses {
+		quoted = append(quoted, "'"+string(status)+"'")
+	}
+	return strings.Join(quoted, ",")
+}
+
+const saleColumns = `id, trace_id, lead_id, booking_id, shopify_order_id, total_amount, refunded_amount, status, products, appointment_intent, created_at`
+
+// FindByBookingID returns the newest sale linked to the booking, for the confirmation
+// email's pickup lines; older and newer rows alike carry booking_id.
+func (r *SQLSaleRepository) FindByBookingID(tenantID, bookingID string) (*saleEntity.Sale, error) {
+	return r.findOne(`SELECT `+saleColumns+` FROM sales WHERE booking_id = ? ORDER BY created_at DESC LIMIT 1`, bookingID)
+}
+
+// FindByShopifyOrderID returns the sale of a Shopify order.
+func (r *SQLSaleRepository) FindByShopifyOrderID(tenantID, orderID string) (*saleEntity.Sale, error) {
+	return r.findOne(`SELECT `+saleColumns+` FROM sales WHERE shopify_order_id = ?`, orderID)
+}
+
+func (r *SQLSaleRepository) findOne(query string, arg string) (*saleEntity.Sale, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
 
 	var s saleEntity.Sale
+	var traceID sql.NullString
 	var leadID sql.NullString
 	var bookingID sql.NullString
 	var status string
 	var productsJSON string
 	var appointmentIntent int
 
-	err := r.db.QueryRow(query, id).Scan(
+	err := r.db.QueryRowContext(ctx, query, arg).Scan(
 		&s.ID,
+		&traceID,
 		&leadID,
 		&bookingID,
 		&s.ShopifyOrderID,
 		&s.TotalAmount,
+		&s.RefundedAmount,
 		&status,
 		&productsJSON,
 		&appointmentIntent,
@@ -97,9 +147,10 @@ func (r *SQLSaleRepository) FindByID(tenantID, id string) (*saleEntity.Sale, err
 		if err == sql.ErrNoRows {
 			return nil, nil
 		}
-		return nil, fmt.Errorf("failed to find sale by id: %w", err)
+		return nil, fmt.Errorf("failed to find sale: %w", err)
 	}
 
+	s.TraceID = traceID.String
 	if leadID.Valid {
 		s.LeadID = leadID.String
 	}
@@ -115,10 +166,121 @@ func (r *SQLSaleRepository) FindByID(tenantID, id string) (*saleEntity.Sale, err
 	return &s, nil
 }
 
+// ApplyRefund records the refund once in sale_refunds, then recomputes the order's
+// refunded total and status from every refund recorded for it, in one transaction, so a
+// refund delivered twice is counted once.
+func (r *SQLSaleRepository) ApplyRefund(tenantID, orderID, refundID string, amounts []string, now time.Time) (*saleEntity.Sale, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
+	refund := zeroAmount()
+	for _, raw := range amounts {
+		amount, err := parseMinorAmount(raw)
+		if err != nil {
+			return nil, fmt.Errorf("refund %s: %w", refundID, err)
+		}
+		refund = refund.plus(amount)
+	}
+
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("failed to begin refund transaction: %w", err)
+	}
+	defer func() {
+		if rbErr := tx.Rollback(); rbErr != nil && rbErr != sql.ErrTxDone {
+			r.logger.System().Warn("Failed to rollback transaction", "error", rbErr)
+		}
+	}()
+
+	var totalRaw, status string
+	err = tx.QueryRowContext(ctx, `SELECT total_amount, status FROM sales WHERE shopify_order_id = ?`, orderID).Scan(&totalRaw, &status)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to read sale for refund: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO sale_refunds (refund_id, shopify_order_id, amount, created_at) VALUES (?, ?, ?, ?) ON CONFLICT(refund_id) DO NOTHING`,
+		refundID, orderID, refund.format(refund.scale), now.UTC()); err != nil {
+		return nil, fmt.Errorf("failed to record refund: %w", err)
+	}
+
+	rows, err := tx.QueryContext(ctx, `SELECT amount FROM sale_refunds WHERE shopify_order_id = ?`, orderID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read refunds: %w", err)
+	}
+	refunded := zeroAmount()
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			_ = rows.Close()
+			return nil, fmt.Errorf("failed to scan refund: %w", err)
+		}
+		amount, err := parseMinorAmount(raw)
+		if err != nil {
+			_ = rows.Close()
+			return nil, fmt.Errorf("stored refund of order %s: %w", orderID, err)
+		}
+		refunded = refunded.plus(amount)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("failed to read refunds: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, fmt.Errorf("failed to read refunds: %w", err)
+	}
+
+	total, err := parseMinorAmount(totalRaw)
+	if err != nil {
+		return nil, fmt.Errorf("sale total of order %s: %w", orderID, err)
+	}
+	newStatus := refundStatus(saleEntity.SaleStatus(status), refunded, total)
+	if _, err := tx.ExecContext(ctx, `UPDATE sales SET refunded_amount = ?, status = ? WHERE shopify_order_id = ?`,
+		refunded.format(max(refunded.scale, total.scale)), string(newStatus), orderID); err != nil {
+		return nil, fmt.Errorf("failed to update refunded sale: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("failed to commit refund: %w", err)
+	}
+	return r.FindByShopifyOrderID(tenantID, orderID)
+}
+
+// refundStatus is the sale status once refunded of total is refunded: a cancelled sale
+// stays cancelled, nothing refunded changes nothing, all of it is REFUNDED, part of it is
+// PARTIALLY_REFUNDED.
+func refundStatus(current saleEntity.SaleStatus, refunded, total minorAmount) saleEntity.SaleStatus {
+	if current == saleEntity.SaleStatusCancelled || refunded.isZero() {
+		return current
+	}
+	if refunded.cmp(total) >= 0 {
+		return saleEntity.SaleStatusRefunded
+	}
+	return saleEntity.SaleStatusPartiallyRefunded
+}
+
+// MarkCancelled sets the order's sale to CANCELLED.
+func (r *SQLSaleRepository) MarkCancelled(tenantID, orderID string) (bool, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
+	res, err := r.db.ExecContext(ctx, `UPDATE sales SET status = ? WHERE shopify_order_id = ?`, string(saleEntity.SaleStatusCancelled), orderID)
+	if err != nil {
+		return false, fmt.Errorf("failed to cancel sale: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("failed to get rows affected: %w", err)
+	}
+	return n > 0, nil
+}
+
 // FindAllPaginatedWithBooking lists sales with sale-level lead and nested booking data.
 func (r *SQLSaleRepository) FindAllPaginatedWithBooking(tenantID string, limit, offset int) ([]*saleEntity.SaleListItem, int, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	var count int
-	if err := r.db.QueryRow(`SELECT COUNT(*) FROM sales`).Scan(&count); err != nil {
+	if err := r.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sales`).Scan(&count); err != nil {
 		return nil, 0, fmt.Errorf("failed to count sales: %w", err)
 	}
 
@@ -136,7 +298,7 @@ func (r *SQLSaleRepository) FindAllPaginatedWithBooking(tenantID string, limit, 
 		ORDER BY s.created_at DESC
 		LIMIT ? OFFSET ?`
 
-	rows, err := r.db.Query(query, limit, offset)
+	rows, err := r.db.QueryContext(ctx, query, limit, offset)
 	if err != nil {
 		return nil, 0, fmt.Errorf("failed to query paginated sales: %w", err)
 	}
@@ -164,6 +326,9 @@ func (r *SQLSaleRepository) FindAllPaginatedWithBooking(tenantID string, limit, 
 
 // GetMetrics calculates paid receipt aggregates for the Shopify dashboard.
 func (r *SQLSaleRepository) GetMetrics(tenantID string, now time.Time) (*saleEntity.SaleMetrics, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	monthStart := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, now.Location())
 	yearStart := time.Date(now.Year(), 1, 1, 0, 0, 0, 0, now.Location())
 	metrics := &saleEntity.SaleMetrics{
@@ -173,20 +338,21 @@ func (r *SQLSaleRepository) GetMetrics(tenantID string, now time.Time) (*saleEnt
 		AveragePaidOrderMonth:     "0.00",
 		LocalPickupLineTotalMonth: "0.00",
 		CurrencyCode:              "USD",
+		ByCurrency:                []saleEntity.CurrencyTotals{},
 	}
 
 	countQuery := `
 		SELECT
-			COALESCE(SUM(CASE WHEN status = 'PAID' AND created_at >= ? THEN 1 ELSE 0 END), 0) AS paid_orders_month,
-			COALESCE(SUM(CASE WHEN status = 'PAID' AND created_at >= ? THEN 1 ELSE 0 END), 0) AS paid_orders_year,
-			COALESCE(SUM(CASE WHEN status = 'PAID' THEN 1 ELSE 0 END), 0) AS paid_orders_all_time,
-			COALESCE(COUNT(DISTINCT CASE WHEN status = 'PAID' AND lead_id IS NOT NULL AND lead_id != '' THEN lead_id END), 0) AS unique_paying_customers,
-			COALESCE(SUM(CASE WHEN status = 'PAID' AND created_at >= ? AND booking_id IS NOT NULL THEN 1 ELSE 0 END), 0) AS appointment_orders_month,
-			COALESCE(SUM(CASE WHEN status = 'PAID' AND created_at >= ? AND booking_id IS NULL AND appointment_intent = 0 THEN 1 ELSE 0 END), 0) AS product_only_orders_month,
-			COALESCE(SUM(CASE WHEN status = 'PAID' AND created_at >= ? AND booking_id IS NULL AND appointment_intent = 1 THEN 1 ELSE 0 END), 0) AS orphan_orders_month
+			COALESCE(SUM(CASE WHEN status IN ('PAID', 'PARTIALLY_REFUNDED') AND created_at >= ? THEN 1 ELSE 0 END), 0) AS paid_orders_month,
+			COALESCE(SUM(CASE WHEN status IN ('PAID', 'PARTIALLY_REFUNDED') AND created_at >= ? THEN 1 ELSE 0 END), 0) AS paid_orders_year,
+			COALESCE(SUM(CASE WHEN status IN ('PAID', 'PARTIALLY_REFUNDED') THEN 1 ELSE 0 END), 0) AS paid_orders_all_time,
+			COALESCE(COUNT(DISTINCT CASE WHEN status IN ('PAID', 'PARTIALLY_REFUNDED') AND lead_id IS NOT NULL AND lead_id != '' THEN lead_id END), 0) AS unique_paying_customers,
+			COALESCE(SUM(CASE WHEN status IN ('PAID', 'PARTIALLY_REFUNDED') AND created_at >= ? AND booking_id IS NOT NULL THEN 1 ELSE 0 END), 0) AS appointment_orders_month,
+			COALESCE(SUM(CASE WHEN status IN ('PAID', 'PARTIALLY_REFUNDED') AND created_at >= ? AND booking_id IS NULL AND appointment_intent = 0 THEN 1 ELSE 0 END), 0) AS product_only_orders_month,
+			COALESCE(SUM(CASE WHEN status IN ('PAID', 'PARTIALLY_REFUNDED') AND created_at >= ? AND booking_id IS NULL AND appointment_intent = 1 THEN 1 ELSE 0 END), 0) AS orphan_orders_month
 		FROM sales`
 
-	if err := r.db.QueryRow(countQuery, monthStart, yearStart, monthStart, monthStart, monthStart).Scan(
+	if err := r.db.QueryRowContext(ctx, countQuery, monthStart, yearStart, monthStart, monthStart, monthStart).Scan(
 		&metrics.PaidOrdersMonth,
 		&metrics.PaidOrdersYear,
 		&metrics.PaidOrdersAllTime,
@@ -198,10 +364,10 @@ func (r *SQLSaleRepository) GetMetrics(tenantID string, now time.Time) (*saleEnt
 		return nil, fmt.Errorf("failed to fetch sales count metrics: %w", err)
 	}
 
-	rows, err := r.db.Query(`
-		SELECT total_amount, products, created_at
+	rows, err := r.db.QueryContext(ctx, `
+		SELECT id, total_amount, refunded_amount, status, products, created_at
 		FROM sales
-		WHERE status = 'PAID'`)
+		WHERE status IN ('PAID', 'PARTIALLY_REFUNDED')`)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query sales totals for metrics: %w", err)
 	}
@@ -211,66 +377,79 @@ func (r *SQLSaleRepository) GetMetrics(tenantID string, now time.Time) (*saleEnt
 		}
 	}()
 
-	var monthTotal float64
-	var yearTotal float64
-	var allTimeTotal float64
-	var localPickupMonthTotal float64
+	// Money is summed per currency in minor units; a sale with no currency on its lines
+	// counts in the shop currency, chosen once every row is read.
+	byCurrency := map[string]*currencySums{}
+	var noCurrency []saleSums
 	for rows.Next() {
-		var totalAmount string
-		var productsJSON string
+		var id, totalAmount, refundedAmount, status, productsJSON string
 		var createdAt time.Time
-		if err := rows.Scan(&totalAmount, &productsJSON, &createdAt); err != nil {
+		if err := rows.Scan(&id, &totalAmount, &refundedAmount, &status, &productsJSON, &createdAt); err != nil {
 			return nil, fmt.Errorf("failed to scan sale metrics row: %w", err)
 		}
+		// A partly refunded sale counts net of its refunds.
+		if status != string(saleEntity.SaleStatusPartiallyRefunded) {
+			refundedAmount = "0"
+		}
 
-		total, err := parseSaleMetricAmount(totalAmount)
+		row, currency, err := saleRowSums(totalAmount, refundedAmount, productsJSON, createdAt, monthStart, yearStart)
 		if err != nil {
-			return nil, fmt.Errorf("failed to parse sale total amount %q: %w", totalAmount, err)
+			r.logger.System().Warn("Skipped a sale the metrics cannot read", "tenantId", tenantID, "saleId", id, "error", err)
+			continue
 		}
-		allTimeTotal += total
-		if !createdAt.Before(yearStart) {
-			yearTotal += total
-		}
-		isCurrentMonth := !createdAt.Before(monthStart)
-		if isCurrentMonth {
-			monthTotal += total
-		}
-
-		var products []saleEntity.SaleProductLine
-		if err := json.Unmarshal([]byte(productsJSON), &products); err != nil {
-			return nil, fmt.Errorf("failed to unmarshal sale products for metrics: %w", err)
-		}
-
-		hasLocalPickup := false
-		for _, product := range products {
-			if metrics.CurrencyCode == "USD" && strings.TrimSpace(product.CurrencyCode) != "" {
-				metrics.CurrencyCode = strings.TrimSpace(product.CurrencyCode)
-			}
-			if !isCurrentMonth || !product.IsLocalPickup {
-				continue
-			}
-
-			price, err := parseSaleMetricAmount(product.Price)
-			if err != nil {
-				return nil, fmt.Errorf("failed to parse local pickup product price %q: %w", product.Price, err)
-			}
-			localPickupMonthTotal += price * float64(product.Quantity)
-			hasLocalPickup = true
-		}
-		if isCurrentMonth && hasLocalPickup {
+		if row.localPickup && row.month {
 			metrics.LocalPickupOrdersMonth++
 		}
+		if currency == "" {
+			noCurrency = append(noCurrency, row)
+			continue
+		}
+		sums := byCurrency[currency]
+		if sums == nil {
+			sums = &currencySums{}
+			byCurrency[currency] = sums
+		}
+		sums.add(row)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("row iteration error in sale metrics: %w", err)
 	}
 
-	metrics.PaidOrderTotalMonth = formatSaleMetricAmount(monthTotal)
-	metrics.PaidOrderTotalYear = formatSaleMetricAmount(yearTotal)
-	metrics.PaidOrderTotalAllTime = formatSaleMetricAmount(allTimeTotal)
-	metrics.LocalPickupLineTotalMonth = formatSaleMetricAmount(localPickupMonthTotal)
-	if metrics.PaidOrdersMonth > 0 {
-		metrics.AveragePaidOrderMonth = formatSaleMetricAmount(monthTotal / float64(metrics.PaidOrdersMonth))
+	shop := shopCurrency(byCurrency)
+	if shop == "" {
+		if len(noCurrency) == 0 {
+			return metrics, nil
+		}
+		shop = metrics.CurrencyCode
+		byCurrency[shop] = &currencySums{}
+	}
+	for _, row := range noCurrency {
+		byCurrency[shop].add(row)
+	}
+
+	main := byCurrency[shop]
+	metrics.CurrencyCode = shop
+	metrics.PaidOrderTotalMonth = main.month.format(main.scale)
+	metrics.PaidOrderTotalYear = main.year.format(main.scale)
+	metrics.PaidOrderTotalAllTime = main.allTime.format(main.scale)
+	metrics.LocalPickupLineTotalMonth = main.pickupMonth.format(main.scale)
+	metrics.AveragePaidOrderMonth = main.month.average(main.monthCount).format(main.scale)
+
+	others := make([]string, 0, len(byCurrency))
+	for currency := range byCurrency {
+		if currency != shop {
+			others = append(others, currency)
+		}
+	}
+	sort.Strings(others)
+	for _, currency := range others {
+		sums := byCurrency[currency]
+		metrics.ByCurrency = append(metrics.ByCurrency, saleEntity.CurrencyTotals{
+			CurrencyCode:          currency,
+			PaidOrderTotalMonth:   sums.month.format(sums.scale),
+			PaidOrderTotalYear:    sums.year.format(sums.scale),
+			PaidOrderTotalAllTime: sums.allTime.format(sums.scale),
+		})
 	}
 
 	return metrics, nil
@@ -420,20 +599,4 @@ func boolToSQLiteInt(v bool) int {
 		return 1
 	}
 	return 0
-}
-
-func parseSaleMetricAmount(value string) (float64, error) {
-	trimmed := strings.TrimSpace(value)
-	if trimmed == "" {
-		return 0, fmt.Errorf("empty amount")
-	}
-	amount, err := strconv.ParseFloat(trimmed, 64)
-	if err != nil {
-		return 0, err
-	}
-	return amount, nil
-}
-
-func formatSaleMetricAmount(value float64) string {
-	return fmt.Sprintf("%.2f", value)
 }

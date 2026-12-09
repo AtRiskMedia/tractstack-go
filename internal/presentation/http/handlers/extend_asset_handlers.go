@@ -6,7 +6,6 @@ import (
 
 	"github.com/AtRiskMedia/tractstack-go/internal/application/services"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/internal/presentation/http/middleware"
 	"github.com/gin-gonic/gin"
 )
@@ -15,15 +14,13 @@ import (
 type ExtendAssetHandlers struct {
 	assetService *services.ExtendAssetService
 	logger       *logging.ChanneledLogger
-	perfTracker  *performance.Tracker
 }
 
 // NewExtendAssetHandlers constructs asset handlers.
-func NewExtendAssetHandlers(assetService *services.ExtendAssetService, logger *logging.ChanneledLogger, perfTracker *performance.Tracker) *ExtendAssetHandlers {
+func NewExtendAssetHandlers(assetService *services.ExtendAssetService, logger *logging.ChanneledLogger) *ExtendAssetHandlers {
 	return &ExtendAssetHandlers{
 		assetService: assetService,
 		logger:       logger,
-		perfTracker:  perfTracker,
 	}
 }
 
@@ -53,7 +50,7 @@ func (h *ExtendAssetHandlers) writeAssetError(c *gin.Context, err error) {
 		c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": err.Error()})
 	default:
 		h.logger.System().Error("extend asset error", "error", err.Error(), "path", c.Request.URL.Path)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "internal error"})
 	}
 }
 

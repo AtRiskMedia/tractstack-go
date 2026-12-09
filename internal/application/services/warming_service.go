@@ -4,37 +4,41 @@
 package services
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"log"
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/analytics"
-	"github.com/AtRiskMedia/tractstack-go/internal/domain/entities/content"
-	"github.com/AtRiskMedia/tractstack-go/internal/domain/entities/rendering"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/cleanup"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/interfaces"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/types"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/database"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/utilities"
-	"github.com/AtRiskMedia/tractstack-go/internal/presentation/templates"
-	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 )
 
 const (
-	eventCountThreshold = 200000
-	weeklyBatchSize     = 168 // 7 days * 24 hours
+	// defaultEventCountThreshold is the number of events in the full range above
+	// which the full warm reads week by week instead of in one pass.
+	defaultEventCountThreshold = 200000
+	weeklyBatchSize            = 168 // 7 days * 24 hours
 )
 
-// EpinetAnalysis contains the results of a structural analysis for a specific Epinet.
+// EpinetAnalysis contains the results of a structural analysis of the epinets: what
+// the warm has to read for them.
 type EpinetAnalysis struct {
-	BeliefValues     map[string]bool
-	IdentifyAsValues map[string]bool
+	// BeliefValues and IdentifyAsValues map a belief slug to the values its steps
+	// accept (verbs for belief steps, chosen values for identifyAs steps). The slug
+	// "" holds the values of steps that name no belief and so accept any.
+	BeliefValues     map[string]map[string]bool
+	IdentifyAsValues map[string]map[string]bool
 	ActionVerbs      map[string]bool
 	ActionTypes      map[string]bool
 	ObjectIDs        map[string]bool
@@ -42,10 +46,8 @@ type EpinetAnalysis struct {
 
 // WarmingService handles the pre-computation and caching of expensive data structures.
 type WarmingService struct {
-	logger                  *logging.ChanneledLogger
-	perfTracker             *performance.Tracker
-	beliefEvaluationService *BeliefEvaluationService
-	sessionBeliefService    *SessionBeliefService
+	logger               *logging.ChanneledLogger
+	sessionBeliefService *SessionBeliefService
 
 	// Dependencies injected for proper DI pattern
 	tractStackService    *TractStackService
@@ -57,13 +59,21 @@ type WarmingService struct {
 	epinetService        *EpinetService
 	imageFileService     *ImageFileService
 	contentMapService    *ContentMapService
+
+	// warmMu guards warmFailures and orders StartWarm against recorded results.
+	warmMu sync.Mutex
+	// warmFailures holds, per tenant, the time of the last failed analytics warm.
+	warmFailures map[string]time.Time
+	// clock replaces time.Now in tests; nil means time.Now.
+	clock func() time.Time
+	// eventCountThreshold is defaultEventCountThreshold; tests lower it to force the
+	// weekly batches.
+	eventCountThreshold int
 }
 
 // NewWarmingService creates a new instance of WarmingService with required dependencies.
 func NewWarmingService(
 	logger *logging.ChanneledLogger,
-	perfTracker *performance.Tracker,
-	beliefEvaluationService *BeliefEvaluationService,
 	sessionBeliefService *SessionBeliefService,
 	tractStackService *TractStackService,
 	storyFragmentService *StoryFragmentService,
@@ -76,30 +86,27 @@ func NewWarmingService(
 	contentMapService *ContentMapService,
 ) *WarmingService {
 	return &WarmingService{
-		logger:                  logger,
-		perfTracker:             perfTracker,
-		beliefEvaluationService: beliefEvaluationService,
-		sessionBeliefService:    sessionBeliefService,
-		tractStackService:       tractStackService,
-		storyFragmentService:    storyFragmentService,
-		paneService:             paneService,
-		menuService:             menuService,
-		resourceService:         resourceService,
-		beliefService:           beliefService,
-		epinetService:           epinetService,
-		imageFileService:        imageFileService,
-		contentMapService:       contentMapService,
+		logger:               logger,
+		sessionBeliefService: sessionBeliefService,
+		tractStackService:    tractStackService,
+		storyFragmentService: storyFragmentService,
+		paneService:          paneService,
+		menuService:          menuService,
+		resourceService:      resourceService,
+		beliefService:        beliefService,
+		epinetService:        epinetService,
+		imageFileService:     imageFileService,
+		contentMapService:    contentMapService,
+		eventCountThreshold:  defaultEventCountThreshold,
 	}
 }
 
 // WarmAllTenants iterates through all active tenants and triggers pre-computation for their data.
+// Tenants in the manager's unavailable set are skipped; a tenant that fails to warm is logged.
 func (ws *WarmingService) WarmAllTenants(tenantManager *tenant.Manager, cache interfaces.Cache, contentMapSvc *ContentMapService, beliefRegistrySvc *BeliefRegistryService, reporter *cleanup.Reporter) error {
 	start := time.Now()
 
-	tenants, err := ws.getActiveTenants()
-	if err != nil {
-		return fmt.Errorf("failed to get active tenants: %w", err)
-	}
+	tenants := tenantManager.AvailableActiveTenants()
 
 	reporter.LogHeader(fmt.Sprintf("Cache Warming %d Tenants", len(tenants)))
 
@@ -192,23 +199,9 @@ func (ws *WarmingService) WarmTenant(tenantCtx *tenant.Context, tenantID string,
 		ws.logger.Cache().Warn("Could not retrieve StoryFragment IDs for belief registry warming", "tenantId", tenantID, "error", err)
 	} else {
 		for _, sfID := range storyFragmentIDs {
-			sf, err := ws.storyFragmentService.GetByID(tenantCtx, sfID)
-			if err != nil || sf == nil {
-				continue
-			}
-			// Load only the panes required for this specific storyfragment.
-			if len(sf.PaneIDs) > 0 {
-				panes, err := ws.paneService.GetByIDs(tenantCtx, sf.PaneIDs)
-				if err != nil {
-					log.Printf("Warning: Failed to load panes for storyfragment %s during warming: %v", sfID, err)
-					ws.logger.Cache().Warn("Failed to load panes for storyfragment during warming", "tenantId", tenantID, "storyFragmentId", sfID, "error", err)
-					continue
-				}
-				// Build and cache the registry.
-				if _, err := beliefRegistrySvc.BuildRegistryFromLoadedPanes(tenantCtx, sfID, panes); err != nil {
-					log.Printf("Warning: Failed to build belief registry for storyfragment %s: %v", sfID, err)
-					ws.logger.Cache().Warn("Failed to build belief registry for storyfragment", "tenantId", tenantID, "storyFragmentId", sfID, "error", err)
-				}
+			if _, err := beliefRegistrySvc.Refresh(tenantCtx, sfID); err != nil {
+				log.Printf("Warning: Failed to build belief registry for storyfragment %s: %v", sfID, err)
+				ws.logger.Cache().Warn("Failed to build belief registry for storyfragment", "tenantId", tenantID, "storyFragmentId", sfID, "error", err)
 			}
 		}
 		reporter.LogStepSuccess("%d StoryFragment<>Beliefs registries cached", len(storyFragmentIDs))
@@ -229,20 +222,6 @@ func (ws *WarmingService) warmContentMap(tenantCtx *tenant.Context, contentMapSv
 		return fmt.Errorf("failed to warm content map: %w", err)
 	}
 	return nil
-}
-
-func (ws *WarmingService) getActiveTenants() ([]string, error) {
-	registry, err := tenant.LoadTenantRegistry()
-	if err != nil {
-		return nil, err
-	}
-	activeTenants := make([]string, 0)
-	for tenantID, tenantInfo := range registry.Tenants {
-		if tenantInfo.Status == "active" {
-			activeTenants = append(activeTenants, tenantID)
-		}
-	}
-	return activeTenants, nil
 }
 
 type hourlyEvents struct {
@@ -267,15 +246,20 @@ func (ws *WarmingService) groupEventsByHour(actions []analytics.ActionEvent, bel
 	return grouped
 }
 
-func (ws *WarmingService) countEventsInRange(tenantCtx *tenant.Context, startTime, endTime time.Time) (int, error) {
+// The warm's count queries; each is served by its time index
+// (idx_actions_created_at, idx_heldbeliefs_updated_at).
+const (
+	countActionEventsQuery = `SELECT COUNT(*) FROM actions WHERE created_at >= ? AND created_at < ?`
+	countBeliefEventsQuery = `SELECT COUNT(*) FROM heldbeliefs WHERE updated_at >= ? AND updated_at < ?`
+)
+
+func (ws *WarmingService) countEventsInRange(ctx context.Context, tenantCtx *tenant.Context, startTime, endTime time.Time) (int, error) {
 	var actionCount, beliefCount int
-	actionQuery := `SELECT COUNT(*) FROM actions WHERE created_at >= ? AND created_at < ?`
-	err := tenantCtx.Database.Conn.QueryRow(actionQuery, startTime, endTime).Scan(&actionCount)
+	err := tenantCtx.Database.Conn.QueryRowContext(ctx, countActionEventsQuery, sqlTime(startTime), sqlTime(endTime)).Scan(&actionCount)
 	if err != nil {
 		return 0, fmt.Errorf("failed to count action events: %w", err)
 	}
-	beliefQuery := `SELECT COUNT(*) FROM heldbeliefs WHERE updated_at >= ? AND updated_at < ?`
-	err = tenantCtx.Database.Conn.QueryRow(beliefQuery, startTime, endTime).Scan(&beliefCount)
+	err = tenantCtx.Database.Conn.QueryRowContext(ctx, countBeliefEventsQuery, sqlTime(startTime), sqlTime(endTime)).Scan(&beliefCount)
 	if err != nil {
 		return 0, fmt.Errorf("failed to count belief events: %w", err)
 	}
@@ -297,25 +281,19 @@ func (ws *WarmingService) parseTimestamp(timestampStr string) (time.Time, error)
 	return time.Time{}, fmt.Errorf("unable to parse timestamp format: %s", timestampStr)
 }
 
-func (ws *WarmingService) getActionEventsForRange(tenantCtx *tenant.Context, startTime, endTime time.Time, analysis *EpinetAnalysis) ([]analytics.ActionEvent, error) {
+func (ws *WarmingService) getActionEventsForRange(ctx context.Context, tenantCtx *tenant.Context, startTime, endTime time.Time, analysis *EpinetAnalysis) ([]analytics.ActionEvent, error) {
 	var events []analytics.ActionEvent
 	if len(analysis.ActionVerbs) == 0 {
 		return events, nil
 	}
 
-	verbPlaceholders := strings.Repeat("?,", len(analysis.ActionVerbs)-1) + "?"
-	args := []any{startTime, endTime}
+	args := []any{sqlTime(startTime), sqlTime(endTime)}
 	for verb := range analysis.ActionVerbs {
 		args = append(args, verb)
 	}
+	query := actionEventsQuery(len(analysis.ActionVerbs))
 
-	query := fmt.Sprintf(`
-        SELECT object_id, object_type, verb, fingerprint_id, created_at
-        FROM actions
-        WHERE created_at >= ? AND created_at < ? AND verb IN (%s)
-    `, verbPlaceholders)
-
-	rows, err := tenantCtx.Database.Conn.Query(query, args...)
+	rows, err := tenantCtx.Database.Conn.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query action events: %w", err)
 	}
@@ -330,20 +308,30 @@ func (ws *WarmingService) getActionEventsForRange(tenantCtx *tenant.Context, sta
 		var event analytics.ActionEvent
 		var createdAtStr string
 		if err := rows.Scan(&event.ObjectID, &event.ObjectType, &event.Verb, &event.FingerprintID, &createdAtStr); err != nil {
-			log.Printf("WARN: Failed to scan action event row: %v", err)
-			ws.logger.Cache().Warn("Failed to scan action event row", "error", err)
-			continue
+			return nil, fmt.Errorf("failed to scan action event row: %w", err)
 		}
 		createdAt, err := ws.parseTimestamp(createdAtStr)
 		if err != nil {
-			log.Printf("WARN: Failed to parse created_at timestamp '%s': %v", createdAtStr, err)
-			ws.logger.Cache().Warn("Failed to parse created_at timestamp", "timestamp", createdAtStr, "error", err)
-			continue
+			return nil, fmt.Errorf("failed to parse action event time: %w", err)
 		}
 		event.CreatedAt = createdAt
 		events = append(events, event)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("failed to read action events: %w", err)
+	}
 	return events, nil
+}
+
+// actionEventsQuery is the warm's action query for verbCount verbs (at least one);
+// it is served by idx_actions_verb_created_at (verb, created_at).
+func actionEventsQuery(verbCount int) string {
+	verbPlaceholders := strings.Repeat("?,", verbCount-1) + "?"
+	return fmt.Sprintf(`
+        SELECT object_id, object_type, verb, fingerprint_id, created_at
+        FROM actions
+        WHERE created_at >= ? AND created_at < ? AND verb IN (%s)
+    `, verbPlaceholders)
 }
 
 func (ws *WarmingService) getEpinets(tenantCtx *tenant.Context) ([]types.EpinetConfig, error) {
@@ -366,6 +354,9 @@ func (ws *WarmingService) getEpinets(tenantCtx *tenant.Context) ([]types.EpinetC
 			if nodeStep.ObjectType != nil {
 				step.ObjectType = *nodeStep.ObjectType
 			}
+			if nodeStep.BeliefSlug != nil {
+				step.BeliefSlug = *nodeStep.BeliefSlug
+			}
 			steps = append(steps, step)
 		}
 		epinets = append(epinets, types.EpinetConfig{
@@ -379,8 +370,8 @@ func (ws *WarmingService) getEpinets(tenantCtx *tenant.Context) ([]types.EpinetC
 
 func (ws *WarmingService) analyzeEpinets(epinets []types.EpinetConfig) *EpinetAnalysis {
 	analysis := &EpinetAnalysis{
-		BeliefValues:     make(map[string]bool),
-		IdentifyAsValues: make(map[string]bool),
+		BeliefValues:     make(map[string]map[string]bool),
+		IdentifyAsValues: make(map[string]map[string]bool),
 		ActionVerbs:      make(map[string]bool),
 		ActionTypes:      make(map[string]bool),
 		ObjectIDs:        make(map[string]bool),
@@ -389,13 +380,9 @@ func (ws *WarmingService) analyzeEpinets(epinets []types.EpinetConfig) *EpinetAn
 		for _, step := range epinet.Steps {
 			switch step.GateType {
 			case "belief":
-				for _, val := range step.Values {
-					analysis.BeliefValues[val] = true
-				}
+				addStepValues(analysis.BeliefValues, step)
 			case "identifyAs":
-				for _, val := range step.Values {
-					analysis.IdentifyAsValues[val] = true
-				}
+				addStepValues(analysis.IdentifyAsValues, step)
 			case "commitmentAction", "conversionAction":
 				for _, val := range step.Values {
 					analysis.ActionVerbs[val] = true
@@ -410,6 +397,18 @@ func (ws *WarmingService) analyzeEpinets(epinets []types.EpinetConfig) *EpinetAn
 		}
 	}
 	return analysis
+}
+
+func addStepValues(bySlug map[string]map[string]bool, step types.EpinetStep) {
+	if len(step.Values) == 0 {
+		return
+	}
+	if bySlug[step.BeliefSlug] == nil {
+		bySlug[step.BeliefSlug] = make(map[string]bool)
+	}
+	for _, val := range step.Values {
+		bySlug[step.BeliefSlug][val] = true
+	}
 }
 
 func (ws *WarmingService) eventMatchesStep(event analytics.ActionEvent, step types.EpinetStep) bool {
@@ -428,208 +427,16 @@ func (ws *WarmingService) eventMatchesStep(event analytics.ActionEvent, step typ
 	return true
 }
 
-func (ws *WarmingService) getTTLForHour(hourKey string) time.Duration {
-	now := time.Now().UTC()
-	currentHour := utilities.FormatHourKey(time.Date(now.Year(), now.Month(), now.Day(), now.Hour(), 0, 0, 0, time.UTC))
-	if hourKey == currentHour {
-		return config.CurrentHourTTL
-	}
-	return 24 * time.Hour
-}
-
-func (ws *WarmingService) getHourKeysForBatch(startHourOffset, endHourOffset int) []string {
-	now := time.Now().UTC()
-	var hourKeys []string
-	for i := startHourOffset; i < endHourOffset; i++ {
-		hourTime := now.Add(-time.Duration(i) * time.Hour)
-		hourKey := utilities.FormatHourKey(hourTime)
-		hourKeys = append(hourKeys, hourKey)
-	}
-	return hourKeys
-}
-
-// WarmHTMLFragmentWithBeliefEvaluation generates and caches HTML with belief evaluation
-func (ws *WarmingService) WarmHTMLFragmentWithBeliefEvaluation(
-	tenantCtx *tenant.Context,
-	paneNode *content.PaneNode,
-	storyFragmentID string,
-	beliefRegistry *types.StoryfragmentBeliefRegistry,
-) {
-	start := time.Now()
-
-	// Generate base HTML (same as legacy warmHTMLFragmentForPane)
-	nodesData, parentChildMap, err := templates.ExtractNodesFromPane(paneNode)
-	if err != nil {
-		ws.logger.Cache().Warn("Failed to parse pane nodes during warming", "paneId", paneNode.ID, "error", err)
-		return
-	}
-
-	paneNodeData := &rendering.NodeRenderData{
-		ID:       paneNode.ID,
-		NodeType: "Pane",
-		PaneData: &rendering.PaneRenderData{
-			Title:           paneNode.Title,
-			Slug:            paneNode.Slug,
-			IsDecorative:    paneNode.IsDecorative,
-			BgColour:        paneNode.BgColour,
-			HeldBeliefs:     ws.convertStringMapToInterface(paneNode.HeldBeliefs),
-			WithheldBeliefs: ws.convertStringMapToInterface(paneNode.WithheldBeliefs),
-			CodeHookTarget:  paneNode.CodeHookTarget,
-			CodeHookPayload: ws.convertStringMapToInterfaceMap(paneNode.CodeHookPayload),
-		},
-	}
-	nodesData[paneNode.ID] = paneNodeData
-
-	renderCtx := &rendering.RenderContext{
-		AllNodes:         nodesData,
-		ParentNodes:      parentChildMap,
-		TenantID:         tenantCtx.TenantID,
-		SessionID:        "", // No session during warming
-		StoryfragmentID:  storyFragmentID,
-		ContainingPaneID: paneNode.ID,
-		WidgetContext:    nil,
-	}
-
-	generator := templates.NewGenerator(renderCtx)
-	htmlContent := generator.RenderPaneFragment(paneNode.ID)
-
-	if beliefRegistry != nil {
-		if paneBeliefs, exists := beliefRegistry.PaneBeliefPayloads[paneNode.ID]; exists {
-			emptyUserBeliefs := make(map[string][]string) // Anonymous user = empty beliefs
-			visibility := ws.beliefEvaluationService.EvaluatePaneVisibility(paneBeliefs, emptyUserBeliefs)
-			htmlContent = ws.applyVisibilityWrapper(htmlContent, visibility)
-
-			ws.logger.Cache().Debug("Applied belief evaluation during warming",
-				"paneId", paneNode.ID,
-				"visibility", visibility,
-				"heldRequirements", len(paneBeliefs.HeldBeliefs),
-				"withheldRequirements", len(paneBeliefs.WithheldBeliefs))
-		}
-	}
-
-	// Cache the properly evaluated HTML
-	variant := types.PaneVariant{
-		BeliefMode:      "default",
-		HeldBeliefs:     []string{},
-		WithheldBeliefs: []string{},
-	}
-
-	dependencies := []string{paneNode.ID}
-	tenantCtx.CacheManager.SetHTMLChunk(tenantCtx.TenantID, paneNode.ID, variant, htmlContent, dependencies)
-
-	ws.logger.Cache().Debug("HTML fragment warmed with belief evaluation",
-		"paneId", paneNode.ID,
-		"duration", time.Since(start),
-		"htmlLength", len(htmlContent))
-}
-
-// Helper methods for new warming method
-func (ws *WarmingService) convertStringMapToInterface(input map[string][]string) map[string]any {
-	if input == nil {
-		return nil
-	}
-	result := make(map[string]any)
-	for k, v := range input {
-		result[k] = v
-	}
-	return result
-}
-
-func (ws *WarmingService) convertStringMapToInterfaceMap(input map[string]string) map[string]any {
-	if input == nil {
-		return nil
-	}
-	result := make(map[string]any)
-	for k, v := range input {
-		result[k] = v
-	}
-	return result
-}
-
-// applyVisibilityWrapper wraps content based on visibility state
-func (ws *WarmingService) applyVisibilityWrapper(htmlContent, visibility string) string {
-	switch visibility {
-	case "visible":
-		return htmlContent
-	case "hidden":
-		return fmt.Sprintf(`<div style="display:none !important;">%s</div>`, htmlContent)
-	case "empty":
-		// Support for future heldBadges feature
-		return `<div style="display:none !important;"></div>`
-	default:
-		return htmlContent
-	}
-}
-
-func (ws *WarmingService) getKnownFingerprints(tenantCtx *tenant.Context) (map[string]bool, error) {
-	query := `SELECT id, CASE WHEN lead_id IS NOT NULL THEN 1 ELSE 0 END as is_known FROM fingerprints`
-	rows, err := tenantCtx.Database.Conn.Query(query)
-	if err != nil {
-		return nil, err
-	}
-	defer func(rows *sql.Rows) {
-		err := rows.Close()
-		if err != nil {
-			ws.logger.Cache().Error("Failed to close rows in getKnownFingerprints", "error", err)
-		}
-	}(rows)
-
-	knownFingerprints := make(map[string]bool)
-	for rows.Next() {
-		var fingerprintID string
-		var isKnown bool
-		if err := rows.Scan(&fingerprintID, &isKnown); err != nil {
-			return nil, err
-		}
-		knownFingerprints[fingerprintID] = isKnown
-	}
-	return knownFingerprints, nil
-}
-
-func (ws *WarmingService) getBeliefEventsForRange(tenantCtx *tenant.Context, startTime, endTime time.Time, analysis *EpinetAnalysis) ([]analytics.BeliefEvent, error) {
+func (ws *WarmingService) getBeliefEventsForRange(ctx context.Context, tenantCtx *tenant.Context, startTime, endTime time.Time, analysis *EpinetAnalysis) ([]analytics.BeliefEvent, error) {
 	var events []analytics.BeliefEvent
 	if len(analysis.BeliefValues) == 0 && len(analysis.IdentifyAsValues) == 0 {
 		return events, nil
 	}
 
-	var conditions []string
-	var args []any
-	args = append(args, startTime, endTime)
+	query, valueArgs := beliefEventsQuery(analysis)
+	args := append([]any{sqlTime(startTime), sqlTime(endTime)}, valueArgs...)
 
-	if len(analysis.IdentifyAsValues) > 0 {
-		placeholders := strings.Repeat("?,", len(analysis.IdentifyAsValues)-1) + "?"
-		conditions = append(conditions, fmt.Sprintf("(b.scale = 'custom' AND hb.object IN (%s))", placeholders))
-		for val := range analysis.IdentifyAsValues {
-			args = append(args, val)
-		}
-	}
-
-	if len(analysis.BeliefValues) > 0 {
-		placeholders := strings.Repeat("?,", len(analysis.BeliefValues)-1) + "?"
-		conditions = append(conditions, fmt.Sprintf("(b.scale != 'custom' AND hb.verb IN (%s))", placeholders))
-		for val := range analysis.BeliefValues {
-			args = append(args, val)
-		}
-	}
-
-	query := fmt.Sprintf(`
-		SELECT
-			hb.belief_id,
-			hb.fingerprint_id,
-			hb.verb,
-			hb.object,
-			hb.updated_at,
-			b.slug,
-			b.title,
-			b.scale
-		FROM heldbeliefs hb
-		JOIN beliefs b ON hb.belief_id = b.id
-		WHERE
-			hb.updated_at >= ? AND hb.updated_at < ?
-			AND (%s)
-	`, strings.Join(conditions, " OR "))
-
-	rows, err := tenantCtx.Database.Conn.Query(query, args...)
+	rows, err := tenantCtx.Database.Conn.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query belief events: %w", err)
 	}
@@ -653,20 +460,76 @@ func (ws *WarmingService) getBeliefEventsForRange(tenantCtx *tenant.Context, sta
 			&event.BeliefTitle,
 			&event.BeliefScale,
 		); err != nil {
-			log.Printf("WARN: Failed to scan belief event row: %v", err)
-			ws.logger.Cache().Warn("Failed to scan belief event row", "error", err)
-			continue
+			return nil, fmt.Errorf("failed to scan belief event row: %w", err)
 		}
 		updatedAt, err := ws.parseTimestamp(updatedAtStr)
 		if err != nil {
-			log.Printf("WARN: Failed to parse updated_at timestamp '%s': %v", updatedAtStr, err)
-			ws.logger.Cache().Warn("Failed to parse updated_at timestamp", "timestamp", updatedAtStr, "error", err)
-			continue
+			return nil, fmt.Errorf("failed to parse belief event time: %w", err)
 		}
 		event.UpdatedAt = updatedAt
 		events = append(events, event)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("failed to read belief events: %w", err)
+	}
 	return events, nil
+}
+
+// beliefEventsQuery is the warm's belief query for the analysis' steps (at least one
+// belief or identifyAs value), with the value arguments that follow the start and end
+// times. Each step's values are asked for its own belief only (b.slug = ?), so a verb
+// one belief accepts is not read for every belief; a step that names no belief asks
+// for its values on any. It is served by idx_heldbeliefs_updated_at: the slug term is
+// written +b.slug so SQLite does not start from the belief and read its whole
+// history through idx_heldbeliefs_belief_id.
+func beliefEventsQuery(analysis *EpinetAnalysis) (string, []any) {
+	var conditions []string
+	var args []any
+
+	add := func(bySlug map[string]map[string]bool, scale, column string) {
+		slugs := make([]string, 0, len(bySlug))
+		for slug := range bySlug {
+			slugs = append(slugs, slug)
+		}
+		sort.Strings(slugs)
+		for _, slug := range slugs {
+			values := make([]string, 0, len(bySlug[slug]))
+			for value := range bySlug[slug] {
+				values = append(values, value)
+			}
+			sort.Strings(values)
+			placeholders := strings.Repeat("?,", len(values)-1) + "?"
+			if slug == "" {
+				conditions = append(conditions, fmt.Sprintf("(%s AND %s IN (%s))", scale, column, placeholders))
+			} else {
+				conditions = append(conditions, fmt.Sprintf("(%s AND +b.slug = ? AND %s IN (%s))", scale, column, placeholders))
+				args = append(args, slug)
+			}
+			for _, value := range values {
+				args = append(args, value)
+			}
+		}
+	}
+	add(analysis.IdentifyAsValues, "b.scale = 'custom'", "hb.object")
+	add(analysis.BeliefValues, "b.scale != 'custom'", "hb.verb")
+
+	query := fmt.Sprintf(`
+		SELECT
+			hb.belief_id,
+			hb.fingerprint_id,
+			hb.verb,
+			hb.object,
+			hb.updated_at,
+			b.slug,
+			b.title,
+			b.scale
+		FROM heldbeliefs hb
+		JOIN beliefs b ON hb.belief_id = b.id
+		WHERE
+			hb.updated_at >= ? AND hb.updated_at < ?
+			AND (%s)
+	`, strings.Join(conditions, " OR "))
+	return query, args
 }
 
 func (ws *WarmingService) beliefEventMatchesStep(event analytics.BeliefEvent, step types.EpinetStep) bool {
@@ -690,13 +553,37 @@ func (ws *WarmingService) beliefEventMatchesStep(event analytics.BeliefEvent, st
 	}
 }
 
-func (ws *WarmingService) buildStepsFromEvents(epinet types.EpinetConfig, actionEvents []analytics.ActionEvent, beliefEvents []analytics.BeliefEvent, contentMap map[string]types.FullContentMapItem, knownFingerprints map[string]bool) map[string]*types.HourlyEpinetStepData {
-	type potentialNode struct {
-		id        string
-		name      string
-		stepIndex int
+// visitorInterner gives one shared string per visitor id for the length of one warm,
+// so every bin the warm writes holds the same string for a visitor. It lives only for
+// that warm; a process-wide table would never shrink.
+type visitorInterner map[string]string
+
+func (in visitorInterner) intern(id string) string {
+	if shared, ok := in[id]; ok {
+		return shared
 	}
-	visitorJourneys := make(map[string][]potentialNode)
+	in[id] = id
+	return id
+}
+
+// buildStepsFromEvents turns one hour's events into the hour's journey nodes for one
+// epinet. Every event that matches a step puts its visitor in that step's node: a
+// visitor may be in several nodes of one step, and needs no earlier step in the hour.
+// Action events on content that no longer exists are left out.
+func (ws *WarmingService) buildStepsFromEvents(epinet types.EpinetConfig, actionEvents []analytics.ActionEvent, beliefEvents []analytics.BeliefEvent, contentMap map[string]types.FullContentMapItem, ids visitorInterner) map[string]*types.HourlyEpinetStepData {
+	steps := make(map[string]*types.HourlyEpinetStepData)
+	add := func(nodeID, name string, stepIndex int, visitorID string) {
+		node := steps[nodeID]
+		if node == nil {
+			node = &types.HourlyEpinetStepData{
+				Visitors:  make(map[string]struct{}),
+				Name:      name,
+				StepIndex: stepIndex,
+			}
+			steps[nodeID] = node
+		}
+		node.Visitors[ids.intern(visitorID)] = struct{}{}
+	}
 
 	for _, event := range actionEvents {
 		if _, exists := contentMap[event.ObjectID]; !exists {
@@ -704,13 +591,7 @@ func (ws *WarmingService) buildStepsFromEvents(epinet types.EpinetConfig, action
 		}
 		for stepIndex, step := range epinet.Steps {
 			if ws.eventMatchesStep(event, step) {
-				nodeID := ws.getStepNodeID(step, event.ObjectID, event.Verb)
-				nodeName := ws.getNodeName(step, event.ObjectID, contentMap, event.Verb)
-				visitorJourneys[event.FingerprintID] = append(visitorJourneys[event.FingerprintID], potentialNode{
-					id:        nodeID,
-					name:      nodeName,
-					stepIndex: stepIndex + 1,
-				})
+				add(stepNodeID(step, event.ObjectID, event.Verb), ws.getNodeName(step, event.ObjectID, contentMap, event.Verb), stepIndex+1, event.FingerprintID)
 			}
 		}
 	}
@@ -718,66 +599,16 @@ func (ws *WarmingService) buildStepsFromEvents(epinet types.EpinetConfig, action
 	for _, event := range beliefEvents {
 		for stepIndex, step := range epinet.Steps {
 			if ws.beliefEventMatchesStep(event, step) {
-				var matchedValue string
+				matchedValue := event.Verb
 				if event.BeliefScale == "custom" && event.Object != nil {
 					matchedValue = *event.Object
-				} else {
-					matchedValue = event.Verb
 				}
-				nodeID := ws.getStepNodeID(step, event.BeliefSlug, matchedValue)
-				nodeName := ws.getNodeName(step, event.BeliefTitle, contentMap, matchedValue)
-				visitorJourneys[event.FingerprintID] = append(visitorJourneys[event.FingerprintID], potentialNode{
-					id:        nodeID,
-					name:      nodeName,
-					stepIndex: stepIndex + 1,
-				})
+				add(stepNodeID(step, event.BeliefSlug, matchedValue), ws.getNodeName(step, event.BeliefTitle, contentMap, matchedValue), stepIndex+1, event.FingerprintID)
 			}
 		}
 	}
 
-	finalSteps := make(map[string]*types.HourlyEpinetStepData)
-
-	for visitorID, journey := range visitorJourneys {
-		sort.Slice(journey, func(i, j int) bool {
-			return journey[i].stepIndex < journey[j].stepIndex
-		})
-
-		validStepsAchieved := make(map[int]bool)
-		for _, node := range journey {
-			if len(validStepsAchieved) == 0 || validStepsAchieved[node.stepIndex-1] {
-				if finalSteps[node.id] == nil {
-					finalSteps[node.id] = &types.HourlyEpinetStepData{
-						Visitors:          make(map[string]bool),
-						KnownVisitors:     make(map[string]bool),
-						AnonymousVisitors: make(map[string]bool),
-						Name:              node.name,
-						StepIndex:         node.stepIndex,
-					}
-				}
-				finalSteps[node.id].Visitors[visitorID] = true
-				if knownFingerprints[visitorID] {
-					finalSteps[node.id].KnownVisitors[visitorID] = true
-				} else {
-					finalSteps[node.id].AnonymousVisitors[visitorID] = true
-				}
-				validStepsAchieved[node.stepIndex] = true
-			}
-		}
-	}
-
-	return finalSteps
-}
-
-func (ws *WarmingService) getStepNodeID(step types.EpinetStep, contextID string, matchedValue string) string {
-	parts := []string{step.GateType}
-	switch step.GateType {
-	case "belief", "identifyAs":
-		sanitizedValue := strings.ReplaceAll(matchedValue, " ", "-")
-		parts = append(parts, contextID, sanitizedValue)
-	case "commitmentAction", "conversionAction":
-		parts = append(parts, step.ObjectType, matchedValue, contextID)
-	}
-	return strings.Join(parts, "_")
+	return steps
 }
 
 func (ws *WarmingService) getNodeName(step types.EpinetStep, contextValue string, contentMap map[string]types.FullContentMapItem, matchedValue string) string {
@@ -795,90 +626,112 @@ func (ws *WarmingService) getNodeName(step types.EpinetStep, contextValue string
 	return ""
 }
 
-// WarmHourlyEpinetData pre-computes analytics bins for Epinets over a historical time range.
-func (ws *WarmingService) WarmHourlyEpinetData(tenantCtx *tenant.Context, cache interfaces.WriteOnlyAnalyticsCache, hoursBack int) error {
-	const fullAnalyticsRange = 674
-
-	log.Printf("Starting analytics cache warming for tenant '%s' - full %d hour range (requested: %d)",
-		tenantCtx.TenantID, fullAnalyticsRange, hoursBack)
-	ws.logger.Cache().Info("Starting analytics cache warming", "tenantId", tenantCtx.TenantID, "range", fullAnalyticsRange, "requestedHours", hoursBack)
-
+// warmInputs reads what both warms need before any event: the epinets and the
+// content map by id. With no epinets it returns nil epinets and no error.
+func (ws *WarmingService) warmInputs(tenantCtx *tenant.Context) ([]types.EpinetConfig, map[string]types.FullContentMapItem, error) {
 	epinets, err := ws.getEpinets(tenantCtx)
-	if err != nil || len(epinets) == 0 {
-		log.Printf("No epinets found for tenant '%s'. Aborting analytics warming task.", tenantCtx.TenantID)
-		ws.logger.Cache().Info("No epinets found for tenant. Aborting analytics warming task.", "tenantId", tenantCtx.TenantID)
-		return nil
+	if err != nil {
+		return nil, nil, fmt.Errorf("could not read epinets for warming: %w", err)
+	}
+	if len(epinets) == 0 {
+		return nil, nil, nil
 	}
 	cachedContentMap, err := ws.contentMapService.GetCachedContentMap(tenantCtx)
 	if err != nil {
-		ws.logger.Cache().Error("Could not get content map for analytics warming", "tenantId", tenantCtx.TenantID, "error", err)
-		return fmt.Errorf("could not get content map for warming: %w", err)
+		return nil, nil, fmt.Errorf("could not get content map for warming: %w", err)
 	}
 	contentMap := make(map[string]types.FullContentMapItem, len(cachedContentMap))
 	for _, item := range cachedContentMap {
 		contentMap[item.ID] = item
 	}
+	return epinets, contentMap, nil
+}
 
-	now := time.Now().UTC()
-	fullRangeStartTime := now.Add(-time.Duration(fullAnalyticsRange) * time.Hour)
-
-	estimatedEvents, err := ws.countEventsInRange(tenantCtx, fullRangeStartTime, now)
+// warmWindow reads the events of [windowStart, windowEnd) and writes one bin per
+// epinet for each of hourKeys, all of which lie in the window. Each bin's ComputedAt
+// is the time just before the read, so events inserted while it ran are not taken
+// for included.
+func (ws *WarmingService) warmWindow(ctx context.Context, tenantCtx *tenant.Context, cache interfaces.WriteOnlyAnalyticsCache, epinets []types.EpinetConfig, analysis *EpinetAnalysis, contentMap map[string]types.FullContentMapItem, ids visitorInterner, windowStart, windowEnd time.Time, hourKeys []string) error {
+	readAt := ws.currentTime().UTC()
+	actionEvents, err := ws.getActionEventsForRange(ctx, tenantCtx, windowStart, windowEnd, analysis)
 	if err != nil {
-		estimatedEvents = eventCountThreshold + 1
+		return fmt.Errorf("could not get action events: %w", err)
+	}
+	beliefEvents, err := ws.getBeliefEventsForRange(ctx, tenantCtx, windowStart, windowEnd, analysis)
+	if err != nil {
+		return fmt.Errorf("could not get belief events: %w", err)
+	}
+	eventsByHour := ws.groupEventsByHour(actionEvents, beliefEvents)
+
+	for _, hourKey := range hourKeys {
+		events := eventsByHour[hourKey]
+		for _, epinet := range epinets {
+			bin := &types.HourlyEpinetBin{
+				Data: &types.HourlyEpinetData{
+					Steps:       ws.buildStepsFromEvents(epinet, events.ActionEvents, events.BeliefEvents, contentMap, ids),
+					Transitions: make(map[string]map[string]*types.HourlyEpinetTransitionData),
+				},
+				ComputedAt: readAt,
+			}
+			cache.SetHourlyEpinetBin(tenantCtx.TenantID, epinet.ID, hourKey, bin)
+		}
+	}
+	return nil
+}
+
+// WarmHourlyEpinetData pre-computes the analytics bins of every epinet for the full
+// served range. One clock reading fixes the current hour H for the whole warm; every
+// read window is cut on whole hours, so each event falls in exactly one window and
+// under a key that window writes: the batch of hour offsets [s, e) reads
+// [H-(e-1)h, H-(s-1)h) and writes the keys of offsets s to e-1.
+func (ws *WarmingService) WarmHourlyEpinetData(tenantCtx *tenant.Context, cache interfaces.WriteOnlyAnalyticsCache, hoursBack int) error {
+	ctx, cancel := database.StartupContext()
+	defer cancel()
+
+	const fullAnalyticsRange = utilities.MaxAnalyticsHour + 1
+
+	log.Printf("Starting analytics cache warming for tenant '%s' - full %d hour range (requested: %d)",
+		tenantCtx.TenantID, fullAnalyticsRange, hoursBack)
+	ws.logger.Cache().Info("Starting analytics cache warming", "tenantId", tenantCtx.TenantID, "range", fullAnalyticsRange, "requestedHours", hoursBack)
+
+	epinets, contentMap, err := ws.warmInputs(tenantCtx)
+	if err != nil {
+		ws.logger.Cache().Error("Analytics warming failed before reading events", "tenantId", tenantCtx.TenantID, "error", err)
+		return err
+	}
+	if len(epinets) == 0 {
+		ws.logger.Cache().Info("No epinets found for tenant. Aborting analytics warming task.", "tenantId", tenantCtx.TenantID)
+		return nil
+	}
+
+	currentHour := ws.currentTime().UTC().Truncate(time.Hour)
+	hourAt := func(offset int) time.Time {
+		return currentHour.Add(-time.Duration(offset) * time.Hour)
+	}
+
+	estimatedEvents, err := ws.countEventsInRange(ctx, tenantCtx, hourAt(fullAnalyticsRange-1), hourAt(-1))
+	if err != nil {
+		estimatedEvents = ws.eventCountThreshold + 1
 	}
 
 	batchSizeInHours := fullAnalyticsRange
-	if estimatedEvents > eventCountThreshold {
+	if estimatedEvents > ws.eventCountThreshold {
 		batchSizeInHours = weeklyBatchSize
 	}
 
+	analysis := ws.analyzeEpinets(epinets)
+	ids := make(visitorInterner)
 	for startHourOffset := 0; startHourOffset < fullAnalyticsRange; startHourOffset += batchSizeInHours {
 		endHourOffset := min(startHourOffset+batchSizeInHours, fullAnalyticsRange)
-		batchStartTime := now.Add(-time.Duration(endHourOffset) * time.Hour)
-		batchEndTime := now.Add(-time.Duration(startHourOffset) * time.Hour)
 
-		knownFingerprints, err := ws.getKnownFingerprints(tenantCtx)
-		if err != nil {
-			ws.logger.Cache().Error("Analytics warming batch failed: could not get known fingerprints", "tenantId", tenantCtx.TenantID, "error", err)
-			return fmt.Errorf("batch failed for tenant '%s': could not get known fingerprints: %w", tenantCtx.TenantID, err)
+		hourKeys := make([]string, 0, endHourOffset-startHourOffset)
+		for offset := startHourOffset; offset < endHourOffset; offset++ {
+			hourKeys = append(hourKeys, utilities.FormatHourKey(hourAt(offset)))
 		}
 
-		analysis := ws.analyzeEpinets(epinets)
-		allActionEvents, err := ws.getActionEventsForRange(tenantCtx, batchStartTime, batchEndTime, analysis)
-		if err != nil {
-			ws.logger.Cache().Error("Analytics warming batch failed: could not get action events", "tenantId", tenantCtx.TenantID, "error", err)
-			return fmt.Errorf("batch failed for tenant '%s': could not get action events: %w", tenantCtx.TenantID, err)
-		}
-		allBeliefEvents, err := ws.getBeliefEventsForRange(tenantCtx, batchStartTime, batchEndTime, analysis)
-		if err != nil {
-			ws.logger.Cache().Error("Analytics warming batch failed: could not get belief events", "tenantId", tenantCtx.TenantID, "error", err)
-			return fmt.Errorf("batch failed for tenant '%s': could not get belief events: %w", tenantCtx.TenantID, err)
-		}
-
-		eventsByHour := ws.groupEventsByHour(allActionEvents, allBeliefEvents)
-		batchHourKeys := ws.getHourKeysForBatch(startHourOffset, endHourOffset)
-
-		for _, hourKey := range batchHourKeys {
-			for _, epinet := range epinets {
-				events, hasEvents := eventsByHour[hourKey]
-
-				var steps map[string]*types.HourlyEpinetStepData
-				if hasEvents {
-					steps = ws.buildStepsFromEvents(epinet, events.ActionEvents, events.BeliefEvents, contentMap, knownFingerprints)
-				} else {
-					steps = make(map[string]*types.HourlyEpinetStepData)
-				}
-
-				bin := &types.HourlyEpinetBin{
-					Data: &types.HourlyEpinetData{
-						Steps:       steps,
-						Transitions: make(map[string]map[string]*types.HourlyEpinetTransitionData),
-					},
-					ComputedAt: time.Now().UTC(),
-					TTL:        ws.getTTLForHour(hourKey),
-				}
-				cache.SetHourlyEpinetBin(tenantCtx.TenantID, epinet.ID, hourKey, bin)
-			}
+		if err := ws.warmWindow(ctx, tenantCtx, cache, epinets, analysis, contentMap, ids, hourAt(endHourOffset-1), hourAt(startHourOffset-1), hourKeys); err != nil {
+			ws.logger.Cache().Error("Analytics warming batch failed", "tenantId", tenantCtx.TenantID, "error", err)
+			return fmt.Errorf("batch failed for tenant '%s': %w", tenantCtx.TenantID, err)
 		}
 	}
 
@@ -887,8 +740,13 @@ func (ws *WarmingService) WarmHourlyEpinetData(tenantCtx *tenant.Context, cache 
 	return nil
 }
 
-// WarmRecentHours ensures analytics bins for the most recent hours are computed and cached.
+// WarmRecentHours recomputes the bins of the given hours (the current hour, a closed
+// hour whose bin was computed before it ended, or a gap in the newest hours) from one
+// read of the events from the oldest of them to the end of the current hour.
 func (ws *WarmingService) WarmRecentHours(tenantCtx *tenant.Context, cache interfaces.WriteOnlyAnalyticsCache, missingHourKeys []string) error {
+	ctx, cancel := database.StartupContext()
+	defer cancel()
+
 	if len(missingHourKeys) == 0 {
 		return nil
 	}
@@ -896,73 +754,46 @@ func (ws *WarmingService) WarmRecentHours(tenantCtx *tenant.Context, cache inter
 	log.Printf("Rapid catch-up refresh for tenant '%s' - %d hours", tenantCtx.TenantID, len(missingHourKeys))
 	ws.logger.Cache().Info("Starting rapid catch-up refresh", "tenantId", tenantCtx.TenantID, "missingHours", len(missingHourKeys))
 
-	epinets, err := ws.getEpinets(tenantCtx)
-	if err != nil || len(epinets) == 0 {
+	epinets, contentMap, err := ws.warmInputs(tenantCtx)
+	if err != nil {
+		ws.logger.Cache().Error("Rapid catch-up failed before reading events", "tenantId", tenantCtx.TenantID, "error", err)
+		return err
+	}
+	if len(epinets) == 0 {
 		ws.logger.Cache().Info("No epinets found for tenant. Aborting rapid catch-up.", "tenantId", tenantCtx.TenantID)
 		return nil
 	}
 
-	cachedContentMap, err := ws.contentMapService.GetCachedContentMap(tenantCtx)
+	oldestHour, err := oldestHourOf(missingHourKeys)
 	if err != nil {
-		ws.logger.Cache().Error("Could not get content map for rapid catch-up", "tenantId", tenantCtx.TenantID, "error", err)
-		return fmt.Errorf("could not get content map for rapid catch-up: %w", err)
-	}
-	contentMap := make(map[string]types.FullContentMapItem, len(cachedContentMap))
-	for _, item := range cachedContentMap {
-		contentMap[item.ID] = item
-	}
-
-	now := time.Now().UTC()
-	oldestHour, err := utilities.ParseHourKeyToDate(missingHourKeys[len(missingHourKeys)-1])
-	if err != nil {
-		ws.logger.Cache().Error("Invalid hour key during rapid catch-up", "tenantId", tenantCtx.TenantID, "hourKey", missingHourKeys[len(missingHourKeys)-1], "error", err)
+		ws.logger.Cache().Error("Invalid hour key during rapid catch-up", "tenantId", tenantCtx.TenantID, "error", err)
 		return fmt.Errorf("invalid hour key: %w", err)
 	}
+	endOfCurrentHour := ws.currentTime().UTC().Truncate(time.Hour).Add(time.Hour)
 
-	analysis := ws.analyzeEpinets(epinets)
-	allActionEvents, err := ws.getActionEventsForRange(tenantCtx, oldestHour, now, analysis)
-	if err != nil {
-		ws.logger.Cache().Error("Failed to get action events for rapid catch-up", "tenantId", tenantCtx.TenantID, "error", err)
-		return fmt.Errorf("failed to get action events: %w", err)
-	}
-	allBeliefEvents, err := ws.getBeliefEventsForRange(tenantCtx, oldestHour, now, analysis)
-	if err != nil {
-		ws.logger.Cache().Error("Failed to get belief events for rapid catch-up", "tenantId", tenantCtx.TenantID, "error", err)
-		return fmt.Errorf("failed to get belief events: %w", err)
-	}
-
-	eventsByHour := ws.groupEventsByHour(allActionEvents, allBeliefEvents)
-
-	knownFingerprints, err := ws.getKnownFingerprints(tenantCtx)
-	if err != nil {
-		ws.logger.Cache().Error("Recent hours warming failed: could not get known fingerprints", "tenantId", tenantCtx.TenantID, "error", err)
-		return fmt.Errorf("recent hours warming failed for tenant '%s': could not get known fingerprints: %w", tenantCtx.TenantID, err)
-	}
-
-	for _, hourKey := range missingHourKeys {
-		for _, epinet := range epinets {
-			events, hasEvents := eventsByHour[hourKey]
-
-			var steps map[string]*types.HourlyEpinetStepData
-			if hasEvents {
-				steps = ws.buildStepsFromEvents(epinet, events.ActionEvents, events.BeliefEvents, contentMap, knownFingerprints)
-			} else {
-				steps = make(map[string]*types.HourlyEpinetStepData)
-			}
-
-			bin := &types.HourlyEpinetBin{
-				Data: &types.HourlyEpinetData{
-					Steps:       steps,
-					Transitions: make(map[string]map[string]*types.HourlyEpinetTransitionData),
-				},
-				ComputedAt: time.Now().UTC(),
-				TTL:        ws.getTTLForHour(hourKey),
-			}
-			cache.SetHourlyEpinetBin(tenantCtx.TenantID, epinet.ID, hourKey, bin)
-		}
+	if err := ws.warmWindow(ctx, tenantCtx, cache, epinets, ws.analyzeEpinets(epinets), contentMap, make(visitorInterner), oldestHour, endOfCurrentHour, missingHourKeys); err != nil {
+		ws.logger.Cache().Error("Rapid catch-up failed", "tenantId", tenantCtx.TenantID, "error", err)
+		return fmt.Errorf("recent hours warming failed for tenant '%s': %w", tenantCtx.TenantID, err)
 	}
 
 	log.Printf("Rapid catch-up completed for tenant '%s'", tenantCtx.TenantID)
 	ws.logger.Cache().Info("Rapid catch-up completed", "tenantId", tenantCtx.TenantID)
 	return nil
+}
+
+// oldestHourOf returns the start of the oldest hour among the keys, in whatever
+// order they come (GetRangeCacheStatus lists missing hours oldest first, then
+// expired ones in map order).
+func oldestHourOf(hourKeys []string) (time.Time, error) {
+	var oldest time.Time
+	for i, hourKey := range hourKeys {
+		hour, err := utilities.ParseHourKeyToDate(hourKey)
+		if err != nil {
+			return time.Time{}, err
+		}
+		if i == 0 || hour.Before(oldest) {
+			oldest = hour
+		}
+	}
+	return oldest, nil
 }

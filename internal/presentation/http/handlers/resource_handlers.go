@@ -2,6 +2,7 @@
 package handlers
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"path/filepath"
@@ -12,12 +13,11 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/entities/content"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/media"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/security"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/utilities"
 	"github.com/AtRiskMedia/tractstack-go/internal/presentation/http/middleware"
-	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 	"github.com/gin-gonic/gin"
-	"github.com/oklog/ulid/v2"
 )
 
 // ResourceIDsRequest represents the request body for bulk resource loading
@@ -32,16 +32,14 @@ type ResourceHandlers struct {
 	resourceService  *services.ResourceService
 	imageFileService *services.ImageFileService
 	logger           *logging.ChanneledLogger
-	perfTracker      *performance.Tracker
 }
 
 // NewResourceHandlers creates resource handlers with injected dependencies
-func NewResourceHandlers(resourceService *services.ResourceService, imageFileService *services.ImageFileService, logger *logging.ChanneledLogger, perfTracker *performance.Tracker) *ResourceHandlers {
+func NewResourceHandlers(resourceService *services.ResourceService, imageFileService *services.ImageFileService, logger *logging.ChanneledLogger) *ResourceHandlers {
 	return &ResourceHandlers{
 		resourceService:  resourceService,
 		imageFileService: imageFileService,
 		logger:           logger,
-		perfTracker:      perfTracker,
 	}
 }
 
@@ -49,8 +47,6 @@ func NewResourceHandlers(resourceService *services.ResourceService, imageFileSer
 func (h *ResourceHandlers) GetAllResourceIDs(c *gin.Context) {
 	tenantCtx, exists := middleware.GetTenantContext(c)
 	start := time.Now()
-	marker := h.perfTracker.StartOperation("get_all_resource_ids_request", tenantCtx.TenantID)
-	defer marker.Complete()
 	h.logger.Content().Debug("Received get all resource IDs request", "method", c.Request.Method, "path", c.Request.URL.Path)
 	if !exists {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
@@ -64,8 +60,7 @@ func (h *ResourceHandlers) GetAllResourceIDs(c *gin.Context) {
 	}
 
 	h.logger.Content().Info("Get all resource IDs request completed", "count", len(resourceIDs), "duration", time.Since(start))
-	marker.SetSuccess(true)
-	h.logger.Perf().Info("Performance for GetAllResourceIDs request", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true)
+	h.logger.Perf().Info("Performance for GetAllResourceIDs request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
 
 	c.JSON(http.StatusOK, gin.H{
 		"resourceIds": resourceIDs,
@@ -77,8 +72,6 @@ func (h *ResourceHandlers) GetAllResourceIDs(c *gin.Context) {
 func (h *ResourceHandlers) GetResourcesByIDs(c *gin.Context) {
 	tenantCtx, exists := middleware.GetTenantContext(c)
 	start := time.Now()
-	marker := h.perfTracker.StartOperation("get_resources_by_ids_request", tenantCtx.TenantID)
-	defer marker.Complete()
 	h.logger.Content().Debug("Received get resources by IDs request", "method", c.Request.Method, "path", c.Request.URL.Path)
 	if !exists {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
@@ -97,7 +90,6 @@ func (h *ResourceHandlers) GetResourcesByIDs(c *gin.Context) {
 		c.Header("Cache-Control", "no-cache")
 		if match := c.GetHeader("If-None-Match"); match != "" && match == etag {
 			c.Status(http.StatusNotModified)
-			marker.SetSuccess(true)
 			return
 		}
 	}
@@ -120,8 +112,7 @@ func (h *ResourceHandlers) GetResourcesByIDs(c *gin.Context) {
 	}
 
 	h.logger.Content().Info("Get resources by IDs request completed", "requestedCount", len(req.ResourceIDs), "foundCount", len(resources), "duration", time.Since(start))
-	marker.SetSuccess(true)
-	h.logger.Perf().Info("Performance for GetResourcesByIDs request", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true, "requestedCount", len(req.ResourceIDs))
+	h.logger.Perf().Info("Performance for GetResourcesByIDs request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "requestedCount", len(req.ResourceIDs))
 
 	c.JSON(http.StatusOK, gin.H{
 		"resources": resources,
@@ -133,8 +124,6 @@ func (h *ResourceHandlers) GetResourcesByIDs(c *gin.Context) {
 func (h *ResourceHandlers) GetResourceByID(c *gin.Context) {
 	tenantCtx, exists := middleware.GetTenantContext(c)
 	start := time.Now()
-	marker := h.perfTracker.StartOperation("get_resource_by_id_request", tenantCtx.TenantID)
-	defer marker.Complete()
 	h.logger.Content().Debug("Received get resource by ID request", "method", c.Request.Method, "path", c.Request.URL.Path, "resourceId", c.Param("id"))
 	if !exists {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
@@ -159,8 +148,7 @@ func (h *ResourceHandlers) GetResourceByID(c *gin.Context) {
 	}
 
 	h.logger.Content().Info("Get resource by ID request completed", "resourceId", resourceID, "found", resourceNode != nil, "duration", time.Since(start))
-	marker.SetSuccess(true)
-	h.logger.Perf().Info("Performance for GetResourceByID request", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true, "resourceId", resourceID)
+	h.logger.Perf().Info("Performance for GetResourceByID request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "resourceId", resourceID)
 
 	c.JSON(http.StatusOK, resourceNode)
 }
@@ -169,8 +157,6 @@ func (h *ResourceHandlers) GetResourceByID(c *gin.Context) {
 func (h *ResourceHandlers) GetResourceBySlug(c *gin.Context) {
 	tenantCtx, exists := middleware.GetTenantContext(c)
 	start := time.Now()
-	marker := h.perfTracker.StartOperation("get_resource_by_slug_request", tenantCtx.TenantID)
-	defer marker.Complete()
 	h.logger.Content().Debug("Received get resource by slug request", "method", c.Request.Method, "path", c.Request.URL.Path, "slug", c.Param("slug"))
 	if !exists {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
@@ -195,8 +181,7 @@ func (h *ResourceHandlers) GetResourceBySlug(c *gin.Context) {
 	}
 
 	h.logger.Content().Info("Get resource by slug request completed", "slug", slug, "found", resourceNode != nil, "duration", time.Since(start))
-	marker.SetSuccess(true)
-	h.logger.Perf().Info("Performance for GetResourceBySlug request", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true, "slug", slug)
+	h.logger.Perf().Info("Performance for GetResourceBySlug request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "slug", slug)
 
 	c.JSON(http.StatusOK, resourceNode)
 }
@@ -204,8 +189,7 @@ func (h *ResourceHandlers) GetResourceBySlug(c *gin.Context) {
 // CreateResource creates a new resource, handling image uploads within the payload.
 func (h *ResourceHandlers) CreateResource(c *gin.Context) {
 	tenantCtx, exists := middleware.GetTenantContext(c)
-	marker := h.perfTracker.StartOperation("create_resource_request", tenantCtx.TenantID)
-	defer marker.Complete()
+	start := time.Now()
 	if !exists {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
 		return
@@ -290,7 +274,7 @@ func (h *ResourceHandlers) CreateResource(c *gin.Context) {
 
 			fileIDs, err := h.processResourceImages(tenantCtx, &resource)
 			if err != nil {
-				c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to process resource images", "details": err.Error()})
+				resourceImageError(c, err)
 				return
 			}
 
@@ -298,7 +282,6 @@ func (h *ResourceHandlers) CreateResource(c *gin.Context) {
 				c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 				return
 			}
-			marker.SetSuccess(true)
 			c.JSON(http.StatusCreated, resource)
 			return
 		}
@@ -309,14 +292,13 @@ func (h *ResourceHandlers) CreateResource(c *gin.Context) {
 			return
 		}
 
-		marker.SetSuccess(true)
 		c.JSON(http.StatusCreated, resource)
 		return
 	}
 
 	fileIDs, err := h.processResourceImages(tenantCtx, &resource)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to process resource images", "details": err.Error()})
+		resourceImageError(c, err)
 		return
 	}
 
@@ -326,8 +308,7 @@ func (h *ResourceHandlers) CreateResource(c *gin.Context) {
 		return
 	}
 
-	marker.SetSuccess(true)
-	h.logger.Perf().Info("Performance for CreateResource request", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true, "resourceId", resource.ID)
+	h.logger.Perf().Info("Performance for CreateResource request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "resourceId", resource.ID)
 
 	c.JSON(http.StatusCreated, resource)
 }
@@ -364,8 +345,7 @@ func (h *ResourceHandlers) findOrphanedFileIDs(existingResource *content.Resourc
 // UpdateResource updates an existing resource, handling the replacement and cleanup of images.
 func (h *ResourceHandlers) UpdateResource(c *gin.Context) {
 	tenantCtx, exists := middleware.GetTenantContext(c)
-	marker := h.perfTracker.StartOperation("update_resource_request", tenantCtx.TenantID)
-	defer marker.Complete()
+	start := time.Now()
 	if !exists {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
 		return
@@ -403,6 +383,8 @@ func (h *ResourceHandlers) UpdateResource(c *gin.Context) {
 	services.GuardYouTubeVideoUpdate(existingResource, &updatedResource)
 	// And for a youtube-playlist resource.
 	services.GuardYouTubePlaylistUpdate(existingResource, &updatedResource)
+	// A Shopify product's title is Shopify's and its availability is the sync's.
+	services.GuardShopifyProductUpdate(existingResource, &updatedResource)
 
 	// Step 3: Compare payloads to find files that are being replaced.
 	orphanedFileIDs := h.findOrphanedFileIDs(existingResource, &updatedResource)
@@ -410,7 +392,7 @@ func (h *ResourceHandlers) UpdateResource(c *gin.Context) {
 	// Step 4: Process any new Base64 images in the payload.
 	newFileIDs, err := h.processResourceImages(tenantCtx, &updatedResource)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to process resource images", "details": err.Error()})
+		resourceImageError(c, err)
 		return
 	}
 
@@ -423,19 +405,18 @@ func (h *ResourceHandlers) UpdateResource(c *gin.Context) {
 
 	// Step 6: On successful update, clean up the orphaned files in the background.
 	if len(orphanedFileIDs) > 0 {
-		go func() {
+		utilities.Go("resource file cleanup "+tenantCtx.TenantID, h.logger.Content(), func() {
 			h.logger.Content().Info("Starting background cleanup of orphaned resource files", "count", len(orphanedFileIDs))
 			for _, orphanID := range orphanedFileIDs {
-				if err := h.imageFileService.Delete(tenantCtx, orphanID); err != nil {
+				if err := h.imageFileService.DeleteIfUnused(tenantCtx, orphanID); err != nil {
 					h.logger.Content().Error("Failed to delete orphaned file during background cleanup", "error", err, "fileId", orphanID)
 				}
 			}
 			h.logger.Content().Info("Background cleanup of orphaned resource files completed.")
-		}()
+		})
 	}
 
-	marker.SetSuccess(true)
-	h.logger.Perf().Info("Performance for UpdateResource request", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true, "resourceId", updatedResource.ID)
+	h.logger.Perf().Info("Performance for UpdateResource request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "resourceId", updatedResource.ID)
 
 	// Return the mutated resource so the frontend has the resolved image paths.
 	c.JSON(http.StatusOK, updatedResource)
@@ -444,8 +425,7 @@ func (h *ResourceHandlers) UpdateResource(c *gin.Context) {
 // DeleteResource deletes a resource
 func (h *ResourceHandlers) DeleteResource(c *gin.Context) {
 	tenantCtx, exists := middleware.GetTenantContext(c)
-	marker := h.perfTracker.StartOperation("delete_resource_request", tenantCtx.TenantID)
-	defer marker.Complete()
+	start := time.Now()
 	if !exists {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
 		return
@@ -463,8 +443,7 @@ func (h *ResourceHandlers) DeleteResource(c *gin.Context) {
 		return
 	}
 
-	marker.SetSuccess(true)
-	h.logger.Perf().Info("Performance for DeleteResource request", "duration", marker.Duration, "tenantId", tenantCtx.TenantID, "success", true, "resourceId", resourceID)
+	h.logger.Perf().Info("Performance for DeleteResource request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "resourceId", resourceID)
 
 	c.JSON(http.StatusOK, gin.H{
 		"message":    "resource deleted successfully",
@@ -482,7 +461,7 @@ func (h *ResourceHandlers) processResourceImages(tenantCtx *tenant.Context, reso
 		return createdFileIDs, nil
 	}
 
-	mediaPath := filepath.Join(config.BackendPath, "config", tenantCtx.TenantID, "media")
+	mediaPath := tenant.MediaPath(tenantCtx.TenantID)
 	processor := media.NewImageProcessor(mediaPath)
 
 	for key, value := range resource.OptionsPayload {
@@ -491,7 +470,7 @@ func (h *ResourceHandlers) processResourceImages(tenantCtx *tenant.Context, reso
 			continue
 		}
 
-		fileID := ulid.Make().String()
+		fileID := security.GenerateULID()
 		h.logger.Content().Debug("Processing new resource image", "field", key, "assignedFileId", fileID)
 
 		src, srcSet, err := processor.ProcessResourceImageWithSizes(base64Data, fileID)
@@ -543,4 +522,14 @@ func resourcesETag(tenantCtx *tenant.Context) string {
 		return ""
 	}
 	return fmt.Sprintf(`W/"%d"`, version.UnixNano())
+}
+
+// resourceImageError answers a failed resource image: 400 for refused image data, else
+// a generic 500. processResourceImages has logged the details.
+func resourceImageError(c *gin.Context, err error) {
+	if errors.Is(err, media.ErrInvalidImage) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": media.ErrInvalidImage.Error()})
+		return
+	}
+	c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to process resource images"})
 }

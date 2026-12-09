@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"html/template"
+	"regexp"
 	"strings"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/entities/rendering"
@@ -24,7 +25,8 @@ func (hr *HastRenderer) Render(ast *rendering.HTMLAST) string {
 
 	if ast.CSS != "" && (hr.ctx == nil || !hr.ctx.IsEditorPreview) {
 		sb.WriteString("<style>")
-		sb.WriteString(ast.CSS)
+		// "</" cannot close the style element once written as "<\/", which CSS reads the same.
+		sb.WriteString(strings.ReplaceAll(ast.CSS, "</", `<\/`))
 		sb.WriteString("</style>")
 	}
 
@@ -62,9 +64,26 @@ func isEditableTag(tag string) bool {
 	}
 }
 
+var (
+	plainTagName  = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9-]*$`)
+	plainAttrName = regexp.MustCompile(`^[A-Za-z_:][A-Za-z0-9_:-]*$`)
+)
+
+// isAuthorScriptAttr reports an event handler or htmx attribute. The editor never
+// writes these; the only ones allowed out are those renderNode builds from data-callback.
+func isAuthorScriptAttr(name string) bool {
+	lower := strings.ToLower(name)
+	return strings.HasPrefix(lower, "on") || strings.HasPrefix(lower, "hx-")
+}
+
 func (hr *HastRenderer) renderNode(sb *strings.Builder, node rendering.HTMLASTNode) {
 	if node.Tag == "text" {
 		sb.WriteString(template.HTMLEscapeString(node.Text))
+		return
+	}
+
+	// A tag that is not a plain name would carry attributes of its own past the policy.
+	if !plainTagName.MatchString(node.Tag) {
 		return
 	}
 
@@ -84,6 +103,9 @@ func (hr *HastRenderer) renderNode(sb *strings.Builder, node rendering.HTMLASTNo
 	}
 
 	for k, v := range node.Attrs {
+		if !plainAttrName.MatchString(k) || isAuthorScriptAttr(k) {
+			continue
+		}
 		sb.WriteString(" ")
 		sb.WriteString(k)
 		sb.WriteString("=\"")
@@ -112,7 +134,7 @@ func (hr *HastRenderer) renderNode(sb *strings.Builder, node rendering.HTMLASTNo
 					} else if parsed.HxVals != nil {
 						hxValsBytes, _ := json.Marshal(parsed.HxVals)
 						sb.WriteString(` hx-post="/api/v1/state" hx-trigger="click" hx-swap="none"`)
-						fmt.Fprintf(sb, ` hx-vals='%s'`, string(hxValsBytes))
+						fmt.Fprintf(sb, ` hx-vals='%s'`, template.HTMLEscapeString(string(hxValsBytes)))
 					}
 				}
 			}
@@ -135,7 +157,7 @@ func (hr *HastRenderer) renderNode(sb *strings.Builder, node rendering.HTMLASTNo
 				}
 				valsBytes, _ := json.Marshal(vals)
 				sb.WriteString(` hx-post="/api/v1/state" hx-trigger="mousedown" hx-swap="none"`)
-				fmt.Fprintf(sb, ` hx-vals='%s'`, string(valsBytes))
+				fmt.Fprintf(sb, ` hx-vals='%s'`, template.HTMLEscapeString(string(valsBytes)))
 			}
 		}
 	}
@@ -143,7 +165,7 @@ func (hr *HastRenderer) renderNode(sb *strings.Builder, node rendering.HTMLASTNo
 	// Editor Preview Attributes
 	if !shouldApplyInteractions && node.ID != "" {
 		sb.WriteString(" data-ast-id=\"")
-		sb.WriteString(node.ID)
+		sb.WriteString(template.HTMLEscapeString(node.ID))
 		sb.WriteString("\"")
 
 		if isEditableTag(node.Tag) {

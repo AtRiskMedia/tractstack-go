@@ -8,6 +8,7 @@ import (
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/utilities"
 	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 )
 
@@ -44,9 +45,14 @@ func NewYouTubeWorker(
 }
 
 // Start begins the background loops: broadcast tracking at once, reconciliation after a
-// startup delay.
+// startup delay. It returns only after both loops have returned, so a caller that
+// awaits Start awaits the broadcast loop too.
 func (w *YouTubeWorker) Start(ctx context.Context) {
-	go w.runBroadcastLoop(ctx)
+	var loops sync.WaitGroup
+	defer loops.Wait()
+	// No recover around the whole loop: it would end the loop. Each tenant's pass
+	// recovers its own panic (runBroadcastPass).
+	loops.Go(func() { w.runBroadcastLoop(ctx) })
 
 	startupDelay := config.YouTubeReconcileStartupDelay
 	w.logger.System().Info("YouTube worker scheduled", "delayMinutes", startupDelay.Minutes())
@@ -88,7 +94,11 @@ func (w *YouTubeWorker) runPass(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		default:
-			w.processTenant(ctx, tenantID)
+			// One tenant's panic is logged and the pass goes on to the next.
+			func() {
+				defer utilities.Recover("youtube reconciliation "+tenantID, w.logger.System(), nil)
+				w.processTenant(ctx, tenantID)
+			}()
 		}
 	}
 }
@@ -112,27 +122,22 @@ func (w *YouTubeWorker) isDue(tenantID string) bool {
 func (w *YouTubeWorker) youtubePassWork(tenantID string, tenantConfig *tenant.Config) (deletionPending, reconcileDue, renewPush bool) {
 	deletionPending = tenantConfig.YouTubeDisconnectedAt != ""
 	reconcileDue = tenant.ModuleConnected(tenantConfig, tenant.ModuleYouTube) && w.isDue(tenantID)
-	renewPush = reconcileDue && tenantFeatureEnabled(tenantID, tenant.FeatureYouTube, w.logger)
+	renewPush = reconcileDue && tenant.FeatureEnabled(tenantConfig, tenant.FeatureYouTube)
 	return deletionPending, reconcileDue, renewPush
 }
 
-// processTenant runs one pass for a tenant. The tenant's config is read first (a file
-// read), and a tenant with nothing to do is skipped before any context is built.
+// processTenant runs one pass for a tenant. The tenant's published config is read from
+// its cached context, and a tenant with nothing to do is skipped before any database
+// query or YouTube call.
 func (w *YouTubeWorker) processTenant(ctx context.Context, tenantID string) {
-	tenantConfig, err := tenant.LoadTenantConfig(tenantID, w.logger)
-	if err != nil {
-		w.logger.System().Error("Failed to load tenant config for YouTube worker", "tenantId", tenantID, "error", err)
-		return
-	}
-
-	deletionPending, reconcileDue, renewPush := w.youtubePassWork(tenantID, tenantConfig)
-	if !deletionPending && !reconcileDue {
-		return
-	}
-
 	tenantCtx, err := w.tenantManager.NewContextFromID(tenantID)
 	if err != nil {
 		w.logger.System().Error("Failed to get tenant context for YouTube worker", "tenantId", tenantID, "error", err)
+		return
+	}
+
+	deletionPending, reconcileDue, renewPush := w.youtubePassWork(tenantID, tenantCtx.Config)
+	if !deletionPending && !reconcileDue {
 		return
 	}
 
@@ -212,29 +217,27 @@ func (w *YouTubeWorker) runBroadcastPass(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		default:
-			w.trackTenantBroadcasts(ctx, tenantID)
+			// One tenant's panic is logged and the pass goes on to the next.
+			func() {
+				defer utilities.Recover("youtube broadcast tracking "+tenantID, w.logger.System(), nil)
+				w.trackTenantBroadcasts(ctx, tenantID)
+			}()
 		}
 	}
 }
 
 // trackTenantBroadcasts runs one tracking pass for a tenant. A tenant without the YouTube
-// feature, or with tracking off, makes no YouTube call and builds no context.
+// feature, or with tracking off, makes no database query and no YouTube call.
 func (w *YouTubeWorker) trackTenantBroadcasts(ctx context.Context, tenantID string) {
-	if !tenantFeatureEnabled(tenantID, tenant.FeatureYouTube, w.logger) {
+	if !tenantFeatureEnabled(w.tenantManager, tenantID, tenant.FeatureYouTube, w.logger) {
 		return
 	}
-	tenantConfig, err := tenant.LoadTenantConfig(tenantID, w.logger)
-	if err != nil {
-		w.logger.System().Error("Failed to load tenant config for YouTube broadcast tracking", "tenantId", tenantID, "error", err)
-		return
-	}
-	if !tenantConfig.YouTubeTrackBroadcasts {
-		return
-	}
-
 	tenantCtx, err := w.tenantManager.NewContextFromID(tenantID)
 	if err != nil {
 		w.logger.System().Error("Failed to get tenant context for YouTube broadcast tracking", "tenantId", tenantID, "error", err)
+		return
+	}
+	if !tenantCtx.Config.YouTubeTrackBroadcasts {
 		return
 	}
 

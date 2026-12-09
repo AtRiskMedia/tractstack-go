@@ -7,6 +7,7 @@ import (
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/utilities"
 	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 )
 
@@ -80,15 +81,19 @@ func (w *VideoPipelineWorker) runPass(ctx context.Context, afterStart bool) {
 		case <-ctx.Done():
 			return
 		default:
-			w.processTenant(tenantID, afterStart)
+			// One tenant's panic is logged and the pass goes on to the next.
+			func() {
+				defer utilities.Recover("video pipeline "+tenantID, w.logger.System(), nil)
+				w.processTenant(tenantID, afterStart)
+			}()
 		}
 	}
 }
 
 // processTenant runs one pass for a tenant. A tenant without Video is skipped before any
-// context is built or any database is touched; its jobs wait until Video is on again.
+// database query or vendor call; its jobs wait until Video is on again.
 func (w *VideoPipelineWorker) processTenant(tenantID string, afterStart bool) {
-	if !tenantFeatureEnabled(tenantID, tenant.FeatureVideo, w.logger) {
+	if !tenantFeatureEnabled(w.tenantManager, tenantID, tenant.FeatureVideo, w.logger) {
 		return
 	}
 

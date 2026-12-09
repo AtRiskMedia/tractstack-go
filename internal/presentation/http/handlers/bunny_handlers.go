@@ -13,7 +13,6 @@ import (
 
 	"github.com/AtRiskMedia/tractstack-go/internal/application/services"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/internal/presentation/http/middleware"
 	"github.com/gin-gonic/gin"
 )
@@ -57,7 +56,6 @@ type BunnyHandlers struct {
 	bunnyService    *services.BunnyService
 	pipelineService *services.VideoPipelineService
 	logger          *logging.ChanneledLogger
-	perfTracker     *performance.Tracker
 }
 
 // NewBunnyHandlers creates a new instance of BunnyHandlers.
@@ -65,13 +63,11 @@ func NewBunnyHandlers(
 	bunnyService *services.BunnyService,
 	pipelineService *services.VideoPipelineService,
 	logger *logging.ChanneledLogger,
-	perfTracker *performance.Tracker,
 ) *BunnyHandlers {
 	return &BunnyHandlers{
 		bunnyService:    bunnyService,
 		pipelineService: pipelineService,
 		logger:          logger,
-		perfTracker:     perfTracker,
 	}
 }
 
@@ -95,9 +91,6 @@ func (h *BunnyHandlers) HandleGetLibraries(c *gin.Context) {
 		return
 	}
 
-	marker := h.perfTracker.StartOperation("bunny_get_libraries", tenantCtx.TenantID)
-	defer marker.Complete()
-
 	if tenantCtx.Config.BunnyAPIKey == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Bunny account API key is not configured"})
 		return
@@ -110,7 +103,6 @@ func (h *BunnyHandlers) HandleGetLibraries(c *gin.Context) {
 		return
 	}
 
-	marker.SetSuccess(true)
 	c.JSON(http.StatusOK, gin.H{"libraries": libraries})
 }
 
@@ -121,9 +113,6 @@ func (h *BunnyHandlers) HandleGetLibraryStatus(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
 		return
 	}
-
-	marker := h.perfTracker.StartOperation("bunny_get_library_status", tenantCtx.TenantID)
-	defer marker.Complete()
 
 	if tenantCtx.Config.BunnyAPIKey == "" || tenantCtx.Config.BunnyLibraryID == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "No Bunny library is selected"})
@@ -137,7 +126,6 @@ func (h *BunnyHandlers) HandleGetLibraryStatus(c *gin.Context) {
 		return
 	}
 
-	marker.SetSuccess(true)
 	c.JSON(http.StatusOK, status)
 }
 
@@ -148,9 +136,6 @@ func (h *BunnyHandlers) HandleApplyRecommended(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
 		return
 	}
-
-	marker := h.perfTracker.StartOperation("bunny_apply_recommended", tenantCtx.TenantID)
-	defer marker.Complete()
 
 	var req BunnyApplyRecommendedRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -170,7 +155,6 @@ func (h *BunnyHandlers) HandleApplyRecommended(c *gin.Context) {
 		return
 	}
 
-	marker.SetSuccess(true)
 	c.JSON(http.StatusOK, result)
 }
 
@@ -184,8 +168,6 @@ func (h *BunnyHandlers) HandleGetVideos(c *gin.Context) {
 	}
 
 	start := time.Now()
-	marker := h.perfTracker.StartOperation("bunny_get_videos", tenantCtx.TenantID)
-	defer marker.Complete()
 
 	queryStr := c.Query("q")
 	page := 1
@@ -210,7 +192,6 @@ func (h *BunnyHandlers) HandleGetVideos(c *gin.Context) {
 	c.JSON(http.StatusOK, result)
 
 	h.logger.System().Info("Bunny videos fetched successfully", "duration", time.Since(start))
-	marker.SetSuccess(true)
 }
 
 // HandleImport handles POST /api/v1/bunny/import {guid}: it fetches the video from
@@ -223,8 +204,6 @@ func (h *BunnyHandlers) HandleImport(c *gin.Context) {
 	}
 
 	start := time.Now()
-	marker := h.perfTracker.StartOperation("bunny_import_video", tenantCtx.TenantID)
-	defer marker.Complete()
 
 	var req BunnyImportRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -245,7 +224,6 @@ func (h *BunnyHandlers) HandleImport(c *gin.Context) {
 	}
 
 	h.logger.System().Info("Bunny video imported", "tenantId", tenantCtx.TenantID, "guid", guid, "resourceId", resource.ID, "duration", time.Since(start))
-	marker.SetSuccess(true)
 	c.JSON(http.StatusOK, resource)
 }
 
@@ -260,8 +238,6 @@ func (h *BunnyHandlers) HandleCreateUpload(c *gin.Context) {
 	}
 
 	start := time.Now()
-	marker := h.perfTracker.StartOperation("bunny_create_upload", tenantCtx.TenantID)
-	defer marker.Complete()
 
 	var req BunnyUploadRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -277,7 +253,6 @@ func (h *BunnyHandlers) HandleCreateUpload(c *gin.Context) {
 	}
 
 	h.logger.System().Info("Bunny upload created", "tenantId", tenantCtx.TenantID, "resourceId", ticket.ResourceID, "guid", ticket.GUID, "duration", time.Since(start))
-	marker.SetSuccess(true)
 	c.JSON(http.StatusOK, ticket)
 }
 
@@ -289,9 +264,6 @@ func (h *BunnyHandlers) HandleCancelUpload(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
 		return
 	}
-
-	marker := h.perfTracker.StartOperation("bunny_cancel_upload", tenantCtx.TenantID)
-	defer marker.Complete()
 
 	resourceID := strings.TrimSpace(c.Param("resourceId"))
 	if resourceID == "" {
@@ -305,7 +277,6 @@ func (h *BunnyHandlers) HandleCancelUpload(c *gin.Context) {
 		return
 	}
 
-	marker.SetSuccess(true)
 	c.JSON(http.StatusOK, gin.H{"message": "upload cancelled", "resourceId": resourceID})
 }
 
@@ -317,9 +288,6 @@ func (h *BunnyHandlers) HandleTranscribe(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
 		return
 	}
-
-	marker := h.perfTracker.StartOperation("bunny_transcribe_video", tenantCtx.TenantID)
-	defer marker.Complete()
 
 	resourceID := strings.TrimSpace(c.Param("resourceId"))
 	if resourceID == "" {
@@ -340,7 +308,6 @@ func (h *BunnyHandlers) HandleTranscribe(c *gin.Context) {
 	}
 
 	h.logger.System().Info("Transcribe requested", "tenantId", tenantCtx.TenantID, "resourceId", resourceID)
-	marker.SetSuccess(true)
 	c.JSON(http.StatusOK, gin.H{"message": "transcription requested", "resourceId": resourceID})
 }
 
@@ -352,9 +319,6 @@ func (h *BunnyHandlers) HandleLinkPage(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
 		return
 	}
-
-	marker := h.perfTracker.StartOperation("bunny_link_video_page", tenantCtx.TenantID)
-	defer marker.Complete()
 
 	resourceID := strings.TrimSpace(c.Param("resourceId"))
 	if resourceID == "" {
@@ -376,7 +340,6 @@ func (h *BunnyHandlers) HandleLinkPage(c *gin.Context) {
 	}
 
 	h.logger.System().Info("Video linked to page", "tenantId", tenantCtx.TenantID, "resourceId", resourceID, "storyFragmentId", storyFragmentID)
-	marker.SetSuccess(true)
 	c.JSON(http.StatusOK, gin.H{"message": "page linked", "resourceId": resourceID, "storyFragmentId": storyFragmentID})
 }
 
@@ -389,9 +352,6 @@ func (h *BunnyHandlers) HandleBunnyWebhook(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
 		return
 	}
-
-	marker := h.perfTracker.StartOperation("bunny_webhook", tenantCtx.TenantID)
-	defer marker.Complete()
 
 	// The signature covers the raw body: read it before anything parses it.
 	body, err := io.ReadAll(c.Request.Body)
@@ -437,7 +397,6 @@ func (h *BunnyHandlers) HandleBunnyWebhook(c *gin.Context) {
 		h.logger.System().Debug("Bunny webhook redelivery ignored", "tenantId", tenantCtx.TenantID, "eventId", event.EventID)
 	}
 
-	marker.SetSuccess(true)
 	c.JSON(http.StatusOK, gin.H{"status": "ok"})
 }
 
@@ -450,9 +409,6 @@ func (h *BunnyHandlers) HandleAAIWebhook(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
 		return
 	}
-
-	marker := h.perfTracker.StartOperation("aai_webhook", tenantCtx.TenantID)
-	defer marker.Complete()
 
 	body, err := io.ReadAll(c.Request.Body)
 	if err != nil {
@@ -484,6 +440,5 @@ func (h *BunnyHandlers) HandleAAIWebhook(c *gin.Context) {
 		return
 	}
 
-	marker.SetSuccess(true)
 	c.JSON(http.StatusOK, gin.H{"status": "ok"})
 }

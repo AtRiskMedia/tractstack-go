@@ -4,7 +4,10 @@ package services
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -27,6 +30,24 @@ var googleCalendarAPIBase = "https://www.googleapis.com/calendar/v3"
 type TimeRange struct {
 	Start time.Time
 	End   time.Time
+}
+
+// googleAPIError is an answer from Google with a status of 300 or more.
+type googleAPIError struct {
+	StatusCode int
+	Body       string
+}
+
+func (e *googleAPIError) Error() string {
+	return fmt.Sprintf("google calendar api error: %s", e.Body)
+}
+
+// bookingEventID is the calendar event id of a booking: the lower-case hex SHA-256 of
+// tenant and trace id. Google event ids allow only base32hex (0-9, a-v), so the trace id
+// itself (a ULID, which can hold w to z) is not one.
+func bookingEventID(tenantID, traceID string) string {
+	sum := sha256.Sum256([]byte(tenantID + ":" + traceID))
+	return hex.EncodeToString(sum[:])
 }
 
 // GoogleCalendarService performs Google calendar/meet operations.
@@ -54,36 +75,42 @@ func (s *GoogleCalendarService) IsConfigured(tenantCtx *tenant.Context) bool {
 	return tenant.ModuleConnected(tenantCtx.Config, tenant.ModuleCalendar)
 }
 
+// ensureAccessToken returns a valid Calendar access token, refreshing it when needed. It
+// reads the tenant's currently published config, not the caller's snapshot, so a long
+// pass on one context sees a token another call has just stored or cleared.
 func (s *GoogleCalendarService) ensureAccessToken(ctx context.Context, tenantCtx *tenant.Context) (string, error) {
-	if !s.IsConfigured(tenantCtx) {
+	cur := tenantCtx.CurrentConfig()
+	if !tenant.ModuleConnected(cur, tenant.ModuleCalendar) {
 		return "", fmt.Errorf("google sync not configured")
 	}
 
-	needsRefresh := tenantCtx.Config.GoogleAccessToken == ""
-	if !needsRefresh && tenantCtx.Config.GoogleTokenExpiry != "" {
-		expiry, err := time.Parse(time.RFC3339, tenantCtx.Config.GoogleTokenExpiry)
+	needsRefresh := cur.GoogleAccessToken == ""
+	if !needsRefresh && cur.GoogleTokenExpiry != "" {
+		expiry, err := time.Parse(time.RFC3339, cur.GoogleTokenExpiry)
 		if err != nil || time.Now().Add(config.GoogleOAuthRefreshLead).After(expiry) {
 			needsRefresh = true
 		}
 	}
 
 	if !needsRefresh {
-		return tenantCtx.Config.GoogleAccessToken, nil
+		return cur.GoogleAccessToken, nil
 	}
 
 	var payload *GoogleTokenPayload
 	var err error
 	for attempt := 1; attempt <= config.GoogleOAuthRefreshRetries; attempt++ {
-		payload, err = s.oauthService.RefreshAccessToken(ctx, tenantCtx, tenantCtx.Config.GoogleRefreshToken)
+		payload, err = s.oauthService.RefreshAccessToken(ctx, tenantCtx, cur.GoogleRefreshToken)
 		if err == nil {
 			break
 		}
 
 		if strings.Contains(err.Error(), "invalid_grant") {
-			tenantCtx.Config.GoogleAccessToken = ""
-			tenantCtx.Config.GoogleRefreshToken = ""
-			tenantCtx.Config.GoogleTokenExpiry = ""
-			_ = s.configService.SaveAdvancedConfig(tenantCtx)
+			_, _ = s.configService.UpdateAdvanced(tenantCtx, func(cfg *tenant.Config) error {
+				cfg.GoogleAccessToken = ""
+				cfg.GoogleRefreshToken = ""
+				cfg.GoogleTokenExpiry = ""
+				return nil
+			})
 			return "", fmt.Errorf("google oauth disconnected: %w", err)
 		}
 
@@ -92,7 +119,13 @@ func (s *GoogleCalendarService) ensureAccessToken(ctx context.Context, tenantCtx
 			if time.Duration(backoff) > config.GoogleOAuthRefreshBackoffMax {
 				backoff = float64(config.GoogleOAuthRefreshBackoffMax)
 			}
-			time.Sleep(time.Duration(backoff))
+			timer := time.NewTimer(time.Duration(backoff))
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return "", ctx.Err()
+			case <-timer.C:
+			}
 		}
 	}
 	if err != nil {
@@ -100,10 +133,12 @@ func (s *GoogleCalendarService) ensureAccessToken(ctx context.Context, tenantCtx
 	}
 
 	expiry := time.Now().Add(time.Duration(payload.ExpiresIn) * time.Second).UTC()
-	tenantCtx.Config.GoogleAccessToken = payload.AccessToken
-	tenantCtx.Config.GoogleRefreshToken = payload.RefreshToken
-	tenantCtx.Config.GoogleTokenExpiry = expiry.Format(time.RFC3339)
-	if saveErr := s.configService.SaveAdvancedConfig(tenantCtx); saveErr != nil {
+	if _, saveErr := s.configService.UpdateAdvanced(tenantCtx, func(cfg *tenant.Config) error {
+		cfg.GoogleAccessToken = payload.AccessToken
+		cfg.GoogleRefreshToken = payload.RefreshToken
+		cfg.GoogleTokenExpiry = expiry.Format(time.RFC3339)
+		return nil
+	}); saveErr != nil {
 		s.logger.System().Warn("Failed to persist refreshed google token", "error", saveErr, "tenantId", tenantCtx.TenantID)
 	}
 
@@ -153,7 +188,7 @@ func (s *GoogleCalendarService) doJSON(
 		return err
 	}
 	if resp.StatusCode >= 300 {
-		return fmt.Errorf("google calendar api error: %s", string(raw))
+		return &googleAPIError{StatusCode: resp.StatusCode, Body: string(raw)}
 	}
 	if responseBody != nil {
 		if err := json.Unmarshal(raw, responseBody); err != nil {
@@ -197,14 +232,42 @@ func (s *GoogleCalendarService) GetBusyRanges(ctx context.Context, tenantCtx *te
 	return out, nil
 }
 
+// googleEvent is the part of a Google calendar event a booking stores.
+type googleEvent struct {
+	ID             string `json:"id"`
+	HangoutLink    string `json:"hangoutLink"`
+	ConferenceData struct {
+		EntryPoints []struct {
+			EntryPointType string `json:"entryPointType"`
+			URI            string `json:"uri"`
+		} `json:"entryPoints"`
+	} `json:"conferenceData"`
+}
+
+func (e *googleEvent) meetURL() *string {
+	if e.HangoutLink != "" {
+		return &e.HangoutLink
+	}
+	for _, entry := range e.ConferenceData.EntryPoints {
+		if entry.EntryPointType == "video" && entry.URI != "" {
+			return &entry.URI
+		}
+	}
+	return nil
+}
+
 // CreateBookingEvent creates a Google calendar event and optional Meet link.
 // summary and description are caller-built calendar copy for the business owner.
+// The event id is the booking's own (bookingEventID), so when Google answers that the
+// event exists (409), the existing event is read and returned instead.
 func (s *GoogleCalendarService) CreateBookingEvent(ctx context.Context, tenantCtx *tenant.Context, b *booking.Booking, summary, description string) (*string, *string, error) {
 	if !s.IsConfigured(tenantCtx) {
 		return nil, nil, fmt.Errorf("google sync not configured")
 	}
 
+	eventID := bookingEventID(tenantCtx.TenantID, b.ID)
 	payload := map[string]any{
+		"id":          eventID,
 		"summary":     summary,
 		"description": description,
 		"start": map[string]string{
@@ -238,35 +301,41 @@ func (s *GoogleCalendarService) CreateBookingEvent(ctx context.Context, tenantCt
 		endpoint += "?conferenceDataVersion=1"
 	}
 
-	var resp struct {
-		ID             string `json:"id"`
-		HangoutLink    string `json:"hangoutLink"`
-		ConferenceData struct {
-			EntryPoints []struct {
-				EntryPointType string `json:"entryPointType"`
-				URI            string `json:"uri"`
-			} `json:"entryPoints"`
-		} `json:"conferenceData"`
-	}
+	var resp googleEvent
 	if err := s.doJSON(ctx, tenantCtx, http.MethodPost, endpoint, payload, &resp); err != nil {
-		return nil, nil, err
+		var apiErr *googleAPIError
+		if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusConflict {
+			return nil, nil, err
+		}
+		existing, getErr := s.GetEvent(ctx, tenantCtx, eventID)
+		if getErr != nil {
+			return nil, nil, fmt.Errorf("google event %s exists but could not be read: %w", eventID, getErr)
+		}
+		resp = *existing
 	}
 
-	var meetURL *string
-	if resp.HangoutLink != "" {
-		meetURL = &resp.HangoutLink
-	} else {
-		for _, entry := range resp.ConferenceData.EntryPoints {
-			if entry.EntryPointType == "video" && entry.URI != "" {
-				meetURL = &entry.URI
-				break
-			}
-		}
-	}
+	meetURL := resp.meetURL()
 	if resp.ID == "" {
 		return nil, meetURL, fmt.Errorf("google event create returned empty id")
 	}
 	return &resp.ID, meetURL, nil
+}
+
+// GetEvent reads one event of the connected calendar by its id.
+func (s *GoogleCalendarService) GetEvent(ctx context.Context, tenantCtx *tenant.Context, eventID string) (*googleEvent, error) {
+	if !s.IsConfigured(tenantCtx) {
+		return nil, fmt.Errorf("google sync not configured")
+	}
+	endpoint := fmt.Sprintf(
+		googleCalendarAPIBase+"/calendars/%s/events/%s",
+		url.PathEscape(tenantCtx.Config.GoogleCalendarID),
+		url.PathEscape(eventID),
+	)
+	var event googleEvent
+	if err := s.doJSON(ctx, tenantCtx, http.MethodGet, endpoint, nil, &event); err != nil {
+		return nil, err
+	}
+	return &event, nil
 }
 
 // DeleteEvent deletes google event by explicit event ID.
@@ -279,7 +348,12 @@ func (s *GoogleCalendarService) DeleteEvent(ctx context.Context, tenantCtx *tena
 		url.PathEscape(tenantCtx.Config.GoogleCalendarID),
 		url.PathEscape(eventID),
 	)
-	return s.doJSON(ctx, tenantCtx, http.MethodDelete, endpoint, nil, nil)
+	err := s.doJSON(ctx, tenantCtx, http.MethodDelete, endpoint, nil, nil)
+	var apiErr *googleAPIError
+	if errors.As(err, &apiErr) && (apiErr.StatusCode == http.StatusNotFound || apiErr.StatusCode == http.StatusGone) {
+		return nil // removed already
+	}
+	return err
 }
 
 // FindEventIDByBookingID resolves google event via booking id extended property.

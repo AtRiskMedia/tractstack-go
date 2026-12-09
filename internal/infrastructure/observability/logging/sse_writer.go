@@ -28,7 +28,7 @@ func (w *SSEWriter) Write(p []byte) (n int, err error) {
 	if err := json.Unmarshal(p, &rawLog); err != nil {
 		// This can happen if a non-JSON log is somehow written.
 		// We'll log it as a simple message.
-		go w.broadcaster.SubmitLog(LogEntry{
+		w.broadcaster.SubmitLog(LogEntry{
 			Timestamp: time.Now().UTC().Format(time.RFC3339),
 			Level:     slog.LevelError.String(),
 			Channel:   string(ChannelSystem),
@@ -47,9 +47,10 @@ func (w *SSEWriter) Write(p []byte) (n int, err error) {
 		TenantID:  w.getString(rawLog, "tenantId"),
 	}
 
-	// Submit the structured log entry to the broadcaster.
-	// We run this in a goroutine to avoid blocking the logging call.
-	go w.broadcaster.SubmitLog(entry)
+	// Submit the structured log entry to the broadcaster. SubmitLog never blocks (it
+	// drops the entry when the broadcast channel is full), so it is called directly:
+	// a goroutine per line would buy nothing, grow without bound and reorder lines.
+	w.broadcaster.SubmitLog(entry)
 
 	return len(p), nil
 }

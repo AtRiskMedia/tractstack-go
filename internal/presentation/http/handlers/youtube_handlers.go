@@ -11,7 +11,6 @@ import (
 
 	"github.com/AtRiskMedia/tractstack-go/internal/application/services"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/performance"
 	"github.com/AtRiskMedia/tractstack-go/internal/presentation/http/middleware"
 	"github.com/gin-gonic/gin"
 )
@@ -35,19 +34,16 @@ type YouTubeSubscribeRequest struct {
 type YouTubeHandlers struct {
 	youtubeService *services.YouTubeService
 	logger         *logging.ChanneledLogger
-	perfTracker    *performance.Tracker
 }
 
 // NewYouTubeHandlers creates a new instance of YouTubeHandlers.
 func NewYouTubeHandlers(
 	youtubeService *services.YouTubeService,
 	logger *logging.ChanneledLogger,
-	perfTracker *performance.Tracker,
 ) *YouTubeHandlers {
 	return &YouTubeHandlers{
 		youtubeService: youtubeService,
 		logger:         logger,
-		perfTracker:    perfTracker,
 	}
 }
 
@@ -83,9 +79,6 @@ func (h *YouTubeHandlers) HandleGetChannel(c *gin.Context) {
 		return
 	}
 
-	marker := h.perfTracker.StartOperation("youtube_get_channel", tenantCtx.TenantID)
-	defer marker.Complete()
-
 	imported, err := h.youtubeService.CountVideoResources(tenantCtx)
 	if err != nil {
 		h.logger.System().Error("Failed to count YouTube video resources", "error", err, "tenantId", tenantCtx.TenantID)
@@ -93,7 +86,6 @@ func (h *YouTubeHandlers) HandleGetChannel(c *gin.Context) {
 		return
 	}
 
-	marker.SetSuccess(true)
 	c.JSON(http.StatusOK, gin.H{
 		"id":        tenantCtx.Config.YouTubeChannelID,
 		"title":     tenantCtx.Config.YouTubeChannelTitle,
@@ -119,8 +111,6 @@ func (h *YouTubeHandlers) HandleGetVideos(c *gin.Context) {
 	}
 
 	start := time.Now()
-	marker := h.perfTracker.StartOperation("youtube_get_videos", tenantCtx.TenantID)
-	defer marker.Complete()
 
 	filter := c.DefaultQuery("filter", "all")
 	if !youtubeLookupFilters[filter] {
@@ -151,7 +141,6 @@ func (h *YouTubeHandlers) HandleGetVideos(c *gin.Context) {
 	}
 
 	h.logger.System().Info("YouTube videos listed", "tenantId", tenantCtx.TenantID, "duration", time.Since(start))
-	marker.SetSuccess(true)
 	c.JSON(http.StatusOK, result)
 }
 
@@ -164,9 +153,6 @@ func (h *YouTubeHandlers) HandleGetPlaylists(c *gin.Context) {
 		return
 	}
 
-	marker := h.perfTracker.StartOperation("youtube_get_playlists", tenantCtx.TenantID)
-	defer marker.Complete()
-
 	result, err := h.youtubeService.ListPlaylists(c.Request.Context(), tenantCtx, strings.TrimSpace(c.Query("cursor")))
 	if err != nil {
 		h.logger.System().Error("Failed to list YouTube playlists", "error", err, "tenantId", tenantCtx.TenantID)
@@ -174,7 +160,6 @@ func (h *YouTubeHandlers) HandleGetPlaylists(c *gin.Context) {
 		return
 	}
 
-	marker.SetSuccess(true)
 	c.JSON(http.StatusOK, result)
 }
 
@@ -187,9 +172,6 @@ func (h *YouTubeHandlers) HandleResolveVideo(c *gin.Context) {
 		return
 	}
 
-	marker := h.perfTracker.StartOperation("youtube_resolve_video", tenantCtx.TenantID)
-	defer marker.Complete()
-
 	video, err := h.youtubeService.ResolveVideo(c.Request.Context(), tenantCtx, c.Query("url"))
 	if err != nil {
 		h.logger.System().Warn("Failed to resolve YouTube video", "error", err, "tenantId", tenantCtx.TenantID)
@@ -197,7 +179,6 @@ func (h *YouTubeHandlers) HandleResolveVideo(c *gin.Context) {
 		return
 	}
 
-	marker.SetSuccess(true)
 	c.JSON(http.StatusOK, video)
 }
 
@@ -213,8 +194,6 @@ func (h *YouTubeHandlers) HandleImport(c *gin.Context) {
 	}
 
 	start := time.Now()
-	marker := h.perfTracker.StartOperation("youtube_import_videos", tenantCtx.TenantID)
-	defer marker.Complete()
 
 	var req YouTubeImportRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -241,7 +220,6 @@ func (h *YouTubeHandlers) HandleImport(c *gin.Context) {
 	}
 
 	h.logger.System().Info("YouTube videos imported", "tenantId", tenantCtx.TenantID, "imported", len(result.Imported), "skipped", len(result.Skipped), "duration", time.Since(start))
-	marker.SetSuccess(true)
 	c.JSON(http.StatusOK, result)
 }
 
@@ -254,9 +232,6 @@ func (h *YouTubeHandlers) HandleSync(c *gin.Context) {
 		return
 	}
 
-	marker := h.perfTracker.StartOperation("youtube_sync_video", tenantCtx.TenantID)
-	defer marker.Complete()
-
 	videoID := strings.TrimSpace(c.Param("videoId"))
 	resource, err := h.youtubeService.SyncVideo(c.Request.Context(), tenantCtx, videoID)
 	if err != nil {
@@ -265,7 +240,6 @@ func (h *YouTubeHandlers) HandleSync(c *gin.Context) {
 		return
 	}
 
-	marker.SetSuccess(true)
 	c.JSON(http.StatusOK, resource)
 }
 
@@ -279,8 +253,6 @@ func (h *YouTubeHandlers) HandleReconcile(c *gin.Context) {
 	}
 
 	start := time.Now()
-	marker := h.perfTracker.StartOperation("youtube_reconcile", tenantCtx.TenantID)
-	defer marker.Complete()
 
 	verified, updated, removed, playlists, err := h.youtubeService.ReconcileAll(c.Request.Context(), tenantCtx)
 	if err != nil {
@@ -290,7 +262,6 @@ func (h *YouTubeHandlers) HandleReconcile(c *gin.Context) {
 	}
 
 	h.logger.System().Info("YouTube videos reconciled", "tenantId", tenantCtx.TenantID, "verified", verified, "updated", updated, "removed", removed, "playlists", playlists, "duration", time.Since(start))
-	marker.SetSuccess(true)
 	c.JSON(http.StatusOK, gin.H{"verified": verified, "updated": updated, "removed": removed, "playlists": playlists})
 }
 
@@ -304,9 +275,6 @@ func (h *YouTubeHandlers) HandleSubscribe(c *gin.Context) {
 		return
 	}
 
-	marker := h.perfTracker.StartOperation("youtube_websub_subscribe", tenantCtx.TenantID)
-	defer marker.Complete()
-
 	var req YouTubeSubscribeRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request format"})
@@ -319,11 +287,12 @@ func (h *YouTubeHandlers) HandleSubscribe(c *gin.Context) {
 		return
 	}
 
-	marker.SetSuccess(true)
+	// What is stored now: the request's own config is from before the subscribe.
+	cfg := tenantCtx.CurrentConfig()
 	c.JSON(http.StatusOK, gin.H{
-		"youtubeWebSubStatus":             services.YouTubeWebSubStatus(tenantCtx.Config, time.Now()),
-		"youtubeWebSubExpiresAt":          tenantCtx.Config.YouTubeWebSubExpiresAt,
-		"youtubeWebSubLastNotificationAt": tenantCtx.Config.YouTubeWebSubLastNotice,
+		"youtubeWebSubStatus":             services.YouTubeWebSubStatus(cfg, time.Now()),
+		"youtubeWebSubExpiresAt":          cfg.YouTubeWebSubExpiresAt,
+		"youtubeWebSubLastNotificationAt": cfg.YouTubeWebSubLastNotice,
 	})
 }
 
@@ -348,9 +317,6 @@ func (h *YouTubeHandlers) HandleUpdateSettings(c *gin.Context) {
 		return
 	}
 
-	marker := h.perfTracker.StartOperation("youtube_update_settings", tenantCtx.TenantID)
-	defer marker.Complete()
-
 	var req services.YouTubeSettings
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request format"})
@@ -363,7 +329,6 @@ func (h *YouTubeHandlers) HandleUpdateSettings(c *gin.Context) {
 		return
 	}
 
-	marker.SetSuccess(true)
 	c.JSON(http.StatusOK, h.youtubeService.GetSettings(tenantCtx))
 }
 
@@ -378,7 +343,7 @@ func (h *YouTubeHandlers) HandleWebSubVerify(c *gin.Context) {
 	}
 
 	challenge := c.Query("hub.challenge")
-	if challenge == "" || !h.youtubeService.VerifyWebSubIntent(tenantCtx, c.Query("hub.mode"), c.Query("hub.topic"), c.Query("hub.lease_seconds")) {
+	if challenge == "" || !h.youtubeService.VerifyWebSubIntent(tenantCtx, c.Query("hub.mode"), c.Query("hub.topic"), c.Query("code"), c.Query("hub.lease_seconds")) {
 		h.logger.System().Warn("YouTube hub verification refused", "tenantId", tenantCtx.TenantID, "mode", c.Query("hub.mode"))
 		c.Status(http.StatusNotFound)
 		return
@@ -398,9 +363,6 @@ func (h *YouTubeHandlers) HandleWebSubNotification(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
 		return
 	}
-
-	marker := h.perfTracker.StartOperation("youtube_webhook", tenantCtx.TenantID)
-	defer marker.Complete()
 
 	// The signature covers the raw body: read it before anything parses it.
 	body, err := io.ReadAll(c.Request.Body)
@@ -427,6 +389,5 @@ func (h *YouTubeHandlers) HandleWebSubNotification(c *gin.Context) {
 		return
 	}
 
-	marker.SetSuccess(true)
 	c.Status(http.StatusNoContent)
 }

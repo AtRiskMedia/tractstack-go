@@ -360,7 +360,7 @@ setup_directories() {
     echo -e "${GREEN}✅ Production directories created at /home/t8k/${RESET}"
     ;;
   "dedicated")
-    sudo -u t8k mkdir -p "/home/t8k/sites/${SITE_ID}"/{src,t8k-go-server,bin}
+    sudo -u t8k mkdir -p "/home/t8k/sites/${SITE_ID}"/{src,t8k-go-server,bin,jobs}
     sudo -u t8k mkdir -p /home/t8k/{etc/letsencrypt,log/letsencrypt,state,jobs}
     sudo -u t8k mkdir -p /home/t8k/etc/pm2
 
@@ -418,12 +418,23 @@ EOF
     cat <<EOF | sudo -u t8k tee -a "${src_dir}/tractstack-go/.env" >/dev/null
 ENABLE_MULTI_TENANT=true
 MAX_TENANTS=100
-MAX_MEMORY_MB=2048
 MAX_SESSIONS_PER_TENANT=1000
 SSE_HEARTBEAT_INTERVAL_SECONDS=60
 EOF
   else
     echo "ENABLE_MULTI_TENANT=false" | sudo -u t8k tee -a "${src_dir}/tractstack-go/.env" >/dev/null
+  fi
+
+  # On a SaaS node, tractstack-saas sends PROVISIONING_SECRET when it sets up a tenant
+  # here, so dedicated and multi installs copy it from its .env (sudo drops the worker's
+  # environment). Self-host installs have no such file and keep the browser first run.
+  local saas_env="/home/t8k/src/tractstack-saas/.env"
+  if [[ "${INSTALL_TYPE}" == "dedicated" || "${INSTALL_TYPE}" == "multi" ]] && sudo test -f "${saas_env}"; then
+    local provisioning_secret
+    provisioning_secret=$(sudo grep -m1 '^PROVISIONING_SECRET=' "${saas_env}" | cut -d= -f2- || true)
+    if [[ -n "${provisioning_secret}" ]]; then
+      echo "PROVISIONING_SECRET=${provisioning_secret}" | sudo -u t8k tee -a "${src_dir}/tractstack-go/.env" >/dev/null
+    fi
   fi
 
   echo -e "${BLUE}Building Go backend...${RESET}"
@@ -794,11 +805,34 @@ configure_nginx() {
   sudo mkdir -p /etc/nginx/sites-available /etc/nginx/sites-enabled
   local config_file="/etc/nginx/sites-available/${config_name}.conf"
 
+  # Uploaded SVG (and HTML in /custom/) is served with CSP sandbox, so it cannot run
+  # script on the site origin. nginx refuses a variable defined by two map blocks, and
+  # one host can carry a main install and dedicated sites, so the name is per install;
+  # nginx variable names cannot contain "-", which site ids may.
+  local csp_var
+  if [[ "${INSTALL_TYPE}" == "dedicated" ]]; then
+    csp_var="t8k_${SITE_ID//-/_}_upload_csp"
+  else
+    csp_var="t8k_default_upload_csp"
+  fi
+  local csp_map
+  csp_map=$(
+    cat <<EOF
+map \$uri \$${csp_var} {
+    default "";
+    ~*^/media/.+\.svg\$ "sandbox";
+    ~*^/custom/.+\.(svg|html?)\$ "sandbox";
+}
+EOF
+  )
+
   local nginx_config
   case "${INSTALL_TYPE}" in
   "prod")
     nginx_config=$(
       cat <<EOF
+${csp_map}
+
 server {
     listen 80;
     server_name www.${DOMAIN};
@@ -826,24 +860,30 @@ server {
     ssl_certificate_key /home/t8k/etc/letsencrypt/live/${DOMAIN}/privkey.pem;
     
     location / {
-        proxy_pass http://localhost:${ALLOCATED_ASTRO_PORT};
+        proxy_pass http://127.0.0.1:${ALLOCATED_ASTRO_PORT};
         proxy_set_header Host \$host;
         proxy_set_header X-Real-IP \$remote_addr;
         proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto \$scheme;
+        client_max_body_size 10m;
     }
     
     location /media/ {
         alias /home/t8k/t8k-go-server/config/default/media/;
         expires 30d;
         add_header Cache-Control "public, immutable";
+        add_header X-Content-Type-Options nosniff always;
+        add_header Content-Security-Policy \$${csp_var} always;
     }
 
     location /custom/ {
         alias /home/t8k/t8k-go-server/config/default/custom/;
         etag on;
-        add_header Cache-Control "no-cache";
+        include mime.types;
         types { application/wasm wasm; }
+        add_header Cache-Control "no-cache";
+        add_header X-Content-Type-Options nosniff always;
+        add_header Content-Security-Policy \$${csp_var} always;
     }
 }
 EOF
@@ -852,6 +892,8 @@ EOF
   "multi")
     nginx_config=$(
       cat <<EOF
+${csp_map}
+
 server {
     listen 80;
     server_name www.${DOMAIN};
@@ -879,11 +921,12 @@ server {
     ssl_certificate_key /home/t8k/etc/letsencrypt/live/${DOMAIN}/privkey.pem;
     
     location / {
-        proxy_pass http://localhost:${ALLOCATED_ASTRO_PORT};
+        proxy_pass http://127.0.0.1:${ALLOCATED_ASTRO_PORT};
         proxy_set_header Host \$host;
         proxy_set_header X-Real-IP \$remote_addr;
         proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto \$scheme;
+        client_max_body_size 10m;
     }
     
     location /media/ {
@@ -894,6 +937,8 @@ server {
         alias /home/t8k/t8k-go-server/config/\$tenant_dir/media/;
         expires 30d;
         add_header Cache-Control "public, immutable";
+        add_header X-Content-Type-Options nosniff always;
+        add_header Content-Security-Policy \$${csp_var} always;
     }
 
     location /custom/ {
@@ -903,8 +948,11 @@ server {
         }
         alias /home/t8k/t8k-go-server/config/\$tenant_dir/custom/;
         etag on;
-        add_header Cache-Control "no-cache";
+        include mime.types;
         types { application/wasm wasm; }
+        add_header Cache-Control "no-cache";
+        add_header X-Content-Type-Options nosniff always;
+        add_header Content-Security-Policy \$${csp_var} always;
     }
 }
 EOF
@@ -913,6 +961,8 @@ EOF
   "dedicated")
     nginx_config=$(
       cat <<EOF
+${csp_map}
+
 server {
     listen 80;
     server_name www.${DOMAIN};
@@ -940,24 +990,30 @@ server {
     ssl_certificate_key /home/t8k/etc/letsencrypt/live/${DOMAIN}/privkey.pem;
     
     location / {
-        proxy_pass http://localhost:${ALLOCATED_ASTRO_PORT};
+        proxy_pass http://127.0.0.1:${ALLOCATED_ASTRO_PORT};
         proxy_set_header Host \$host;
         proxy_set_header X-Real-IP \$remote_addr;
         proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto \$scheme;
+        client_max_body_size 10m;
     }
     
     location /media/ {
         alias /home/t8k/sites/${SITE_ID}/t8k-go-server/config/default/media/;
         expires 30d;
         add_header Cache-Control "public, immutable";
+        add_header X-Content-Type-Options nosniff always;
+        add_header Content-Security-Policy \$${csp_var} always;
     }
 
     location /custom/ {
         alias /home/t8k/sites/${SITE_ID}/t8k-go-server/config/default/custom/;
         etag on;
-        add_header Cache-Control "no-cache";
+        include mime.types;
         types { application/wasm wasm; }
+        add_header Cache-Control "no-cache";
+        add_header X-Content-Type-Options nosniff always;
+        add_header Content-Security-Policy \$${csp_var} always;
     }
 }
 EOF
@@ -1139,7 +1195,7 @@ if (fs.existsSync(portsFile)) {
     const appPath = (siteId === 'main') ? '/home/t8k/src/my-tractstack' : `/home/t8k/sites/${siteId}/src/my-tractstack`;
     const appName = `astro-${siteId}`;
     if (fs.existsSync(path.join(appPath, 'dist/server/entry.mjs'))) {
-      apps.push({ name: appName, script: 'dist/server/entry.mjs', cwd: appPath, env: { NODE_ENV: 'production', PORT: astroPort, HOST: '0.0.0.0' } });
+      apps.push({ name: appName, script: 'dist/server/entry.mjs', cwd: appPath, env: { NODE_ENV: 'production', PORT: astroPort, HOST: '127.0.0.1' } });
     }
   });
 }

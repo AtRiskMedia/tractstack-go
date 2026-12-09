@@ -53,7 +53,10 @@ type Moment struct {
 	EndMs        int64
 	Spans        []Span
 	// Position is the only ordering of a transcript's moments.
-	Position  int
+	Position int
+	// Version counts the moment's updates, starting at 1. A reorder does not
+	// change it.
+	Version   int
 	CreatedAt time.Time
 	UpdatedAt time.Time
 }

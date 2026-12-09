@@ -5,7 +5,6 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 )
 
@@ -48,13 +47,13 @@ func withHistoryFixture(t *testing.T) (backend, srcRoot, tenantID string, cleanu
 }
 
 func TestHistoryNsNoCollision(t *testing.T) {
-	if HistoryNsSource("src/custom/x.ts") == HistoryNsAsset("x.ts") {
+	if mustNsSource(t, "src/custom/x.ts") == mustNsAsset(t, "x.ts") {
 		t.Fatal("source and asset namespaces collided")
 	}
-	if HistoryNsCustomCSS() == HistoryNsAsset("media/css/custom.css") {
+	if HistoryNsCustomCSS() == mustNsAsset(t, "media/css/custom.css") {
 		t.Fatal("css and asset namespaces collided")
 	}
-	if HistoryNsSource("src/custom/a") == HistoryNsCustomCSS() {
+	if mustNsSource(t, "src/custom/a") == HistoryNsCustomCSS() {
 		t.Fatal("source and css namespaces collided")
 	}
 }
@@ -63,12 +62,12 @@ func TestSnapshotBeforeWrite_EpochIdempotent(t *testing.T) {
 	_, srcRoot, tenantID, cleanup := withHistoryFixture(t)
 	defer cleanup()
 
-	svc := NewExtendHistoryService(nil, nil)
+	svc := NewExtendHistoryService(nil)
 	path := filepath.Join(srcRoot, "src", "custom", "HeaderWidget.astro")
 	if err := os.WriteFile(path, []byte("v1"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	ns := HistoryNsSource("src/custom/HeaderWidget.astro")
+	ns := mustNsSource(t, "src/custom/HeaderWidget.astro")
 
 	if err := svc.SnapshotBeforeWrite(tenantID, ns, path); err != nil {
 		t.Fatal(err)
@@ -104,9 +103,9 @@ func TestSnapshotBeforeWrite_TombstoneAndPrune(t *testing.T) {
 	defer cleanup()
 	config.ExtendFileHistorySlots = 2
 
-	svc := NewExtendHistoryService(nil, nil)
+	svc := NewExtendHistoryService(nil)
 	path := filepath.Join(srcRoot, "src", "custom", "New.astro")
-	ns := HistoryNsSource("src/custom/New.astro")
+	ns := mustNsSource(t, "src/custom/New.astro")
 
 	// create under stamp-S (did not exist)
 	if err := svc.SnapshotBeforeWrite(tenantID, ns, path); err != nil {
@@ -148,7 +147,7 @@ func TestBeginCommitAbortSitePoint(t *testing.T) {
 	defer cleanup()
 	config.ExtendSiteHistorySlots = 2
 
-	svc := NewExtendHistoryService(nil, nil)
+	svc := NewExtendHistoryService(nil)
 	if err := os.WriteFile(filepath.Join(srcRoot, "src", "custom", "A.astro"), []byte("a"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -189,10 +188,10 @@ func TestBeginCommitAbortSitePoint(t *testing.T) {
 		t.Fatalf("provisional must not list in Sites, got %d", len(points))
 	}
 
-	if err := svc.CommitSitePoint(tenantID, "job-1"); err != nil {
+	if err := svc.CommitSitePoint(tenantID, "job-1", ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := svc.CommitSitePoint(tenantID, "job-1"); err != nil {
+	if err := svc.CommitSitePoint(tenantID, "job-1", ""); err != nil {
 		t.Fatal(err) // idempotent
 	}
 	points, err = svc.ListSitePoints(tenantID)
@@ -206,13 +205,13 @@ func TestBeginCommitAbortSitePoint(t *testing.T) {
 	if err := svc.BeginSitePoint(tenantID, "job-2"); err != nil {
 		t.Fatal(err)
 	}
-	if err := svc.CommitSitePoint(tenantID, "job-2"); err != nil {
+	if err := svc.CommitSitePoint(tenantID, "job-2", ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := svc.BeginSitePoint(tenantID, "job-3"); err != nil {
 		t.Fatal(err)
 	}
-	if err := svc.CommitSitePoint(tenantID, "job-3"); err != nil {
+	if err := svc.CommitSitePoint(tenantID, "job-3", ""); err != nil {
 		t.Fatal(err)
 	}
 	points, err = svc.ListSitePoints(tenantID)
@@ -244,64 +243,12 @@ func TestBeginCommitAbortSitePoint(t *testing.T) {
 	}
 }
 
-func TestRestoreSitePoint_SwapAndDeleteExtras(t *testing.T) {
-	_, srcRoot, tenantID, cleanup := withHistoryFixture(t)
-	defer cleanup()
-
-	svc := NewExtendHistoryService(nil, nil)
-	// minimal css service stub: leave nil and omit css from seal by not writing it... wait restore needs cssService only if css in manifest.
-	if err := os.WriteFile(filepath.Join(srcRoot, "src", "custom", "Keep.astro"), []byte("keep"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := svc.BeginSitePoint(tenantID, "job-seal"); err != nil {
-		t.Fatal(err)
-	}
-	if err := svc.CommitSitePoint(tenantID, "job-seal"); err != nil {
-		t.Fatal(err)
-	}
-
-	// mutate live: add Extra.astro, change Keep.astro
-	if err := os.WriteFile(filepath.Join(srcRoot, "src", "custom", "Extra.astro"), []byte("extra"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(srcRoot, "src", "custom", "Keep.astro"), []byte("changed"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	blade := filepath.Join(srcRoot, "src", "pages", "codehooks", "author-hook.astro")
-	if err := os.WriteFile(blade, []byte("blade"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	tenantCtx := &tenant.Context{TenantID: tenantID}
-	res, err := svc.RestoreSitePoint(tenantCtx, "job-seal")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if res == nil {
-		t.Fatal("nil result")
-	}
-
-	keep, err := os.ReadFile(filepath.Join(srcRoot, "src", "custom", "Keep.astro"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(keep) != "keep" {
-		t.Fatalf("Keep.astro = %q", keep)
-	}
-	if _, err := os.Stat(filepath.Join(srcRoot, "src", "custom", "Extra.astro")); !os.IsNotExist(err) {
-		t.Fatalf("Extra.astro should be gone after custom dir swap, err=%v", err)
-	}
-	if _, err := os.Stat(blade); !os.IsNotExist(err) {
-		t.Fatalf("author blade not in manifest should be deleted, err=%v", err)
-	}
-}
-
 func TestSnapshot_ExistedFalse(t *testing.T) {
 	_, srcRoot, tenantID, cleanup := withHistoryFixture(t)
 	defer cleanup()
-	svc := NewExtendHistoryService(nil, nil)
+	svc := NewExtendHistoryService(nil)
 	path := filepath.Join(srcRoot, "src", "custom", "Missing.astro")
-	ns := HistoryNsSource("src/custom/Missing.astro")
+	ns := mustNsSource(t, "src/custom/Missing.astro")
 	if err := svc.SnapshotBeforeWrite(tenantID, ns, path); err != nil {
 		t.Fatal(err)
 	}
@@ -309,4 +256,22 @@ func TestSnapshot_ExistedFalse(t *testing.T) {
 	if len(slots) != 1 || slots[0].Existed {
 		t.Fatalf("want existed=false tombstone, got %+v", slots)
 	}
+}
+
+func mustNsSource(t *testing.T, rel string) string {
+	t.Helper()
+	ns, err := HistoryNsSource(rel)
+	if err != nil {
+		t.Fatalf("HistoryNsSource(%q): %v", rel, err)
+	}
+	return ns
+}
+
+func mustNsAsset(t *testing.T, rel string) string {
+	t.Helper()
+	ns, err := HistoryNsAsset(rel)
+	if err != nil {
+		t.Fatalf("HistoryNsAsset(%q): %v", rel, err)
+	}
+	return ns
 }

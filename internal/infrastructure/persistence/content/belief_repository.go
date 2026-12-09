@@ -2,6 +2,7 @@
 package content
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/entities/content"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/interfaces"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/database"
 	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 )
 
@@ -36,6 +38,7 @@ func (r *BeliefRepository) FindByID(tenantID, id string) (*content.BeliefNode, e
 		return belief, nil
 	}
 
+	since := r.cache.ContentVersion(tenantID)
 	belief, err := r.loadFromDB(id)
 	if err != nil {
 		return nil, err
@@ -44,7 +47,7 @@ func (r *BeliefRepository) FindByID(tenantID, id string) (*content.BeliefNode, e
 		return nil, nil
 	}
 
-	r.cache.SetBelief(tenantID, belief)
+	r.cache.SetBelief(tenantID, belief, since)
 	return belief, nil
 }
 
@@ -70,6 +73,7 @@ func (r *BeliefRepository) FindAll(tenantID string) ([]*content.BeliefNode, erro
 
 	// --- CACHE MISS FALLBACK ---
 	// 2. Load all IDs from the database.
+	since := r.cache.ContentVersion(tenantID)
 	ids, err := r.loadAllIDsFromDB()
 	if err != nil {
 		return nil, err
@@ -79,7 +83,7 @@ func (r *BeliefRepository) FindAll(tenantID string) ([]*content.BeliefNode, erro
 	}
 
 	// 3. Set the master ID list in the cache immediately.
-	r.cache.SetAllBeliefIDs(tenantID, ids)
+	r.cache.SetAllBeliefIDs(tenantID, ids, since)
 
 	// 4. Use the robust FindByIDs method to load the actual objects.
 	return r.FindByIDs(tenantID, ids)
@@ -99,13 +103,14 @@ func (r *BeliefRepository) FindByIDs(tenantID string, ids []string) ([]*content.
 	}
 
 	if len(missingIDs) > 0 {
+		since := r.cache.ContentVersion(tenantID)
 		missingBeliefs, err := r.loadMultipleFromDB(missingIDs)
 		if err != nil {
 			return nil, err
 		}
 
 		for _, belief := range missingBeliefs {
-			r.cache.SetBelief(tenantID, belief)
+			r.cache.SetBelief(tenantID, belief, since)
 			result = append(result, belief)
 		}
 	}
@@ -132,6 +137,9 @@ func (r *BeliefRepository) FindIDBySlug(tenantID, slug string) (string, error) {
 
 // Store saves a new belief node into the persistence layer.
 func (r *BeliefRepository) Store(tenantID string, belief *content.BeliefNode) error {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	customValuesJSON, _ := json.Marshal(belief.CustomValues)
 
 	query := `INSERT INTO beliefs (id, title, slug, scale, custom_values) VALUES (?, ?, ?, ?, ?)`
@@ -139,7 +147,8 @@ func (r *BeliefRepository) Store(tenantID string, belief *content.BeliefNode) er
 	start := time.Now()
 	r.logger.Database().Debug("Executing belief insert", "id", belief.ID)
 
-	_, err := r.db.Exec(query, belief.ID, belief.Title, belief.Slug, belief.Scale, string(customValuesJSON))
+	_, err := r.db.ExecContext(ctx, query, belief.ID, belief.Title, belief.Slug, belief.Scale, string(customValuesJSON))
+	r.cache.InvalidateBelief(tenantID, belief.ID) // whatever the answer: a write may land unanswered
 	if err != nil {
 		r.logger.Database().Error("Belief insert failed", "error", err.Error(), "id", belief.ID)
 		return fmt.Errorf("failed to insert belief: %w", err)
@@ -150,12 +159,14 @@ func (r *BeliefRepository) Store(tenantID string, belief *content.BeliefNode) er
 	if duration > config.SlowQueryThreshold {
 		r.logger.LogSlowQuery(query, duration, tenantID)
 	}
-	r.cache.SetBelief(tenantID, belief)
 	return nil
 }
 
 // Update modifies an existing belief node in the persistence layer.
 func (r *BeliefRepository) Update(tenantID string, belief *content.BeliefNode) error {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	customValuesJSON, _ := json.Marshal(belief.CustomValues)
 
 	query := `UPDATE beliefs SET title = ?, slug = ?, scale = ?, custom_values = ? WHERE id = ?`
@@ -163,7 +174,8 @@ func (r *BeliefRepository) Update(tenantID string, belief *content.BeliefNode) e
 	start := time.Now()
 	r.logger.Database().Debug("Executing belief update", "id", belief.ID)
 
-	_, err := r.db.Exec(query, belief.Title, belief.Slug, belief.Scale, string(customValuesJSON), belief.ID)
+	_, err := r.db.ExecContext(ctx, query, belief.Title, belief.Slug, belief.Scale, string(customValuesJSON), belief.ID)
+	r.cache.InvalidateBelief(tenantID, belief.ID) // whatever the answer: a write may land unanswered
 	if err != nil {
 		r.logger.Database().Error("Belief update failed", "error", err.Error(), "id", belief.ID)
 		return fmt.Errorf("failed to update belief: %w", err)
@@ -174,18 +186,22 @@ func (r *BeliefRepository) Update(tenantID string, belief *content.BeliefNode) e
 	if duration > config.SlowQueryThreshold {
 		r.logger.LogSlowQuery(query, duration, tenantID)
 	}
-	r.cache.SetBelief(tenantID, belief)
 	return nil
 }
 
-// Delete removes a belief node from the persistence layer and invalidates its presence in the cache.
+// Delete removes a belief and, in the same transaction, every visitor's held row for
+// it.
 func (r *BeliefRepository) Delete(tenantID, id string) error {
 	query := `DELETE FROM beliefs WHERE id = ?`
 
 	start := time.Now()
 	r.logger.Database().Debug("Executing belief delete", "id", id)
 
-	_, err := r.db.Exec(query, id)
+	err := deleteUnlessUsed(r.db, "beliefs", "belief", id, nil, func(ctx context.Context, tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `DELETE FROM heldbeliefs WHERE belief_id = ?`, id)
+		return err
+	})
+	r.cache.InvalidateBelief(tenantID, id) // whatever the answer: a write may land unanswered
 	if err != nil {
 		r.logger.Database().Error("Belief delete failed", "error", err.Error(), "id", id)
 		return fmt.Errorf("failed to delete belief: %w", err)
@@ -200,12 +216,15 @@ func (r *BeliefRepository) Delete(tenantID, id string) error {
 }
 
 func (r *BeliefRepository) loadAllIDsFromDB() ([]string, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	query := `SELECT id FROM beliefs ORDER BY title`
 
 	start := time.Now()
 	r.logger.Database().Debug("Loading all belief IDs from database")
 
-	rows, err := r.db.Query(query)
+	rows, err := r.db.QueryContext(ctx, query)
 	if err != nil {
 		r.logger.Database().Error("Failed to query belief IDs", "error", err.Error())
 		return nil, fmt.Errorf("failed to query beliefs: %w", err)
@@ -234,12 +253,15 @@ func (r *BeliefRepository) loadAllIDsFromDB() ([]string, error) {
 }
 
 func (r *BeliefRepository) loadFromDB(id string) (*content.BeliefNode, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	query := `SELECT id, title, slug, scale, custom_values FROM beliefs WHERE id = ?`
 
 	start := time.Now()
 	r.logger.Database().Debug("Loading belief from database", "id", id)
 
-	row := r.db.QueryRow(query, id)
+	row := r.db.QueryRowContext(ctx, query, id)
 
 	var belief content.BeliefNode
 	var customValuesStr sql.NullString
@@ -272,6 +294,9 @@ func (r *BeliefRepository) loadFromDB(id string) (*content.BeliefNode, error) {
 }
 
 func (r *BeliefRepository) loadMultipleFromDB(ids []string) ([]*content.BeliefNode, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	if len(ids) == 0 {
 		return []*content.BeliefNode{}, nil
 	}
@@ -289,7 +314,7 @@ func (r *BeliefRepository) loadMultipleFromDB(ids []string) ([]*content.BeliefNo
 	start := time.Now()
 	r.logger.Database().Debug("Loading multiple beliefs from database", "count", len(ids))
 
-	rows, err := r.db.Query(query, args...)
+	rows, err := r.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		r.logger.Database().Error("Failed to query multiple beliefs", "error", err.Error(), "count", len(ids))
 		return nil, fmt.Errorf("failed to query beliefs: %w", err)
@@ -329,13 +354,16 @@ func (r *BeliefRepository) loadMultipleFromDB(ids []string) ([]*content.BeliefNo
 }
 
 func (r *BeliefRepository) getIDBySlugFromDB(slug string) (string, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	query := `SELECT id FROM beliefs WHERE slug = ? LIMIT 1`
 
 	start := time.Now()
 	r.logger.Database().Debug("Loading belief ID by slug from database", "slug", slug)
 
 	var id string
-	err := r.db.QueryRow(query, slug).Scan(&id)
+	err := r.db.QueryRowContext(ctx, query, slug).Scan(&id)
 	if err == sql.ErrNoRows {
 		r.logger.Database().Debug("Belief not found by slug", "slug", slug)
 		return "", nil

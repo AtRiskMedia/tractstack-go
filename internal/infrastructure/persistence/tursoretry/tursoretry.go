@@ -1,6 +1,7 @@
-// Package tursoretry registers a database/sql driver that wraps the libsql driver, so
-// that a Turso statement which got no response is retried by database/sql where a
-// retry cannot repeat a write.
+// Package tursoretry wraps the libsql driver's connections, so that a Turso statement
+// which got no response is retried by database/sql where a retry cannot repeat a write,
+// and so that a transaction's end has a time limit, as its statements do.
+// Every Turso pool is opened with sql.OpenDB over NewConnector.
 package tursoretry
 
 import (
@@ -11,19 +12,13 @@ import (
 	"io"
 	"net"
 	"net/url"
+	"time"
 
 	"github.com/tursodatabase/libsql-client-go/libsql"
 )
 
-// DriverName is the name every Turso connection is opened with.
-const DriverName = "turso"
-
-func init() {
-	sql.Register(DriverName, Driver{})
-}
-
 // Driver opens connections with the libsql driver and wraps the ones that reach
-// Turso over HTTP.
+// Turso over HTTP. It is the driver NewConnector's connector reports.
 type Driver struct{}
 
 // httpConn is every database/sql/driver interface the libsql HTTP connection
@@ -52,10 +47,41 @@ func (Driver) Open(dsn string) (driver.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	if h, ok := inner.(httpConn); ok {
-		return &conn{httpConn: h}, nil
+	return wrap(inner), nil
+}
+
+// NewConnector builds a libsql connector for url with the token passed as an option,
+// never in the URL, and wraps each connection it makes as Open does. Open the pool with
+// sql.OpenDB. An empty token is refused by libsql.
+func NewConnector(url, token string) (driver.Connector, error) {
+	inner, err := libsql.NewConnector(url, libsql.WithAuthToken(token))
+	if err != nil {
+		return nil, err
 	}
-	return inner, nil
+	return connector{inner: inner}, nil
+}
+
+type connector struct {
+	inner driver.Connector
+}
+
+func (c connector) Connect(ctx context.Context) (driver.Conn, error) {
+	inner, err := c.inner.Connect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return wrap(inner), nil
+}
+
+func (connector) Driver() driver.Driver { return Driver{} }
+
+// wrap wraps a libsql HTTP connection; a websocket or file connection is returned as
+// the libsql driver made it.
+func wrap(inner driver.Conn) driver.Conn {
+	if h, ok := inner.(httpConn); ok {
+		return &conn{httpConn: h}
+	}
+	return inner
 }
 
 // conn is a libsql HTTP connection. It reports a transport failure as
@@ -71,13 +97,18 @@ func (c *conn) Begin() (driver.Tx, error) {
 	return c.BeginTx(context.Background(), driver.TxOptions{})
 }
 
+// BeginTx takes the write lock at once, as SQLiteDSN does. The libsql driver's plain BEGIN
+// takes it at the first write, which fails when another transaction committed since the
+// first read.
 func (c *conn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
-	inner, err := c.httpConn.BeginTx(ctx, opts)
-	if err != nil {
+	if opts.ReadOnly || opts.Isolation != driver.IsolationLevel(sql.LevelDefault) {
+		return nil, errors.New("a Turso transaction takes no options")
+	}
+	if _, err := c.httpConn.ExecContext(ctx, "BEGIN IMMEDIATE", nil); err != nil {
 		return nil, retryable(err)
 	}
 	c.inTx = true
-	return &tx{Tx: inner, conn: c}, nil
+	return &tx{conn: c, ctx: ctx}, nil
 }
 
 func (c *conn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
@@ -113,19 +144,32 @@ func (s *stmt) QueryContext(ctx context.Context, args []driver.NamedValue) (driv
 	return rows, err
 }
 
+// rollbackTimeout bounds a rollback. The transaction's own context cannot: a rollback
+// often runs because that context has ended. database/sql then closes the connection,
+// which ends the transaction on the server as well. A variable only for tests.
+var rollbackTimeout = 5 * time.Second
+
+// tx ends a transaction itself, because the libsql transaction sends COMMIT and ROLLBACK
+// without a context.
 type tx struct {
-	driver.Tx
 	conn *conn
+	ctx  context.Context
 }
 
+// Commit is bounded by the context the transaction began with. When that ends first, the
+// transaction may or may not have been committed.
 func (t *tx) Commit() error {
 	t.conn.inTx = false
-	return t.Tx.Commit()
+	_, err := t.conn.httpConn.ExecContext(t.ctx, "COMMIT", nil)
+	return err
 }
 
 func (t *tx) Rollback() error {
 	t.conn.inTx = false
-	return t.Tx.Rollback()
+	ctx, cancel := context.WithTimeout(context.Background(), rollbackTimeout)
+	defer cancel()
+	_, err := t.conn.httpConn.ExecContext(ctx, "ROLLBACK", nil)
+	return err
 }
 
 // badConnError reports a transport failure to database/sql as driver.ErrBadConn and

@@ -1,0 +1,30 @@
+{
+  "subject": "Reset your codeword",
+  "blocks": [
+    {
+      "type": "text",
+      "content": "Hi {{.FirstName}},",
+      "align": "left",
+      "color": "#111827",
+      "isBold": false
+    },
+    {
+      "type": "text",
+      "content": "Click the button below to choose a new codeword. This link expires in {{.ExpiresMinutes}} minutes. If you did not ask for this, you can ignore this email.",
+      "align": "left",
+      "color": "#374151",
+      "isBold": false
+    },
+    {
+      "type": "divider",
+      "color": "#E5E7EB"
+    },
+    {
+      "type": "button",
+      "label": "Reset Codeword",
+      "url": "{{.ResetURL}}",
+      "bgColor": "#2563EB",
+      "textColor": "#FFFFFF"
+    }
+  ]
+}

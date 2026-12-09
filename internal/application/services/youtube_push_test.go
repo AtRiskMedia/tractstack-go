@@ -1,10 +1,18 @@
 package services
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha1"
 	"encoding/hex"
+	"errors"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
 	"sort"
+	"sync"
 	"testing"
 	"time"
 
@@ -225,5 +233,316 @@ func TestYouTubeAPIErrorMessage(t *testing.T) {
 	}
 	if got, want := youtubeAPIErrorMessage(&youtubeAPIError{Status: 403, Body: "nope"}), "YouTube answered 403"; got != want {
 		t.Errorf("message = %q; want %q", got, want)
+	}
+}
+
+const (
+	hubTestBase     = "https://backend.example.com"
+	hubTestTenYears = "315360000"
+	hubTestLease    = "432000"
+)
+
+// hubTestSite is the worker test site (channel UC1) with YouTube's hub stubbed: every
+// request posted to the hub is kept, and answered with hubErr when it is set.
+type hubTestSite struct {
+	*workerTestSite
+	youtube *YouTubeService
+	mu      sync.Mutex
+	posts   []url.Values
+	hubErr  error
+}
+
+func newHubTestSite(t *testing.T, changes map[string]any) *hubTestSite {
+	t.Helper()
+	site := &hubTestSite{workerTestSite: newWorkerTestSite(t, changes)}
+	site.youtube = site.newService()
+	swapDefaultTransport(t, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.String() != youtubeHubURL {
+			t.Errorf("unexpected request to %s", r.URL)
+			return nil, io.ErrUnexpectedEOF
+		}
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			return nil, err
+		}
+		form, err := url.ParseQuery(string(body))
+		if err != nil {
+			return nil, err
+		}
+		site.mu.Lock()
+		defer site.mu.Unlock()
+		site.posts = append(site.posts, form)
+		if site.hubErr != nil {
+			return nil, site.hubErr
+		}
+		return jsonResponse(http.StatusAccepted, ``), nil
+	}))
+	return site
+}
+
+// newService is the service as a Go start makes it: nothing remembered.
+func (s *hubTestSite) newService() *YouTubeService {
+	logger := workerTestLogger(s.t)
+	return NewYouTubeService(logger, NewGoogleOAuthService(logger), NewConfigService(logger), nil)
+}
+
+func (s *hubTestSite) subscribe(base string) error {
+	s.t.Helper()
+	return s.youtube.Subscribe(context.Background(), siteContext(s.t, s.workerTestSite), base)
+}
+
+// hubAsks sends the verification the hub makes of a posted request: the callback's own
+// query, the posted mode and topic, and the lease the hub grants.
+func (s *hubTestSite) hubAsks(tenantCtx *tenant.Context, post url.Values, lease string) bool {
+	s.t.Helper()
+	callback, err := url.Parse(post.Get("hub.callback"))
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	if got := callback.Query().Get("tenantId"); got != workerTestTenant {
+		s.t.Fatalf("callback names tenant %q", got)
+	}
+	return s.youtube.VerifyWebSubIntent(tenantCtx, post.Get("hub.mode"), post.Get("hub.topic"), callback.Query().Get("code"), lease)
+}
+
+func (s *hubTestSite) envFile() string {
+	s.t.Helper()
+	data, err := os.ReadFile(filepath.Join(s.dir, "env.json"))
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	return string(data)
+}
+
+// expiresIn fails the test unless the stored expiry is about want from now.
+func (s *hubTestSite) expiresIn(want time.Duration) {
+	s.t.Helper()
+	stored := loadSiteConfig(s.t).YouTubeWebSubExpiresAt
+	expiresAt, err := time.Parse(time.RFC3339, stored)
+	if err != nil {
+		s.t.Fatalf("stored expiry %q: %v", stored, err)
+	}
+	if off := time.Until(expiresAt) - want; off < -time.Minute || off > time.Minute {
+		s.t.Fatalf("stored expiry %s is not about %s from now", stored, want)
+	}
+}
+
+// Nobody but the hub can have a subscribe accepted, whether or not one is under way. A
+// refused one writes nothing, so the renewal still comes due.
+func TestVerifyWebSubIntentRefusesUnrequestedSubscribe(t *testing.T) {
+	real := time.Now().Add(72 * time.Hour).UTC().Format(time.RFC3339)
+	for name, pending := range map[string]bool{"nothing under way": false, "a subscribe under way": true} {
+		t.Run(name, func(t *testing.T) {
+			site := newHubTestSite(t, map[string]any{
+				"YOUTUBE_WEBHOOK_BASE": hubTestBase, "YOUTUBE_HUB_SECRET": "hub-secret", "YOUTUBE_WEBSUB_EXPIRES_AT": real,
+			})
+			if pending {
+				if err := site.subscribe(hubTestBase); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before := site.envFile()
+			topic := youtubeTopicURL("UC1")
+			for kind, code := range map[string]string{
+				"no code":                 "",
+				"a guess":                 "0000",
+				"the code without secret": youtubeCallbackCode(hubTestBase, workerTestTenant, ""),
+				"another tenant's code":   youtubeCallbackCode(hubTestBase, "other", "hub-secret"),
+				"another address's code":  youtubeCallbackCode("https://old.example.com", workerTestTenant, "hub-secret"),
+			} {
+				if site.youtube.VerifyWebSubIntent(siteContext(t, site.workerTestSite), "subscribe", topic, code, hubTestTenYears) {
+					t.Errorf("%s: accepted", kind)
+				}
+			}
+			code := youtubeCallbackCode(hubTestBase, workerTestTenant, "hub-secret")
+			if site.youtube.VerifyWebSubIntent(siteContext(t, site.workerTestSite), "subscribe", youtubeTopicURL("UCother"), code, hubTestLease) {
+				t.Error("another channel's topic: accepted")
+			}
+			if site.youtube.VerifyWebSubIntent(siteContext(t, site.workerTestSite), "denied", topic, code, hubTestLease) {
+				t.Error("an unknown mode: accepted")
+			}
+			if site.envFile() != before {
+				t.Error("a refused verification wrote env.json")
+			}
+
+			posted := len(site.posts)
+			if err := site.youtube.RenewSubscriptionIfDue(context.Background(), siteContext(t, site.workerTestSite), time.Now().Add(48*time.Hour)); err != nil {
+				t.Fatal(err)
+			}
+			if len(site.posts) != posted+1 {
+				t.Error("the renewal did not come due")
+			}
+		})
+	}
+}
+
+// A site that never subscribed has no address and no secret: no code is right for it,
+// not even the one computed from nothing.
+func TestVerifyWebSubIntentRefusesWithoutSubscription(t *testing.T) {
+	site := newHubTestSite(t, nil)
+	if site.youtube.VerifyWebSubIntent(siteContext(t, site.workerTestSite), "subscribe", youtubeTopicURL("UC1"), youtubeCallbackCode("", workerTestTenant, ""), hubTestLease) {
+		t.Error("accepted")
+	}
+}
+
+// The hub's own verification is accepted each time it asks, also after a Go restart and
+// after a POST whose answer was lost, and stores the lease the hub granted.
+func TestVerifyWebSubIntentAcceptsTheHub(t *testing.T) {
+	site := newHubTestSite(t, nil)
+	if err := site.subscribe(hubTestBase); err != nil {
+		t.Fatal(err)
+	}
+	if !site.hubAsks(siteContext(t, site.workerTestSite), site.posts[0], hubTestLease) {
+		t.Fatal("the hub was refused")
+	}
+	site.expiresIn(5 * 24 * time.Hour)
+	if !site.hubAsks(siteContext(t, site.workerTestSite), site.posts[0], "86400") {
+		t.Fatal("the hub was refused when it asked again")
+	}
+	site.expiresIn(24 * time.Hour)
+
+	site.youtube = site.newService()
+	site.manager.ReloadTenant(workerTestTenant)
+	if !site.hubAsks(siteContext(t, site.workerTestSite), site.posts[0], hubTestLease) {
+		t.Fatal("the hub was refused after a restart")
+	}
+	site.expiresIn(5 * 24 * time.Hour)
+
+	site.hubErr = errors.New("connection reset")
+	if err := site.subscribe(hubTestBase); err == nil {
+		t.Fatal("the failed hub request was not reported")
+	}
+	if !site.hubAsks(siteContext(t, site.workerTestSite), site.posts[1], "86400") {
+		t.Fatal("the hub was refused after a POST whose answer was lost")
+	}
+	site.expiresIn(24 * time.Hour)
+
+	// The hub knows a subscription by its callback: a renewal must not make a second one.
+	if first, second := site.posts[0].Get("hub.callback"), site.posts[1].Get("hub.callback"); first != second {
+		t.Errorf("the callback changed between two subscribes: %s, %s", first, second)
+	}
+}
+
+// A verification for an earlier backend address says nothing about the present one.
+func TestVerifyWebSubIntentRefusesFormerAddress(t *testing.T) {
+	site := newHubTestSite(t, nil)
+	for _, base := range []string{"https://old.example.com", hubTestBase} {
+		if err := site.subscribe(base); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if site.hubAsks(siteContext(t, site.workerTestSite), site.posts[0], hubTestLease) {
+		t.Error("the former address was accepted")
+	}
+	if got := loadSiteConfig(t).YouTubeWebSubExpiresAt; got != "" {
+		t.Errorf("an expiry was stored: %s", got)
+	}
+	if !site.hubAsks(siteContext(t, site.workerTestSite), site.posts[1], hubTestLease) {
+		t.Error("the present address was refused")
+	}
+}
+
+// Subscribes at once from StoryKeep and the worker on a site with no secret yet agree on
+// one callback, and the hub's verification of each is accepted.
+func TestConcurrentSubscribesShareOneCallback(t *testing.T) {
+	site := newHubTestSite(t, nil)
+	var wg sync.WaitGroup
+	for range 8 {
+		tenantCtx := siteContext(t, site.workerTestSite)
+		wg.Go(func() {
+			if err := site.youtube.Subscribe(context.Background(), tenantCtx, hubTestBase); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	for _, post := range site.posts {
+		if post.Get("hub.callback") != site.posts[0].Get("hub.callback") || post.Get("hub.secret") != site.posts[0].Get("hub.secret") {
+			t.Fatal("two subscribes gave the hub different callbacks or secrets")
+		}
+		if !site.hubAsks(siteContext(t, site.workerTestSite), post, hubTestLease) {
+			t.Fatal("the hub was refused")
+		}
+	}
+}
+
+// clearHubKeys is what Disconnect stores before it asks the hub to unsubscribe.
+func (s *hubTestSite) clearHubKeys() {
+	s.t.Helper()
+	if _, err := s.youtube.configService.UpdateAdvanced(siteContext(s.t, s.workerTestSite), func(cfg *tenant.Config) error {
+		cfg.YouTubeChannelID, cfg.YouTubeHubSecret, cfg.YouTubeWebhookBase, cfg.YouTubeWebSubExpiresAt = "", "", "", ""
+		return nil
+	}); err != nil {
+		s.t.Fatal(err)
+	}
+}
+
+// A verification that meets a Disconnect is judged by what is stored, not by the
+// request's older copy of the config.
+func TestVerifyWebSubIntentRefusesAfterDisconnect(t *testing.T) {
+	site := newHubTestSite(t, nil)
+	if err := site.subscribe(hubTestBase); err != nil {
+		t.Fatal(err)
+	}
+	stale := siteContext(t, site.workerTestSite)
+	site.clearHubKeys()
+	if site.hubAsks(stale, site.posts[0], hubTestLease) {
+		t.Error("a subscribe was accepted after Disconnect")
+	}
+	if got := loadSiteConfig(t).YouTubeWebSubExpiresAt; got != "" {
+		t.Errorf("an expiry was stored after Disconnect: %s", got)
+	}
+}
+
+// The unsubscribe is confirmed to the hub only, each time it asks within the window, and
+// does not touch the subscription of a channel connected again meanwhile.
+func TestVerifyWebSubIntentUnsubscribe(t *testing.T) {
+	site := newHubTestSite(t, nil)
+	if err := site.subscribe(hubTestBase); err != nil {
+		t.Fatal(err)
+	}
+	secret := loadSiteConfig(t).YouTubeHubSecret
+	site.clearHubKeys()
+	if err := site.youtube.unsubscribe(context.Background(), workerTestTenant, hubTestBase, secret, "UC1"); err != nil {
+		t.Fatal(err)
+	}
+	unsubscribe := site.posts[1]
+	if unsubscribe.Get("hub.callback") != site.posts[0].Get("hub.callback") {
+		t.Fatal("the unsubscribe names another callback than the subscribe")
+	}
+
+	tenantCtx := siteContext(t, site.workerTestSite)
+	if site.youtube.VerifyWebSubIntent(tenantCtx, "unsubscribe", youtubeTopicURL("UC1"), "", "") {
+		t.Error("a stranger's unsubscribe was accepted")
+	}
+	if site.youtube.VerifyWebSubIntent(tenantCtx, "unsubscribe", youtubeTopicURL("UCother"), youtubeCallbackCode(hubTestBase, workerTestTenant, secret), "") {
+		t.Error("an unsubscribe of another channel was accepted")
+	}
+	for range 2 {
+		if !site.hubAsks(tenantCtx, unsubscribe, "") {
+			t.Error("the hub's unsubscribe was refused")
+		}
+	}
+
+	if _, err := site.youtube.configService.UpdateAdvanced(tenantCtx, func(cfg *tenant.Config) error {
+		cfg.YouTubeChannelID = "UC1"
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := site.subscribe(hubTestBase); err != nil {
+		t.Fatal(err)
+	}
+	if site.posts[2].Get("hub.callback") == unsubscribe.Get("hub.callback") {
+		t.Error("the new connection uses the callback being unsubscribed")
+	}
+
+	site.youtube.unsubscribeMutex.Lock()
+	pending := site.youtube.pendingUnsubscribes[workerTestTenant]
+	pending.until = time.Now().Add(-time.Second)
+	site.youtube.pendingUnsubscribes[workerTestTenant] = pending
+	site.youtube.unsubscribeMutex.Unlock()
+	if site.hubAsks(tenantCtx, unsubscribe, "") {
+		t.Error("an unsubscribe past its window was accepted")
 	}
 }

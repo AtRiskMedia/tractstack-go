@@ -7,6 +7,8 @@ import (
 	"log/slog"
 	"sync"
 	"time"
+
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/utilities"
 )
 
 // LogEntry represents a single log entry to be sent to the client.
@@ -27,8 +29,9 @@ type Client struct {
 
 // AppliedFilters defines the filtering criteria for a client.
 type AppliedFilters struct {
-	Channel Channel    // e.g., "database", "auth"
-	Level   slog.Level // e.g., slog.LevelInfo
+	Channel  Channel    // e.g., "database", "auth"
+	Level    slog.Level // e.g., slog.LevelInfo
+	TenantID string     // when set, only lines carrying this tenant id
 }
 
 // LogBroadcaster manages clients and broadcasts log messages.
@@ -85,9 +88,16 @@ func (b *LogBroadcaster) run() {
 			}
 			b.mu.Unlock()
 		case message := <-b.broadcast:
-			b.distribute(message)
+			b.distributeRecovered(message)
 		}
 	}
+}
+
+// distributeRecovered runs distribute with its own recover: run must never stop, or
+// RegisterClient and UnregisterClient (unbuffered sends) would block forever.
+func (b *LogBroadcaster) distributeRecovered(message []byte) {
+	defer utilities.Recover("log broadcast", b.logger, nil)
+	b.distribute(message)
 }
 
 // distribute sends a log message to all clients whose filters match.
@@ -98,6 +108,13 @@ func (b *LogBroadcaster) distribute(message []byte) {
 		return
 	}
 
+	// Levels compare as numbers: slog writes DEBUG, INFO, WARN, ERROR and offsets such
+	// as ERROR+2. A level that does not parse counts as INFO.
+	entryLevel := slog.LevelInfo
+	if err := entryLevel.UnmarshalText([]byte(entry.Level)); err != nil {
+		entryLevel = slog.LevelInfo
+	}
+
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 
@@ -105,9 +122,10 @@ func (b *LogBroadcaster) distribute(message []byte) {
 		// Check if the log entry matches the client's filters.
 		// "all" channel matches every log.
 		channelMatch := client.filters.Channel == "all" || client.filters.Channel == Channel(entry.Channel)
-		levelMatch := entry.Level >= client.filters.Level.String()
+		levelMatch := entryLevel >= client.filters.Level
+		tenantMatch := client.filters.TenantID == "" || client.filters.TenantID == entry.TenantID
 
-		if channelMatch && levelMatch {
+		if channelMatch && levelMatch && tenantMatch {
 			select {
 			case client.Channel <- message:
 			default:

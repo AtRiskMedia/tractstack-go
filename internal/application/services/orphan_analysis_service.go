@@ -3,6 +3,7 @@ package services
 
 import (
 	"crypto/md5"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"sync"
@@ -12,7 +13,9 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/interfaces"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/types"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/database"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/utilities"
 )
 
 // OrphanAnalysisService orchestrates orphan detection with cache-first repository pattern
@@ -79,8 +82,7 @@ func (s *OrphanAnalysisService) GetOrphanAnalysis(
 			Status:         "loading",
 		}
 
-		// Stable ETag for loading
-		etag := s.generateETag(tenantCtx.TenantID)
+		etag := s.payloadETag(tenantCtx.TenantID, loadingPayload)
 		return loadingPayload, etag, nil
 	}
 
@@ -101,7 +103,8 @@ func (s *OrphanAnalysisService) GetOrphanAnalysis(
 		Status:         "loading",
 	}
 
-	go func() {
+	// The lock release is fn's first defer, so it runs even when a panic is recovered.
+	utilities.Go("orphan analysis "+tenantCtx.TenantID, s.logger.Content(), func() {
 		defer warmingLock.Unlock(lockKey)
 		s.logger.Content().Debug(
 			"Starting parallel orphan analysis computation",
@@ -112,10 +115,9 @@ func (s *OrphanAnalysisService) GetOrphanAnalysis(
 			"Completed parallel orphan analysis computation",
 			"tenantId", tenantCtx.TenantID,
 		)
-	}()
+	})
 
-	// Stable ETag for loading
-	etag := s.generateETag(tenantCtx.TenantID)
+	etag := s.payloadETag(tenantCtx.TenantID, loadingPayload)
 	s.logger.Content().Debug(
 		"Orphan analysis request completed with loading status",
 		"tenantId", tenantCtx.TenantID,
@@ -128,6 +130,7 @@ func (s *OrphanAnalysisService) GetOrphanAnalysis(
 
 // computeOrphanAnalysisParallel performs the analysis computation with parallel execution
 func (s *OrphanAnalysisService) computeOrphanAnalysisParallel(tenantCtx *tenant.Context, cacheManager interfaces.Cache) {
+	since := cacheManager.ContentVersion(tenantCtx.TenantID) // before the scans
 	start := time.Now()
 	s.logger.Content().Debug("Starting parallel dependency scans", "tenantId", tenantCtx.TenantID)
 
@@ -148,6 +151,9 @@ func (s *OrphanAnalysisService) computeOrphanAnalysisParallel(tenantCtx *tenant.
 
 	go func() {
 		defer wg.Done()
+		defer utilities.Recover("orphan scan storyfragments", s.logger.Content(), func(v any) {
+			results <- scanResult{"storyfragments", nil, fmt.Errorf("panic in orphan scan storyfragments: %v", v)}
+		})
 		s.logger.Content().Debug("Starting story fragment dependency scan", "tenantId", tenantCtx.TenantID)
 		data, err := bulkRepo.ScanStoryFragmentDependencies(tenantCtx.TenantID)
 		s.logger.Content().Debug("Story fragment dependency scan completed", "tenantId", tenantCtx.TenantID, "count", len(data), "hasError", err != nil)
@@ -156,6 +162,9 @@ func (s *OrphanAnalysisService) computeOrphanAnalysisParallel(tenantCtx *tenant.
 
 	go func() {
 		defer wg.Done()
+		defer utilities.Recover("orphan scan panes", s.logger.Content(), func(v any) {
+			results <- scanResult{"panes", nil, fmt.Errorf("panic in orphan scan panes: %v", v)}
+		})
 		s.logger.Content().Debug("Starting pane dependency scan", "tenantId", tenantCtx.TenantID)
 		data, err := bulkRepo.ScanPaneDependencies(tenantCtx.TenantID)
 		s.logger.Content().Debug("Pane dependency scan completed", "tenantId", tenantCtx.TenantID, "count", len(data), "hasError", err != nil)
@@ -164,6 +173,9 @@ func (s *OrphanAnalysisService) computeOrphanAnalysisParallel(tenantCtx *tenant.
 
 	go func() {
 		defer wg.Done()
+		defer utilities.Recover("orphan scan menus", s.logger.Content(), func(v any) {
+			results <- scanResult{"menus", nil, fmt.Errorf("panic in orphan scan menus: %v", v)}
+		})
 		s.logger.Content().Debug("Starting menu dependency scan", "tenantId", tenantCtx.TenantID)
 		data, err := bulkRepo.ScanMenuDependencies(tenantCtx.TenantID)
 		s.logger.Content().Debug("Menu dependency scan completed", "tenantId", tenantCtx.TenantID, "count", len(data), "hasError", err != nil)
@@ -172,6 +184,9 @@ func (s *OrphanAnalysisService) computeOrphanAnalysisParallel(tenantCtx *tenant.
 
 	go func() {
 		defer wg.Done()
+		defer utilities.Recover("orphan scan files", s.logger.Content(), func(v any) {
+			results <- scanResult{"files", nil, fmt.Errorf("panic in orphan scan files: %v", v)}
+		})
 		s.logger.Content().Debug("Starting file dependency scan", "tenantId", tenantCtx.TenantID)
 		data, err := s.scanFileDependenciesOptimized(tenantCtx)
 		s.logger.Content().Debug("File dependency scan completed", "tenantId", tenantCtx.TenantID, "count", len(data), "hasError", err != nil)
@@ -180,13 +195,18 @@ func (s *OrphanAnalysisService) computeOrphanAnalysisParallel(tenantCtx *tenant.
 
 	go func() {
 		defer wg.Done()
+		defer utilities.Recover("orphan scan beliefs", s.logger.Content(), func(v any) {
+			results <- scanResult{"beliefs", nil, fmt.Errorf("panic in orphan scan beliefs: %v", v)}
+		})
 		s.logger.Content().Debug("Starting belief dependency scan", "tenantId", tenantCtx.TenantID)
 		data, err := s.scanBeliefDependenciesFromCache(tenantCtx, cacheManager)
 		s.logger.Content().Debug("Belief dependency scan completed", "tenantId", tenantCtx.TenantID, "count", len(data), "hasError", err != nil)
 		results <- scanResult{"beliefs", data, err}
 	}()
 
-	// Close results channel when all goroutines complete
+	// Close results channel when all goroutines complete. No recover here (plan 10
+	// decision 12): it runs only runtime primitives, and every scan defers wg.Done
+	// first, so Wait returns even when a scan panics.
 	go func() {
 		wg.Wait()
 		close(results)
@@ -235,14 +255,17 @@ func (s *OrphanAnalysisService) computeOrphanAnalysisParallel(tenantCtx *tenant.
 		Status:         "complete",
 	}
 
-	etag := s.generateETag(tenantCtx.TenantID)
-	cacheManager.SetOrphanAnalysis(tenantCtx.TenantID, payload, etag)
+	etag := s.payloadETag(tenantCtx.TenantID, payload)
+	cacheManager.SetOrphanAnalysis(tenantCtx.TenantID, payload, etag, since)
 
 	s.logger.Content().Debug("Orphan analysis cached with complete status", "tenantId", tenantCtx.TenantID, "etag", etag, "duration", time.Since(start))
 }
 
 // scanFileDependenciesOptimized uses only the file_panes table without redundant JSON parsing
 func (s *OrphanAnalysisService) scanFileDependenciesOptimized(tenantCtx *tenant.Context) (map[string][]string, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	start := time.Now()
 	s.logger.Content().Debug("Starting optimized file dependency scan", "tenantId", tenantCtx.TenantID)
 
@@ -250,7 +273,7 @@ func (s *OrphanAnalysisService) scanFileDependenciesOptimized(tenantCtx *tenant.
 	dependencies := make(map[string][]string)
 
 	// Get all file IDs first
-	rows, err := db.Query("SELECT id FROM files")
+	rows, err := db.QueryContext(ctx, "SELECT id FROM files")
 	if err != nil {
 		s.logger.Content().Error("File IDs query failed", "error", err.Error(), "tenantId", tenantCtx.TenantID)
 		return nil, err
@@ -269,10 +292,13 @@ func (s *OrphanAnalysisService) scanFileDependenciesOptimized(tenantCtx *tenant.
 			fileCount++
 		}
 	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 	s.logger.Content().Debug("File IDs loaded", "fileCount", fileCount, "tenantId", tenantCtx.TenantID)
 
 	// Get file dependencies ONLY from file_panes table (no JSON parsing needed)
-	depRows, err := db.Query("SELECT file_id, pane_id FROM file_panes")
+	depRows, err := db.QueryContext(ctx, "SELECT file_id, pane_id FROM file_panes")
 	if err != nil {
 		s.logger.Content().Error("File dependencies query failed", "error", err.Error(), "tenantId", tenantCtx.TenantID)
 		return nil, err
@@ -293,9 +319,12 @@ func (s *OrphanAnalysisService) scanFileDependenciesOptimized(tenantCtx *tenant.
 			}
 		}
 	}
+	if err := depRows.Err(); err != nil {
+		return nil, err
+	}
 
 	// Also get file dependencies from file_resources table
-	resDepRows, err := db.Query("SELECT file_id, resource_id FROM file_resources")
+	resDepRows, err := db.QueryContext(ctx, "SELECT file_id, resource_id FROM file_resources")
 	if err != nil {
 		s.logger.Content().Error("File resource dependencies query failed", "error", err.Error(), "tenantId", tenantCtx.TenantID)
 		return nil, err
@@ -318,14 +347,21 @@ func (s *OrphanAnalysisService) scanFileDependenciesOptimized(tenantCtx *tenant.
 			}
 		}
 	}
+	if err := resDepRows.Err(); err != nil {
+		return nil, err
+	}
 
 	s.logger.Content().Debug("Optimized file dependencies scan completed", "tenantId", tenantCtx.TenantID,
 		"fileCount", fileCount, "depCount", depCount, "duration", time.Since(start))
 	return dependencies, nil
 }
 
-// scanBeliefDependenciesFromCache uses cached belief registries instead of JSON parsing
-func (s *OrphanAnalysisService) scanBeliefDependenciesFromCache(tenantCtx *tenant.Context, cacheManager interfaces.Cache) (map[string][]string, error) {
+// scanBeliefDependenciesFromCache finds what uses each belief in the belief registries, which
+// are built from the cached pages and panes
+func (s *OrphanAnalysisService) scanBeliefDependenciesFromCache(tenantCtx *tenant.Context, _ interfaces.Cache) (map[string][]string, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
 	start := time.Now()
 	s.logger.Content().Debug("Starting belief dependency scan from cache", "tenantId", tenantCtx.TenantID)
 
@@ -333,7 +369,7 @@ func (s *OrphanAnalysisService) scanBeliefDependenciesFromCache(tenantCtx *tenan
 	dependencies := make(map[string][]string)
 
 	// Get all belief IDs first
-	rows, err := db.Query("SELECT id FROM beliefs")
+	rows, err := db.QueryContext(ctx, "SELECT id FROM beliefs")
 	if err != nil {
 		s.logger.Content().Error("Belief IDs query failed", "error", err.Error(), "tenantId", tenantCtx.TenantID)
 		return nil, err
@@ -352,18 +388,17 @@ func (s *OrphanAnalysisService) scanBeliefDependenciesFromCache(tenantCtx *tenan
 			beliefCount++
 		}
 	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 	s.logger.Content().Debug("Belief IDs loaded", "beliefCount", beliefCount, "tenantId", tenantCtx.TenantID)
-
-	// Get all storyfragment belief registry IDs
-	registryIDs := cacheManager.GetAllStoryfragmentBeliefRegistryIDs(tenantCtx.TenantID)
-	s.logger.Content().Debug("Retrieved belief registry IDs", "registryCount", len(registryIDs), "tenantId", tenantCtx.TenantID)
 
 	// Build belief slug to ID mapping
 	beliefSlugToID := make(map[string]string)
-	slugRows, err := db.Query("SELECT id, slug FROM beliefs")
+	slugRows, err := db.QueryContext(ctx, "SELECT id, slug FROM beliefs")
 	if err != nil {
 		s.logger.Content().Error("Belief slug query failed", "error", err.Error(), "tenantId", tenantCtx.TenantID)
-		return dependencies, nil // Continue with what we have
+		return nil, err
 	}
 	defer func() {
 		if err := slugRows.Close(); err != nil {
@@ -377,13 +412,24 @@ func (s *OrphanAnalysisService) scanBeliefDependenciesFromCache(tenantCtx *tenan
 			beliefSlugToID[slug] = id
 		}
 	}
+	if err := slugRows.Err(); err != nil {
+		return nil, err
+	}
 	s.logger.Content().Debug("Belief slug mapping created", "mappingCount", len(beliefSlugToID), "tenantId", tenantCtx.TenantID)
 
 	depCount := 0
-	// Process each belief registry
-	for _, sfID := range registryIDs {
-		registry, found := cacheManager.GetStoryfragmentBeliefRegistry(tenantCtx.TenantID, sfID)
-		if !found || registry == nil {
+	// Each page's registry is built here: a missing or an old one would list a belief as unused.
+	pages, err := tenantCtx.StoryFragmentRepo().FindAll(tenantCtx.TenantID)
+	if err != nil {
+		return nil, err
+	}
+	registries := NewBeliefRegistryService(s.logger)
+	for _, page := range pages {
+		registry, err := registries.Refresh(tenantCtx, page.ID)
+		if err != nil {
+			return nil, err
+		}
+		if registry == nil {
 			continue
 		}
 
@@ -426,8 +472,16 @@ func (s *OrphanAnalysisService) scanBeliefDependenciesFromCache(tenantCtx *tenan
 	}
 
 	s.logger.Content().Debug("Belief dependencies scan from cache completed", "tenantId", tenantCtx.TenantID,
-		"beliefCount", beliefCount, "depCount", depCount, "registryCount", len(registryIDs), "duration", time.Since(start))
+		"beliefCount", beliefCount, "depCount", depCount, "registryCount", len(pages), "duration", time.Since(start))
 	return dependencies, nil
+}
+
+// payloadETag is the ETag of one tenant's analysis: it changes whenever the payload
+// does, so a client holding the "loading" answer is sent the finished one.
+func (s *OrphanAnalysisService) payloadETag(tenantID string, payload *types.OrphanAnalysisPayload) string {
+	// Maps of string slices and a string always marshal.
+	data, _ := json.Marshal(payload)
+	return s.generateETag(tenantID + ":" + string(data))
 }
 
 // generateETag creates a unique ETag from a given string
