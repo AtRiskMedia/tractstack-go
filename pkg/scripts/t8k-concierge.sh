@@ -33,8 +33,8 @@ run_logged() {
   "$@"
 }
 
-# The host directory that holds every install: the main install lives in it, a
-# dedicated one in sites/<site> under it. Tests point it at a temp directory.
+# The host directory that holds every install, each in sites/<site> under it (the
+# multi-tenant install is site default). Tests point it at a temp directory.
 T8K_HOME="${T8K_HOME:-/home/t8k}"
 # CSV trigger mailbox (watched by t8k-build-watcher.path)
 STATE_DIR="$T8K_HOME/state"
@@ -44,18 +44,16 @@ STATE_DIR="$T8K_HOME/state"
 HEARTBEAT_FILE="$T8K_HOME/log/concierge.heartbeat"
 HEARTBEAT_SECONDS=10
 
-# Function to parse CSV line
+# Parse a trigger line: comma-separated key=value pairs, site=<site>,command=<command>
+# and, for rebuild-frontend, job=<job>.
 parse_csv() {
   local csv_line="$1"
-  local type="" tenant="" site="" command="" job=""
+  local site="" command="" job=""
 
-  # Split CSV by commas and parse key=value pairs
   IFS=',' read -ra PAIRS <<<"$csv_line"
   for pair in "${PAIRS[@]}"; do
     IFS='=' read -r key value <<<"$pair"
     case "$key" in
-    "type") type="$value" ;;
-    "tenant") tenant="$value" ;;
     "site") site="$value" ;;
     "command") command="$value" ;;
     "job") job="$value" ;;
@@ -63,42 +61,32 @@ parse_csv() {
   done
 
   # Return parsed values via global variables
-  CSV_TYPE="$type"
-  CSV_TENANT="$tenant"
   CSV_SITE="$site"
   CSV_COMMAND="$command"
   CSV_JOB="$job"
 }
 
-# Function to determine build paths based on installation type
+# Set the build paths and names of the install for site: everything lives in
+# $T8K_HOME/sites/<site>. A site id is what Go accepts for one, so it is safe in a path
+# and a unit name.
 determine_build_paths() {
-  local type="$1"
-  local tenant="$2"
-  local site="$3"
+  local site="$1"
 
-  case "$type" in
-  "main" | "prod" | "multi")
-    BUILD_SRC_DIR="$T8K_HOME/src"
-    BUILD_BIN_DIR="$T8K_HOME/bin"
-    BUILD_DATA_DIR="$T8K_HOME/t8k-go-server"
-    BUILD_TENANT_ID="${tenant:-default}"
-    ;;
-  "dedicated")
-    if [[ -z "$site" ]]; then
-      log_error "Dedicated build requires site parameter"
-      return 1
-    fi
-    BUILD_SRC_DIR="$T8K_HOME/sites/$site/src"
-    BUILD_BIN_DIR="$T8K_HOME/sites/$site/bin"
-    BUILD_DATA_DIR="$T8K_HOME/sites/$site/t8k-go-server"
-    BUILD_TENANT_ID="$site"
-    ;;
-  *)
-    log_error "Unknown installation type: $type"
+  if [[ -z "$site" ]]; then
+    log_error "The trigger names no site"
     return 1
-    ;;
-  esac
+  fi
+  if [[ ! "$site" =~ ^[a-z0-9-]{3,12}$ ]]; then
+    log_error "Not a site id: $site"
+    return 1
+  fi
 
+  BUILD_SITE_ID="$site"
+  BUILD_BASE_DIR="$T8K_HOME/sites/$site"
+  BUILD_SRC_DIR="$BUILD_BASE_DIR/src"
+  BUILD_BIN_DIR="$BUILD_BASE_DIR/bin"
+  BUILD_DATA_DIR="$BUILD_BASE_DIR/t8k-go-server"
+  BUILD_JOBS_DIR="$BUILD_BASE_DIR/jobs"
   return 0
 }
 
@@ -135,21 +123,6 @@ iso_now() {
   date -u +%Y-%m-%dT%H:%M:%SZ
 }
 
-# Rebuild job JSON, logs and latest.json live in the install's own jobs directory.
-# Go writes the queued job file before the trigger, so a dedicated install whose Go
-# keeps its jobs in its own tree is recognised by that file; an older Go, and the main
-# install, use the host directory.
-resolve_jobs_dir() {
-  local type="$1"
-  local site="$2"
-  local job_id="$3"
-  if [[ "$type" == "dedicated" && -n "$site" && -f "$T8K_HOME/sites/$site/jobs/$job_id.json" ]]; then
-    echo "$T8K_HOME/sites/$site/jobs"
-  else
-    echo "$T8K_HOME/jobs"
-  fi
-}
-
 # Write job JSON (rebuild-frontend). Extra optional JSON object fields as raw suffix.
 # Always includes jobId from CSV_JOB. Includes builtAt when JOB_BUILT_AT is set (after stamp).
 # The file is replaced whole (temp file, then rename), so a reader never sees half of it;
@@ -164,16 +137,12 @@ write_job_record() {
   for e in "${extras[@]}"; do
     extra_json+=", ${e}"
   done
-  local site_json="null"
-  if [[ -n "$CSV_SITE" ]]; then
-    site_json="\"$CSV_SITE\""
-  fi
   local built_at_json=""
   if [[ -n "${JOB_BUILT_AT:-}" ]]; then
     built_at_json=", \"builtAt\":\"$JOB_BUILT_AT\""
   fi
   cat >"$job_file.tmp.$$" <<EOF
-{"status":"$status","jobId":"$CSV_JOB","startedAt":"$JOB_STARTED_AT","type":"$CSV_TYPE","site":${site_json}${built_at_json}${extra_json}}
+{"status":"$status","jobId":"$CSV_JOB","startedAt":"$JOB_STARTED_AT","site":"$CSV_SITE"${built_at_json}${extra_json}}
 EOF
   mv -f "$job_file.tmp.$$" "$job_file"
 }
@@ -214,10 +183,32 @@ prune_releases() {
 
   for d in "${dirs[@]}"; do
     if [[ -z "${keep_set[$d]:-}" ]]; then
-      log "Pruning old release: $d"
-      rm -rf "$d"
+      remove_release_dir "$releases_dir" "$d"
     fi
   done
+}
+
+# Delete one old release folder. Only a real folder (not a link) directly inside
+# $T8K_HOME/sites/<site>/src/my-tractstack/releases, with a plain release name, is
+# deleted, and never across a file system boundary; anything else is logged and left.
+remove_release_dir() {
+  local releases_dir="$1"
+  local dir="$2"
+  local name="${dir##*/}"
+  local rel="${releases_dir#"$T8K_HOME"/sites/}"
+  local site="${rel%%/*}"
+
+  if [[ ! "$site" =~ ^[a-z0-9-]{3,12}$ ]] ||
+    [[ "$releases_dir" != "$T8K_HOME/sites/$site/src/my-tractstack/releases" ]] ||
+    [[ "$dir" != "$releases_dir/$name" ]] ||
+    [[ ! "$name" =~ ^[A-Za-z0-9_-]+$ ]] ||
+    [[ -L "$dir" ]] || [[ ! -d "$dir" ]]; then
+    log_error "Not pruning $dir: not a release folder of a site"
+    return 0
+  fi
+
+  log "Pruning old release: $dir"
+  rm -r --one-file-system -- "$dir"
 }
 
 prune_jobs() {
@@ -404,12 +395,12 @@ process_rebuild_frontend() {
     return 1
   fi
 
-  if ! determine_build_paths "$CSV_TYPE" "$CSV_TENANT" "$CSV_SITE"; then
+  if ! determine_build_paths "$CSV_SITE"; then
     return 1
   fi
 
   astro_src_dir="$BUILD_SRC_DIR/my-tractstack"
-  jobs_dir=$(resolve_jobs_dir "$CSV_TYPE" "$CSV_SITE" "$job_id")
+  jobs_dir="$BUILD_JOBS_DIR"
   mkdir -p "$jobs_dir"
   JOB_STARTED_AT=$(iso_now)
   JOB_JSON="$jobs_dir/$job_id.json"
@@ -417,7 +408,7 @@ process_rebuild_frontend() {
   : >"$JOB_LOG"
 
   write_job_record "$JOB_JSON" "started"
-  log "rebuild-frontend job=$job_id type=$CSV_TYPE site=$CSV_SITE"
+  log "rebuild-frontend job=$job_id site=$CSV_SITE"
 
   cd "$astro_src_dir" || {
     log_error "Astro source directory not found: $astro_src_dir"
@@ -465,10 +456,7 @@ process_rebuild_frontend() {
 
   write_job_record "$JOB_JSON" "reloading" "${extras[@]}"
 
-  local astro_process_name="astro-main"
-  if [[ "$CSV_TYPE" == "dedicated" ]]; then
-    astro_process_name="astro-${BUILD_TENANT_ID}"
-  fi
+  local astro_process_name="astro-${BUILD_SITE_ID}"
 
   if pm2 reload "$astro_process_name" >/dev/null 2>&1; then
     log "Reloaded $astro_process_name"
@@ -510,7 +498,7 @@ process_build_command() {
   # Parse CSV
   parse_csv "$csv_content"
 
-  log "Parsed command - Type: $CSV_TYPE, Tenant: $CSV_TENANT, Site: $CSV_SITE, Command: $CSV_COMMAND, Job: $CSV_JOB"
+  log "Parsed command - Site: $CSV_SITE, Command: $CSV_COMMAND, Job: $CSV_JOB"
 
   if [[ "$CSV_COMMAND" == "rebuild-frontend" ]]; then
     process_rebuild_frontend "$csv_file"
@@ -524,7 +512,7 @@ process_build_command() {
   fi
 
   # Determine build paths
-  if ! determine_build_paths "$CSV_TYPE" "$CSV_TENANT" "$CSV_SITE"; then
+  if ! determine_build_paths "$CSV_SITE"; then
     return 1
   fi
 
@@ -567,13 +555,8 @@ process_build_command() {
   if [[ "$build_success" == true ]]; then
     # Restart services
     log "Build successful. Restarting services..."
-    local go_service_name="tractstack-go"
-    local astro_process_name="astro-main"
-
-    if [[ "$CSV_TYPE" == "dedicated" ]]; then
-      go_service_name="tractstack-go@${BUILD_TENANT_ID}"
-      astro_process_name="astro-${BUILD_TENANT_ID}"
-    fi
+    local go_service_name="tractstack-go@${BUILD_SITE_ID}"
+    local astro_process_name="astro-${BUILD_SITE_ID}"
 
     if ! sudo systemctl restart "$go_service_name"; then
       log_error "Failed to restart $go_service_name"
@@ -587,12 +570,12 @@ process_build_command() {
       log "PM2 reload warning for $astro_process_name"
     fi
 
-    log "Build and restart completed successfully for $CSV_TYPE installation"
+    log "Build and restart completed successfully for site $BUILD_SITE_ID"
     # Remove processed file
     rm -f "$csv_file" || true
     log "Removed processed file: $csv_file"
   else
-    log_error "Build failed for $CSV_TYPE installation"
+    log_error "Build failed for site $BUILD_SITE_ID"
     return 1
   fi
 

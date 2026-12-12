@@ -11,9 +11,9 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/utilities"
 )
 
-// T8KHome is the host directory that holds every production install: the main
-// install lives in it, a dedicated one in sites/<site> under it. The concierge names
-// the same directory T8K_HOME. A variable so tests can point it at a temp directory.
+// T8KHome is the host directory that holds every production install, each in
+// sites/<site> under it. The concierge names the same directory T8K_HOME. A variable
+// so tests can point it at a temp directory.
 var T8KHome = "/home/t8k"
 
 // StateDir is the concierge CSV trigger mailbox, shared by every install on the host.
@@ -30,17 +30,16 @@ func HeartbeatPath() string {
 }
 
 // JobsDir is this install's own rebuild job directory (job JSON, logs, latest.json):
-// <T8KHome>/jobs for the main install, <T8KHome>/sites/<site>/jobs for a dedicated one.
+// <T8KHome>/sites/<site>/jobs.
 func JobsDir(backendPath string) string {
 	return filepath.Join(InstallBase(backendPath), "jobs")
 }
 
-var dedicatedSiteID = regexp.MustCompile(`^[a-z0-9-]{3,12}$`)
+var siteID = regexp.MustCompile(`^[a-z0-9-]{3,12}$`)
 
-// PublishTarget describes where rebuild csvs should land for this install.
-// Type is "main", "dedicated", or empty when publishing is unsupported.
+// PublishTarget names the install a rebuild trigger is for: its site id, the
+// directory under <T8KHome>/sites that holds it.
 type PublishTarget struct {
-	Type string
 	Site string
 }
 
@@ -60,13 +59,11 @@ func AssetRoot(backendPath, tenantID string) string {
 	return base + "config/" + tenantID + "/custom"
 }
 
-// ResolvePublishTarget maps InstallBase to a publish target or none.
+// ResolvePublishTarget maps InstallBase to a publish target, or none for an install
+// outside <T8KHome>/sites (a quick install).
 func ResolvePublishTarget(installBase string) (PublishTarget, bool) {
-	if installBase == T8KHome {
-		return PublishTarget{Type: "main"}, true
-	}
-	if site, ok := strings.CutPrefix(installBase, T8KHome+"/sites/"); ok && dedicatedSiteID.MatchString(site) {
-		return PublishTarget{Type: "dedicated", Site: site}, true
+	if site, ok := strings.CutPrefix(installBase, T8KHome+"/sites/"); ok && siteID.MatchString(site) {
+		return PublishTarget{Site: site}, true
 	}
 	return PublishTarget{}, false
 }

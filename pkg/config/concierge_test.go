@@ -116,7 +116,7 @@ func TestConciergeScriptSyntax(t *testing.T) {
 	if _, err := exec.LookPath("bash"); err != nil {
 		t.Skip("bash not available")
 	}
-	for _, script := range []string{"../scripts/t8k-concierge.sh", "../scripts/t8k-install.sh"} {
+	for _, script := range []string{"../scripts/t8k-concierge.sh", "../scripts/t8k-install.sh", "../scripts/t8k-uninstall.sh", "../scripts/t8k-upgrade.sh"} {
 		if out, err := exec.Command("bash", "-n", script).CombinedOutput(); err != nil {
 			t.Errorf("bash -n %s: %v\n%s", script, err, out)
 		}
@@ -126,7 +126,7 @@ func TestConciergeScriptSyntax(t *testing.T) {
 // Sourcing the script runs nothing: no build, no heartbeat, no exit.
 func TestConciergeSourcedDoesNotRun(t *testing.T) {
 	h := newConciergeHost(t)
-	h.write("state/build-A.csv", "type=main,command=build\n")
+	h.write("state/build-A.csv", "site=abc,command=build\n")
 	out, code := h.run(`echo sourced-ok`)
 	if code != 0 || strings.TrimSpace(out) != "sourced-ok" {
 		t.Fatalf("exit %d, output %q", code, out)
@@ -141,7 +141,7 @@ func TestConciergeSourcedDoesNotRun(t *testing.T) {
 func TestConciergeJobRecordAtomic(t *testing.T) {
 	h := newConciergeHost(t)
 	out, code := h.run(`
-CSV_JOB=J1; CSV_TYPE=dedicated; CSV_SITE=abc; JOB_STARTED_AT=2026-12-01T10:00:00Z
+CSV_JOB=J1; CSV_SITE=abc; JOB_STARTED_AT=2026-12-01T10:00:00Z
 write_job_record "$T8K_HOME/jobs/J1.json" started
 stat -c %i "$T8K_HOME/jobs/J1.json"
 JOB_BUILT_AT=2026-12-01T10:00:03Z
@@ -156,46 +156,54 @@ stat -c %i "$T8K_HOME/jobs/J1.json"
 		t.Fatalf("the job file was rewritten in place (inodes %v)", inodes)
 	}
 	job := h.job("jobs/J1.json")
-	for key, want := range map[string]any{"status": "succeeded", "jobId": "J1", "type": "dedicated", "site": "abc", "builtAt": "2026-12-01T10:00:03Z", "reloadedAt": "2026-12-01T10:00:04Z"} {
+	for key, want := range map[string]any{"status": "succeeded", "jobId": "J1", "site": "abc", "builtAt": "2026-12-01T10:00:03Z", "reloadedAt": "2026-12-01T10:00:04Z"} {
 		if job[key] != want {
 			t.Errorf("%s = %v, want %v", key, job[key], want)
 		}
+	}
+	if _, ok := job["type"]; ok {
+		t.Errorf("the job record still carries type: %v", job)
 	}
 	if names := h.names("jobs"); len(names) != 1 {
 		t.Fatalf("jobs folder holds %v, want only J1.json", names)
 	}
 }
 
-// The jobs folder is the install's own when its Go wrote the job file there, and the
-// host folder for the main install and for a dedicated install whose Go is older.
-func TestConciergeJobsDirDetection(t *testing.T) {
+// Every install is a site under sites/<site>, its jobs included; a trigger naming no
+// site, or something that is not a site id, gets no paths.
+func TestConciergeBuildPaths(t *testing.T) {
 	h := newConciergeHost(t)
-	h.write("sites/abc/jobs/NEW.json", `{"status":"queued","jobId":"NEW"}`)
-	h.write("jobs/OLD.json", `{"status":"queued","jobId":"OLD"}`)
 	out, code := h.run(`
-resolve_jobs_dir main "" MAIN
-resolve_jobs_dir dedicated abc NEW
-resolve_jobs_dir dedicated abc OLD
-resolve_jobs_dir dedicated other NEW
+determine_build_paths default && echo "$BUILD_SRC_DIR $BUILD_BIN_DIR $BUILD_DATA_DIR $BUILD_JOBS_DIR $BUILD_SITE_ID"
+for bad in "" AB ../etc toolongsiteid1 "a b"; do
+  if determine_build_paths "$bad" 2>/dev/null; then echo "accepted:$bad"; fi
+done
 `)
 	if code != 0 {
 		t.Fatalf("exit %d\n%s", code, out)
 	}
-	want := []string{h.home + "/jobs", h.home + "/sites/abc/jobs", h.home + "/jobs", h.home + "/jobs"}
-	if got := strings.Fields(out); strings.Join(got, "\n") != strings.Join(want, "\n") {
-		t.Fatalf("got %v\nwant %v", got, want)
+	base := h.home + "/sites/default"
+	want := base + "/src " + base + "/bin " + base + "/t8k-go-server " + base + "/jobs default"
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	if lines[0] != want {
+		t.Fatalf("got %q\nwant %q", lines[0], want)
+	}
+	for _, line := range lines[1:] {
+		if strings.HasPrefix(line, "accepted:") {
+			t.Errorf("determine_build_paths accepted %q", strings.TrimPrefix(line, "accepted:"))
+		}
 	}
 }
 
 // A trigger written while a build runs is processed by the same concierge run.
 func TestConciergeRescansStateDir(t *testing.T) {
 	h := newConciergeHost(t)
-	h.write("state/build-A.csv", "type=main,command=build\n")
+	h.write("state/build-A.csv", "site=abc,command=build\n")
 	out, code := h.run(`
 process_build_command() {
   echo "ran $(basename "$1")" >>"$T8K_HOME/ran.log"
   if [[ "$(basename "$1")" == build-A.csv ]]; then
-    echo "type=dedicated,site=abc,command=build" >"$T8K_HOME/state/build-B.csv"
+    echo "site=abc,command=build" >"$T8K_HOME/state/build-B.csv"
   fi
   rm -f "$1"
 }
@@ -217,8 +225,8 @@ main
 // still run.
 func TestConciergeRescanSkipsFailed(t *testing.T) {
 	h := newConciergeHost(t)
-	h.write("state/build-A.csv", "type=main,command=build\n")
-	h.write("state/build-B.csv", "type=main,command=build\n")
+	h.write("state/build-A.csv", "site=abc,command=build\n")
+	h.write("state/build-B.csv", "site=abc,command=build\n")
 	out, code := h.run(`
 process_build_command() {
   echo "ran $(basename "$1")" >>"$T8K_HOME/ran.log"
@@ -245,7 +253,7 @@ main
 // lives outside the watched state folder, and stops with the concierge.
 func TestConciergeHeartbeat(t *testing.T) {
 	h := newConciergeHost(t)
-	h.write("state/build-A.csv", "type=main,command=build\n")
+	h.write("state/build-A.csv", "site=abc,command=build\n")
 	start := time.Now()
 	out, code := h.run(`
 HEARTBEAT_SECONDS=1
@@ -348,7 +356,7 @@ func TestConciergeRebuildUsesInstallJobsDir(t *testing.T) {
 	h.rebuildInstall("sites/abc")
 	h.write("sites/abc/t8k-go-server/config/default/.keep", "")
 	h.write("sites/abc/jobs/JOB1.json", `{"status":"queued","jobId":"JOB1","queuedAt":"2026-12-01T10:00:00Z"}`)
-	h.write("state/build-JOB1.csv", "type=dedicated,site=abc,command=rebuild-frontend,job=JOB1\n")
+	h.write("state/build-JOB1.csv", "site=abc,command=rebuild-frontend,job=JOB1\n")
 
 	out, code := h.run(`main`)
 	if code != 0 {
@@ -384,32 +392,86 @@ func TestConciergeRebuildUsesInstallJobsDir(t *testing.T) {
 	}
 }
 
-// The same rebuild for a dedicated install whose Go is older (its job file is in the
-// host folder) and for the main install: both use the host folder, as before.
-func TestConciergeRebuildOldGoAndMainUseHostJobsDir(t *testing.T) {
+// A trigger naming no site is refused and left behind, and the site's trigger after it
+// still runs.
+func TestConciergeTriggerWithoutSite(t *testing.T) {
 	h := newConciergeHost(t)
 	h.rebuildInstall("sites/abc")
-	h.rebuildInstall(".")
 	h.write("sites/abc/t8k-go-server/config/default/.keep", "")
-	h.write("t8k-go-server/config/default/.keep", "")
-	h.write("jobs/OLDGO.json", `{"status":"queued","jobId":"OLDGO"}`)
-	h.write("jobs/MAIN.json", `{"status":"queued","jobId":"MAIN"}`)
-	h.write("state/build-MAIN.csv", "type=main,command=rebuild-frontend,job=MAIN\n")
-	h.write("state/build-OLDGO.csv", "type=dedicated,site=abc,command=rebuild-frontend,job=OLDGO\n")
+	h.write("sites/abc/jobs/JOB2.json", `{"status":"queued","jobId":"JOB2"}`)
+	h.write("state/build-JOB1.csv", "command=rebuild-frontend,job=JOB1\n")
+	h.write("state/build-JOB2.csv", "site=abc,command=rebuild-frontend,job=JOB2\n")
 
 	out, code := h.run(`main`)
+	if code != 1 {
+		t.Fatalf("exit %d, want 1\n%s", code, out)
+	}
+	if job := h.job("sites/abc/jobs/JOB2.json"); job["status"] != "succeeded" {
+		t.Fatalf("JOB2 = %v\n%s", job, out)
+	}
+	if h.exists("state/build-JOB2.csv") {
+		t.Fatal("the site's trigger was not removed")
+	}
+	if !h.exists("state/build-JOB1.csv") {
+		t.Fatal("the trigger naming no site was removed")
+	}
+	if !strings.Contains(out, "The trigger names no site") || !strings.Contains(out, "Processed: 1, Failed: 1") {
+		t.Fatalf("output:\n%s", out)
+	}
+	if names := h.names("jobs"); len(names) != 0 {
+		t.Fatalf("the host jobs folder holds %v", names)
+	}
+}
+
+// releases makes five release folders r1 (oldest) to r5 under base's my-tractstack,
+// with dist pointing at r1, and returns the my-tractstack folder.
+func (h *conciergeHost) releases(base string) string {
+	h.t.Helper()
+	src := filepath.Join(h.home, base, "src", "my-tractstack")
+	at := time.Now().Add(-time.Hour)
+	for i := 1; i <= 5; i++ {
+		dir := filepath.Join(src, "releases", fmt.Sprintf("r%d", i))
+		h.write(filepath.Join(base, "src", "my-tractstack", "releases", fmt.Sprintf("r%d", i), "server", "entry.mjs"), "export {}")
+		stamp := at.Add(time.Duration(i) * time.Minute)
+		if err := os.Chtimes(dir, stamp, stamp); err != nil {
+			h.t.Fatal(err)
+		}
+	}
+	if err := os.Symlink("releases/r1", filepath.Join(src, "dist")); err != nil {
+		h.t.Fatal(err)
+	}
+	return src
+}
+
+// A site keeps its live release and its three newest; only the others are deleted.
+func TestConciergePruneReleases(t *testing.T) {
+	h := newConciergeHost(t)
+	src := h.releases("sites/abc")
+	out, code := h.run(`prune_releases "` + src + `"`)
 	if code != 0 {
 		t.Fatalf("exit %d\n%s", code, out)
 	}
-	for _, id := range []string{"OLDGO", "MAIN"} {
-		if job := h.job("jobs/" + id + ".json"); job["status"] != "succeeded" {
-			t.Fatalf("%s = %v\n%s", id, job, out)
+	for name, want := range map[string]bool{"r1": true, "r2": false, "r3": true, "r4": true, "r5": true} {
+		if got := h.exists("sites/abc/src/my-tractstack/releases/" + name); got != want {
+			t.Errorf("%s kept = %v, want %v\n%s", name, got, want, out)
 		}
 	}
-	if h.exists("sites/abc/jobs") {
-		t.Fatal("a jobs folder was made for an install whose Go does not use one")
+}
+
+// Releases outside a site's folder under $T8K_HOME/sites are never deleted.
+func TestConciergePruneReleasesOutsideSites(t *testing.T) {
+	h := newConciergeHost(t)
+	src := h.releases("elsewhere")
+	out, code := h.run(`prune_releases "` + src + `"`)
+	if code != 0 {
+		t.Fatalf("exit %d\n%s", code, out)
 	}
-	if !strings.Contains(out, "Processed: 2, Failed: 0") {
-		t.Fatalf("summary missing:\n%s", out)
+	for i := 1; i <= 5; i++ {
+		if !h.exists(fmt.Sprintf("elsewhere/src/my-tractstack/releases/r%d", i)) {
+			t.Errorf("r%d was deleted\n%s", i, out)
+		}
+	}
+	if !strings.Contains(out, "Not pruning") {
+		t.Fatalf("no refusal logged:\n%s", out)
 	}
 }

@@ -1,12 +1,14 @@
 #!/bin/bash
 
 # TractStack v2 Uninstall Script
-# Removes TractStack installations based on command line arguments
+# Takes a site, or every site, out of service. Nothing is deleted: every file and folder
+# that belonged to a site is moved to /home/t8k/removed/<site>-<time>/, where the sysop
+# can look through it and delete it.
 #
 # Usage:
-#   ./t8k-uninstall.sh main              # Remove main/prod/multi installation
-#   ./t8k-uninstall.sh site {siteId}     # Remove dedicated site
-#   ./t8k-uninstall.sh all               # Remove everything including t8k user
+#   ./t8k-uninstall.sh site <site-id>    # Remove a site
+#   ./t8k-uninstall.sh main              # Remove the prod or multi install (site default)
+#   ./t8k-uninstall.sh all               # Remove every site and the shared services
 #   ./t8k-uninstall.sh --non-interactive # Run without prompts or ASCII art
 
 set -euo pipefail
@@ -23,7 +25,14 @@ RESET='\033[0m'
 NON_INTERACTIVE=false
 UNINSTALL_TARGET=""
 SITE_ID=""
-PORTS_CONFIG_FILE="/home/t8k/etc/t8k-ports.conf"
+
+# Where everything lives. Tests point these at a temp directory.
+T8K_HOME="${T8K_HOME:-/home/t8k}"
+SYSTEMD_DIR="${SYSTEMD_DIR:-/etc/systemd/system}"
+NGINX_DIR="${NGINX_DIR:-/etc/nginx}"
+PORTS_CONFIG_FILE="$T8K_HOME/etc/t8k-ports.conf"
+REMOVED_DIR="$T8K_HOME/removed"
+RUN_STAMP=$(date +%Y%m%d-%H%M%S)
 
 # Show TractStack ASCII art (only in interactive mode)
 show_header() {
@@ -61,6 +70,11 @@ check_root() {
   fi
 }
 
+# A site id as the installer, Go and the concierge accept it.
+valid_site_id() {
+  [[ "$1" =~ ^[a-z0-9-]{3,12}$ ]]
+}
+
 # Parse command line arguments
 parse_args() {
   while [[ $# -gt 0 ]]; do
@@ -70,13 +84,18 @@ parse_args() {
       shift
       ;;
     main)
-      UNINSTALL_TARGET="main"
+      UNINSTALL_TARGET="site"
+      SITE_ID="default"
       shift
       ;;
     site)
       UNINSTALL_TARGET="site"
       if [[ -z "${2:-}" ]]; then
         echo -e "${RED}Site ID required after 'site'${RESET}"
+        exit 1
+      fi
+      if ! valid_site_id "$2"; then
+        echo -e "${RED}Not a site ID: $2${RESET}"
         exit 1
       fi
       SITE_ID="$2"
@@ -106,22 +125,23 @@ show_usage() {
   echo "Usage: $0 [TARGET] [OPTIONS]"
   echo
   echo "Targets:"
-  echo "  main                       Remove main/prod/multi installation"
-  echo "  site <site-id>            Remove dedicated site installation"
-  echo "  all                       Remove everything including t8k user"
+  echo "  site <site-id>            Remove a site"
+  echo "  main                      Remove the prod or multi install (site default)"
+  echo "  all                       Remove every site and the shared services"
   echo
   echo "Options:"
   echo "  --non-interactive         Run without prompts or ASCII art"
   echo "  --help, -h               Show this help message"
   echo
+  echo "Nothing is deleted: a removed site's files are moved to ${REMOVED_DIR}/<site>-<time>/."
+  echo
   echo "Examples:"
-  echo "  $0 main"
   echo "  $0 site mysite"
+  echo "  $0 main"
   echo "  $0 all"
-  echo "  $0 --non-interactive all"
 }
 
-# Read installed sites from ports config
+# Every site in the ports config, in its order.
 read_installed_sites() {
   local sites=()
 
@@ -130,8 +150,9 @@ read_installed_sites() {
     return
   fi
 
+  local site_id port_pair
   while IFS="=" read -r site_id port_pair; do
-    if [[ -n "$site_id" ]] && [[ "$site_id" =~ ^[a-zA-Z0-9_-]+$ ]]; then
+    if [[ -n "$site_id" ]] && valid_site_id "$site_id"; then
       sites+=("$site_id")
     fi
   done <"$PORTS_CONFIG_FILE"
@@ -145,9 +166,9 @@ choose_uninstall_target() {
   read -ra sites <<<"$(read_installed_sites)"
 
   if [[ ${#sites[@]} -eq 0 ]]; then
-    echo -e "${YELLOW}No TractStack installations found${RESET}"
+    echo -e "${YELLOW}No TractStack sites found${RESET}"
     echo -e "${BLUE}You can still choose:${RESET}"
-    echo "*) all (remove any remaining TractStack artifacts)"
+    echo "*) all (take any remaining shared services out)"
     echo
     read -p "Enter choice: " choice
 
@@ -164,102 +185,42 @@ choose_uninstall_target() {
   fi
 
   echo -e "${BLUE}Choose what to uninstall:${RESET}"
-
-  local choice_num=1
-  local has_main=false
-
-  # Show main option if it exists
-  for site in "${sites[@]}"; do
-    if [[ "$site" == "main" ]]; then
-      echo "$choice_num) main (production/multi-tenant)"
-      has_main=true
-      ((choice_num++))
-      break
+  local i
+  for i in "${!sites[@]}"; do
+    if [[ "${sites[$i]}" == "default" ]]; then
+      echo "$((i + 1))) site: default (prod/multi)"
+    else
+      echo "$((i + 1))) site: ${sites[$i]}"
     fi
   done
-
-  # Show dedicated sites
-  for site in "${sites[@]}"; do
-    if [[ "$site" != "main" ]]; then
-      echo "$choice_num) site: $site"
-      ((choice_num++))
-    fi
-  done
-
-  echo "*) all (remove everything including t8k user)"
+  echo "*) all (every site and the shared services)"
   echo
 
-  read -p "Enter choice: " choice
-
-  case "$choice" in
-  1)
-    if [[ "$has_main" == true ]]; then
-      UNINSTALL_TARGET="main"
-    else
-      # First dedicated site
-      for site in "${sites[@]}"; do
-        if [[ "$site" != "main" ]]; then
-          UNINSTALL_TARGET="site"
-          SITE_ID="$site"
-          break
-        fi
-      done
-    fi
-    ;;
-  [2-9]*)
-    local target_index=$((choice - 1))
-    if [[ "$has_main" == true ]]; then
-      target_index=$((choice - 2))
-    fi
-
-    local dedicated_sites=()
-    for site in "${sites[@]}"; do
-      if [[ "$site" != "main" ]]; then
-        dedicated_sites+=("$site")
-      fi
-    done
-
-    if [[ $target_index -ge 0 ]] && [[ $target_index -lt ${#dedicated_sites[@]} ]]; then
-      UNINSTALL_TARGET="site"
-      SITE_ID="${dedicated_sites[$target_index]}"
-    else
-      echo -e "${RED}Invalid choice${RESET}"
-      choose_uninstall_target
+  while true; do
+    read -p "Enter choice: " choice
+    if [[ "$choice" == "*" || "$choice" == "all" ]]; then
+      UNINSTALL_TARGET="all"
       return
     fi
-    ;;
-  "*" | "all")
-    UNINSTALL_TARGET="all"
-    ;;
-  *)
+    if [[ "$choice" =~ ^[0-9]+$ ]] && ((choice >= 1 && choice <= ${#sites[@]})); then
+      UNINSTALL_TARGET="site"
+      SITE_ID="${sites[$((choice - 1))]}"
+      return
+    fi
     echo -e "${RED}Invalid choice${RESET}"
-    choose_uninstall_target
-    ;;
-  esac
+  done
 }
 
 confirm_uninstall() {
-  if [[ "$NON_INTERACTIVE" == true ]]; then
-    return 0
-  fi
-
   local target_desc=""
-  local saas_detected=false
-
-  if systemctl list-unit-files | grep -q "tractstack-saas.service"; then
-    saas_detected=true
-  fi
 
   case "$UNINSTALL_TARGET" in
-  "main")
-    target_desc="main TractStack installation (prod/multi)"
-    ;;
   "site")
-    target_desc="dedicated site: $SITE_ID"
+    target_desc="site: $SITE_ID"
     ;;
   "all")
-    target_desc="ALL TractStack installations and the t8k user"
-    if [[ "$saas_detected" == true ]]; then
+    target_desc="every TractStack site and the shared services"
+    if systemctl list-unit-files | grep -q "tractstack-saas.service"; then
       echo -e "${RED}ERROR: SaaS Orchestrator detected.${RESET}"
       echo -e "${YELLOW}You cannot run a full system uninstall while the SaaS infrastructure is present.${RESET}"
       echo -e "Please run: ${BLUE}sudo ./t8k-saas-uninstall.sh${RESET} first."
@@ -268,7 +229,12 @@ confirm_uninstall() {
     ;;
   esac
 
-  echo -e "${YELLOW}WARNING: This will permanently remove ${target_desc}${RESET}"
+  if [[ "$NON_INTERACTIVE" == true ]]; then
+    return 0
+  fi
+
+  echo -e "${YELLOW}WARNING: This takes ${target_desc} out of service.${RESET}"
+  echo "Its files are moved to ${REMOVED_DIR}/, not deleted."
   read -p "Are you sure? [y/N]: " confirm
 
   if [[ ! "$confirm" =~ ^[Yy] ]]; then
@@ -277,352 +243,188 @@ confirm_uninstall() {
   fi
 }
 
-remove_directories() {
-  local target="$1"
-  local site_id="${2:-}"
+# Move path (a file, folder or link) into dest_dir, keeping its name. Nothing is
+# deleted; a path that does not exist is skipped.
+move_aside() {
+  local path="$1"
+  local dest_dir="$2"
 
-  case "$target" in
-  "main")
-    log "Removing main installation directories"
-
-    if [[ -d "/home/t8k/src/tractstack-go" ]]; then
-      rm -rf /home/t8k/src/tractstack-go
-    fi
-
-    if [[ -d "/home/t8k/src/my-tractstack" ]]; then
-      rm -rf /home/t8k/src/my-tractstack
-    fi
-
-    if [[ -f "/home/t8k/bin/tractstack-go" ]]; then
-      rm -f /home/t8k/bin/tractstack-go
-    fi
-
-    rm -rf /home/t8k/t8k-go-server/
-
-    if [[ ! -d "/home/t8k/sites" ]] || [[ -z "$(ls -A /home/t8k/sites 2>/dev/null)" ]]; then
-      rm -rf /home/t8k/state/
-      rm -rf /home/t8k/jobs/
-    fi
-    ;;
-  "site")
-    log "Removing dedicated site directories: $site_id"
-    rm -rf "/home/t8k/sites/${site_id}/"
-
-    if [[ -d "/home/t8k/sites" ]] && [[ -z "$(ls -A /home/t8k/sites 2>/dev/null)" ]]; then
-      rmdir /home/t8k/sites/
-    fi
-    ;;
-  "all")
-    log "Removing ALL TractStack directories"
-    rm -rf /home/t8k/
-    ;;
-  esac
+  if [[ ! -e "$path" && ! -L "$path" ]]; then
+    return 0
+  fi
+  mkdir -p "$dest_dir"
+  if [[ -e "$dest_dir/$(basename "$path")" || -L "$dest_dir/$(basename "$path")" ]]; then
+    log_error "Not moving $path: $dest_dir already holds $(basename "$path")"
+    return 1
+  fi
+  mv -- "$path" "$dest_dir/"
+  log "Moved $path to $dest_dir/"
 }
 
-# Improved remove_systemd_services function with better error handling
-remove_systemd_services() {
-  local target="$1"
-  local site_id="${2:-}"
-
-  case "$target" in
-  "main")
-    log "Stopping and removing main systemd service"
-    if systemctl is-active --quiet tractstack-go.service 2>/dev/null; then
-      systemctl stop tractstack-go.service
-    fi
-    if systemctl is-enabled --quiet tractstack-go.service 2>/dev/null; then
-      systemctl disable tractstack-go.service
-    fi
-    rm -f /etc/systemd/system/tractstack-go.service
-    ;;
-  "site")
-    log "Stopping and removing dedicated site systemd service: $site_id"
-    local service_name="tractstack-go@${site_id}.service"
-
-    if systemctl is-active --quiet "$service_name" 2>/dev/null; then
-      log "Stopping service: $service_name"
-      systemctl stop "$service_name"
-    fi
-
-    if systemctl is-enabled --quiet "$service_name" 2>/dev/null; then
-      log "Disabling service: $service_name"
-      systemctl disable "$service_name"
-    fi
-
-    if ! check_remaining_installations; then
-      log "No remaining installations, removing template service file"
-      rm -f /etc/systemd/system/tractstack-go@.service
-    fi
-    ;;
-  "all")
-    log "Stopping and removing all systemd services"
-
-    for service in $(systemctl list-units --type=service --state=active "tractstack-go*" --no-legend | awk '{print $1}'); do
-      log "Stopping service: $service"
-      systemctl stop "$service" || true
-    done
-
-    for service in $(systemctl list-unit-files "tractstack-go*" --no-legend | awk '{print $1}'); do
-      if systemctl is-enabled --quiet "$service" 2>/dev/null; then
-        log "Disabling service: $service"
-        systemctl disable "$service" || true
-      fi
-    done
-
-    rm -f /etc/systemd/system/tractstack-go*.service
-    find /etc/systemd/system -name "*tractstack-go*" -type l -delete 2>/dev/null || true
-
-    if systemctl is-active --quiet t8k-build-watcher.path 2>/dev/null; then
-      systemctl stop t8k-build-watcher.path
-    fi
-    if systemctl is-enabled --quiet t8k-build-watcher.path 2>/dev/null; then
-      systemctl disable t8k-build-watcher.path
-    fi
-    if systemctl is-active --quiet t8k-build-watcher.service 2>/dev/null; then
-      systemctl stop t8k-build-watcher.service
-    fi
-    if systemctl is-enabled --quiet t8k-build-watcher.service 2>/dev/null; then
-      systemctl disable t8k-build-watcher.service
-    fi
-    rm -f /etc/systemd/system/t8k-build-watcher.*
-    ;;
-  esac
-
-  systemctl daemon-reload
-}
-
-# Stop and remove PM2 processes
-remove_pm2_processes() {
-  local target="$1"
-  local site_id="${2:-}"
+# Stop the site's frontend and save pm2's list, so it does not come back on reboot.
+remove_pm2_process() {
+  local site="$1"
+  local process_name="astro-${site}"
 
   if ! id "t8k" &>/dev/null; then
     log "User t8k does not exist, skipping PM2 cleanup"
     return 0
   fi
 
-  case "$target" in
-  "main")
-    log "Removing PM2 process: astro-main"
-    if sudo -u t8k pm2 list | grep -q "astro-main" 2>/dev/null; then
-      sudo -u t8k pm2 delete astro-main || true
-    fi
-    ;;
-  "site")
-    log "Removing PM2 process: astro-$site_id"
-    local process_name="astro-${site_id}"
-    if sudo -u t8k pm2 list | grep -q "$process_name" 2>/dev/null; then
-      sudo -u t8k pm2 delete "$process_name" || true
-    fi
-    ;;
-  "all")
-    log "Removing all PM2 processes"
-    sudo -u t8k pm2 kill || true
-
-    # Remove PM2 startup service
-    if command -v pm2 &>/dev/null; then
-      pm2 unstartup systemd || true
-    fi
-    ;;
-  esac
-}
-
-# Remove nginx configuration
-remove_nginx_config() {
-  local target="$1"
-  local site_id="${2:-}"
-
-  case "$target" in
-  "main")
-    log "Removing nginx configuration for main installation"
-    rm -f /etc/nginx/sites-enabled/t8k-default.conf
-    rm -f /etc/nginx/sites-available/t8k-default.conf
-    ;;
-  "site")
-    log "Removing nginx configuration for site: $site_id"
-    rm -f "/etc/nginx/sites-enabled/t8k-${site_id}.conf"
-    rm -f "/etc/nginx/sites-available/t8k-${site_id}.conf"
-    ;;
-  "all")
-    log "Removing all nginx configurations"
-    rm -f /etc/nginx/sites-enabled/t8k-*.conf
-    rm -f /etc/nginx/sites-available/t8k-*.conf
-    ;;
-  esac
-
-  # Test nginx config and reload
-  if nginx -t 2>/dev/null; then
-    systemctl reload nginx
-    log "Nginx configuration reloaded"
+  log "Removing PM2 process: $process_name"
+  if sudo -i -u t8k pm2 delete "$process_name" >/dev/null 2>&1; then
+    log "Deleted PM2 process $process_name"
   else
-    log_error "Nginx configuration test failed after cleanup"
+    log "No PM2 process $process_name"
   fi
+  sudo -i -u t8k pm2 save >/dev/null 2>&1 || log_error "pm2 save failed"
 }
 
-# Update ports configuration
+# Take the site's line out of the ports config. The config as it was is kept in run_dir.
 update_ports_config() {
-  local target="$1"
-  local site_id="${2:-}"
+  local site="$1"
+  local run_dir="$2"
 
   if [[ ! -f "$PORTS_CONFIG_FILE" ]]; then
     log "Ports config file not found, skipping port cleanup"
     return 0
   fi
 
-  case "$target" in
-  "main")
-    log "Removing main port allocation"
-    local temp_file="${PORTS_CONFIG_FILE}.tmp"
-    grep -v "^main=" "$PORTS_CONFIG_FILE" >"$temp_file" || true
-    mv "$temp_file" "$PORTS_CONFIG_FILE"
-    chown t8k:t8k "$PORTS_CONFIG_FILE" 2>/dev/null || true
-    ;;
-  "site")
-    log "Removing port allocation for site: $site_id"
-    local temp_file="${PORTS_CONFIG_FILE}.tmp"
-    grep -v "^${site_id}=" "$PORTS_CONFIG_FILE" >"$temp_file" || true
-    mv "$temp_file" "$PORTS_CONFIG_FILE"
-    chown t8k:t8k "$PORTS_CONFIG_FILE" 2>/dev/null || true
-    ;;
-  "all")
-    log "Removing ports configuration file"
-    rm -f "$PORTS_CONFIG_FILE"
-    return 0
-    ;;
-  esac
+  log "Removing port allocation for site: $site"
+  mkdir -p "$run_dir"
+  cp -p "$PORTS_CONFIG_FILE" "$run_dir/t8k-ports.conf"
+  local temp_file="${PORTS_CONFIG_FILE}.tmp"
+  grep -v "^${site}=" "$PORTS_CONFIG_FILE" >"$temp_file" || true
+  mv "$temp_file" "$PORTS_CONFIG_FILE"
+  chown t8k:t8k "$PORTS_CONFIG_FILE" 2>/dev/null || true
+}
 
-  # Regenerate PM2 ecosystem config if t8k user still exists
-  if id "t8k" &>/dev/null && [[ -f "/home/t8k/etc/pm2/ecosystem.config.js" ]]; then
-    log "Regenerating PM2 ecosystem configuration"
-    sudo -u t8k pm2 startOrReload /home/t8k/etc/pm2/ecosystem.config.js || true
+# Stop and disable the site's Go service. The unit template serves every site and is
+# moved aside only when no site is left (remove_shared_services).
+remove_systemd_service() {
+  local site="$1"
+  local run_dir="$2"
+  local service_name="tractstack-go@${site}.service"
+
+  log "Stopping and disabling $service_name"
+  if systemctl is-active --quiet "$service_name" 2>/dev/null; then
+    systemctl stop "$service_name"
+  fi
+  if systemctl is-enabled --quiet "$service_name" 2>/dev/null; then
+    systemctl disable "$service_name"
+  fi
+  move_aside "$SYSTEMD_DIR/${service_name}.d" "$run_dir/systemd"
+  systemctl daemon-reload
+}
+
+# Move the site's nginx config aside, then check and reload nginx.
+remove_nginx_config() {
+  local site="$1"
+  local run_dir="$2"
+
+  log "Removing nginx configuration for site: $site"
+  move_aside "$NGINX_DIR/sites-enabled/t8k-${site}.conf" "$run_dir/nginx/sites-enabled"
+  move_aside "$NGINX_DIR/sites-available/t8k-${site}.conf" "$run_dir/nginx/sites-available"
+
+  if nginx -t 2>/dev/null; then
+    systemctl reload nginx
+    log "Nginx configuration reloaded"
+  else
+    log_error "Nginx configuration test failed after removing t8k-${site}.conf"
   fi
 }
 
-# Check if any installations remain
-check_remaining_installations() {
-  if [[ ! -f "$PORTS_CONFIG_FILE" ]]; then
-    return 1 # No config file means no installations
-  fi
+# Take one site out of service and move its files to REMOVED_DIR/<site>-<time>/.
+remove_site() {
+  local site="$1"
+  local run_dir="${REMOVED_DIR}/${site}-${RUN_STAMP}"
 
-  if [[ ! -s "$PORTS_CONFIG_FILE" ]]; then
-    return 1 # Empty config file means no installations
-  fi
-
-  return 0 # File exists and has content
+  log "Starting site removal: $site"
+  remove_pm2_process "$site"
+  update_ports_config "$site" "$run_dir"
+  remove_systemd_service "$site" "$run_dir"
+  remove_nginx_config "$site" "$run_dir"
+  move_aside "$T8K_HOME/sites/$site" "$run_dir"
+  echo -e "${GREEN}Site '$site' removed; its files are in $run_dir${RESET}"
 }
 
-# Remove build watcher (only if no installations remain)
-remove_build_watcher_if_empty() {
-  if ! check_remaining_installations; then
-    log "No remaining installations, removing build watcher"
-
-    if systemctl is-active --quiet t8k-build-watcher.path 2>/dev/null; then
-      systemctl stop t8k-build-watcher.path
-    fi
-    if systemctl is-enabled --quiet t8k-build-watcher.path 2>/dev/null; then
-      systemctl disable t8k-build-watcher.path
-    fi
-    if systemctl is-active --quiet t8k-build-watcher.service 2>/dev/null; then
-      systemctl stop t8k-build-watcher.service
-    fi
-    if systemctl is-enabled --quiet t8k-build-watcher.service 2>/dev/null; then
-      systemctl disable t8k-build-watcher.service
-    fi
-
-    rm -f /etc/systemd/system/t8k-build-watcher.*
-    systemctl daemon-reload
-  fi
-}
-
-# Remove t8k user (only for 'all' option)
-remove_t8k_user() {
-  if [[ "$UNINSTALL_TARGET" != "all" ]]; then
+# When no site is left, take the services every site shares out: the build watcher and
+# the Go unit template, moved aside like a site's files.
+remove_shared_services() {
+  local sites
+  read -ra sites <<<"$(read_installed_sites)"
+  if [[ ${#sites[@]} -gt 0 ]]; then
     return 0
   fi
+
+  local shared_dir="${REMOVED_DIR}/shared-${RUN_STAMP}"
+  log "No site is left; removing the shared services"
+
+  local unit
+  for unit in t8k-build-watcher.path t8k-build-watcher.service; do
+    if systemctl is-active --quiet "$unit" 2>/dev/null; then
+      systemctl stop "$unit"
+    fi
+    if systemctl is-enabled --quiet "$unit" 2>/dev/null; then
+      systemctl disable "$unit"
+    fi
+  done
+  move_aside "$SYSTEMD_DIR/t8k-build-watcher.path" "$shared_dir/systemd"
+  move_aside "$SYSTEMD_DIR/t8k-build-watcher.service" "$shared_dir/systemd"
+  move_aside "$SYSTEMD_DIR/tractstack-go@.service" "$shared_dir/systemd"
+  systemctl daemon-reload
+}
+
+# Take every site out, then the shared services and pm2. The t8k user and /home/t8k
+# stay: everything removed is in REMOVED_DIR.
+remove_all() {
+  local sites site
+  read -ra sites <<<"$(read_installed_sites)"
+  for site in "${sites[@]}"; do
+    remove_site "$site"
+  done
+
+  remove_shared_services
 
   if id "t8k" &>/dev/null; then
-    log "Removing t8k user and home directory"
-    userdel -r t8k 2>/dev/null || {
-      log_error "Failed to remove t8k user, attempting force removal"
-      userdel -f t8k 2>/dev/null || true
-    }
-  else
-    log "User t8k does not exist, skipping user removal"
+    log "Stopping PM2"
+    sudo -i -u t8k pm2 kill >/dev/null 2>&1 || true
+    if command -v pm2 &>/dev/null; then
+      pm2 unstartup systemd || true
+    fi
   fi
+
+  echo -e "${GREEN}Every TractStack site is out of service.${RESET}"
+  echo "Removed files are in ${REMOVED_DIR}/."
+  echo "The t8k user and ${T8K_HOME} were left in place; remove them yourself once you no longer need them."
 }
 
 # Validate target exists
 validate_target() {
-  # For 'all' target, always proceed (cleanup any artifacts)
   if [[ "$UNINSTALL_TARGET" == "all" ]]; then
     return 0
   fi
 
-  local sites
+  local sites site
   read -ra sites <<<"$(read_installed_sites)"
-
-  case "$UNINSTALL_TARGET" in
-  "main")
-    local found=false
-    for site in "${sites[@]}"; do
-      if [[ "$site" == "main" ]]; then
-        found=true
-        break
-      fi
-    done
-    if [[ "$found" == false ]]; then
-      echo -e "${RED}Main installation not found${RESET}"
-      exit 1
+  for site in "${sites[@]}"; do
+    if [[ "$site" == "$SITE_ID" ]]; then
+      return 0
     fi
-    ;;
-  "site")
-    local found=false
-    for site in "${sites[@]}"; do
-      if [[ "$site" == "$SITE_ID" ]]; then
-        found=true
-        break
-      fi
-    done
-    if [[ "$found" == false ]]; then
-      echo -e "${RED}Site '$SITE_ID' not found${RESET}"
-      exit 1
-    fi
-    ;;
-  esac
+  done
+  echo -e "${RED}Site '$SITE_ID' is not in $PORTS_CONFIG_FILE${RESET}"
+  exit 1
 }
 
 # Main uninstall function
 perform_uninstall() {
   case "$UNINSTALL_TARGET" in
-  "main")
-    log "Starting main installation removal"
-    remove_pm2_processes "main"
-    update_ports_config "main"
-    remove_systemd_services "main"
-    remove_nginx_config "main"
-    remove_directories "main"
-    remove_build_watcher_if_empty
-    echo -e "${GREEN}Main installation removed successfully${RESET}"
-    ;;
   "site")
-    log "Starting dedicated site removal: $SITE_ID"
-    remove_pm2_processes "site" "$SITE_ID"
-    update_ports_config "site" "$SITE_ID"
-    remove_systemd_services "site" "$SITE_ID"
-    remove_nginx_config "site" "$SITE_ID"
-    remove_directories "site" "$SITE_ID"
-    remove_build_watcher_if_empty
-    echo -e "${GREEN}Site '$SITE_ID' removed successfully${RESET}"
+    remove_site "$SITE_ID"
+    remove_shared_services
     ;;
   "all")
-    log "Starting complete removal of all TractStack installations"
-    remove_pm2_processes "all"
-    update_ports_config "all"
-    remove_systemd_services "all"
-    remove_nginx_config "all"
-    remove_directories "all"
-    remove_t8k_user
-    echo -e "${GREEN}All TractStack installations removed successfully${RESET}"
+    remove_all
     ;;
   esac
 }
@@ -634,8 +436,8 @@ main() {
     show_header
     check_root
     choose_uninstall_target
-    confirm_uninstall
     validate_target
+    confirm_uninstall
     perform_uninstall
   else
     # CLI mode
@@ -661,5 +463,7 @@ main() {
   log "TractStack uninstall completed"
 }
 
-# Run main function
-main "$@"
+# Run main only when executed, so tests can source the functions.
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi

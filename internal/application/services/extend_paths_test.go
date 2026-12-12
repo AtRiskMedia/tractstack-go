@@ -7,29 +7,26 @@ import (
 	"testing"
 )
 
-func TestPublishTarget_Main(t *testing.T) {
-	backend := "/home/t8k/t8k-go-server/"
-	got, ok := PublishTargetFromBackend(backend)
-	if !ok {
-		t.Fatalf("expected publish target for %s", backend)
-	}
-	if got.Type != "main" || got.Site != "" {
-		t.Fatalf("got %+v, want type=main", got)
-	}
-	if InstallBase(backend) != "/home/t8k" {
-		t.Fatalf("InstallBase = %q, want /home/t8k", InstallBase(backend))
+// Every install is a site under <T8KHome>/sites, the multi-tenant one as site default.
+func TestPublishTarget_Site(t *testing.T) {
+	for _, id := range []string{"sneaky-psg1", "default"} {
+		backend := "/home/t8k/sites/" + id + "/t8k-go-server/"
+		got, ok := PublishTargetFromBackend(backend)
+		if !ok {
+			t.Fatalf("expected publish target for %s", backend)
+		}
+		if got.Site != id {
+			t.Fatalf("got %+v, want site=%s", got, id)
+		}
 	}
 }
 
-func TestPublishTarget_Dedicated(t *testing.T) {
-	id := "sneaky-psg1"
-	backend := "/home/t8k/sites/" + id + "/t8k-go-server/"
-	got, ok := PublishTargetFromBackend(backend)
-	if !ok {
-		t.Fatalf("expected publish target for %s", backend)
-	}
-	if got.Type != "dedicated" || got.Site != id {
-		t.Fatalf("got %+v, want dedicated,site=%s", got, id)
+// An install kept directly in <T8KHome> (the layout before sites/default) is not
+// a site, so it gets no publish target.
+func TestPublishTarget_None_HostRoot(t *testing.T) {
+	backend := "/home/t8k/t8k-go-server/"
+	if got, ok := PublishTargetFromBackend(backend); ok {
+		t.Fatalf("expected none for %s, got %+v", backend, got)
 	}
 }
 
@@ -53,11 +50,11 @@ func TestPublishTarget_DedicatedInvalidSiteID(t *testing.T) {
 }
 
 func TestSourceRootAndAssetRoot(t *testing.T) {
-	backend := "/home/t8k/t8k-go-server/"
-	if got := SourceRoot(backend); got != "/home/t8k/src/my-tractstack" {
+	backend := "/home/t8k/sites/default/t8k-go-server/"
+	if got := SourceRoot(backend); got != "/home/t8k/sites/default/src/my-tractstack" {
 		t.Fatalf("SourceRoot = %q", got)
 	}
-	if got := AssetRoot(backend, "default"); got != "/home/t8k/t8k-go-server/config/default/custom" {
+	if got := AssetRoot(backend, "default"); got != "/home/t8k/sites/default/t8k-go-server/config/default/custom" {
 		t.Fatalf("AssetRoot = %q", got)
 	}
 }
@@ -65,9 +62,9 @@ func TestSourceRootAndAssetRoot(t *testing.T) {
 // Each install keeps its jobs in its own tree, and never in the watched state folder.
 func TestJobsDir_PerInstall(t *testing.T) {
 	for backend, want := range map[string]string{
-		"/home/t8k/t8k-go-server/":           "/home/t8k/jobs",
-		"/home/t8k/sites/abc/t8k-go-server/": "/home/t8k/sites/abc/jobs",
-		"/home/t8k/sites/abc/t8k-go-server":  "/home/t8k/sites/abc/jobs",
+		"/home/t8k/sites/default/t8k-go-server/": "/home/t8k/sites/default/jobs",
+		"/home/t8k/sites/abc/t8k-go-server/":     "/home/t8k/sites/abc/jobs",
+		"/home/t8k/sites/abc/t8k-go-server":      "/home/t8k/sites/abc/jobs",
 	} {
 		got := JobsDir(backend)
 		if got != want {

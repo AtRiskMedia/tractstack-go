@@ -132,21 +132,34 @@ ask_domain() {
   DOMAIN="$domain"
 }
 
+# Every install lives in /home/t8k/sites/<site>. A prod or multi install is the site
+# "default"; a dedicated site takes any other id that Go and the concierge accept.
+valid_dedicated_site_id() {
+  [[ "$1" =~ ^[a-z0-9-]{3,12}$ ]] && [[ "$1" != "default" ]]
+}
+
+SITE_ID_RULE="3-12 lowercase letters, digits or '-'; 'default' is reserved"
+
 # Ask for dedicated site info
 ask_dedicated_info() {
   echo
-  read -p "Enter site ID (3-12 lowercase chars): " site_id </dev/tty
-  if [[ -z "$site_id" ]] || [[ ! "$site_id" =~ ^[a-z0-9-]{3,12}$ ]]; then
-    echo -e "${RED}Invalid site ID format${RESET}"
-    ask_dedicated_info
-  fi
+  local site_id domain
+  while true; do
+    read -p "Enter site ID (${SITE_ID_RULE}): " site_id </dev/tty
+    if valid_dedicated_site_id "$site_id"; then
+      break
+    fi
+    echo -e "${RED}Invalid site ID${RESET}"
+  done
   SITE_ID="$site_id"
 
-  read -p "Enter your domain (e.g., atriskmedia.com): " domain </dev/tty
-  if [[ -z "$domain" ]]; then
+  while true; do
+    read -p "Enter your domain (e.g., atriskmedia.com): " domain </dev/tty
+    if [[ -n "$domain" ]]; then
+      break
+    fi
     echo -e "${RED}Domain is required${RESET}"
-    ask_dedicated_info
-  fi
+  done
   DOMAIN="$domain"
 }
 
@@ -174,6 +187,11 @@ parse_cli_args() {
       INSTALL_TYPE="dedicated"
       if [[ -z "${2:-}" ]] || [[ "$2" =~ ^-- ]]; then
         echo -e "${RED}--dedicated requires site ID${RESET}"
+        cleanup_lock
+        exit 1
+      fi
+      if ! valid_dedicated_site_id "$2"; then
+        echo -e "${RED}Invalid site ID '$2' (${SITE_ID_RULE})${RESET}"
         cleanup_lock
         exit 1
       fi
@@ -229,9 +247,9 @@ show_usage() {
   echo
   echo "Options:"
   echo "  --quick                    Quick development setup"
-  echo "  --prod                     Production single-tenant"
-  echo "  --multi                    Production multi-tenant"
-  echo "  --dedicated <tenant-id>    Dedicated tenant instance"
+  echo "  --prod                     Production single-tenant (site 'default')"
+  echo "  --multi                    Production multi-tenant (site 'default')"
+  echo "  --dedicated <site-id>      Dedicated site"
   echo "  --domain <domain>          Base domain (required for production)"
   echo "  --challenge <domain>   Custom domain for DNS challenge"
   echo "  --non-interactive          Fail if manual verification needed"
@@ -241,29 +259,26 @@ show_usage() {
   echo "  $0 --quick"
   echo "  $0 --prod --domain=tractstack.com"
   echo "  $0 --multi --domain=tractstack.com"
-  echo "  $0 --dedicated mytenant --domain=tractstack.com"
+  echo "  $0 --dedicated mysite --domain=tractstack.com"
 }
 
 # Check if TractStack is already installed
 check_existing_installation() {
-  case "${INSTALL_TYPE}" in
-  "prod" | "multi")
-    if [[ -d "/home/t8k/t8k-go-server" ]]; then
-      echo -e "${RED}❌ TractStack already installed at /home/t8k/${RESET}"
-      echo "Cannot install main/multi instance over existing installation."
-      cleanup_lock
-      exit 1
-    fi
-    ;;
-  "dedicated")
-    if [[ -d "/home/t8k/sites/${SITE_ID}" ]]; then
-      echo -e "${RED}❌ Site '${SITE_ID}' already exists at /home/t8k/sites/${SITE_ID}/${RESET}"
-      echo "Cannot install over existing dedicated site."
-      cleanup_lock
-      exit 1
-    fi
-    ;;
-  esac
+  if [[ -d "/home/t8k/sites/${SITE_ID}" ]]; then
+    echo -e "${RED}❌ Site '${SITE_ID}' already exists at /home/t8k/sites/${SITE_ID}/${RESET}"
+    echo "Cannot install over an existing site."
+    cleanup_lock
+    exit 1
+  fi
+
+  # A prod or multi install made before every install moved to sites/<site> lives in
+  # /home/t8k itself, and its nginx site has the same name as site default's.
+  if [[ "${SITE_ID}" == "default" ]] && sudo test -d "/home/t8k/t8k-go-server"; then
+    echo -e "${RED}❌ An older prod or multi install exists in /home/t8k${RESET}"
+    echo "Remove it before installing site 'default'."
+    cleanup_lock
+    exit 1
+  fi
 }
 
 # Allocate ports
@@ -290,12 +305,7 @@ allocate_ports() {
     fi
   done <<<"$ports_content"
 
-  local current_site_id
-  if [[ "${INSTALL_TYPE}" == "dedicated" ]]; then
-    current_site_id="$SITE_ID"
-  else
-    current_site_id="main"
-  fi
+  local current_site_id="$SITE_ID"
 
   local existing_go_port=""
   local existing_astro_port=""
@@ -348,45 +358,20 @@ allocate_ports() {
 setup_directories() {
   echo -e "${BLUE}Setting up directories...${RESET}"
 
-  case "${INSTALL_TYPE}" in
-  "prod" | "multi")
-    sudo -u t8k mkdir -p /home/t8k/{src,t8k-go-server,etc/letsencrypt,state,jobs,bin}
-    sudo -u t8k mkdir -p /home/t8k/etc/pm2
+  sudo -u t8k mkdir -p "/home/t8k/sites/${SITE_ID}"/{src,t8k-go-server,bin,jobs}
+  sudo -u t8k mkdir -p /home/t8k/{etc/letsencrypt,etc/pm2,log/letsencrypt,state}
 
-    sudo mkdir -p /home/t8k/scripts
-    sudo chown root:root /home/t8k/scripts
-    sudo chmod 755 /home/t8k/scripts
+  sudo mkdir -p /home/t8k/scripts
+  sudo chown root:root /home/t8k/scripts
+  sudo chmod 755 /home/t8k/scripts
 
-    echo -e "${GREEN}✅ Production directories created at /home/t8k/${RESET}"
-    ;;
-  "dedicated")
-    sudo -u t8k mkdir -p "/home/t8k/sites/${SITE_ID}"/{src,t8k-go-server,bin,jobs}
-    sudo -u t8k mkdir -p /home/t8k/{etc/letsencrypt,log/letsencrypt,state,jobs}
-    sudo -u t8k mkdir -p /home/t8k/etc/pm2
-
-    sudo mkdir -p /home/t8k/scripts
-    sudo chown root:root /home/t8k/scripts
-    sudo chmod 755 /home/t8k/scripts
-
-    echo -e "${GREEN}✅ Dedicated site directories created at /home/t8k/sites/${SITE_ID}/${RESET}"
-    ;;
-  *)
-    echo -e "${RED}❌ Unknown install type: ${INSTALL_TYPE}${RESET}"
-    cleanup_lock
-    exit 1
-    ;;
-  esac
+  echo -e "${GREEN}✅ Site directories created at /home/t8k/sites/${SITE_ID}/${RESET}"
 }
 
 deploy_go_backend() {
   echo -e "${BLUE}Deploying Go backend...${RESET}"
 
-  local base_dir
-  if [[ "${INSTALL_TYPE}" == "dedicated" ]]; then
-    base_dir="/home/t8k/sites/${SITE_ID}"
-  else
-    base_dir="/home/t8k"
-  fi
+  local base_dir="/home/t8k/sites/${SITE_ID}"
   local src_dir="${base_dir}/src"
   local bin_dir="${base_dir}/bin"
   local data_dir="${base_dir}/t8k-go-server"
@@ -396,9 +381,13 @@ deploy_go_backend() {
     echo -e "${YELLOW}Source exists. Pulling latest changes...${RESET}"
     sudo -i -u t8k bash -c "cd '${src_dir}/tractstack-go' && git pull"
   else
-    # Clean incomplete downloads if any
-    if sudo test -d "${src_dir}/tractstack-go"; then
-      sudo rm -rf "${src_dir}/tractstack-go"
+    # A folder without .git is an incomplete download or something else: the installer
+    # never deletes it, so it stops and leaves the folder for the sysop.
+    if sudo test -e "${src_dir}/tractstack-go"; then
+      echo -e "${RED}❌ ${src_dir}/tractstack-go exists but is not a git checkout${RESET}"
+      echo "Move it out of the way, then run the installer again."
+      cleanup_lock
+      exit 1
     fi
     sudo -i -u t8k git clone https://github.com/AtRiskMedia/tractstack-go.git "${src_dir}/tractstack-go"
   fi
@@ -452,13 +441,8 @@ EOF
 deploy_astro_frontend() {
   echo -e "${BLUE}Deploying Astro frontend...${RESET}"
 
-  local base_dir
+  local base_dir="/home/t8k/sites/${SITE_ID}"
   local tenant_id="default"
-  if [[ "${INSTALL_TYPE}" == "dedicated" ]]; then
-    base_dir="/home/t8k/sites/${SITE_ID}"
-  else
-    base_dir="/home/t8k"
-  fi
   local src_dir="${base_dir}/src"
   local data_dir="${base_dir}/t8k-go-server"
 
@@ -795,26 +779,16 @@ configure_nginx() {
     sudo systemctl enable nginx
   fi
 
-  local config_name
-  if [[ "${INSTALL_TYPE}" == "dedicated" ]]; then
-    config_name="t8k-${SITE_ID}"
-  else
-    config_name="t8k-default"
-  fi
+  local config_name="t8k-${SITE_ID}"
 
   sudo mkdir -p /etc/nginx/sites-available /etc/nginx/sites-enabled
   local config_file="/etc/nginx/sites-available/${config_name}.conf"
 
   # Uploaded SVG (and HTML in /custom/) is served with CSP sandbox, so it cannot run
   # script on the site origin. nginx refuses a variable defined by two map blocks, and
-  # one host can carry a main install and dedicated sites, so the name is per install;
-  # nginx variable names cannot contain "-", which site ids may.
-  local csp_var
-  if [[ "${INSTALL_TYPE}" == "dedicated" ]]; then
-    csp_var="t8k_${SITE_ID//-/_}_upload_csp"
-  else
-    csp_var="t8k_default_upload_csp"
-  fi
+  # one host carries several sites, so the name is per site; nginx variable names
+  # cannot contain "-", which site ids may.
+  local csp_var="t8k_${SITE_ID//-/_}_upload_csp"
   local csp_map
   csp_map=$(
     cat <<EOF
@@ -826,11 +800,31 @@ map \$uri \$${csp_var} {
 EOF
   )
 
+  # Every site serves its media and custom files from its own data folder. A multi-tenant
+  # site also answers for each subdomain, and serves each tenant's files from that
+  # tenant's folder; the bare domain is tenant default.
+  local data_dir="/home/t8k/sites/${SITE_ID}/t8k-go-server"
+  local server_names="${DOMAIN}"
+  local media_location="        alias ${data_dir}/config/default/media/;"
+  local custom_location="        alias ${data_dir}/config/default/custom/;"
+  if [[ "${INSTALL_TYPE}" == "multi" ]]; then
+    local tenant_select
+    tenant_select=$(
+      cat <<EOF
+        set \$tenant_dir "default";
+        if (\$host ~* ^([^.]+)\\.${DOMAIN//./\\.}\$) {
+            set \$tenant_dir \$1;
+        }
+EOF
+    )
+    server_names="${DOMAIN} *.${DOMAIN}"
+    media_location="${tenant_select}"$'\n'"        alias ${data_dir}/config/\$tenant_dir/media/;"
+    custom_location="${tenant_select}"$'\n'"        alias ${data_dir}/config/\$tenant_dir/custom/;"
+  fi
+
   local nginx_config
-  case "${INSTALL_TYPE}" in
-  "prod")
-    nginx_config=$(
-      cat <<EOF
+  nginx_config=$(
+    cat <<EOF
 ${csp_map}
 
 server {
@@ -849,13 +843,13 @@ server {
 
 server {
     listen 80;
-    server_name ${DOMAIN};
+    server_name ${server_names};
     return 301 https://\$host\$request_uri;
 }
 
 server {
     listen 443 ssl http2;
-    server_name ${DOMAIN};
+    server_name ${server_names};
     ssl_certificate /home/t8k/etc/letsencrypt/live/${DOMAIN}/fullchain.pem;
     ssl_certificate_key /home/t8k/etc/letsencrypt/live/${DOMAIN}/privkey.pem;
     
@@ -869,7 +863,7 @@ server {
     }
     
     location /media/ {
-        alias /home/t8k/t8k-go-server/config/default/media/;
+${media_location}
         expires 30d;
         add_header Cache-Control "public, immutable";
         add_header X-Content-Type-Options nosniff always;
@@ -877,7 +871,7 @@ server {
     }
 
     location /custom/ {
-        alias /home/t8k/t8k-go-server/config/default/custom/;
+${custom_location}
         etag on;
         include mime.types;
         types { application/wasm wasm; }
@@ -887,144 +881,7 @@ server {
     }
 }
 EOF
-    )
-    ;;
-  "multi")
-    nginx_config=$(
-      cat <<EOF
-${csp_map}
-
-server {
-    listen 80;
-    server_name www.${DOMAIN};
-    return 301 https://${DOMAIN}\$request_uri;
-}
-
-server {
-    listen 443 ssl http2;
-    server_name www.${DOMAIN};
-    ssl_certificate /home/t8k/etc/letsencrypt/live/${DOMAIN}/fullchain.pem;
-    ssl_certificate_key /home/t8k/etc/letsencrypt/live/${DOMAIN}/privkey.pem;
-    return 301 https://${DOMAIN}\$request_uri;
-}
-
-server {
-    listen 80;
-    server_name ${DOMAIN} *.${DOMAIN};
-    return 301 https://\$host\$request_uri;
-}
-
-server {
-    listen 443 ssl http2;
-    server_name ${DOMAIN} *.${DOMAIN};
-    ssl_certificate /home/t8k/etc/letsencrypt/live/${DOMAIN}/fullchain.pem;
-    ssl_certificate_key /home/t8k/etc/letsencrypt/live/${DOMAIN}/privkey.pem;
-    
-    location / {
-        proxy_pass http://127.0.0.1:${ALLOCATED_ASTRO_PORT};
-        proxy_set_header Host \$host;
-        proxy_set_header X-Real-IP \$remote_addr;
-        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto \$scheme;
-        client_max_body_size 10m;
-    }
-    
-    location /media/ {
-        set \$tenant_dir "default";
-        if (\$host ~* ^([^.]+)\\.${DOMAIN//./\\.}\$) {
-            set \$tenant_dir \$1;
-        }
-        alias /home/t8k/t8k-go-server/config/\$tenant_dir/media/;
-        expires 30d;
-        add_header Cache-Control "public, immutable";
-        add_header X-Content-Type-Options nosniff always;
-        add_header Content-Security-Policy \$${csp_var} always;
-    }
-
-    location /custom/ {
-        set \$tenant_dir "default";
-        if (\$host ~* ^([^.]+)\\.${DOMAIN//./\\.}\$) {
-            set \$tenant_dir \$1;
-        }
-        alias /home/t8k/t8k-go-server/config/\$tenant_dir/custom/;
-        etag on;
-        include mime.types;
-        types { application/wasm wasm; }
-        add_header Cache-Control "no-cache";
-        add_header X-Content-Type-Options nosniff always;
-        add_header Content-Security-Policy \$${csp_var} always;
-    }
-}
-EOF
-    )
-    ;;
-  "dedicated")
-    nginx_config=$(
-      cat <<EOF
-${csp_map}
-
-server {
-    listen 80;
-    server_name www.${DOMAIN};
-    return 301 https://${DOMAIN}\$request_uri;
-}
-
-server {
-    listen 443 ssl http2;
-    server_name www.${DOMAIN};
-    ssl_certificate /home/t8k/etc/letsencrypt/live/${DOMAIN}/fullchain.pem;
-    ssl_certificate_key /home/t8k/etc/letsencrypt/live/${DOMAIN}/privkey.pem;
-    return 301 https://${DOMAIN}\$request_uri;
-}
-
-server {
-    listen 80;
-    server_name ${DOMAIN};
-    return 301 https://\$host\$request_uri;
-}
-
-server {
-    listen 443 ssl http2;
-    server_name ${DOMAIN};
-    ssl_certificate /home/t8k/etc/letsencrypt/live/${DOMAIN}/fullchain.pem;
-    ssl_certificate_key /home/t8k/etc/letsencrypt/live/${DOMAIN}/privkey.pem;
-    
-    location / {
-        proxy_pass http://127.0.0.1:${ALLOCATED_ASTRO_PORT};
-        proxy_set_header Host \$host;
-        proxy_set_header X-Real-IP \$remote_addr;
-        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto \$scheme;
-        client_max_body_size 10m;
-    }
-    
-    location /media/ {
-        alias /home/t8k/sites/${SITE_ID}/t8k-go-server/config/default/media/;
-        expires 30d;
-        add_header Cache-Control "public, immutable";
-        add_header X-Content-Type-Options nosniff always;
-        add_header Content-Security-Policy \$${csp_var} always;
-    }
-
-    location /custom/ {
-        alias /home/t8k/sites/${SITE_ID}/t8k-go-server/config/default/custom/;
-        etag on;
-        include mime.types;
-        types { application/wasm wasm; }
-        add_header Cache-Control "no-cache";
-        add_header X-Content-Type-Options nosniff always;
-        add_header Content-Security-Policy \$${csp_var} always;
-    }
-}
-EOF
-    )
-    ;;
-  *)
-    echo -e "${RED}⛌ Unknown install type: ${INSTALL_TYPE}${RESET}"
-    cleanup_lock
-    exit 1
-    ;;
-  esac
+  )
 
   echo "$nginx_config" | sudo tee "$config_file" >/dev/null
   echo -e "${BLUE}Creating nginx site configuration: ${config_name}.conf${RESET}"
@@ -1043,53 +900,14 @@ EOF
 configure_systemd_services() {
   echo -e "${BLUE}Configuring systemd services...${RESET}"
 
-  local service_name
-  local service_file
-  local binary_path
-  local working_dir
-  local data_dir
+  # One unit template serves every site. Go reads the rest of its settings, including
+  # ENABLE_MULTI_TENANT for a multi-tenant site, from the .env in its working directory
+  # (written by deploy_go_backend).
+  local service_name="tractstack-go@${SITE_ID}"
+  local service_file="/etc/systemd/system/tractstack-go@.service"
   local service_content
-
-  case "${INSTALL_TYPE}" in
-  "prod" | "multi")
-    service_name="tractstack-go"
-    service_file="/etc/systemd/system/${service_name}.service"
-    binary_path="/home/t8k/bin/tractstack-go"
-    working_dir="/home/t8k/src/tractstack-go"
-    data_dir="/home/t8k/t8k-go-server"
-    env_multi=""
-    if [[ "${INSTALL_TYPE}" == "multi" ]]; then
-      env_multi="Environment=ENABLE_MULTI_TENANT=true"
-    fi
-    service_content=$(
-      cat <<EOF
-[Unit]
-Description=TractStack Go Backend
-After=network.target
-[Service]
-Type=simple
-User=t8k
-Group=t8k
-WorkingDirectory=${working_dir}
-Environment=GO_BACKEND_PATH=${data_dir}/
-Environment=GIN_MODE=release
-${env_multi}
-ExecStart=${binary_path}
-Restart=always
-[Install]
-WantedBy=multi-user.target
-EOF
-    )
-    ;;
-  "dedicated")
-    service_name="tractstack-go@${SITE_ID}"
-    # Use a template file for dedicated instances
-    service_file="/etc/systemd/system/tractstack-go@.service"
-    binary_path="/home/t8k/sites/%i/bin/tractstack-go"
-    working_dir="/home/t8k/sites/%i/src/tractstack-go"
-    data_dir="/home/t8k/sites/%i/t8k-go-server"
-    service_content=$(
-      cat <<EOF
+  service_content=$(
+    cat <<EOF
 [Unit]
 Description=TractStack Go Backend (Site: %i)
 After=network.target
@@ -1097,22 +915,15 @@ After=network.target
 Type=simple
 User=t8k
 Group=t8k
-WorkingDirectory=${working_dir}
-Environment=GO_BACKEND_PATH=${data_dir}/
+WorkingDirectory=/home/t8k/sites/%i/src/tractstack-go
+Environment=GO_BACKEND_PATH=/home/t8k/sites/%i/t8k-go-server/
 Environment=GIN_MODE=release
-ExecStart=${binary_path}
+ExecStart=/home/t8k/sites/%i/bin/tractstack-go
 Restart=always
 [Install]
 WantedBy=multi-user.target
 EOF
-    )
-    ;;
-  *)
-    echo -e "${RED}⛌ Unknown install type: ${INSTALL_TYPE}${RESET}"
-    cleanup_lock
-    exit 1
-    ;;
-  esac
+  )
 
   echo -e "${BLUE}Creating systemd service: ${service_name}${RESET}"
   echo "$service_content" | sudo tee "$service_file" >/dev/null
@@ -1192,7 +1003,7 @@ if (fs.existsSync(portsFile)) {
     if (!line.includes('=')) return;
     const [siteId, ports] = line.split('=');
     const [, astroPort] = ports.split(',');
-    const appPath = (siteId === 'main') ? '/home/t8k/src/my-tractstack' : `/home/t8k/sites/${siteId}/src/my-tractstack`;
+    const appPath = `/home/t8k/sites/${siteId}/src/my-tractstack`;
     const appName = `astro-${siteId}`;
     if (fs.existsSync(path.join(appPath, 'dist/server/entry.mjs'))) {
       apps.push({ name: appName, script: 'dist/server/entry.mjs', cwd: appPath, env: { NODE_ENV: 'production', PORT: astroPort, HOST: '127.0.0.1' } });
@@ -1305,8 +1116,11 @@ EOF
 # Production install orchestration
 production_install() {
   echo -e "${BLUE}Starting TractStack production installation...${RESET}"
+  if [[ "${INSTALL_TYPE}" == "prod" || "${INSTALL_TYPE}" == "multi" ]]; then
+    SITE_ID="default"
+  fi
   echo -e "Type: ${WHITE}${INSTALL_TYPE}${RESET}, Domain: ${WHITE}${DOMAIN}${RESET}"
-  [[ "${INSTALL_TYPE}" == "dedicated" ]] && echo -e "Site ID: ${WHITE}${SITE_ID}${RESET}"
+  echo -e "Site ID: ${WHITE}${SITE_ID}${RESET}"
 
   check_existing_installation
 
@@ -1379,12 +1193,7 @@ check_production_prerequisites() {
 extract_initial_whitelist() {
   echo -e "${BLUE}Extracting Tailwind whitelist from built assets...${RESET}"
 
-  local base_dir
-  if [[ "${INSTALL_TYPE}" == "dedicated" ]]; then
-    base_dir="/home/t8k/sites/${SITE_ID}"
-  else
-    base_dir="/home/t8k"
-  fi
+  local base_dir="/home/t8k/sites/${SITE_ID}"
 
   local astro_dist_dir="${base_dir}/src/my-tractstack/dist"
   local whitelist_output="${base_dir}/t8k-go-server/config/default/tailwindWhitelist.json"
@@ -1496,7 +1305,7 @@ main() {
       echo -e "${BLUE}Choose production installation type:${RESET}"
       echo "1) Production single-tenant"
       echo "2) Production multi-tenant"
-      echo "3) Dedicated tenant"
+      echo "3) Dedicated site"
       read -p "Enter choice [1-3]: " prod_choice </dev/tty
 
       case $prod_choice in

@@ -55,7 +55,6 @@ type RebuildJob struct {
 	StartedAt  string  `json:"startedAt,omitempty"`
 	BuiltAt    string  `json:"builtAt,omitempty"`
 	ReloadedAt string  `json:"reloadedAt,omitempty"`
-	Type       string  `json:"type,omitempty"`
 	Site       *string `json:"site,omitempty"`
 	Log        string  `json:"log,omitempty"`
 	Message    string  `json:"message,omitempty"`
@@ -239,18 +238,8 @@ func (s *ExtendRebuildService) QueueRebuild(tenantID string) (string, error) {
 	if !ok {
 		return "", ErrRebuildUnavailable
 	}
-	var csvLine func(jobID string) string
-	switch target.Type {
-	case "main":
-		csvLine = func(jobID string) string {
-			return fmt.Sprintf("type=main,command=rebuild-frontend,job=%s\n", jobID)
-		}
-	case "dedicated":
-		csvLine = func(jobID string) string {
-			return fmt.Sprintf("type=dedicated,site=%s,command=rebuild-frontend,job=%s\n", target.Site, jobID)
-		}
-	default:
-		return "", ErrRebuildUnavailable
+	csvLine := func(jobID string) string {
+		return fmt.Sprintf("site=%s,command=rebuild-frontend,job=%s\n", target.Site, jobID)
 	}
 
 	rebuildMu.Lock()

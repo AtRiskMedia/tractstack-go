@@ -23,7 +23,7 @@ func stampBuild(t *testing.T, after string) (h *conciergeHost, out, stamp string
 	h.write("sites/abc/t8k-go-server/config/default/.keep", "")
 	h.write(stampPath, previousStamp)
 	h.write("sites/abc/jobs/JOB1.json", `{"status":"queued","jobId":"JOB1"}`)
-	h.write("state/build-JOB1.csv", "type=dedicated,site=abc,command=rebuild-frontend,job=JOB1\n")
+	h.write("state/build-JOB1.csv", "site=abc,command=rebuild-frontend,job=JOB1\n")
 	h.standIn("pnpm", `
 mkdir -p "$3/server"
 cp src/generated/buildStamp.ts "$3/server/stamp"

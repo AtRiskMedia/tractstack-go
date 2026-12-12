@@ -1,8 +1,8 @@
 #!/bin/bash
 
 # TractStack Upgrade
-# Lists every production install under /home/t8k (the ones etc/t8k-ports.conf holds),
-# with what its frontend and backend are behind. For the install chosen by number, or
+# Lists every production install under /home/t8k (the sites etc/t8k-ports.conf holds,
+# each in sites/<site>), with what its frontend and backend are behind. For the install chosen by number, or
 # all of them with *, it moves every package of my-tractstack to its latest release
 # (pnpm update --latest, then pnpm install) and queues a build. The concierge then
 # pulls and builds tractstack-go, builds the frontend and restarts the install.
@@ -31,38 +31,20 @@ log_error() {
   echo "[$(date '+%Y-%m-%d %H:%M:%S')] ERROR: $*" >&2
 }
 
-# The source directory of an install: the main install's, or a dedicated site's.
+# The source directory of a site's install.
 src_dir_for() {
-  if [[ "$1" == "main" ]]; then
-    echo "$T8K_HOME/src"
-  else
-    echo "$T8K_HOME/sites/$1/src"
-  fi
+  echo "$T8K_HOME/sites/$1/src"
 }
 
-# The build trigger line the concierge reads for an install.
-trigger_line_for() {
-  if [[ "$1" == "main" ]]; then
-    echo "type=main,command=build"
-  else
-    echo "type=dedicated,site=$1,command=build"
-  fi
-}
-
-# Every install in the ports config, the main one first, as t8k-uninstall.sh reads it.
+# Every site in the ports config, in its order.
 read_installed_sites() {
   local site_id port_pair
-  local main_site=() other_sites=()
+  SITES=()
   while IFS="=" read -r site_id port_pair; do
-    if [[ -n "$site_id" ]] && [[ "$site_id" =~ ^[a-zA-Z0-9_-]+$ ]]; then
-      if [[ "$site_id" == "main" ]]; then
-        main_site=("main")
-      else
-        other_sites+=("$site_id")
-      fi
+    if [[ -n "$site_id" ]] && [[ "$site_id" =~ ^[a-z0-9-]{3,12}$ ]]; then
+      SITES+=("$site_id")
     fi
   done <"$PORTS_CONFIG_FILE"
-  SITES=("${main_site[@]}" "${other_sites[@]}")
 }
 
 concierge_running() {
@@ -159,7 +141,7 @@ upgrade_frontend() {
 queue_build() {
   local site="$1"
   local staged="$RUN_DIR/$site.build.csv"
-  trigger_line_for "$site" >"$staged"
+  echo "site=$site,command=build" >"$staged"
   mv "$staged" "$STATE_DIR/build-$(date +%s%N).csv"
   log "$site: build queued"
 }

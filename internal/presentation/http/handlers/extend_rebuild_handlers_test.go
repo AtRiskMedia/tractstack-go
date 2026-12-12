@@ -13,24 +13,31 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// publishHost points the services at a temp host tree whose main install can rebuild,
-// and returns the host folder.
+// publishHost points the services at a temp host tree whose site default can rebuild,
+// and returns that site's folder.
 func publishHost(t *testing.T) string {
 	t.Helper()
 	home := t.TempDir()
-	for _, dir := range []string{"state", "log", "jobs", "t8k-go-server/config/default", "src/my-tractstack/src/custom"} {
-		if err := os.MkdirAll(filepath.Join(home, dir), 0o755); err != nil {
+	base := filepath.Join(home, "sites", "default")
+	for _, dir := range []string{
+		filepath.Join(home, "state"),
+		filepath.Join(home, "log"),
+		filepath.Join(base, "jobs"),
+		filepath.Join(base, "t8k-go-server", "config", "default"),
+		filepath.Join(base, "src", "my-tractstack", "src", "custom"),
+	} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
 	prevHome, prevBackend := services.T8KHome, config.BackendPath
 	services.T8KHome = home
-	config.BackendPath = filepath.Join(home, "t8k-go-server") + "/"
+	config.BackendPath = filepath.Join(base, "t8k-go-server") + "/"
 	t.Cleanup(func() { services.T8KHome, config.BackendPath = prevHome, prevBackend })
 	if !services.PublishEnabled(config.BackendPath) {
 		t.Fatal("setup: rebuilds are not available on the test host")
 	}
-	return home
+	return base
 }
 
 func writeFile(t *testing.T, path, content string) {
@@ -47,8 +54,8 @@ func writeFile(t *testing.T, path, content string) {
 // latest rebuild job.
 func TestGeneralHealth_NoFrontendBuild(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	home := publishHost(t)
-	writeFile(t, filepath.Join(home, "jobs", "latest.json"), `{"status":"succeeded","jobId":"JOB1","builtAt":"2026-12-01T10:00:03Z"}`)
+	base := publishHost(t)
+	writeFile(t, filepath.Join(base, "jobs", "latest.json"), `{"status":"succeeded","jobId":"JOB1","builtAt":"2026-12-01T10:00:03Z"}`)
 
 	handlers := NewDBHandlers(nil, quietLogger(t), nil)
 	tenantCtx := &tenant.Context{TenantID: "default", Status: "active", Config: &tenant.Config{TenantID: "default"}}
@@ -77,8 +84,8 @@ func TestGeneralHealth_NoFrontendBuild(t *testing.T) {
 // build time stored with the point and no status word.
 func TestGetSitePoints_SettlesAndUsesStoredBuildTime(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	home := publishHost(t)
-	writeFile(t, filepath.Join(home, "src", "my-tractstack", "src", "custom", "Keep.astro"), "keep")
+	base := publishHost(t)
+	writeFile(t, filepath.Join(base, "src", "my-tractstack", "src", "custom", "Keep.astro"), "keep")
 	logger := quietLogger(t)
 	history := services.NewExtendHistoryService(logger)
 	rebuild := services.NewExtendRebuildService(logger)
@@ -93,7 +100,7 @@ func TestGetSitePoints_SettlesAndUsesStoredBuildTime(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The concierge's final record: only its own fields.
-	writeFile(t, filepath.Join(home, "jobs", jobID+".json"), `{"status":"succeeded","jobId":"`+jobID+`","startedAt":"2026-12-01T10:00:00Z","builtAt":"2026-12-01T10:00:03Z"}`)
+	writeFile(t, filepath.Join(base, "jobs", jobID+".json"), `{"status":"succeeded","jobId":"`+jobID+`","startedAt":"2026-12-01T10:00:00Z","builtAt":"2026-12-01T10:00:03Z"}`)
 
 	recorder := serve(router, http.MethodGet, "/extend/history/site", "")
 	if recorder.Code != http.StatusOK {
@@ -116,7 +123,7 @@ func TestGetSitePoints_SettlesAndUsesStoredBuildTime(t *testing.T) {
 	}
 
 	// The build time is the point's own: it survives the job file.
-	if err := os.Remove(filepath.Join(home, "jobs", jobID+".json")); err != nil {
+	if err := os.Remove(filepath.Join(base, "jobs", jobID+".json")); err != nil {
 		t.Fatal(err)
 	}
 	recorder = serve(router, http.MethodGet, "/extend/history/site", "")

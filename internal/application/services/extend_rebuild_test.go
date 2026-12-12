@@ -22,14 +22,11 @@ type rebuildTestSite struct {
 	history *ExtendHistoryService
 }
 
-// newRebuildTestSite builds the main install (site "") or a dedicated one.
+// newRebuildTestSite builds the install for site under <home>/sites.
 func newRebuildTestSite(t *testing.T, site string) *rebuildTestSite {
 	t.Helper()
 	home := t.TempDir()
-	base := home
-	if site != "" {
-		base = filepath.Join(home, "sites", site)
-	}
+	base := filepath.Join(home, "sites", site)
 	for _, dir := range []string{
 		filepath.Join(home, "state"),
 		filepath.Join(home, "log"),
@@ -134,20 +131,41 @@ func exists(path string) bool {
 
 // --- A31-6: jobs per install ---
 
-func TestQueueRebuild_MainInstallUsesHostJobsDir(t *testing.T) {
-	s := newRebuildTestSite(t, "")
+// The multi-tenant install is site default: its job lives in its own tree and its
+// trigger names only the site.
+func TestQueueRebuild_SiteDefaultUsesOwnJobsDir(t *testing.T) {
+	s := newRebuildTestSite(t, "default")
 	id := mustQueue(t, s)
-	if !exists(filepath.Join(s.home, "jobs", id+".json")) {
-		t.Fatal("the main install's job file is not in <home>/jobs")
+	if !exists(filepath.Join(s.home, "sites", "default", "jobs", id+".json")) {
+		t.Fatal("site default's job file is not in <home>/sites/default/jobs")
 	}
-	if got := mustRead(t, s.csvPath(id)); got != "type=main,command=rebuild-frontend,job="+id+"\n" {
+	if exists(filepath.Join(s.home, "jobs", id+".json")) {
+		t.Fatal("site default wrote into the host jobs folder")
+	}
+	if got := mustRead(t, s.csvPath(id)); got != "site=default,command=rebuild-frontend,job="+id+"\n" {
 		t.Fatalf("trigger = %q", got)
 	}
 }
 
-// A dedicated install writes its job into its own tree, and another install's running
-// job in the host folder neither blocks it nor is touched by it.
-func TestQueueRebuild_DedicatedUsesOwnJobsDir(t *testing.T) {
+// An install kept directly in the host folder (the layout before sites/default) is not
+// a site: it cannot queue a rebuild, and nothing is written.
+func TestQueueRebuild_HostRootInstallUnavailable(t *testing.T) {
+	s := newRebuildTestSite(t, "default")
+	if err := os.MkdirAll(filepath.Join(s.home, "t8k-go-server", "config", "default"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	config.BackendPath = filepath.Join(s.home, "t8k-go-server") + "/"
+	if _, err := s.rebuild.QueueRebuild("default"); !errors.Is(err, ErrRebuildUnavailable) {
+		t.Fatalf("QueueRebuild = %v, want ErrRebuildUnavailable", err)
+	}
+	if entries, _ := os.ReadDir(filepath.Join(s.home, "state")); len(entries) != 0 {
+		t.Fatalf("the state folder holds %d file(s)", len(entries))
+	}
+}
+
+// A site writes its job into its own tree, and a job left in the host folder
+// neither blocks it nor is touched by it.
+func TestQueueRebuild_SiteIgnoresHostJobsDir(t *testing.T) {
 	s := newRebuildTestSite(t, "abc")
 	foreign := filepath.Join(s.home, "jobs", "FOREIGN.json")
 	mustWrite(t, foreign, `{"status":"building","jobId":"FOREIGN","startedAt":"2026-12-01T10:00:00Z"}`)
@@ -155,12 +173,12 @@ func TestQueueRebuild_DedicatedUsesOwnJobsDir(t *testing.T) {
 
 	id := mustQueue(t, s)
 	if !exists(filepath.Join(s.home, "sites", "abc", "jobs", id+".json")) {
-		t.Fatal("the dedicated install's job file is not in its own jobs folder")
+		t.Fatal("the site's job file is not in its own jobs folder")
 	}
 	if exists(filepath.Join(s.home, "jobs", id+".json")) {
-		t.Fatal("the dedicated install wrote into the host jobs folder")
+		t.Fatal("the site wrote into the host jobs folder")
 	}
-	if got := mustRead(t, s.csvPath(id)); got != "type=dedicated,site=abc,command=rebuild-frontend,job="+id+"\n" {
+	if got := mustRead(t, s.csvPath(id)); got != "site=abc,command=rebuild-frontend,job="+id+"\n" {
 		t.Fatalf("trigger = %q", got)
 	}
 	if _, err := s.rebuild.GetJob("default", "FOREIGN"); !errors.Is(err, ErrRebuildNotFound) {
@@ -176,7 +194,7 @@ func TestQueueRebuild_DedicatedUsesOwnJobsDir(t *testing.T) {
 // --- A31-4: one job at a time ---
 
 func TestQueueRebuild_ConcurrentMakesOneJob(t *testing.T) {
-	s := newRebuildTestSite(t, "")
+	s := newRebuildTestSite(t, "default")
 	const callers = 20
 	var wg sync.WaitGroup
 	ids := make(chan string, callers)
@@ -223,7 +241,7 @@ func TestQueueRebuild_ConcurrentMakesOneJob(t *testing.T) {
 // A queued job refuses the next request, and keeps refusing while the concierge is
 // busy with another install, however long that takes.
 func TestQueueRebuild_RefusedWhileQueuedOrRunning(t *testing.T) {
-	s := newRebuildTestSite(t, "")
+	s := newRebuildTestSite(t, "default")
 	id := mustQueue(t, s)
 	var refused *ErrRebuildBusy
 	if _, err := s.rebuild.QueueRebuild("default"); !errors.As(err, &refused) || refused.JobID != id {
@@ -248,7 +266,7 @@ func TestQueueRebuild_RefusedWhileQueuedOrRunning(t *testing.T) {
 // --- dead jobs: liveness, not a time window ---
 
 func TestQueuedJobMissingCSVBecomesFailed(t *testing.T) {
-	s := newRebuildTestSite(t, "")
+	s := newRebuildTestSite(t, "default")
 	id := mustQueue(t, s)
 	if err := os.Remove(s.csvPath(id)); err != nil {
 		t.Fatal(err)
@@ -278,7 +296,7 @@ func TestQueuedJobMissingCSVBecomesFailed(t *testing.T) {
 }
 
 func TestQueuedJobNotPickedUpBecomesFailed(t *testing.T) {
-	s := newRebuildTestSite(t, "")
+	s := newRebuildTestSite(t, "default")
 	id := mustQueue(t, s)
 	later(rebuildLiveWindow + time.Second)
 	job, err := s.rebuild.GetJob("default", id)
@@ -301,7 +319,7 @@ func TestQueuedJobNotPickedUpBecomesFailed(t *testing.T) {
 func TestInterruptedJobBecomesFailed(t *testing.T) {
 	for _, status := range []string{"started", "building", "swapping", "reloading"} {
 		t.Run(status, func(t *testing.T) {
-			s := newRebuildTestSite(t, "")
+			s := newRebuildTestSite(t, "default")
 			id := mustQueue(t, s)
 			_ = os.Remove(s.csvPath(id))
 			s.writeJob(t, id, map[string]any{"status": status, "startedAt": time.Now().UTC().Format(time.RFC3339)})
@@ -332,7 +350,7 @@ func TestInterruptedJobBecomesFailed(t *testing.T) {
 // --- A31-3: seals are settled by whoever looks, not only by the open rebuild window ---
 
 func TestSettle_CommitsSucceededAndStoresBuiltAt(t *testing.T) {
-	s := newRebuildTestSite(t, "")
+	s := newRebuildTestSite(t, "default")
 	id := mustQueue(t, s)
 	_ = os.Remove(s.csvPath(id))
 	s.writeJob(t, id, map[string]any{"status": "succeeded", "startedAt": "2026-12-01T10:00:00Z", "builtAt": "2026-12-01T10:00:03Z", "reloadedAt": "2026-12-01T10:00:04Z"})
@@ -366,7 +384,7 @@ func TestSettle_EachReaderSettles(t *testing.T) {
 	}
 	for name, read := range readers {
 		t.Run(name, func(t *testing.T) {
-			s := newRebuildTestSite(t, "")
+			s := newRebuildTestSite(t, "default")
 			id := mustQueue(t, s)
 			_ = os.Remove(s.csvPath(id))
 			s.writeJob(t, id, map[string]any{"status": "succeeded", "builtAt": "2026-12-01T10:00:03Z"})
@@ -379,7 +397,7 @@ func TestSettle_EachReaderSettles(t *testing.T) {
 }
 
 func TestSettle_AbortsFailed(t *testing.T) {
-	s := newRebuildTestSite(t, "")
+	s := newRebuildTestSite(t, "default")
 	id := mustQueue(t, s)
 	_ = os.Remove(s.csvPath(id))
 	s.writeJob(t, id, map[string]any{"status": "failed", "startedAt": "2026-12-01T10:00:00Z"})
@@ -394,7 +412,7 @@ func TestSettle_AbortsFailed(t *testing.T) {
 
 // A seal with no job file is what a crash between sealing and writing the job leaves.
 func TestSettle_AbortsSealWithoutJob(t *testing.T) {
-	s := newRebuildTestSite(t, "")
+	s := newRebuildTestSite(t, "default")
 	if err := s.history.BeginSitePoint("default", "ORPHAN"); err != nil {
 		t.Fatal(err)
 	}
@@ -405,7 +423,7 @@ func TestSettle_AbortsSealWithoutJob(t *testing.T) {
 }
 
 func TestSettle_RemovesUnfinishedSeal(t *testing.T) {
-	s := newRebuildTestSite(t, "")
+	s := newRebuildTestSite(t, "default")
 	tmp := s.sealDir(".tmp-CRASHED")
 	mustWrite(t, filepath.Join(tmp, "tree", "src", "custom", "Keep.astro"), "keep")
 	s.rebuild.Settle("default")
@@ -415,7 +433,7 @@ func TestSettle_RemovesUnfinishedSeal(t *testing.T) {
 }
 
 func TestSettle_LeavesRunningJobSeal(t *testing.T) {
-	s := newRebuildTestSite(t, "")
+	s := newRebuildTestSite(t, "default")
 	id := mustQueue(t, s)
 	s.writeJob(t, id, map[string]any{"status": "building", "startedAt": "2026-12-01T10:00:00Z"})
 	s.beat(t, 0)
@@ -430,7 +448,7 @@ func TestSettle_LeavesRunningJobSeal(t *testing.T) {
 
 // Settling is refused nothing and changes nothing where rebuilds are unavailable.
 func TestSettle_NothingWithoutPublish(t *testing.T) {
-	s := newRebuildTestSite(t, "")
+	s := newRebuildTestSite(t, "default")
 	if err := s.history.BeginSitePoint("default", "ORPHAN"); err != nil {
 		t.Fatal(err)
 	}
