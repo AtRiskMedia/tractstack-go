@@ -669,10 +669,14 @@ func (c *ConfigService) updateBrandColorsInCustomCSS(mediaPath, brandColours str
 
 	// CSS file paths
 	cssPath := filepath.Join(mediaPath, "css", "custom.css")
-	// The same lock ExtendCustomCSSService and a site restore take for this file.
+	// The same locks ExtendCustomCSSService and a site restore take for this file: the
+	// write mutex keeps an Extend save from landing between this read and write.
 	lock := pathLock(cssPath)
 	lock.RLock()
 	defer lock.RUnlock()
+	mu := writeMutex(cssPath)
+	mu.Lock()
+	defer mu.Unlock()
 
 	// Read current CSS
 	content, err := os.ReadFile(cssPath)
