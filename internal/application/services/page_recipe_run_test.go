@@ -144,12 +144,23 @@ func TestRunSectionFillsPromptAndChecksQuotes(t *testing.T) {
 		t.Fatalf("override prompt: %q", user)
 	}
 
+	// A moment without the selection the recipe names is still written: its place in
+	// the prompt is empty.
+	if _, err := service.RunSection(tenantCtx, &RecipeRunRequest{
+		Recipe: "bunny-video/video-moments", ResourceID: "video-1", SectionID: "moments", MomentID: noAnecdote.ID,
+		UserTemplateOverride: "Only this: [{{ANECDOTES}}]",
+	}); err != nil {
+		t.Fatalf("a moment without its anecdote: %v", err)
+	}
+	if user = recipeTestUserMessage(t, gateway); user != "Only this: []" {
+		t.Fatalf("prompt of a moment without its anecdote: %q", user)
+	}
+
 	refusals := []struct {
 		name    string
 		request RecipeRunRequest
 		status  int
 	}{
-		{"missing required selection", RecipeRunRequest{ResourceID: "video-1", SectionID: "moments", MomentID: noAnecdote.ID}, 400},
 		{"moment of another video", RecipeRunRequest{ResourceID: "video-1", SectionID: "moments", MomentID: other.ID}, 400},
 		{"no moment id", RecipeRunRequest{ResourceID: "video-1", SectionID: "moments"}, 400},
 		{"unknown moment", RecipeRunRequest{ResourceID: "video-1", SectionID: "moments", MomentID: "nope"}, 404},
