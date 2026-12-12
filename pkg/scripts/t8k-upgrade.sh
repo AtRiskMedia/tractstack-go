@@ -61,36 +61,41 @@ wait_for_concierge() {
   done
 }
 
-# One line on the frontend: the installed astro-tractstack against the latest release,
-# and how many packages have a newer release.
-frontend_status() {
-  local astro_dir="$1/my-tractstack"
-  if [[ ! -d "$astro_dir" ]]; then
-    echo "frontend: no my-tractstack directory"
-    return
-  fi
-  local installed behind
-  installed=$(node -p "require('$astro_dir/node_modules/astro-tractstack/package.json').version" 2>/dev/null || echo "not installed")
-  behind=$(cd "$astro_dir" && { pnpm outdated --format json 2>/dev/null || true; } |
-    node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{console.log(Object.keys(JSON.parse(s||"{}")).length)}catch(e){console.log("?")}})')
-  echo "frontend: astro-tractstack $installed (latest $LATEST_ASTRO_TRACTSTACK), $behind package(s) with a newer release"
-}
+# Read a site's state: SITE_FRONTEND and SITE_BACKEND are one line each for the menu,
+# and SITE_CURRENT is true only when nothing is behind: the installed astro-tractstack
+# is the latest release, no package has a newer release, and tractstack-go is at its
+# upstream. Anything that cannot be checked counts as behind.
+site_status() {
+  local src="$1"
+  local astro_dir="$src/my-tractstack"
+  local go_dir="$src/tractstack-go"
+  local installed="" outdated="?" head="?" behind="?"
+  SITE_CURRENT=false
 
-# One line on the backend: the tractstack-go commit and how many commits its upstream
-# is ahead, after a fetch.
-backend_status() {
-  local go_dir="$1/tractstack-go"
-  if [[ ! -d "$go_dir/.git" ]]; then
-    echo "backend: no tractstack-go checkout"
-    return
-  fi
-  local head behind
-  head=$(git -C "$go_dir" rev-parse --short HEAD 2>/dev/null || echo "?")
-  if git -C "$go_dir" fetch --quiet 2>/dev/null &&
-    behind=$(git -C "$go_dir" rev-list --count 'HEAD..@{u}' 2>/dev/null); then
-    echo "backend: tractstack-go $head, $behind commit(s) behind"
+  if [[ ! -d "$astro_dir" ]]; then
+    SITE_FRONTEND="frontend: no my-tractstack directory"
   else
-    echo "backend: tractstack-go $head, could not check its upstream"
+    installed=$(node -p "require('$astro_dir/node_modules/astro-tractstack/package.json').version" 2>/dev/null || echo "not installed")
+    outdated=$(cd "$astro_dir" && { pnpm outdated --format json 2>/dev/null || true; } |
+      node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{console.log(Object.keys(JSON.parse(s||"{}")).length)}catch(e){console.log("?")}})')
+    SITE_FRONTEND="frontend: astro-tractstack $installed (latest $LATEST_ASTRO_TRACTSTACK), $outdated package(s) with a newer release"
+  fi
+
+  if [[ ! -d "$go_dir/.git" ]]; then
+    SITE_BACKEND="backend: no tractstack-go checkout"
+  else
+    head=$(git -C "$go_dir" rev-parse --short HEAD 2>/dev/null || echo "?")
+    if git -C "$go_dir" fetch --quiet 2>/dev/null &&
+      behind=$(git -C "$go_dir" rev-list --count 'HEAD..@{u}' 2>/dev/null); then
+      SITE_BACKEND="backend: tractstack-go $head, $behind commit(s) behind"
+    else
+      behind="?"
+      SITE_BACKEND="backend: tractstack-go $head, could not check its upstream"
+    fi
+  fi
+
+  if [[ "$installed" == "$LATEST_ASTRO_TRACTSTACK" && "$outdated" == "0" && "$behind" == "0" ]]; then
+    SITE_CURRENT=true
   fi
 }
 
@@ -170,26 +175,46 @@ main() {
 
   LATEST_ASTRO_TRACTSTACK=$(npm view astro-tractstack version 2>/dev/null || echo "?")
 
-  echo "TractStack installs:"
-  local i site src
-  for i in "${!SITES[@]}"; do
-    site="${SITES[$i]}"
+  # Only a site with something behind is offered; a current one is listed apart.
+  local site src
+  local behind_sites=() current_sites=()
+  local behind_lines=()
+  for site in "${SITES[@]}"; do
     src=$(src_dir_for "$site")
-    echo "$((i + 1))) $site  ($src)"
-    echo "     $(frontend_status "$src")"
-    echo "     $(backend_status "$src")"
+    site_status "$src"
+    if [[ "$SITE_CURRENT" == true ]]; then
+      current_sites+=("$site")
+    else
+      behind_sites+=("$site")
+      behind_lines+=("$site  ($src)"$'\n'"     $SITE_FRONTEND"$'\n'"     $SITE_BACKEND")
+    fi
   done
-  echo "*) all"
+
+  if [[ ${#current_sites[@]} -gt 0 ]]; then
+    echo "Up to date: ${current_sites[*]}"
+    echo
+  fi
+  if [[ ${#behind_sites[@]} -eq 0 ]]; then
+    echo "Every site is up to date."
+    exit 0
+  fi
+
+  echo "Sites with an upgrade:"
+  local i
+  for i in "${!behind_lines[@]}"; do
+    echo "$((i + 1))) ${behind_lines[$i]}"
+  done
+  echo "*) all ${#behind_sites[@]} above"
   echo
 
   local choice
-  read -r -p "Upgrade which install? (number, * for all, Enter to cancel): " choice
+  read -r -p "Upgrade which site? (number, * for all above, Enter to cancel): " choice
 
   local selected=()
   if [[ "$choice" == "*" ]]; then
-    selected=("${SITES[@]}")
-  elif [[ "$choice" =~ ^[0-9]+$ ]] && ((choice >= 1 && choice <= ${#SITES[@]})); then
-    selected=("${SITES[$((choice - 1))]}")
+    selected=("${behind_sites[@]}")
+  elif [[ "$choice" =~ ^[0-9]+$ ]] && ((choice >= 1 && choice <= ${#behind_sites[@]})); then
+    selected=("${behind_sites[$((choice - 1))]}")
   elif [[ -z "$choice" ]]; then
     echo "Cancelled"
     exit 0
