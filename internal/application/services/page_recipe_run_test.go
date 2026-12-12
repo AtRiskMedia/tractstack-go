@@ -170,3 +170,138 @@ func TestRunSectionFillsPromptAndChecksQuotes(t *testing.T) {
 		t.Fatalf("a refused run reached the gateway")
 	}
 }
+
+// The input hash says what the transcript gave an instance. It is the same for the same
+// words and selections, whatever the shell, the title or the moment's place; it changes
+// with a correction inside the moment and with a moved selection, and not with a rename.
+// Asking for it calls no model.
+func TestRecipeInputHash(t *testing.T) {
+	service, transcripts, gateway, store := setupRecipeRunTest(t)
+	tenantCtx := recipeRunTestCtx
+	first, _ := store()
+
+	moment, err := transcripts.CreateMoment(tenantCtx, first, MomentInput{
+		StartWord: 2, EndWord: 8,
+		Spans: []transcript.Span{{Type: "anecdote", StartWord: 2, EndWord: 4}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	outside, err := transcripts.CreateMoment(tenantCtx, first, MomentInput{
+		StartWord: 0, EndWord: 1,
+		Spans: []transcript.Span{{Type: "anecdote", StartWord: 0, EndWord: 1}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	gateway.content = "<h3>x</h3>"
+	run := func(index, count int, shell string) string {
+		t.Helper()
+		result, err := service.RunSection(tenantCtx, &RecipeRunRequest{
+			ResourceID: "video-1", Recipe: "bunny-video/video-moments", SectionID: "moments",
+			MomentID: moment.ID, MomentIndex: index, MomentCount: count, ShellJSON: shell,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(result.InputHash) != 64 {
+			t.Fatalf("input hash %q is not a SHA-256 in hex", result.InputHash)
+		}
+		return result.InputHash
+	}
+	written := run(1, 2, `{"bgColour":"#ffffff"}`)
+	if again := run(2, 5, `{"bgColour":"#000000"}`); again != written {
+		t.Fatalf("the hash changed with the index, the count or the shell: %s, was %s", again, written)
+	}
+
+	calls := len(gateway.bodies)
+	ask := func() map[string]RecipeInputHashItem {
+		t.Helper()
+		answers, err := service.InputHashes(tenantCtx, &RecipeInputHashesRequest{
+			ResourceID: "video-1", Recipe: "bunny-video/video-moments",
+			Items: []RecipeInputHashItem{
+				{SectionID: "intro"},
+				{SectionID: "moments", MomentID: moment.ID},
+				{SectionID: "moments", MomentID: outside.ID},
+				{SectionID: "moments", MomentID: "gone"},
+				{SectionID: "player"},
+				{SectionID: "nope"},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(answers) != 6 {
+			t.Fatalf("%d answers, want 6", len(answers))
+		}
+		byKey := map[string]RecipeInputHashItem{}
+		for _, answer := range answers {
+			byKey[answer.SectionID+"/"+answer.MomentID] = answer
+		}
+		return byKey
+	}
+	before := ask()
+	if len(gateway.bodies) != calls {
+		t.Fatalf("asking for hashes made %d gateway calls", len(gateway.bodies)-calls)
+	}
+	if got := before["moments/"+moment.ID].InputHash; got != written {
+		t.Fatalf("input-hashes gives %s, run-section gave %s", got, written)
+	}
+	if before["intro/"].InputHash == "" || before["intro/"].InputHash == written {
+		t.Fatalf("intro hash: %+v", before["intro/"])
+	}
+	for _, key := range []string{"moments/gone", "player/", "nope/"} {
+		if answer := before[key]; answer.InputHash != "" || answer.Error == "" {
+			t.Errorf("%s: %+v, want an error and no hash", key, answer)
+		}
+	}
+
+	// A rename raises the moment's version and changes nothing the prompt reads.
+	if _, conflict, err := transcripts.UpdateMoment(tenantCtx, moment.ID, MomentInput{
+		Label: "Renamed", StartWord: 2, EndWord: 8,
+		Spans: []transcript.Span{{Type: "anecdote", StartWord: 2, EndWord: 4}},
+	}, 1); err != nil || conflict != nil {
+		t.Fatalf("rename: %v, %+v", err, conflict)
+	}
+	if renamed := ask(); renamed["moments/"+moment.ID].InputHash != written {
+		t.Fatal("a rename changed the hash")
+	}
+
+	// A correction inside the moment changes its hash and the intro's, not the other moment's.
+	if _, _, err := transcripts.SaveEdits(tenantCtx, first, transcript.EditsData{WordOverrides: map[string]string{"3": "friend"}}, 0); err != nil {
+		t.Fatal(err)
+	}
+	corrected := ask()
+	if corrected["moments/"+moment.ID].InputHash == written {
+		t.Fatal("a correction inside the moment left its hash")
+	}
+	if corrected["intro/"].InputHash == before["intro/"].InputHash {
+		t.Fatal("a correction left the intro's hash")
+	}
+	if corrected["moments/"+outside.ID].InputHash != before["moments/"+outside.ID].InputHash {
+		t.Fatal("a correction outside a moment changed its hash")
+	}
+
+	// A moved selection changes the hash.
+	if _, conflict, err := transcripts.UpdateMoment(tenantCtx, moment.ID, MomentInput{
+		Label: "Renamed", StartWord: 2, EndWord: 8,
+		Spans: []transcript.Span{{Type: "anecdote", StartWord: 2, EndWord: 5}},
+	}, 2); err != nil || conflict != nil {
+		t.Fatalf("move: %v, %+v", err, conflict)
+	}
+	if moved := ask(); moved["moments/"+moment.ID].InputHash == corrected["moments/"+moment.ID].InputHash {
+		t.Fatal("a moved selection left the hash")
+	}
+
+	for name, request := range map[string]*RecipeInputHashesRequest{
+		"no resource":   {Recipe: "bunny-video/video-moments"},
+		"bad recipe":    {ResourceID: "video-1", Recipe: "nope"},
+		"no such video": {ResourceID: "gone", Recipe: "bunny-video/video-moments"},
+	} {
+		var refused *RecipeRequestError
+		if _, err := service.InputHashes(tenantCtx, request); !errors.As(err, &refused) {
+			t.Errorf("%s: %v, want a refused request", name, err)
+		}
+	}
+}

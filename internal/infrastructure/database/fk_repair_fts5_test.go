@@ -65,6 +65,8 @@ func danglingDatabase(t *testing.T) *sql.DB {
 		`INSERT INTO storyfragment_has_topic (id, storyfragment_id, topic_id) VALUES (3, 'sf', 99)`,
 		`INSERT INTO storyfragment_details (id, storyfragment_id, description) VALUES (1, 'sf', 'kept')`,
 		`INSERT INTO storyfragment_details (id, storyfragment_id, description) VALUES (2, 'gone-page', 'lost')`,
+		`INSERT INTO storyfragment_meta (storyfragment_id, key, value) VALUES ('sf', 'striping', '{}')`,
+		`INSERT INTO storyfragment_meta (storyfragment_id, key, value) VALUES ('gone-page', 'striping', '{}')`,
 	} {
 		if _, err := loose.Exec(statement); err != nil {
 			t.Fatalf("%s: %v", statement, err)
@@ -87,7 +89,7 @@ func danglingDatabase(t *testing.T) *sql.DB {
 func violations(t *testing.T, db *sql.DB) []string {
 	t.Helper()
 	var found []string
-	for _, table := range []string{"storyfragments", "panes", "storyfragment_panes", "file_panes", "storyfragment_has_topic", "storyfragment_details"} {
+	for _, table := range []string{"storyfragments", "panes", "storyfragment_panes", "file_panes", "storyfragment_has_topic", "storyfragment_details", "storyfragment_meta"} {
 		rows, err := db.Query(`PRAGMA foreign_key_check(` + table + `)`)
 		if err != nil {
 			t.Fatal(err)
@@ -124,8 +126,8 @@ func TestRepairContentForeignKeys(t *testing.T) {
 	db := danglingDatabase(t)
 	logger := repairLogger(t)
 
-	if got := len(violations(t, db)); got != 10 {
-		t.Fatalf("fixture has %d violations, want 10: %v", got, violations(t, db))
+	if got := len(violations(t, db)); got != 11 {
+		t.Fatalf("fixture has %d violations, want 11: %v", got, violations(t, db))
 	}
 
 	cache := manager.NewManager(logger)
@@ -159,6 +161,8 @@ func TestRepairContentForeignKeys(t *testing.T) {
 		`SELECT COUNT(*) FROM storyfragment_has_topic WHERE id = 1`:                                      1,
 		`SELECT COUNT(*) FROM storyfragment_details`:                                                     1,
 		`SELECT COUNT(*) FROM storyfragment_details WHERE id = 1`:                                        1,
+		`SELECT COUNT(*) FROM storyfragment_meta`:                                                        1,
+		`SELECT COUNT(*) FROM storyfragment_meta WHERE storyfragment_id = 'sf'`:                          1,
 		`SELECT COUNT(*) FROM storyfragments WHERE id = 'sf-lost' AND tractstack_id = 'gone-tractstack'`: 1,
 	} {
 		if got := count(t, db, query); got != want {
@@ -180,14 +184,15 @@ func TestRepairContentForeignKeysIdempotent(t *testing.T) {
 	if err := database.RepairContentForeignKeys(t.Context(), db, "default", logger); err != nil {
 		t.Fatal(err)
 	}
-	snapshot := func() [6]int {
-		return [6]int{
+	snapshot := func() [7]int {
+		return [7]int{
 			count(t, db, `SELECT COUNT(*) FROM storyfragments`),
 			count(t, db, `SELECT COUNT(*) FROM panes`),
 			count(t, db, `SELECT COUNT(*) FROM storyfragment_panes`),
 			count(t, db, `SELECT COUNT(*) FROM file_panes`),
 			count(t, db, `SELECT COUNT(*) FROM storyfragment_has_topic`),
 			count(t, db, `SELECT COUNT(*) FROM storyfragment_details`),
+			count(t, db, `SELECT COUNT(*) FROM storyfragment_meta`),
 		}
 	}
 	before := snapshot()

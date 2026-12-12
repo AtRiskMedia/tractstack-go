@@ -180,7 +180,6 @@ func registerTenantRoutes(
 	api.POST("/bunny/uploads", authHandlers.AuthMiddleware(), requireVideo, bunnyHandlers.HandleCreateUpload)
 	api.DELETE("/bunny/uploads/:resourceId", authHandlers.AuthMiddleware(), requireVideo, bunnyHandlers.HandleCancelUpload)
 	api.POST("/bunny/videos/:resourceId/transcribe", authHandlers.AuthMiddleware(), requireVideo, bunnyHandlers.HandleTranscribe)
-	api.POST("/bunny/videos/:resourceId/page", authHandlers.AuthMiddleware(), requireVideo, bunnyHandlers.HandleLinkPage)
 	api.GET("/youtube/channel", authHandlers.AuthMiddleware(), requireYouTube, youtubeHandlers.HandleGetChannel)
 	api.GET("/youtube/videos", authHandlers.AuthMiddleware(), requireYouTube, youtubeHandlers.HandleGetVideos)
 	api.GET("/youtube/videos/resolve", authHandlers.AuthMiddleware(), requireYouTube, youtubeHandlers.HandleResolveVideo)
@@ -258,6 +257,7 @@ func registerTenantRoutes(
 		recipeGroup.DELETE("/templates/:category/:name", pageRecipeHandlers.HandleDeleteRecipe)
 		recipeGroup.POST("/preview", noWriteDeadline, pageRecipeHandlers.HandlePreviewSection)
 		recipeGroup.POST("/run-section", noWriteDeadline, pageRecipeHandlers.HandleRunSection)
+		recipeGroup.POST("/input-hashes", pageRecipeHandlers.HandleInputHashes)
 	}
 
 	// Connecting and disconnecting Google Calendar or YouTube binds the site to a Google
@@ -503,13 +503,16 @@ func registerTenantRoutes(
 
 		// Story fragment endpoints - Read
 		nodes.GET("/storyfragments", storyFragmentHandlers.GetAllStoryFragmentIDs)
-		nodes.GET("/storyfragments/slug/:slug/full-payload", storyFragmentHandlers.GetStoryFragmentFullPayloadBySlug)
+		// A page's private meta (its story record) goes only to a signed-in admin
+		// or editor: these routes are public, so each notes who is asking.
+		pageReader := authHandlers.OptionalPrincipalMiddleware()
+		nodes.GET("/storyfragments/slug/:slug/full-payload", pageReader, storyFragmentHandlers.GetStoryFragmentFullPayloadBySlug)
 		nodes.GET("/storyfragments/slug/:slug/personalized-payload", storyFragmentHandlers.GetStoryFragmentPersonalizedPayloadBySlug)
 		nodes.GET("/storyfragments/home/personalized-payload", storyFragmentHandlers.GetStoryFragmentPersonalizedPayloadBySlug)
-		nodes.POST("/storyfragments", storyFragmentHandlers.GetStoryFragmentsByIDs)
-		nodes.GET("/storyfragments/:id", storyFragmentHandlers.GetStoryFragmentByID)
-		nodes.GET("/storyfragments/slug/:slug", storyFragmentHandlers.GetStoryFragmentBySlug)
-		nodes.GET("/storyfragments/home", storyFragmentHandlers.GetHomeStoryFragment)
+		nodes.POST("/storyfragments", pageReader, storyFragmentHandlers.GetStoryFragmentsByIDs)
+		nodes.GET("/storyfragments/:id", pageReader, storyFragmentHandlers.GetStoryFragmentByID)
+		nodes.GET("/storyfragments/slug/:slug", pageReader, storyFragmentHandlers.GetStoryFragmentBySlug)
+		nodes.GET("/storyfragments/home", pageReader, storyFragmentHandlers.GetHomeStoryFragment)
 
 		// TractStack endpoints - Read
 		nodes.GET("/tractstacks", tractStackHandlers.GetAllTractStackIDs)

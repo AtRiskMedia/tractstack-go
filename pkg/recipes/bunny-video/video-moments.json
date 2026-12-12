@@ -11,6 +11,12 @@
     "temperature": 0.4,
     "timeoutSeconds": 90
   },
+  "striping": {
+    "colours": [
+      "#ffffff",
+      "#f8fafc"
+    ]
+  },
   "sections": [
     {
       "id": "intro",
@@ -65,10 +71,6 @@
       "design": {
         "category": "default",
         "title": "Video moment"
-      },
-      "alternateDesign": {
-        "category": "default",
-        "title": "Video moment alt"
       },
       "verbatimSpanTypes": [
         "quote"

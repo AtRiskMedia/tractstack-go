@@ -213,27 +213,26 @@ func TestRecipeValidationErrors(t *testing.T) {
 		{name: "unsafe id", edit: func(r *PageRecipe) { r.ID = "../x" }, recipe: "../x", field: "id", message: "lowercase"},
 		{name: "category differs", category: "other", field: "source.resourceCategory", message: "must equal"},
 		{name: "title missing", edit: func(r *PageRecipe) { r.Title = " " }, field: "title", message: "required"},
-		{name: "missing design", edit: setDesign(2, "alternateDesign", "No such design"), field: "sections[2].alternateDesign", message: `Design "default / No such design" is not in the design library`},
+		{name: "missing design", edit: setDesign(2, "design", "No such design"), field: "sections[2].design", message: `Design "default / No such design" is not in the design library`},
 		{name: "grid design", edit: setDesign(0, "design", "Two column hero"), field: "sections[0].design", message: "two-column"},
 		{name: "player without bunny", edit: setDesign(1, "design", "One column hero"), field: "sections[1].design", message: "no Bunny video player"},
 		{name: "no design", edit: func(r *PageRecipe) {
 			editSection(t, r, 0, func(section map[string]any) { delete(section, "design") })
 		}, field: "sections[0].design", message: "required"},
-		{name: "moments without alternate", edit: func(r *PageRecipe) {
-			editSection(t, r, 2, func(section map[string]any) { delete(section, "alternateDesign") })
-		}, field: "sections[2].alternateDesign", message: "required"},
-		{name: "alternate on a text section", edit: func(r *PageRecipe) {
-			editSection(t, r, 0, func(section map[string]any) {
-				section["alternateDesign"] = map[string]any{"category": "default", "title": "Video moment alt"}
-			})
-		}, field: "sections[0].alternateDesign", message: "Only a"},
 		{name: "breaks on a text section", edit: func(r *PageRecipe) { editSection(t, r, 0, breaksOn("cutwide1")) }, field: "sections[0].breaks", message: "Only a"},
 		{name: "breaks without shapes", edit: func(r *PageRecipe) { editSection(t, r, 2, breaksOn()) }, field: "sections[2].breaks.variants", message: "at least one"},
 		{name: "unknown break shape", edit: func(r *PageRecipe) { editSection(t, r, 2, breaksOn("cutwide1", "zigzag")) }, field: "sections[2].breaks.variants[1]", message: `"zigzag"`},
-		{name: "breaks with one background", edit: func(r *PageRecipe) {
+		{name: "breaks with one stripe colour", edit: func(r *PageRecipe) {
 			editSection(t, r, 2, breaksOn("cutwide1"))
-			setDesign(2, "alternateDesign", "Video moment")(r)
-		}, field: "sections[2].alternateDesign", message: "different background colours"},
+			r.Striping = json.RawMessage(`{"colours":["#FFFFFF","#ffffff"]}`)
+		}, field: "striping", message: "must differ"},
+		{name: "breaks without striping", edit: func(r *PageRecipe) {
+			editSection(t, r, 2, breaksOn("cutwide1"))
+			r.Striping = nil
+		}, field: "striping", message: "needs its two stripe colours"},
+		{name: "striping with one colour", edit: func(r *PageRecipe) { r.Striping = json.RawMessage(`{"colours":["#ffffff"]}`) }, field: "striping", message: "exactly two"},
+		{name: "striping with an empty colour", edit: func(r *PageRecipe) { r.Striping = json.RawMessage(`{"colours":["#ffffff",""]}`) }, field: "striping", message: "exactly two"},
+		{name: "striping that is not an object", edit: func(r *PageRecipe) { r.Striping = json.RawMessage(`"stripes"`) }, field: "striping", message: "can't be read"},
 		{name: "text without a video", edit: func(r *PageRecipe) {
 			editSection(t, r, 0, func(section map[string]any) { delete(section, "video") })
 		}, field: "sections[0].video", message: "must name the video"},
@@ -322,8 +321,9 @@ func TestRecipeValidationWarnings(t *testing.T) {
 		t.Fatalf("expected a retirement warning only, got %+v", result)
 	}
 
-	// Breaks on with the alternating pair: clean. The seed's video pane shares
-	// the alternate's colour, so the first break shows.
+	// Breaks on with the seed's stripe pair: clean. The first moment is the
+	// page's third pane, so it takes the first colour, which is not the video
+	// pane's: the first break shows.
 	recipe = loadSeedRecipe(t)
 	editSection(t, recipe, 2, func(section map[string]any) {
 		section["breaks"].(map[string]any)["enabled"] = true
@@ -334,12 +334,31 @@ func TestRecipeValidationWarnings(t *testing.T) {
 	}
 
 	// Swap the pair: the first moment now matches the video pane above it.
+	recipe.Striping = json.RawMessage(`{"colours":["#f8fafc","#ffffff"]}`)
+	result = service.Validate(tenantCtx, "bunny-video", "video-moments", recipe)
+	if len(result.Errors) != 0 || len(result.Warnings) != 1 || !hasItem(result.Warnings, "striping", "first break will not show") {
+		t.Fatalf("expected a first-break warning only, got %+v", result)
+	}
+
+	// A recipe written before striping still has an alternate design: it is
+	// no longer read, and the recipe keeps working. The design it names need
+	// not exist.
+	recipe = loadSeedRecipe(t)
 	editSection(t, recipe, 2, func(section map[string]any) {
-		section["design"], section["alternateDesign"] = section["alternateDesign"], section["design"]
+		section["alternateDesign"] = map[string]any{"category": "default", "title": "No such design"}
 	})
 	result = service.Validate(tenantCtx, "bunny-video", "video-moments", recipe)
-	if len(result.Errors) != 0 || !hasItem(result.Warnings, "sections[2].design", "first break will not show") {
-		t.Fatalf("expected a first-break warning only, got %+v", result)
+	if len(result.Errors) != 0 || len(result.Warnings) != 1 || !hasItem(result.Warnings, "sections[2].alternateDesign", "no longer used") {
+		t.Fatalf("expected an alternate-design warning only, got %+v", result)
+	}
+
+	// Without striping, and with breaks off, a recipe is still valid: its
+	// page is simply not striped.
+	recipe = loadSeedRecipe(t)
+	recipe.Striping = nil
+	result = service.Validate(tenantCtx, "bunny-video", "video-moments", recipe)
+	if len(result.Errors) != 0 || len(result.Warnings) != 0 {
+		t.Fatalf("a recipe without striping must validate cleanly, got %+v", result)
 	}
 
 	// An unreachable gateway is a warning, never an error.
@@ -370,6 +389,7 @@ func TestRecipeSaveRoundTripKeepsNestedFields(t *testing.T) {
 
 	input := `{"id":"mine","title":"Mine","version":1,"source":{"resourceCategory":"bunny-video","future":true},` +
 		`"llm":{"model":"claude-sonnet-4-6","future":1},"page":{"titleTemplate":"{{VIDEO_TITLE}}","future":"x"},` +
+		`"striping":{"colours":["#ffffff","#f8fafc"],"future":2},` +
 		`"sections":[{"id":"intro","kind":"text","future":{"a":[1,2]}}]}`
 	var recipe PageRecipe
 	if err := json.Unmarshal([]byte(input), &recipe); err != nil {

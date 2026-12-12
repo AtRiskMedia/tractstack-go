@@ -2,6 +2,9 @@
 package content
 
 import (
+	"encoding/json"
+	"fmt"
+	"regexp"
 	"time"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/entities/rendering"
@@ -32,6 +35,110 @@ type StoryFragmentNode struct {
 	IsHome           bool              `json:"isHome"`
 	Created          time.Time         `json:"created"`
 	Changed          *time.Time        `json:"changed,omitempty"`
+	// Meta is the page's rows of storyfragment_meta, by key; each value is JSON.
+	// A page with no rows has no Meta. On a save it holds only the keys to
+	// change: a JSON null deletes the key, and a key that is not there is left
+	// as stored.
+	Meta map[string]json.RawMessage `json:"meta,omitempty"`
+}
+
+// Page meta keys.
+const (
+	// MetaKeyStriping holds {"colours": [first, second]}; present means striping is on.
+	MetaKeyStriping = "striping"
+	// MetaKeyStory holds the page record of a page made from a video's moments:
+	// the video, the recipe and what each pane was written from.
+	MetaKeyStory = "story"
+)
+
+// privateMetaKeys are the page meta keys only a signed-in admin or editor is
+// sent. A story record names its video and holds the prompt edits of its
+// panes; the public page needs neither. Striping is not private: the public
+// page is drawn from it.
+var privateMetaKeys = map[string]bool{
+	MetaKeyStory: true,
+}
+
+// ForPublic returns the page as a request with no admin or editor sign-in may
+// see it: without its private meta keys. The page itself is not changed (it
+// may be the cached node); a page with no private key is returned as it is.
+func (n *StoryFragmentNode) ForPublic() *StoryFragmentNode {
+	if n == nil {
+		return nil
+	}
+	private := false
+	for key := range n.Meta {
+		if privateMetaKeys[key] {
+			private = true
+			break
+		}
+	}
+	if !private {
+		return n
+	}
+	public := *n
+	public.Meta = make(map[string]json.RawMessage, len(n.Meta))
+	for key, value := range n.Meta {
+		if !privateMetaKeys[key] {
+			public.Meta[key] = value
+		}
+	}
+	if len(public.Meta) == 0 {
+		public.Meta = nil
+	}
+	return &public
+}
+
+// StoryVideoResourceID returns the id of the video resource a page's story
+// record names, from the meta sent with a save. ok is false when the save
+// stores no story record (the key is not sent, or is deleted).
+func StoryVideoResourceID(meta map[string]json.RawMessage) (resourceID string, ok bool, err error) {
+	raw, sent := meta[MetaKeyStory]
+	if !sent || MetaValueIsNull(raw) {
+		return "", false, nil
+	}
+	var record struct {
+		ResourceID string `json:"resourceId"`
+	}
+	if err := json.Unmarshal(raw, &record); err != nil {
+		return "", true, fmt.Errorf("the story record can't be read: %w", err)
+	}
+	return record.ResourceID, true, nil
+}
+
+// Limits of one page meta row.
+const (
+	MetaKeyMaxLength   = 64
+	MetaValueMaxLength = 256 * 1024
+)
+
+var metaKeyPattern = regexp.MustCompile(`^[a-z0-9-]+$`)
+
+// MetaValueIsNull reports whether a meta value sent with a save is a JSON
+// null, which deletes its key.
+func MetaValueIsNull(value json.RawMessage) bool {
+	return len(value) == 0 || string(value) == "null"
+}
+
+// ValidateMeta checks the meta sent with a page save: each key is 1 to
+// MetaKeyMaxLength lowercase letters, digits and hyphens, and each value is
+// JSON of at most MetaValueMaxLength bytes.
+func ValidateMeta(meta map[string]json.RawMessage) error {
+	for key, value := range meta {
+		if len(key) == 0 || len(key) > MetaKeyMaxLength || !metaKeyPattern.MatchString(key) {
+			return fmt.Errorf("the meta key %q must be 1 to %d lowercase letters, digits and hyphens", key, MetaKeyMaxLength)
+		}
+		if MetaValueIsNull(value) {
+			continue
+		}
+		if len(value) > MetaValueMaxLength {
+			return fmt.Errorf("the meta value of %q is larger than %d bytes", key, MetaValueMaxLength)
+		}
+		if !json.Valid(value) {
+			return fmt.Errorf("the meta value of %q is not JSON", key)
+		}
+	}
+	return nil
 }
 
 // StoryFragmentCompletePayload represents the full payload for a story fragment, including associated topics and descriptions.

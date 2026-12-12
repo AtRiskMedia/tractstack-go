@@ -28,6 +28,7 @@ var contentRepairs = []contentRepair{
 	{"storyfragment_has_topic", "storyfragments", `DELETE FROM storyfragment_has_topic WHERE storyfragment_id NOT IN (SELECT id FROM storyfragments)`},
 	{"storyfragment_has_topic", "storyfragment_topics", `DELETE FROM storyfragment_has_topic WHERE topic_id NOT IN (SELECT id FROM storyfragment_topics)`},
 	{"storyfragment_details", "storyfragments", `DELETE FROM storyfragment_details WHERE storyfragment_id NOT IN (SELECT id FROM storyfragments)`},
+	{"storyfragment_meta", "storyfragments", `DELETE FROM storyfragment_meta WHERE storyfragment_id NOT IN (SELECT id FROM storyfragments)`},
 }
 
 // contentTables are the tables RepairContentForeignKeys checks. The visitor tables are
@@ -39,6 +40,7 @@ var contentTables = []string{
 	"file_panes",
 	"storyfragment_has_topic",
 	"storyfragment_details",
+	"storyfragment_meta",
 }
 
 // RepairContentForeignKeys repairs content rows that point at a row that no longer
