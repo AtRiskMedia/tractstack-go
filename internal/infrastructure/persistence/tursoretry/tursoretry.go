@@ -9,9 +9,11 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/url"
+	"reflect"
 	"time"
 
 	"github.com/tursodatabase/libsql-client-go/libsql"
@@ -22,8 +24,8 @@ import (
 type Driver struct{}
 
 // httpConn is every database/sql/driver interface the libsql HTTP connection
-// implements. Of the three connections the libsql driver returns (HTTP, websocket,
-// file), only the HTTP one implements driver.SessionResetter.
+// implements. The file connection implements them all too since go-sqlite3 1.14.54,
+// so a connection is told apart by its type (httpConnType), not by this set.
 type httpConn interface {
 	driver.Conn
 	driver.ConnPrepareContext
@@ -75,11 +77,27 @@ func (c connector) Connect(ctx context.Context) (driver.Conn, error) {
 
 func (connector) Driver() driver.Driver { return Driver{} }
 
+// httpConnType is the type of the libsql driver's HTTP connection, which its package
+// keeps internal. The driver builds an HTTP connection without contacting the server,
+// and closing one that has sent nothing sends nothing, so the type is read from a
+// connection made here.
+var httpConnType = func() reflect.Type {
+	c, err := libsql.Driver{}.Open("https://localhost")
+	if err != nil {
+		panic("tursoretry: the libsql driver refused an https URL: " + err.Error())
+	}
+	defer c.Close()
+	if _, ok := c.(httpConn); !ok {
+		panic(fmt.Sprintf("tursoretry: the libsql HTTP connection %T lacks an interface tursoretry wraps", c))
+	}
+	return reflect.TypeOf(c)
+}()
+
 // wrap wraps a libsql HTTP connection; a websocket or file connection is returned as
 // the libsql driver made it.
 func wrap(inner driver.Conn) driver.Conn {
-	if h, ok := inner.(httpConn); ok {
-		return &conn{httpConn: h}
+	if reflect.TypeOf(inner) == httpConnType {
+		return &conn{httpConn: inner.(httpConn)}
 	}
 	return inner
 }
