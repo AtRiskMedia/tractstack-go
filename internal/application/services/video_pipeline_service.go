@@ -14,6 +14,7 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/security"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/AtRiskMedia/tractstack-go/pkg/config"
+	"golang.org/x/sync/singleflight"
 )
 
 // pipelineStatus values stored on bunny-video resources (idle is BunnyPipelineStatusIdle).
@@ -76,6 +77,9 @@ type VideoPipelineService struct {
 	bunnyService      *BunnyService
 	resourceService   *ResourceService
 	transcriptService *AssemblyAITranscriptService
+	// recoveryGroup makes requests for the recovery list that arrive together share
+	// one listing, so each transcript is read from AssemblyAI once.
+	recoveryGroup singleflight.Group
 }
 
 // NewVideoPipelineService creates a new video pipeline service instance.
@@ -196,7 +200,8 @@ func (s *VideoPipelineService) CancelUpload(tenantCtx *tenant.Context, resourceI
 
 // RequestTranscribe is the Transcribe action. What it does depends on the job's stage;
 // see the "Transcribe action" table in the plan. It only changes the job row: the
-// worker does the work.
+// worker does the work. When AssemblyAI already holds a transcript of the video (see
+// transcript_recovery.go) the job starts at "fetching" with it and nothing is submitted.
 func (s *VideoPipelineService) RequestTranscribe(tenantCtx *tenant.Context, resourceID, webhookBase string) error {
 	resource, err := tenantCtx.ResourceRepo().FindByID(tenantCtx.TenantID, resourceID)
 	if err != nil {
@@ -228,6 +233,25 @@ func (s *VideoPipelineService) RequestTranscribe(tenantCtx *tenant.Context, reso
 		return err
 	}
 	now := time.Now().UTC()
+
+	// A transcript AssemblyAI already holds for this video is taken from there, and
+	// nothing is sent for transcription. A job that is still uploading or encoding has a
+	// new video, and a job that failed on a transcript must not be handed the same one
+	// again: both go on to a fresh transcription.
+	guid, _ := resource.OptionsPayload["guid"].(string)
+	recoverable := job == nil || job.Stage == videopipeline.StageEncoded || job.Stage == videopipeline.StageDone ||
+		(job.Stage == videopipeline.StageError && job.AAITranscriptID == "")
+	if recoverable && guid != "" {
+		transcripts, err := s.RecoverableTranscripts(tenantCtx)
+		if err != nil {
+			// Never fall through to a paid transcription because the look failed.
+			return pipelineRequestError(http.StatusBadGateway, "Could not check whether AssemblyAI already has a transcript of this video, so nothing was sent: "+err.Error()+". Try again.")
+		}
+		if aaiTranscriptID := availableTranscript(transcripts, guid); aaiTranscriptID != "" {
+			s.logger.System().Info("Using the transcript AssemblyAI already holds", "tenantId", tenantCtx.TenantID, "resourceId", resourceID, "guid", guid, "aaiTranscriptId", aaiTranscriptID)
+			return s.startRecoveredJob(tenantCtx, resourceID, guid, aaiTranscriptID, now)
+		}
+	}
 
 	if job == nil {
 		return s.startImportedJob(tenantCtx, resourceID, resource.OptionsPayload["guid"], base, now)

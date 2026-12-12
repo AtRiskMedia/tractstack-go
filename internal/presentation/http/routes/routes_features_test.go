@@ -62,6 +62,8 @@ var featureRoutes = map[string]featureGate{
 	"POST /api/v1/bunny/uploads":                       {tenant.FeatureVideo, http.StatusForbidden},
 	"DELETE /api/v1/bunny/uploads/:resourceId":         {tenant.FeatureVideo, http.StatusForbidden},
 	"POST /api/v1/bunny/videos/:resourceId/transcribe": {tenant.FeatureVideo, http.StatusForbidden},
+	"GET /api/v1/bunny/transcripts/recoverable":        {tenant.FeatureVideo, http.StatusForbidden},
+	"POST /api/v1/bunny/transcripts/recover":           {tenant.FeatureVideo, http.StatusForbidden},
 	"GET /api/v1/transcripts/:id":                      {tenant.FeatureVideo, http.StatusForbidden},
 	"GET /api/v1/transcripts/:id/words":                {tenant.FeatureVideo, http.StatusForbidden},
 	"PUT /api/v1/transcripts/:id/edits":                {tenant.FeatureVideo, http.StatusForbidden},

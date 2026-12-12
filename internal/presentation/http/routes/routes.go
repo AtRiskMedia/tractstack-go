@@ -179,7 +179,11 @@ func registerTenantRoutes(
 	api.POST("/bunny/import", authHandlers.AuthMiddleware(), requireVideo, bunnyHandlers.HandleImport)
 	api.POST("/bunny/uploads", authHandlers.AuthMiddleware(), requireVideo, bunnyHandlers.HandleCreateUpload)
 	api.DELETE("/bunny/uploads/:resourceId", authHandlers.AuthMiddleware(), requireVideo, bunnyHandlers.HandleCancelUpload)
-	api.POST("/bunny/videos/:resourceId/transcribe", authHandlers.AuthMiddleware(), requireVideo, bunnyHandlers.HandleTranscribe)
+	// Transcribe first looks whether AssemblyAI already holds the video's transcript.
+	api.POST("/bunny/videos/:resourceId/transcribe", authHandlers.AuthMiddleware(), requireVideo, noWriteDeadline, bunnyHandlers.HandleTranscribe)
+	// The first listing reads each transcript at AssemblyAI once, which can take a while.
+	api.GET("/bunny/transcripts/recoverable", authHandlers.AuthMiddleware(), requireVideo, noWriteDeadline, bunnyHandlers.HandleGetRecoverableTranscripts)
+	api.POST("/bunny/transcripts/recover", authHandlers.AuthMiddleware(), requireVideo, noWriteDeadline, bunnyHandlers.HandleRecoverTranscript)
 	api.GET("/youtube/channel", authHandlers.AuthMiddleware(), requireYouTube, youtubeHandlers.HandleGetChannel)
 	api.GET("/youtube/videos", authHandlers.AuthMiddleware(), requireYouTube, youtubeHandlers.HandleGetVideos)
 	api.GET("/youtube/videos/resolve", authHandlers.AuthMiddleware(), requireYouTube, youtubeHandlers.HandleResolveVideo)

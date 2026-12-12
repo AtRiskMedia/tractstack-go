@@ -30,16 +30,24 @@ const (
 	// It is a separate namespace from the "bunny-video" codehook id.
 	BunnyVideoCategory = "bunny-video"
 
-	bunnyCoreAPIBase   = "https://api.bunny.net"
-	bunnyStreamAPIBase = "https://video.bunnycdn.com"
-	bunnyTusEndpoint   = "https://video.bunnycdn.com/tusupload"
+	bunnyCoreAPIBase = "https://api.bunny.net"
+	bunnyTusEndpoint = "https://video.bunnycdn.com/tusupload"
 
 	bunnyWebhookSignatureVersion   = "v1"
 	bunnyWebhookSignatureAlgorithm = "hmac-sha256"
 
 	bunnyLibrariesPerPage = 100
 	bunnyVideosPerPage    = 25
+
+	// A whole-library listing reads this many videos per request, for at most this
+	// many requests.
+	bunnyLibraryPageSize = 100
+	bunnyLibraryMaxPages = 100
 )
+
+// bunnyStreamAPIBase is the Stream API's address. A variable only so that tests can
+// point it at a stand-in.
+var bunnyStreamAPIBase = "https://video.bunnycdn.com"
 
 // Bunny pipeline and encode states stored on bunny-video resources.
 const (
@@ -162,6 +170,7 @@ type BunnyVideo struct {
 	Length         int    `json:"length"`
 	Status         int    `json:"status"`
 	ThumbnailURL   string `json:"thumbnailUrl"`
+	DateUploaded   string `json:"dateUploaded"`
 
 	Raw json.RawMessage `json:"-"`
 }
@@ -563,6 +572,55 @@ func (s *BunnyService) SearchVideos(tenantCtx *tenant.Context, queryStr string, 
 	}
 
 	return v.(map[string]any), nil
+}
+
+// ListAllVideos returns every video of the tenant's Bunny library, newest first. The
+// answer is kept for a minute, as a search page is.
+func (s *BunnyService) ListAllVideos(tenantCtx *tenant.Context) ([]BunnyVideo, error) {
+	libraryID, libraryKey, err := libraryCredentials(tenantCtx)
+	if err != nil {
+		return nil, err
+	}
+
+	cacheKey := fmt.Sprintf("bunny_library_%s_l:%s", tenantCtx.TenantID, libraryID)
+	if cached, found := tenantCtx.CacheManager.GetGeneric(tenantCtx.TenantID, cacheKey); found {
+		if videos, ok := cached.([]BunnyVideo); ok {
+			return videos, nil
+		}
+	}
+
+	v, err, _ := s.requestGroup.Do(cacheKey, func() (any, error) {
+		videos := []BunnyVideo{}
+		for page := 1; page <= bunnyLibraryMaxPages; page++ {
+			params := url.Values{}
+			params.Set("page", strconv.Itoa(page))
+			params.Set("itemsPerPage", strconv.Itoa(bunnyLibraryPageSize))
+			params.Set("orderBy", "date")
+			requestURL := fmt.Sprintf("%s/library/%s/videos?%s", bunnyStreamAPIBase, libraryID, params.Encode())
+
+			body, err := s.doRequest(http.MethodGet, requestURL, libraryKey, nil)
+			if err != nil {
+				return nil, err
+			}
+			var result struct {
+				TotalItems int64        `json:"totalItems"`
+				Items      []BunnyVideo `json:"items"`
+			}
+			if err := json.Unmarshal(body, &result); err != nil {
+				return nil, fmt.Errorf("failed to decode bunny videos: %w", err)
+			}
+			videos = append(videos, result.Items...)
+			if len(result.Items) < bunnyLibraryPageSize || int64(len(videos)) >= result.TotalItems {
+				break
+			}
+		}
+		tenantCtx.CacheManager.SetGenericWithTTL(tenantCtx.TenantID, cacheKey, videos, 60*time.Second)
+		return videos, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return v.([]BunnyVideo), nil
 }
 
 // GetVideo fetches one video's VideoModel from the tenant's Bunny library.

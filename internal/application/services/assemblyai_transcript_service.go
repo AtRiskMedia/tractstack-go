@@ -216,6 +216,54 @@ func (s *AssemblyAITranscriptService) Submit(tenantCtx *tenant.Context, mediaURL
 	return submitted.ID, nil
 }
 
+// AAITranscriptListItem is one entry of AssemblyAI's transcript list. AudioURL is the
+// file the transcript was made from: for a video sent from Bunny it names the video's
+// guid; for a file uploaded to AssemblyAI directly it names nothing we know.
+type AAITranscriptListItem struct {
+	ID       string `json:"id"`
+	Status   string `json:"status"`
+	Created  string `json:"created"`
+	AudioURL string `json:"audio_url"`
+}
+
+// aaiListPageSize is the most AssemblyAI returns per list page; aaiListMaxPages bounds a
+// listing, so an account with a very long history cannot hold a request for ever.
+const (
+	aaiListPageSize = 200
+	aaiListMaxPages = 50
+)
+
+// ListCompleted returns every completed transcript the account holds, newest first. It
+// pages towards older transcripts with before_id until a page comes back short.
+func (s *AssemblyAITranscriptService) ListCompleted(tenantCtx *tenant.Context) ([]AAITranscriptListItem, error) {
+	var all []AAITranscriptListItem
+	beforeID := ""
+	for page := 0; page < aaiListMaxPages; page++ {
+		params := url.Values{}
+		params.Set("limit", fmt.Sprintf("%d", aaiListPageSize))
+		params.Set("status", AAIStatusCompleted)
+		if beforeID != "" {
+			params.Set("before_id", beforeID)
+		}
+		body, err := s.doRequest(tenantCtx, http.MethodGet, aaiTranscriptAPIBase+"?"+params.Encode(), nil)
+		if err != nil {
+			return nil, err
+		}
+		var result struct {
+			Transcripts []AAITranscriptListItem `json:"transcripts"`
+		}
+		if err := json.Unmarshal(body, &result); err != nil {
+			return nil, fmt.Errorf("failed to decode assembly AI transcript list: %w", err)
+		}
+		all = append(all, result.Transcripts...)
+		if len(result.Transcripts) < aaiListPageSize {
+			break
+		}
+		beforeID = result.Transcripts[len(result.Transcripts)-1].ID
+	}
+	return all, nil
+}
+
 // Get fetches a transcript: its status and, once completed, its words.
 func (s *AssemblyAITranscriptService) Get(tenantCtx *tenant.Context, aaiTranscriptID string) (*AAITranscript, error) {
 	if aaiTranscriptID == "" {
