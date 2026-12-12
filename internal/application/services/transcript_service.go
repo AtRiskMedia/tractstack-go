@@ -645,13 +645,8 @@ func (s *TranscriptService) ResolveMoment(tenantCtx *tenant.Context, momentID st
 	if err != nil {
 		return nil, err
 	}
-	if len(resolved.MissingSpanTypes) > 0 {
-		labels := make([]string, len(resolved.MissingSpanTypes))
-		for i, spanType := range resolved.MissingSpanTypes {
-			labels[i] = spanTypeLabel(spanType)
-		}
-		return nil, transcriptBadRequest("The moment %q has no %s selection.", resolved.Label, strings.Join(labels, " or "))
-	}
+	// A moment that lacks one of requiredSpanTypes is still resolved: its
+	// MissingSpanTypes names what it lacks, and the prompt is filled without it.
 	return resolved, nil
 }
 

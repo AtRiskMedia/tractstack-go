@@ -40,11 +40,6 @@ type BunnyTranscribeRequest struct {
 	WebhookBase string `json:"webhookBase"`
 }
 
-// BunnyLinkPageRequest is the body of POST /api/v1/bunny/videos/:resourceId/page.
-type BunnyLinkPageRequest struct {
-	StoryFragmentID string `json:"storyFragmentId"`
-}
-
 // aaiWebhookPayload is the body of an AssemblyAI webhook.
 type aaiWebhookPayload struct {
 	TranscriptID string `json:"transcript_id"`
@@ -311,36 +306,54 @@ func (h *BunnyHandlers) HandleTranscribe(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"message": "transcription requested", "resourceId": resourceID})
 }
 
-// HandleLinkPage handles POST /api/v1/bunny/videos/:resourceId/page {storyFragmentId}:
-// it records the page that was built from the video.
-func (h *BunnyHandlers) HandleLinkPage(c *gin.Context) {
+// BunnyRecoverTranscriptRequest is the body of POST /api/v1/bunny/transcripts/recover.
+type BunnyRecoverTranscriptRequest struct {
+	AAITranscriptID string `json:"aaiTranscriptId"`
+	GUID            string `json:"guid"`
+}
+
+// HandleGetRecoverableTranscripts handles GET /api/v1/bunny/transcripts/recoverable: the
+// transcripts AssemblyAI holds for the site's key, each with the Bunny videos it matches.
+// It sends nothing for transcription and changes nothing.
+func (h *BunnyHandlers) HandleGetRecoverableTranscripts(c *gin.Context) {
 	tenantCtx, exists := middleware.GetTenantContext(c)
 	if !exists {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
 		return
 	}
 
-	resourceID := strings.TrimSpace(c.Param("resourceId"))
-	if resourceID == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "resourceId is required"})
+	transcripts, err := h.pipelineService.RecoverableTranscripts(tenantCtx)
+	if err != nil {
+		h.logger.System().Warn("Recoverable transcripts could not be listed", "error", err, "tenantId", tenantCtx.TenantID)
+		h.respondPipelineError(c, err, http.StatusBadGateway)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"transcripts": transcripts})
+}
+
+// HandleRecoverTranscript handles POST /api/v1/bunny/transcripts/recover
+// {aaiTranscriptId, guid}: it gives the video the transcript AssemblyAI already holds for
+// it, importing the video when it is not yet. Nothing is submitted to AssemblyAI.
+func (h *BunnyHandlers) HandleRecoverTranscript(c *gin.Context) {
+	tenantCtx, exists := middleware.GetTenantContext(c)
+	if !exists {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
 		return
 	}
 
-	var req BunnyLinkPageRequest
+	var req BunnyRecoverTranscriptRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request format"})
 		return
 	}
 
-	storyFragmentID := strings.TrimSpace(req.StoryFragmentID)
-	if err := h.pipelineService.LinkPage(tenantCtx, resourceID, storyFragmentID); err != nil {
-		h.logger.System().Warn("Video page link refused", "error", err, "tenantId", tenantCtx.TenantID, "resourceId", resourceID)
-		h.respondPipelineError(c, err, http.StatusInternalServerError)
+	resourceID, err := h.pipelineService.RecoverTranscript(tenantCtx, req.AAITranscriptID, req.GUID)
+	if err != nil {
+		h.logger.System().Warn("Transcript recovery refused", "error", err, "tenantId", tenantCtx.TenantID, "guid", req.GUID)
+		h.respondPipelineError(c, err, http.StatusBadGateway)
 		return
 	}
-
-	h.logger.System().Info("Video linked to page", "tenantId", tenantCtx.TenantID, "resourceId", resourceID, "storyFragmentId", storyFragmentID)
-	c.JSON(http.StatusOK, gin.H{"message": "page linked", "resourceId": resourceID, "storyFragmentId": storyFragmentID})
+	c.JSON(http.StatusOK, gin.H{"message": "transcript recovery started", "resourceId": resourceID})
 }
 
 // HandleBunnyWebhook handles POST /api/v1/hooks/bunny?tenantId=…, called by Bunny Stream.

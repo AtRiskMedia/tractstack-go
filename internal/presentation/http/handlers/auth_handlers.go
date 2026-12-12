@@ -165,6 +165,23 @@ func (h *AuthHandlers) AuthMiddleware() gin.HandlerFunc {
 	}
 }
 
+// OptionalPrincipalMiddleware notes the admin or editor a request is signed in
+// as, when it is, and never refuses a request. It is for public read routes
+// whose answer holds more for the people who edit the site (a page's private
+// meta). A request with no token costs nothing.
+func (h *AuthHandlers) OptionalPrincipalMiddleware() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if tenantCtx, exists := middleware.GetTenantContext(c); exists {
+			if token := extractAuthToken(c, tenantCtx.TenantID); token != "" {
+				if p, ok := h.authService.ValidateTokenWithRolesPrincipal(token, tenantCtx, []string{"admin", "editor"}); ok {
+					setPrincipal(c, p)
+				}
+			}
+		}
+		c.Next()
+	}
+}
+
 // AdminOnlyMiddleware provides admin-only authentication middleware
 func (h *AuthHandlers) AdminOnlyMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {

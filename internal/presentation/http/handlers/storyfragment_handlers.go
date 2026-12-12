@@ -27,6 +27,16 @@ type StoryFragmentHandlers struct {
 	logger                *logging.ChanneledLogger
 }
 
+// pageFor returns a page as the request may see it: whole for a signed-in
+// admin or editor (the routes that call it run OptionalPrincipalMiddleware),
+// and without its private meta for anyone else.
+func pageFor(c *gin.Context, page *content.StoryFragmentNode) *content.StoryFragmentNode {
+	if getPrincipal(c) != nil {
+		return page
+	}
+	return page.ForPublic()
+}
+
 // NewStoryFragmentHandlers creates storyfragment handlers with injected dependencies
 func NewStoryFragmentHandlers(
 	storyFragmentService *services.StoryFragmentService,
@@ -97,9 +107,13 @@ func (h *StoryFragmentHandlers) GetStoryFragmentsByIDs(c *gin.Context) {
 	h.logger.Content().Info("Get story fragments by IDs request completed", "requestedCount", len(req.StoryFragmentIDs), "foundCount", len(storyFragments), "duration", time.Since(start))
 	h.logger.Perf().Info("Performance for GetStoryFragmentsByIDs request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "requestedCount", len(req.StoryFragmentIDs))
 
+	visible := make([]*content.StoryFragmentNode, len(storyFragments))
+	for i, storyFragment := range storyFragments {
+		visible[i] = pageFor(c, storyFragment)
+	}
 	c.JSON(http.StatusOK, gin.H{
-		"storyFragments": storyFragments,
-		"count":          len(storyFragments),
+		"storyFragments": visible,
+		"count":          len(visible),
 	})
 }
 
@@ -133,7 +147,7 @@ func (h *StoryFragmentHandlers) GetStoryFragmentByID(c *gin.Context) {
 	h.logger.Content().Info("Get story fragment by ID request completed", "storyFragmentId", storyFragmentID, "found", storyFragmentNode != nil, "duration", time.Since(start))
 	h.logger.Perf().Info("Performance for GetStoryFragmentByID request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "storyFragmentId", storyFragmentID)
 
-	c.JSON(http.StatusOK, storyFragmentNode)
+	c.JSON(http.StatusOK, pageFor(c, storyFragmentNode))
 }
 
 // GetStoryFragmentBySlug returns a specific storyfragment by slug using cache-first pattern
@@ -169,7 +183,7 @@ func (h *StoryFragmentHandlers) GetStoryFragmentBySlug(c *gin.Context) {
 	h.logger.Content().Info("Get story fragment by slug request completed", "slug", slug, "found", storyFragmentNode != nil, "duration", time.Since(start))
 	h.logger.Perf().Info("Performance for GetStoryFragmentBySlug request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "slug", slug)
 
-	c.JSON(http.StatusOK, storyFragmentNode)
+	c.JSON(http.StatusOK, pageFor(c, storyFragmentNode))
 }
 
 // GetStoryFragmentFullPayloadBySlug returns a storyfragment with full editorial payload
@@ -228,7 +242,7 @@ func (h *StoryFragmentHandlers) GetStoryFragmentFullPayloadBySlug(c *gin.Context
 	}
 
 	response := gin.H{
-		"storyfragmentNodes": []*content.StoryFragmentNode{fullPayload.StoryFragment},
+		"storyfragmentNodes": []*content.StoryFragmentNode{pageFor(c, fullPayload.StoryFragment)},
 		"paneNodes":          cleanedPanes,
 		"childNodes":         allChildNodes,
 		"tractstackNodes":    tractStackNodes,
@@ -270,7 +284,7 @@ func (h *StoryFragmentHandlers) GetHomeStoryFragment(c *gin.Context) {
 	h.logger.Content().Info("Get home story fragment request completed", "found", storyFragmentNode != nil, "duration", time.Since(start))
 	h.logger.Perf().Info("Performance for GetHomeStoryFragment request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
 
-	c.JSON(http.StatusOK, storyFragmentNode)
+	c.JSON(http.StatusOK, pageFor(c, storyFragmentNode))
 }
 
 // CreateStoryFragment creates a new storyfragment
@@ -438,6 +452,18 @@ func (h *StoryFragmentHandlers) GetStoryFragmentPersonalizedPayloadBySlug(c *gin
 		"socialImagePath":    storyFragment.SocialImagePath,
 	}
 
+	// A striped page also carries its two colours and what the striping rule
+	// needs to know about each pane. Any other page has neither field.
+	stripePanes, err := h.storyFragmentService.StripePanes(tenantCtx, storyFragment)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	if stripePanes != nil {
+		response["striping"] = storyFragment.Meta[content.MetaKeyStriping]
+		response["stripePanes"] = stripePanes
+	}
+
 	h.logger.Content().Info("Get story fragment personalized payload request completed", "slug", slug, "sessionId", sessionID, "paneCount", len(storyFragment.PaneIDs), "impressionCount", len(impressions), "duration", time.Since(start))
 	h.logger.Perf().Info("Performance for GetStoryFragmentPersonalizedPayloadBySlug request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "slug", slug)
 
@@ -467,6 +493,10 @@ func (h *StoryFragmentHandlers) UpdateStoryFragmentComplete(c *gin.Context) {
 		return
 	}
 	payload.ID = storyFragmentID
+	if err := content.ValidateMeta(payload.Meta); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
 
 	h.logger.Content().Debug("UpdateStoryFragmentComplete received",
 		"storyFragmentId", payload.ID,

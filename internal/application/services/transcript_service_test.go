@@ -213,8 +213,10 @@ func TestMomentsValidateNormalizeAndResolve(t *testing.T) {
 	if len(filtered[0].MissingSpanTypes) != 1 || filtered[0].MissingSpanTypes[0] != "quote" {
 		t.Fatalf("missing span types: %+v", filtered[0].MissingSpanTypes)
 	}
-	if _, err := service.ResolveMoment(tenantCtx, created.ID, []string{"anecdote"}, []string{"quote"}); requestStatus(err) != 400 {
-		t.Fatalf("expected a 400 for the missing quote, got %v", err)
+	// A moment without a required selection is still resolved, and says what it lacks.
+	lacking, err := service.ResolveMoment(tenantCtx, created.ID, []string{"anecdote"}, []string{"quote"})
+	if err != nil || len(lacking.MissingSpanTypes) != 1 || lacking.MissingSpanTypes[0] != "quote" {
+		t.Fatalf("a moment without its required quote: %+v, %v", lacking, err)
 	}
 	// The spans left out of that call are still stored.
 	full, err := service.ResolveMoment(tenantCtx, created.ID, nil, []string{"quote"})

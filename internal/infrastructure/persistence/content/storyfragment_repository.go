@@ -4,7 +4,9 @@ package content
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -154,10 +156,12 @@ func (r *StoryFragmentRepository) StoreWithPanes(tenantID string, page *content.
 	})
 }
 
-// UpdateComplete updates a page, its panes and, where they are given, its topics and
-// description, in one transaction.
+// UpdateComplete updates a page, its panes and, where they are given, its topics,
+// description and meta, in one transaction. page.Meta holds only the keys to change.
 func (r *StoryFragmentRepository) UpdateComplete(tenantID string, page *content.StoryFragmentNode, topics []string, description *string) error {
-	return r.savePage(tenantID, page.ID, func(ctx context.Context, tx *sql.Tx) error {
+	// The video a story record links to this page, once the save has written it.
+	linkedVideo := ""
+	err := r.savePage(tenantID, page.ID, func(ctx context.Context, tx *sql.Tx) error {
 		if err := requirePageParents(ctx, tx, page); err != nil {
 			return err
 		}
@@ -183,9 +187,49 @@ func (r *StoryFragmentRepository) UpdateComplete(tenantID string, page *content.
 		} else if err := tx.QueryRowContext(ctx, `SELECT description FROM storyfragment_details WHERE storyfragment_id = ?`, page.ID).Scan(&indexed); err != nil && err != sql.ErrNoRows {
 			return fmt.Errorf("failed to query existing description for fts update: %w", err)
 		}
+		if err := writeMeta(ctx, tx, page.ID, page.Meta); err != nil {
+			return err
+		}
+		videoID, err := linkStoryVideo(ctx, tx, page)
+		if err != nil {
+			return err
+		}
+		linkedVideo = videoID
 		r.indexPage(ctx, tx, page, indexed)
 		return nil
 	})
+	if linkedVideo != "" {
+		r.cache.InvalidateResourceFields(tenantID, linkedVideo) // whatever the answer: a write may land unanswered
+	}
+	return err
+}
+
+// storyVideoCategory is the resource category a story record's video must have.
+const storyVideoCategory = "bunny-video"
+
+// linkStoryVideo records this page on the video its story record names, in the
+// page's own transaction: a page that stores a story record and the link to it
+// land together or not at all. It returns the video's id, or "" when the save
+// stores no story record. A record that names no video, or a resource that is
+// not a video, fails the save.
+func linkStoryVideo(ctx context.Context, tx *sql.Tx, page *content.StoryFragmentNode) (string, error) {
+	videoID, stored, err := content.StoryVideoResourceID(page.Meta)
+	if err != nil || !stored {
+		return "", err
+	}
+	if videoID == "" {
+		return "", &repositories.MissingReferenceError{Kind: "video", IDs: []string{"(none named in the story record)"}}
+	}
+	result, err := tx.ExecContext(ctx,
+		`UPDATE resources SET options_payload = json_set(options_payload, '$.pageStoryFragmentId', ?) WHERE id = ? AND category_slug = ?`,
+		page.ID, videoID, storyVideoCategory)
+	if err != nil {
+		return "", fmt.Errorf("failed to link the page to its video: %w", err)
+	}
+	if affected, err := result.RowsAffected(); err == nil && affected == 0 {
+		return "", &repositories.MissingReferenceError{Kind: "video", IDs: []string{videoID}}
+	}
+	return videoID, nil
 }
 
 // savePage runs write in one transaction and drops the cached page once it is committed.
@@ -272,14 +316,20 @@ func (r *StoryFragmentRepository) Delete(tenantID, id string) error {
 		return fmt.Errorf("failed to delete description details: %w", err)
 	}
 
-	// 4. Finally delete the main storyfragment record
+	// 4. Delete the page's meta rows
+	_, err = tx.ExecContext(ctx, "DELETE FROM storyfragment_meta WHERE storyfragment_id = ?", id)
+	if err != nil {
+		return fmt.Errorf("failed to delete page meta: %w", err)
+	}
+
+	// 5. Finally delete the main storyfragment record
 	_, err = tx.ExecContext(ctx, "DELETE FROM storyfragments WHERE id = ?", id)
 	if err != nil {
 		r.logger.Database().Error("Storyfragment delete failed", "error", err.Error(), "id", id)
 		return fmt.Errorf("failed to delete storyfragment: %w", err)
 	}
 
-	// 5. Delete from FTS index
+	// 6. Delete from FTS index
 	if _, err = tx.ExecContext(ctx, "DELETE FROM storyfragment_metadata_fts WHERE storyfragment_id = ?", id); err != nil {
 		return fmt.Errorf("failed to delete storyfragment fts metadata: %w", err)
 	}
@@ -392,6 +442,12 @@ func (r *StoryFragmentRepository) loadFromDB(id string) (*content.StoryFragmentN
 	}
 	sf.PaneIDs = paneIDs
 
+	meta, err := r.loadMeta([]string{id})
+	if err != nil {
+		return nil, fmt.Errorf("failed to get page meta: %w", err)
+	}
+	sf.Meta = meta[id]
+
 	sf.NodeType = "StoryFragment"
 
 	r.logger.Database().Info("Storyfragment loaded from database", "id", id, "duration", time.Since(start))
@@ -486,12 +542,18 @@ func (r *StoryFragmentRepository) loadMultipleFromDB(ids []string) ([]*content.S
 		return nil, fmt.Errorf("failed to get pane relationships: %w", err)
 	}
 
+	allMeta, err := r.loadMeta(sfIDs)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get page meta: %w", err)
+	}
+
 	for _, sf := range storyFragments {
 		if paneIDs, exists := allPaneRelationships[sf.ID]; exists {
 			sf.PaneIDs = paneIDs
 		} else {
 			sf.PaneIDs = make([]string, 0)
 		}
+		sf.Meta = allMeta[sf.ID]
 	}
 
 	r.logger.Database().Info("Multiple storyfragments loaded from database", "requested", len(ids), "loaded", len(storyFragments), "duration", time.Since(start))
@@ -654,6 +716,91 @@ func (r *StoryFragmentRepository) getAllPaneRelationships(storyFragmentIDs []str
 }
 
 // replacePanes places exactly paneIDs on a page, in their order.
+// loadMeta returns the meta rows of the given pages, by page and key, in one
+// request. A page with no rows is not in the result.
+func (r *StoryFragmentRepository) loadMeta(storyFragmentIDs []string) (map[string]map[string]json.RawMessage, error) {
+	result := make(map[string]map[string]json.RawMessage)
+	if len(storyFragmentIDs) == 0 {
+		return result, nil
+	}
+
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
+	placeholders := make([]string, len(storyFragmentIDs))
+	args := make([]any, len(storyFragmentIDs))
+	for i, id := range storyFragmentIDs {
+		placeholders[i] = "?"
+		args[i] = id
+	}
+	query := `SELECT storyfragment_id, key, value FROM storyfragment_meta WHERE storyfragment_id IN (` + strings.Join(placeholders, ",") + `)`
+
+	rows, err := r.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("failed to query page meta: %w", err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var id, key, value string
+		if err := rows.Scan(&id, &key, &value); err != nil {
+			return nil, fmt.Errorf("failed to scan page meta: %w", err)
+		}
+		if result[id] == nil {
+			result[id] = make(map[string]json.RawMessage)
+		}
+		result[id][key] = json.RawMessage(value)
+	}
+	return result, rows.Err()
+}
+
+// writeMeta applies the meta sent with a page save: a JSON null deletes its
+// key, any other value replaces it, and keys that were not sent stay as they
+// are. It makes at most two requests, and none when no meta was sent.
+func writeMeta(ctx context.Context, tx *sql.Tx, storyFragmentID string, meta map[string]json.RawMessage) error {
+	if len(meta) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(meta))
+	for key := range meta {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+
+	var removed, stored []string
+	for _, key := range keys {
+		if content.MetaValueIsNull(meta[key]) {
+			removed = append(removed, key)
+		} else {
+			stored = append(stored, key)
+		}
+	}
+
+	if len(removed) > 0 {
+		args := []any{storyFragmentID}
+		for _, key := range removed {
+			args = append(args, key)
+		}
+		query := `DELETE FROM storyfragment_meta WHERE storyfragment_id = ? AND key IN (?` + strings.Repeat(", ?", len(removed)-1) + `)`
+		if _, err := tx.ExecContext(ctx, query, args...); err != nil {
+			return fmt.Errorf("failed to delete page meta: %w", err)
+		}
+	}
+
+	if len(stored) > 0 {
+		args := make([]any, 0, len(stored)*3)
+		for _, key := range stored {
+			args = append(args, storyFragmentID, key, string(meta[key]))
+		}
+		query := `INSERT INTO storyfragment_meta (storyfragment_id, key, value) VALUES (?, ?, ?)` + strings.Repeat(", (?, ?, ?)", len(stored)-1) +
+			` ON CONFLICT (storyfragment_id, key) DO UPDATE SET value = excluded.value`
+		if _, err := tx.ExecContext(ctx, query, args...); err != nil {
+			return fmt.Errorf("failed to store page meta: %w", err)
+		}
+	}
+	return nil
+}
+
 func replacePanes(ctx context.Context, tx *sql.Tx, storyFragmentID string, paneIDs []string) error {
 	if err := requireRows(ctx, tx, "panes", "pane", paneIDs); err != nil {
 		return err

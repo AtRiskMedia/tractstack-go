@@ -2,15 +2,19 @@
 package services
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"html"
 	"regexp"
 	"slices"
+	"sort"
 	"strings"
 	"time"
 
+	"github.com/AtRiskMedia/tractstack-go/internal/domain/entities/content"
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/entities/shapes"
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/entities/transcript"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/types"
@@ -25,13 +29,22 @@ import (
 // declare are dropped on a read-then-save round trip. The nested parts use
 // json.RawMessage so that every field inside them is kept as written.
 type PageRecipe struct {
-	ID       string            `json:"id"`
-	Title    string            `json:"title"`
-	Version  int               `json:"version"`
-	Source   json.RawMessage   `json:"source,omitempty"`
-	LLM      json.RawMessage   `json:"llm,omitempty"`
-	Page     json.RawMessage   `json:"page,omitempty"`
+	ID      string          `json:"id"`
+	Title   string          `json:"title"`
+	Version int             `json:"version"`
+	Source  json.RawMessage `json:"source,omitempty"`
+	LLM     json.RawMessage `json:"llm,omitempty"`
+	Page    json.RawMessage `json:"page,omitempty"`
+	// Striping is the two colours the page's panes take in turn:
+	// {"colours": [first, second]}. A page made from the recipe is striped
+	// with them; without it the page is not striped.
+	Striping json.RawMessage   `json:"striping,omitempty"`
 	Sections []json.RawMessage `json:"sections"`
+}
+
+// RecipeStriping is the typed view of a recipe's "striping".
+type RecipeStriping struct {
+	Colours []string `json:"colours"`
 }
 
 // RecipeSource is the typed view of a recipe's "source".
@@ -351,6 +364,19 @@ func (s *PageRecipeService) Validate(tenantCtx *tenant.Context, category, name s
 		modelFields["llm.model"] = recipeLLM.Model
 	}
 
+	// The stripe pair, when the recipe has one: exactly two colours.
+	var striping *RecipeStriping
+	if len(recipe.Striping) > 0 && string(recipe.Striping) != "null" {
+		var parsed RecipeStriping
+		if err := json.Unmarshal(recipe.Striping, &parsed); err != nil {
+			result.addError("striping", "The striping can't be read: %s", err.Error())
+		} else if len(parsed.Colours) != 2 || strings.TrimSpace(parsed.Colours[0]) == "" || strings.TrimSpace(parsed.Colours[1]) == "" {
+			result.addError("striping", "Striping needs exactly two colours")
+		} else {
+			striping = &parsed
+		}
+	}
+
 	// First pass: decode the sections, so cross-references can be resolved.
 	sections := make([]*RecipeSection, len(recipe.Sections))
 	for i, raw := range recipe.Sections {
@@ -445,13 +471,13 @@ func (s *PageRecipeService) Validate(tenantCtx *tenant.Context, category, name s
 			}
 		}
 
-		design := s.validateRecipeDesign(result, tenantCtx, field+".design", section.Kind, section.Design, true)
+		s.validateRecipeDesign(result, tenantCtx, field+".design", section.Kind, section.Design, true)
 
-		var alternate *types.DesignLibraryEntry
-		if section.Kind == RecipeSectionKindMoments {
-			alternate = s.validateRecipeDesign(result, tenantCtx, field+".alternateDesign", section.Kind, section.AlternateDesign, true)
-		} else if section.AlternateDesign != nil {
-			result.addError(field+".alternateDesign", "Only a %q section has an alternate design", RecipeSectionKindMoments)
+		// A moments section used to alternate between two designs. The page's
+		// striping gives the second colour now, so an alternate design is read
+		// by nothing; a recipe that still has one keeps working.
+		if section.AlternateDesign != nil {
+			result.addWarning(field+".alternateDesign", "The alternate design is no longer used: the recipe's two stripe colours give each section its background")
 		}
 
 		if section.Breaks != nil && section.Kind != RecipeSectionKindMoments {
@@ -470,17 +496,22 @@ func (s *PageRecipeService) Validate(tenantCtx *tenant.Context, category, name s
 					result.addError(fmt.Sprintf("%s.breaks.variants[%d]", field, v), "The break shape %q is not known", variant)
 				}
 			}
-			// A break takes its two colours from the panes above and below it.
-			if design != nil && alternate != nil && sameRecipeColour(design.Template.BgColour, alternate.Template.BgColour) {
-				result.addError(field+".alternateDesign", "Breaks are on, so the two designs need different background colours; both are %s", recipeColourName(design.Template.BgColour))
-			}
-			if design != nil && i > 0 && sections[i-1] != nil && sections[i-1].Kind != RecipeSectionKindMoments {
-				if above := findDesignLibraryEntry(tenantCtx, sections[i-1].Design); above != nil && sameRecipeColour(above.Template.BgColour, design.Template.BgColour) {
-					result.addWarning(field+".design", "The first break will not show: the section above (%q) and this design share the background colour %s", sections[i-1].ID, recipeColourName(design.Template.BgColour))
+			// A break takes its two colours from the panes above and below it,
+			// and the moment panes take theirs from the stripes.
+			switch {
+			case striping == nil:
+				result.addError("striping", "Breaks are on, so the recipe needs its two stripe colours")
+			case sameRecipeColour(striping.Colours[0], striping.Colours[1]):
+				result.addError("striping", "Breaks are on, so the two stripe colours must differ; both are %s", recipeColourName(striping.Colours[0]))
+			case i > 0 && sections[i-1] != nil && sections[i-1].Kind != RecipeSectionKindMoments:
+				// The first moment pane's stripe follows its place on the page:
+				// one pane for each section above it.
+				first := striping.Colours[i%2]
+				if above := findDesignLibraryEntry(tenantCtx, sections[i-1].Design); above != nil && sameRecipeColour(above.Template.BgColour, first) {
+					result.addWarning("striping", "The first break will not show: the section above (%q) and the first moment share the background colour %s", sections[i-1].ID, recipeColourName(first))
 				}
 			}
 		}
-
 		if section.LLM != nil && section.LLM.Model != "" {
 			modelFields[field+".llm.model"] = section.LLM.Model
 		}
@@ -746,6 +777,8 @@ type RecipeRunResult struct {
 	HTML      string                 `json:"html"`
 	Warnings  []RecipeValidationItem `json:"warnings"`
 	RequestID string                 `json:"requestId"`
+	// InputHash is the hash of what the transcript gave this instance.
+	InputHash string `json:"inputHash"`
 }
 
 // recipeRunError turns a refused transcript request into a refused recipe
@@ -767,13 +800,70 @@ func (s *PageRecipeService) RunSection(tenantCtx *tenant.Context, request *Recip
 	if !tenant.ModuleConnected(tenantCtx.Config, tenant.ModuleAAI) {
 		return nil, &RecipeRequestError{Status: 400, Message: "AssemblyAI required"}
 	}
-
-	category, name, ok := strings.Cut(request.Recipe, "/")
-	if !ok || !IsValidRecipePathParam(category) || !IsValidRecipePathParam(name) {
-		return nil, &RecipeRequestError{Status: 400, Message: "invalid recipe category or name"}
-	}
 	if request.ResourceID == "" || request.SectionID == "" {
 		return nil, &RecipeRequestError{Status: 400, Message: "resourceId and sectionId are required"}
+	}
+
+	run, err := s.loadRecipeRun(tenantCtx, request.Recipe, request.ResourceID)
+	if err != nil {
+		return nil, err
+	}
+	section, err := run.section(request.SectionID)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(request.UserTemplateOverride) != "" {
+		prompt := *section.Prompt
+		prompt.UserTemplate = request.UserTemplateOverride
+		section.Prompt = &prompt
+	}
+
+	values, verbatim, err := s.sectionSource(tenantCtx, run, section, request.MomentID)
+	if err != nil {
+		return nil, err
+	}
+	inputHash := RecipeInputHash(values)
+	values["SHELL_JSON"] = request.ShellJSON
+	values["VIDEO_TITLE"] = run.resource.Title
+	if section.Input.Source == RecipeInputMoments {
+		values["MOMENT_INDEX"] = fmt.Sprintf("%d", request.MomentIndex)
+		values["MOMENT_COUNT"] = fmt.Sprintf("%d", request.MomentCount)
+	}
+
+	recipeLLM, err := ParseRecipeLLM(run.recipe.LLM)
+	if err != nil {
+		return nil, &RecipeRequestError{Status: 400, Message: "the llm settings can't be read: " + err.Error()}
+	}
+	system, user := NewRecipeRunner().FillPrompt(section, values)
+
+	completion, err := s.aaiService.Complete(tenantCtx, RecipeLLMCall(MergeRecipeLLM(recipeLLM, section.LLM), system, user))
+	if err != nil {
+		return nil, err
+	}
+
+	result := &RecipeRunResult{
+		HTML:      StripHTMLFence(completion.Content),
+		Warnings:  VerbatimWarnings(StripHTMLFence(completion.Content), verbatim),
+		RequestID: completion.RequestID,
+		InputHash: inputHash,
+	}
+	return result, nil
+}
+
+// recipeRun is a stored recipe ready to run against one video.
+type recipeRun struct {
+	recipe       *PageRecipe
+	resource     *content.ResourceNode
+	transcriptID string
+}
+
+// loadRecipeRun loads a stored recipe ("<category>/<name>") and the video it
+// is run against, and refuses a recipe with validation errors, a resource that
+// is not a video, and a video with no transcript.
+func (s *PageRecipeService) loadRecipeRun(tenantCtx *tenant.Context, recipeRef, resourceID string) (*recipeRun, error) {
+	category, name, ok := strings.Cut(recipeRef, "/")
+	if !ok || !IsValidRecipePathParam(category) || !IsValidRecipePathParam(name) {
+		return nil, &RecipeRequestError{Status: 400, Message: "invalid recipe category or name"}
 	}
 
 	recipe, err := s.GetRecipe(tenantCtx.TenantID, category, name)
@@ -788,73 +878,75 @@ func (s *PageRecipeService) RunSection(tenantCtx *tenant.Context, request *Recip
 		return nil, &RecipeRequestError{Status: 400, Message: fmt.Sprintf("The recipe has errors and can't be run: %s", first.Message)}
 	}
 
-	var section *RecipeSection
-	for _, raw := range recipe.Sections {
-		parsed, err := ParseRecipeSection(raw)
-		if err == nil && parsed.ID == request.SectionID {
-			section = parsed
-			break
-		}
-	}
-	if section == nil {
-		return nil, &RecipeRequestError{Status: 404, Message: fmt.Sprintf("the recipe has no section %q", request.SectionID)}
-	}
-	if len(RecipeSectionKinds[section.Kind]) == 0 || section.Prompt == nil || section.Input == nil {
-		return nil, &RecipeRequestError{Status: 400, Message: fmt.Sprintf("a %q section has no prompt to run", section.Kind)}
-	}
-	if strings.TrimSpace(request.UserTemplateOverride) != "" {
-		prompt := *section.Prompt
-		prompt.UserTemplate = request.UserTemplateOverride
-		section.Prompt = &prompt
-	}
-
-	resource, err := tenantCtx.ResourceRepo().FindByID(tenantCtx.TenantID, request.ResourceID)
+	resource, err := tenantCtx.ResourceRepo().FindByID(tenantCtx.TenantID, resourceID)
 	if err != nil {
 		return nil, err
 	}
 	if resource == nil || !IsBunnyVideoResource(resource) {
 		return nil, &RecipeRequestError{Status: 404, Message: "Video not found."}
 	}
-	transcriptID, err := s.transcriptService.TranscriptIDForResource(tenantCtx, request.ResourceID)
+	transcriptID, err := s.transcriptService.TranscriptIDForResource(tenantCtx, resourceID)
 	if err != nil {
 		return nil, recipeRunError(err)
 	}
+	return &recipeRun{recipe: recipe, resource: resource, transcriptID: transcriptID}, nil
+}
 
-	values := map[string]string{
-		"SHELL_JSON":  request.ShellJSON,
-		"VIDEO_TITLE": resource.Title,
+// section returns the recipe's section with the given id, when it has a prompt
+// to run.
+func (r *recipeRun) section(sectionID string) (*RecipeSection, error) {
+	var section *RecipeSection
+	for _, raw := range r.recipe.Sections {
+		parsed, err := ParseRecipeSection(raw)
+		if err == nil && parsed.ID == sectionID {
+			section = parsed
+			break
+		}
 	}
+	if section == nil {
+		return nil, &RecipeRequestError{Status: 404, Message: fmt.Sprintf("the recipe has no section %q", sectionID)}
+	}
+	if len(RecipeSectionKinds[section.Kind]) == 0 || section.Prompt == nil || section.Input == nil {
+		return nil, &RecipeRequestError{Status: 400, Message: fmt.Sprintf("a %q section has no prompt to run", section.Kind)}
+	}
+	return section, nil
+}
+
+// sectionSource reads what the transcript gives one instance of a section:
+// the placeholder values that come from what was said and marked, and the
+// spans the copy must reproduce word for word. It holds nothing else: the
+// shell, the title and a moment's index and count are added by the run.
+func (s *PageRecipeService) sectionSource(tenantCtx *tenant.Context, run *recipeRun, section *RecipeSection, momentID string) (map[string]string, []ResolvedSpan, error) {
+	values := map[string]string{}
 	var verbatim []ResolvedSpan
 
 	switch section.Input.Source {
 	case RecipeInputFullTranscript:
-		text, err := s.transcriptService.CorrectedText(tenantCtx, transcriptID, TranscriptTextPrompt, -1, -1)
+		text, err := s.transcriptService.CorrectedText(tenantCtx, run.transcriptID, TranscriptTextPrompt, -1, -1)
 		if err != nil {
-			return nil, recipeRunError(err)
+			return nil, nil, recipeRunError(err)
 		}
 		values["TRANSCRIPT"] = text
 
 	case RecipeInputMoments:
-		if request.MomentID == "" {
-			return nil, &RecipeRequestError{Status: 400, Message: "momentId is required for a moments section"}
+		if momentID == "" {
+			return nil, nil, &RecipeRequestError{Status: 400, Message: "momentId is required for a moments section"}
 		}
-		stored, err := tenantCtx.TranscriptMomentRepo().FindByID(tenantCtx.TenantID, request.MomentID)
+		stored, err := tenantCtx.TranscriptMomentRepo().FindByID(tenantCtx.TenantID, momentID)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if stored == nil {
-			return nil, &RecipeRequestError{Status: 404, Message: "The moment was not found."}
+			return nil, nil, &RecipeRequestError{Status: 404, Message: "The moment was not found."}
 		}
-		if stored.TranscriptID != transcriptID {
-			return nil, &RecipeRequestError{Status: 400, Message: "The moment does not belong to this video."}
+		if stored.TranscriptID != run.transcriptID {
+			return nil, nil, &RecipeRequestError{Status: 400, Message: "The moment does not belong to this video."}
 		}
-		moment, err := s.transcriptService.ResolveMoment(tenantCtx, request.MomentID, section.Input.AllowedSpanTypes, section.Input.RequiredSpanTypes)
+		moment, err := s.transcriptService.ResolveMoment(tenantCtx, momentID, section.Input.AllowedSpanTypes, section.Input.RequiredSpanTypes)
 		if err != nil {
-			return nil, recipeRunError(err)
+			return nil, nil, recipeRunError(err)
 		}
 		values["RANGE_TEXT"] = moment.Text
-		values["MOMENT_INDEX"] = fmt.Sprintf("%d", request.MomentIndex)
-		values["MOMENT_COUNT"] = fmt.Sprintf("%d", request.MomentCount)
 		for _, spanType := range transcript.SpanTypes {
 			var lines []string
 			for _, span := range moment.Spans {
@@ -870,24 +962,98 @@ func (s *PageRecipeService) RunSection(tenantCtx *tenant.Context, request *Recip
 			}
 		}
 	}
+	return values, verbatim, nil
+}
 
-	recipeLLM, err := ParseRecipeLLM(recipe.LLM)
-	if err != nil {
-		return nil, &RecipeRequestError{Status: 400, Message: "the llm settings can't be read: " + err.Error()}
+// RecipeInputHash is the SHA-256, in hex, of the transcript-derived values of
+// one instance (see sectionSource). The same words and selections give the
+// same hash; a correction inside the moment, or a moved selection, gives
+// another. Writing another moment, renaming the video or changing the design
+// does not change it.
+func RecipeInputHash(values map[string]string) string {
+	keys := make([]string, 0, len(values))
+	for key := range values {
+		keys = append(keys, key)
 	}
-	system, user := NewRecipeRunner().FillPrompt(section, values)
+	sort.Strings(keys)
+	hash := sha256.New()
+	for _, key := range keys {
+		hash.Write([]byte(key))
+		hash.Write([]byte{0})
+		hash.Write([]byte(values[key]))
+		hash.Write([]byte{0})
+	}
+	return hex.EncodeToString(hash.Sum(nil))
+}
 
-	completion, err := s.aaiService.Complete(tenantCtx, RecipeLLMCall(MergeRecipeLLM(recipeLLM, section.LLM), system, user))
+// RecipeInputHashesRequest is the body of POST /recipes/input-hashes.
+type RecipeInputHashesRequest struct {
+	ResourceID string `json:"resourceId"`
+	// Recipe is "<category>/<name>".
+	Recipe string                `json:"recipe"`
+	Items  []RecipeInputHashItem `json:"items"`
+}
+
+// RecipeInputHashItem names one instance: a text section, or one moment of a
+// moments section. In an answer it carries the instance's current hash, or
+// why it has none.
+type RecipeInputHashItem struct {
+	SectionID string `json:"sectionId"`
+	MomentID  string `json:"momentId,omitempty"`
+	InputHash string `json:"inputHash,omitempty"`
+	Error     string `json:"error,omitempty"`
+}
+
+// RecipeInputHashesMax caps the instances of one request.
+const RecipeInputHashesMax = 500
+
+// InputHashes returns the current input hash of each instance, in the order
+// asked, without calling a model and without writing anything. An instance
+// that cannot be resolved (a deleted moment, a section the recipe no longer
+// has) answers with its error; the others still answer.
+func (s *PageRecipeService) InputHashes(tenantCtx *tenant.Context, request *RecipeInputHashesRequest) ([]RecipeInputHashItem, error) {
+	if request.ResourceID == "" {
+		return nil, &RecipeRequestError{Status: 400, Message: "resourceId is required"}
+	}
+	if len(request.Items) > RecipeInputHashesMax {
+		return nil, &RecipeRequestError{Status: 400, Message: fmt.Sprintf("at most %d items", RecipeInputHashesMax)}
+	}
+	run, err := s.loadRecipeRun(tenantCtx, request.Recipe, request.ResourceID)
 	if err != nil {
 		return nil, err
 	}
 
-	result := &RecipeRunResult{
-		HTML:      StripHTMLFence(completion.Content),
-		Warnings:  VerbatimWarnings(StripHTMLFence(completion.Content), verbatim),
-		RequestID: completion.RequestID,
+	answers := make([]RecipeInputHashItem, len(request.Items))
+	// The whole transcript is read once, however many text sections ask.
+	textHashes := map[string]string{}
+	for i, item := range request.Items {
+		answers[i] = RecipeInputHashItem{SectionID: item.SectionID, MomentID: item.MomentID}
+		section, err := run.section(item.SectionID)
+		if err != nil {
+			answers[i].Error = err.Error()
+			continue
+		}
+		if section.Input.Source == RecipeInputFullTranscript {
+			if hash, done := textHashes[string(section.Input.Source)]; done {
+				answers[i].InputHash = hash
+				continue
+			}
+		}
+		values, _, err := s.sectionSource(tenantCtx, run, section, item.MomentID)
+		if err != nil {
+			var refused *RecipeRequestError
+			if !errors.As(err, &refused) {
+				return nil, err
+			}
+			answers[i].Error = refused.Message
+			continue
+		}
+		answers[i].InputHash = RecipeInputHash(values)
+		if section.Input.Source == RecipeInputFullTranscript {
+			textHashes[string(section.Input.Source)] = answers[i].InputHash
+		}
 	}
-	return result, nil
+	return answers, nil
 }
 
 var (

@@ -217,3 +217,35 @@ func (h *PageRecipeHandlers) HandleRunSection(c *gin.Context) {
 
 	c.JSON(http.StatusOK, gin.H{"data": result})
 }
+
+// HandleInputHashes returns the current input hash of each named instance of a
+// recipe run against a video: what its copy would be written from now. It calls
+// no model and saves nothing.
+func (h *PageRecipeHandlers) HandleInputHashes(c *gin.Context) {
+	tenantCtx, exists := middleware.GetTenantContext(c)
+	if !exists {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
+		return
+	}
+
+	var req services.RecipeInputHashesRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		h.logger.System().Warn("Invalid recipe input-hashes payload", "error", err, "tenantId", tenantCtx.TenantID)
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid payload structure"})
+		return
+	}
+
+	hashes, err := h.pageRecipeService.InputHashes(tenantCtx, &req)
+	if err != nil {
+		var requestErr *services.RecipeRequestError
+		if errors.As(err, &requestErr) {
+			c.JSON(requestErr.Status, gin.H{"error": requestErr.Message})
+			return
+		}
+		h.logger.System().Error("Recipe input hashes failed", "error", err, "tenantId", tenantCtx.TenantID, "recipe", req.Recipe)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{"data": gin.H{"hashes": hashes}})
+}

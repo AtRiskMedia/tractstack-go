@@ -247,6 +247,13 @@ var tables = []string{
 		updated_at TIMESTAMP NOT NULL,
 		version INTEGER NOT NULL DEFAULT 1
 	)`,
+	// Page-level values, one row per page and key; value is JSON text. A page with no rows has no meta.
+	`CREATE TABLE IF NOT EXISTS storyfragment_meta (
+		storyfragment_id TEXT NOT NULL REFERENCES storyfragments(id),
+		key TEXT NOT NULL,
+		value TEXT NOT NULL,
+		PRIMARY KEY (storyfragment_id, key)
+	)`,
 }
 
 var indexes = []string{
