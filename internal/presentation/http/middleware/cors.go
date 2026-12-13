@@ -27,6 +27,8 @@ func CORSMiddleware(tenantManager *tenant.Manager) gin.HandlerFunc {
 			"X-Hydration-Token",
 			"X-Tenant-ID", "X-Requested-With", "X-TractStack-Session-ID", "X-StoryFragment-ID",
 			"hx-current-url", "hx-request", "hx-target", "hx-trigger", "hx-boosted",
+			// htmx 4 sends these two with every request
+			"hx-source", "hx-request-type",
 			"Cache-Control",
 			"If-None-Match",
 			"hx-trigger-name",
