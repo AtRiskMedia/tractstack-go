@@ -123,6 +123,9 @@ func LoadTenantConfig(tenantID string, _ *logging.ChanneledLogger) (*Config, err
 // (a site that never saved one). A saved 0 means no limit.
 const DefaultMaxLengthMinutes = 180
 
+// DefaultSiteLang is the language of a site that never chose one.
+const DefaultSiteLang = "en"
+
 // LoadBrandConfig loads brand configuration for a specific tenant
 func LoadBrandConfig(tenantID string) (*types.BrandConfig, error) {
 	brandPath := filepath.Join(config.BackendPath, "config", tenantID, "brand.json")
@@ -139,6 +142,7 @@ func LoadBrandConfig(tenantID string) (*types.BrandConfig, error) {
 			BrandColours:       "10120d,fcfcfc,f58333,c8df8c,293f58,a7b1b7,393d34,e3e3e3",
 			Socials:            "",
 			SiteURL:            "",
+			SiteLang:           DefaultSiteLang,
 			Slogan:             "",
 			Footer:             "",
 			OGTitle:            "",
@@ -171,6 +175,9 @@ func LoadBrandConfig(tenantID string) (*types.BrandConfig, error) {
 	var brand types.BrandConfig
 	if err := json.Unmarshal(data, &brand); err != nil {
 		return nil, fmt.Errorf("failed to parse brand config: %w", err)
+	}
+	if brand.SiteLang == "" {
+		brand.SiteLang = DefaultSiteLang
 	}
 	// A schedule with no Max Duration value starts at the default; a stored 0 stays 0.
 	var stored struct {

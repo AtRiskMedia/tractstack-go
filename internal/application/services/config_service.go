@@ -49,6 +49,7 @@ type BrandConfigUpdateRequest struct {
 	TractStackHomeSlug string `json:"TRACTSTACK_HOME_SLUG,omitempty"`
 	OpenDemo           *bool  `json:"OPEN_DEMO,omitempty"`
 	SiteURL            string `json:"SITE_URL,omitempty"`
+	SiteLang           string `json:"SITE_LANG,omitempty"`
 	Slogan             string `json:"SLOGAN,omitempty"`
 	Footer             string `json:"FOOTER,omitempty"`
 	AdminEmail         string `json:"ADMIN_EMAIL,omitempty"`
@@ -533,6 +534,10 @@ func (c *ConfigService) updateBrandConfigFields(config *types.BrandConfig, reque
 	}
 	if request.SiteURL != "" {
 		config.SiteURL = request.SiteURL
+	}
+	// The language tag is written into every page's html element, so it is stored trimmed.
+	if lang := strings.TrimSpace(request.SiteLang); lang != "" {
+		config.SiteLang = lang
 	}
 	if request.Slogan != "" {
 		config.Slogan = request.Slogan

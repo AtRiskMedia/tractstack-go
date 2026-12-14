@@ -31,3 +31,13 @@ type Message struct {
 	CreatedAt    time.Time
 	UpdatedAt    time.Time
 }
+
+// ReplyToKey is the Data key that carries the address a reply goes to, so the outbox
+// needs no column of its own for it. It is emptied with the rest of Data once sent.
+const ReplyToKey = "_replyTo"
+
+// ReplyTo returns the address a reply goes to, or "" when the message names none.
+func (m *Message) ReplyTo() string {
+	replyTo, _ := m.Data[ReplyToKey].(string)
+	return replyTo
+}

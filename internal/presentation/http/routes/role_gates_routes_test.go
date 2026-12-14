@@ -35,6 +35,7 @@ func TestRoleGateWiring(t *testing.T) {
 		"POST /api/v1/youtube/websub/subscribe",
 		"GET /api/v1/admin/leads",
 		"GET /api/v1/admin/leads/download",
+		"GET /api/v1/config/export",
 	}
 	editorToo := []string{
 		"GET /api/v1/admin/pulse",

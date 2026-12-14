@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/url"
 	"reflect"
+	"regexp"
 	"strings"
 	"time"
 
@@ -45,6 +46,11 @@ var brandThemes = map[string]bool{
 }
 
 var brandWordmarkModes = map[string]bool{"default": true, "wordmark": true, "logo": true}
+
+// siteLangPattern is a language tag as SITE_LANG holds one: a 2 or 3 letter language,
+// then an optional 4 letter script, then an optional region (2 letters or 3 digits),
+// in the usual letter case: en, fr-CA, zh-Hant, es-419.
+var siteLangPattern = regexp.MustCompile(`^[a-z]{2,3}(-[A-Z][a-z]{3})?(-([A-Z]{2}|[0-9]{3}))?$`)
 
 // brandField is one row of the brand field table: its JSON name, the least role that
 // may change it, whether the request changes it (compared with the stored value after
@@ -240,6 +246,16 @@ var brandFields = []brandField{
 		changed: func(c *types.BrandConfig, r *BrandConfigUpdateRequest) bool { return stringChanged(r.Slogan, c.Slogan) }},
 	{key: "FOOTER", role: brandRoleEditor,
 		changed: func(c *types.BrandConfig, r *BrandConfigUpdateRequest) bool { return stringChanged(r.Footer, c.Footer) }},
+	{key: "SITE_LANG", role: brandRoleEditor,
+		changed: func(c *types.BrandConfig, r *BrandConfigUpdateRequest) bool {
+			return stringChanged(r.SiteLang, c.SiteLang)
+		},
+		validate: func(r *BrandConfigUpdateRequest, _ []string, _ BrandLookups) error {
+			if !siteLangPattern.MatchString(strings.TrimSpace(r.SiteLang)) {
+				return invalid("SITE_LANG", "SITE_LANG must be a language tag, like en, fr or pt-BR")
+			}
+			return nil
+		}},
 	{key: "OGTITLE", role: brandRoleEditor,
 		changed: func(c *types.BrandConfig, r *BrandConfigUpdateRequest) bool {
 			return stringChanged(r.OGTitle, c.OGTitle)

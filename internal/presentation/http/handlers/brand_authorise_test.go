@@ -143,6 +143,47 @@ func TestUpdateBrandConfig_EditorForbidden_NothingWritten(t *testing.T) {
 	}
 }
 
+// The site language is English until it is set; an editor's save stores it and both
+// brand answers carry it; a value that is not a language tag is a 400.
+func TestUpdateBrandConfig_SiteLang(t *testing.T) {
+	site, _, _ := brandTestSite(t)
+	site.principal = &services.AdminPrincipal{Role: "editor", Username: "smoke-editor"}
+	siteLang := func(path string) any {
+		var answer map[string]any
+		if err := json.Unmarshal(site.do(http.MethodGet, path, "").Body.Bytes(), &answer); err != nil {
+			t.Fatal(err)
+		}
+		return answer["SITE_LANG"]
+	}
+	if got := siteLang("/config/brand"); got != "en" {
+		t.Errorf("public SITE_LANG before any save = %v, want en", got)
+	}
+	if got := siteLang("/config/brand/full"); got != "en" {
+		t.Errorf("full SITE_LANG before any save = %v, want en", got)
+	}
+
+	if recorder := site.do(http.MethodPut, "/config/brand", `{"SITE_LANG":"fr-CA"}`); recorder.Code != http.StatusOK {
+		t.Fatalf("editor setting SITE_LANG = %d %s", recorder.Code, recorder.Body.String())
+	}
+	if saved := site.readJSON("brand.json"); saved["SITE_LANG"] != "fr-CA" {
+		t.Errorf("saved SITE_LANG = %v, want fr-CA", saved["SITE_LANG"])
+	}
+	if got := siteLang("/config/brand"); got != "fr-CA" {
+		t.Errorf("public SITE_LANG = %v, want fr-CA", got)
+	}
+	if got := siteLang("/config/brand/full"); got != "fr-CA" {
+		t.Errorf("full SITE_LANG = %v, want fr-CA", got)
+	}
+
+	recorder := site.do(http.MethodPut, "/config/brand", `{"SITE_LANG":"french"}`)
+	if recorder.Code != http.StatusBadRequest || !strings.Contains(recorder.Body.String(), "SITE_LANG") {
+		t.Errorf("invalid SITE_LANG = %d %s, want 400 naming SITE_LANG", recorder.Code, recorder.Body.String())
+	}
+	if saved := site.readJSON("brand.json"); saved["SITE_LANG"] != "fr-CA" {
+		t.Errorf("SITE_LANG after a refused save = %v, want fr-CA", saved["SITE_LANG"])
+	}
+}
+
 // GET /config/brand carries only what public pages, blades and /sandbox read; the
 // full config, with every flag, is on /config/brand/full.
 func TestGetBrandConfig_PublicSubsetOnly(t *testing.T) {
@@ -169,7 +210,7 @@ func TestGetBrandConfig_PublicSubsetOnly(t *testing.T) {
 			t.Errorf("public response carries %s", key)
 		}
 	}
-	for _, key := range []string{"SITE_INIT", "HOME_SLUG", "SITE_URL", "STYLES_VER", "FAVICON", "OG", "OGLOGO", "OGTITLE",
+	for _, key := range []string{"SITE_INIT", "HOME_SLUG", "SITE_URL", "SITE_LANG", "STYLES_VER", "FAVICON", "OG", "OGLOGO", "OGTITLE",
 		"OGAUTHOR", "OGDESC", "GTAG", "LOGO", "WORDMARK", "WORDMARK_MODE", "FOOTER", "SOCIALS", "SLOGAN", "THEME", "OPEN_DEMO",
 		"BRAND_COLOURS", "DESIGN_LIBRARY", "HAS_AAI", "HAS_BUNNY", "HAS_RESEND", "HAS_YOUTUBE_CHANNEL", "HAS_YOUTUBE_LIVE",
 		"FEATURE_STORE", "FEATURE_BOOKINGS", "FEATURE_YOUTUBE", "FEATURE_YOUTUBE_VIEWS", "SCHEDULING"} {

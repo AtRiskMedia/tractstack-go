@@ -4,6 +4,8 @@ package handlers
 import (
 	"errors"
 	"net/http"
+	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -15,6 +17,7 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/AtRiskMedia/tractstack-go/internal/presentation/http/middleware"
+	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 	"github.com/gin-gonic/gin"
 )
 
@@ -96,6 +99,7 @@ type PublicBrandConfig struct {
 	SiteInit            bool                       `json:"SITE_INIT"`
 	HomeSlug            string                     `json:"HOME_SLUG"`
 	SiteURL             string                     `json:"SITE_URL"`
+	SiteLang            string                     `json:"SITE_LANG"`
 	StylesVer           int64                      `json:"STYLES_VER"`
 	Favicon             string                     `json:"FAVICON"`
 	OG                  string                     `json:"OG"`
@@ -150,6 +154,7 @@ func publicBrandConfig(full types.BrandConfig) PublicBrandConfig {
 		SiteInit:      full.SiteInit,
 		HomeSlug:      full.HomeSlug,
 		SiteURL:       full.SiteURL,
+		SiteLang:      full.SiteLang,
 		StylesVer:     full.StylesVer,
 		Favicon:       full.Favicon,
 		OG:            full.OG,
@@ -310,6 +315,35 @@ func (h *ConfigHandlers) UpdateBrandConfig(c *gin.Context) {
 	h.logger.Perf().Info("Performance for UpdateBrandConfig request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
 
 	c.JSON(http.StatusOK, gin.H{"message": "Brand configuration updated successfully"})
+}
+
+// ExportContent handles GET /api/v1/config/export: a zip of the site's content and
+// settings files, for the admin to download.
+func (h *ConfigHandlers) ExportContent(c *gin.Context) {
+	tenantCtx, exists := middleware.GetTenantContext(c)
+	if !exists {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
+		return
+	}
+
+	// The zip is built in a temporary file and sent only when it is whole, so a failure
+	// partway answers 500 instead of a 200 with a broken zip.
+	configDir := filepath.Join(config.BackendPath, "config", tenantCtx.TenantID)
+	zipFile, err := os.CreateTemp("", "content-export-*.zip")
+	if err != nil {
+		h.logger.System().Error("Content export failed", "tenantId", tenantCtx.TenantID, "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "content export failed"})
+		return
+	}
+	defer os.Remove(zipFile.Name())
+	defer zipFile.Close()
+	if err := services.WriteContentExport(zipFile, tenantCtx.Database.Conn, configDir); err != nil {
+		h.logger.System().Error("Content export failed", "tenantId", tenantCtx.TenantID, "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "content export failed"})
+		return
+	}
+	c.Header("Content-Type", "application/zip")
+	c.FileAttachment(zipFile.Name(), "content-export.zip")
 }
 
 // GetAdvancedConfig handles GET /api/v1/config/advanced

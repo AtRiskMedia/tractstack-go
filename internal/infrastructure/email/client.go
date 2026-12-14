@@ -4,6 +4,7 @@ package email
 import (
 	"context"
 	"fmt"
+	"net/mail"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/resend/resend-go/v2"
@@ -11,9 +12,10 @@ import (
 
 // Service defines the generic interface for dispatching compiled HTML emails.
 type Service interface {
-	// SendDynamicHTML sends one email. idempotencyKey (the outbox row id) makes Resend
-	// send a repeated request once within its 24-hour window.
-	SendDynamicHTML(tenantID string, to []string, subject string, htmlBody string, idempotencyKey string) error
+	// SendDynamicHTML sends one email. replyTo, when not "", is where a reply goes.
+	// idempotencyKey (the outbox row id) makes Resend send a repeated request once within
+	// its 24-hour window.
+	SendDynamicHTML(tenantID string, to []string, replyTo string, subject string, htmlBody string, idempotencyKey string) error
 }
 
 // ResendClient is the concrete implementation of the email Service using the Resend API.
@@ -29,7 +31,7 @@ func NewService(loadConfig func(tenantID string) (*tenant.Config, error)) Servic
 
 // SendDynamicHTML dispatches a pre-compiled HTML payload via Resend.
 // It resolves the tenant-specific API key and From address at runtime.
-func (c *ResendClient) SendDynamicHTML(tenantID string, to []string, subject string, htmlBody string, idempotencyKey string) error {
+func (c *ResendClient) SendDynamicHTML(tenantID string, to []string, replyTo string, subject string, htmlBody string, idempotencyKey string) error {
 	config, err := c.loadConfig(tenantID)
 	if err != nil {
 		return fmt.Errorf("failed to load tenant config for email sending: %w", err)
@@ -46,6 +48,12 @@ func (c *ResendClient) SendDynamicHTML(tenantID string, to []string, subject str
 		To:      to,
 		Subject: subject,
 		Html:    htmlBody,
+	}
+	// Only a bare address is used, so a stored value cannot add a name or more addresses.
+	if replyTo != "" {
+		if parsed, err := mail.ParseAddress(replyTo); err == nil && parsed.Address == replyTo {
+			params.ReplyTo = replyTo
+		}
 	}
 
 	// No caller context: the send is bounded by the client's own timeout, and a send cut

@@ -193,6 +193,7 @@ type BrandConfig struct {
 	BrandColours        string                `json:"BRAND_COLOURS"`
 	Socials             string                `json:"SOCIALS"`
 	SiteURL             string                `json:"SITE_URL"`
+	SiteLang            string                `json:"SITE_LANG"`
 	Slogan              string                `json:"SLOGAN"`
 	Footer              string                `json:"FOOTER"`
 	OGTitle             string                `json:"OGTITLE"`

@@ -37,6 +37,11 @@
     },
     {
       "category": "system",
+      "name": "contact-message",
+      "adminTitle": "Contact Message"
+    },
+    {
+      "category": "system",
       "name": "lead-codeword-reset",
       "adminTitle": "Lead Codeword Reset"
     }

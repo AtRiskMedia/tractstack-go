@@ -479,6 +479,12 @@ func (s *StoryFragmentService) UpdateComplete(tenantCtx *tenant.Context, payload
 		return fmt.Errorf("failed to update storyfragment %s: %w", payload.ID, err)
 	}
 	s.refreshRegistry(tenantCtx, payload.ID)
+	// The old slug now answers with a 301 to the new one.
+	if existing.Slug != payload.Slug {
+		if err := pageMoved(tenantCtx.RedirectRepo(), tenantCtx.TenantID, existing.Slug, payload.Slug); err != nil {
+			s.logger.Content().Error("Failed to record a redirect for a moved page", "error", err, "from", existing.Slug, "to", payload.Slug, "tenantId", tenantCtx.TenantID)
+		}
+	}
 
 	s.logger.Content().Info("Successfully updated storyfragment complete", "tenantId", tenantCtx.TenantID, "storyfragmentId", payload.ID, "title", payload.Title, "slug", payload.Slug, "duration", time.Since(start))
 	s.logger.Perf().Info("Performance for UpdateStoryFragmentComplete", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "storyFragmentId", payload.ID)
