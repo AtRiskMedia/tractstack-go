@@ -1,0 +1,23 @@
+{
+  "subject": "New message from your contact form",
+  "blocks": [
+    {
+      "type": "text",
+      "content": "From: {{.ContactName}} ({{.ContactEmail}})",
+      "align": "left",
+      "color": "#111827",
+      "isBold": true
+    },
+    {
+      "type": "divider",
+      "color": "#E5E7EB"
+    },
+    {
+      "type": "text",
+      "content": "{{.ContactMessage}}",
+      "align": "left",
+      "color": "#374151",
+      "isBold": false
+    }
+  ]
+}

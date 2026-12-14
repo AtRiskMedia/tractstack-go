@@ -621,8 +621,8 @@ create_t8k_user() {
   fi
 
   if ! id -nG "www-data" | grep -q "t8k"; then
-    log "Adding 'www-data' user to 't8k' group for Nginx media access."
-    usermod -aG t8k www-data
+    echo -e "${BLUE}Adding 'www-data' user to 't8k' group for Nginx media access.${RESET}"
+    sudo usermod -aG t8k www-data
   fi
 
   sudo chmod 750 /home/t8k
@@ -1128,7 +1128,7 @@ production_install() {
   setup_t8k_environment
   setup_directories
 
-  detect_cloudflare_secrets
+  detect_cloudflare_secrets || true
   setup_ssl_certificates
 
   allocate_ports

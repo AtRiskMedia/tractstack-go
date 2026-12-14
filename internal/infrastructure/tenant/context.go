@@ -14,6 +14,7 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/content"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/database"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/emailoutbox"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/redirect"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/sale"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/shopifywebhook"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/transcript"
@@ -206,6 +207,11 @@ func (ctx *Context) VideoPipelineRepo() repositories.VideoPipelineRepository {
 // EmailOutboxRepo returns the repository for the durable email outbox.
 func (ctx *Context) EmailOutboxRepo() repositories.EmailOutboxRepository {
 	return emailoutbox.NewEmailOutboxRepository(ctx.Database.Conn, ctx.Logger)
+}
+
+// RedirectRepo returns the repository for the redirects for moved pages.
+func (ctx *Context) RedirectRepo() repositories.RedirectRepository {
+	return redirect.NewRedirectRepository(ctx.Database.Conn, ctx.Logger)
 }
 
 // ShopifyWebhookRepo returns the repository for recorded Shopify webhook deliveries.

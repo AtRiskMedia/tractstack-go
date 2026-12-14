@@ -188,6 +188,7 @@ func IsPlatformDirectory(name string) bool {
 // so Extend never lists, writes, deletes, seals or restores them (invariant 3). They are
 // the unprotected src/pages/codehooks/ entries of astro-tractstack's inject-files.ts.
 var CoreBladeIDs = map[string]struct{}{
+	"contact-form":         {},
 	"featured-article":     {},
 	"list-content":         {},
 	"search-widget":        {},

@@ -27,6 +27,7 @@ func storedBrand() *types.BrandConfig {
 		BrandColours:       "10120d,fcfcfc,f58333,c8df8c,293f58,a7b1b7,393d34,e3e3e3",
 		Socials:            "github|https://github.com/atriskmedia",
 		SiteURL:            "http://localhost:4321",
+		SiteLang:           "en",
 		Slogan:             "Build Smart Tracts",
 		Footer:             "Build Smart Tracts",
 		Gtag:               "G-N79691H6HK",
@@ -47,7 +48,7 @@ func echo(b *types.BrandConfig) *BrandConfigUpdateRequest {
 	return &BrandConfigUpdateRequest{
 		BrandColours: b.BrandColours, Theme: b.Theme, SiteInit: boolPtr(true), WordmarkMode: b.WordmarkMode,
 		HomeSlug: b.HomeSlug, TractStackHomeSlug: b.TractStackHomeSlug, OpenDemo: boolPtr(b.OpenDemo),
-		SiteURL: b.SiteURL, Slogan: b.Slogan, Footer: b.Footer, AdminEmail: b.AdminEmail, AdminEmailName: b.AdminEmailName,
+		SiteURL: b.SiteURL, SiteLang: b.SiteLang, Slogan: b.Slogan, Footer: b.Footer, AdminEmail: b.AdminEmail, AdminEmailName: b.AdminEmailName,
 		OGTitle: b.OGTitle, OGAuthor: b.OGAuthor, OGDesc: b.OGDesc, GTag: b.Gtag, Socials: b.Socials,
 		Logo: strPtr(b.Logo), Wordmark: strPtr(b.Wordmark), OG: strPtr(b.OG), OGLogo: strPtr(b.OGLogo), Favicon: strPtr(b.Favicon),
 		StylesVer: b.StylesVer, Scheduling: &s, ShowShopifyHelper: boolPtr(b.ShowShopifyHelper),
@@ -228,6 +229,59 @@ func TestAuthoriseBrandUpdate_InvalidTheme_Rejected(t *testing.T) {
 	req.Scheduling.BufferGapsMinutes = -5
 	_, err = AuthoriseBrandUpdate(brandAdmin, storedBrand(), req, []string{"*"}, noLookups())
 	wantRefused(t, err, "SCHEDULING", false)
+}
+
+// SITE_LANG is the editor's, like the slogan: a well-formed language tag is accepted
+// and anything else is a 400.
+func TestAuthoriseBrandUpdate_SiteLang(t *testing.T) {
+	for _, value := range []string{"fr", "fr-CA", "pt-BR", "fil", "zh-Hant", "zh-Hant-TW", "es-419", " de "} {
+		req := echo(storedBrand())
+		req.SiteLang = value
+		changed, err := AuthoriseBrandUpdate(brandEditor, storedBrand(), req, []string{"*"}, noLookups())
+		if err != nil || len(changed) != 1 || changed[0] != "SITE_LANG" {
+			t.Errorf("editor setting SITE_LANG %q: changed %v, err %v", value, changed, err)
+		}
+	}
+	for _, value := range []string{"french", "EN", "en-us", "en_US", "fr-ca", "e", "en-", "en-CA-x", "zh-hant", "en-1234",
+		`en" onload="alert(1)`, "en\nfr", "<script>", "en fr", "fr,en", "*"} {
+		req := echo(storedBrand())
+		req.SiteLang = value
+		_, err := AuthoriseBrandUpdate(brandEditor, storedBrand(), req, []string{"*"}, noLookups())
+		wantRefused(t, err, "SITE_LANG", false)
+	}
+
+	// With no principal the language may not change; an echo of the stored value, or
+	// no value at all, changes nothing.
+	req := echo(storedBrand())
+	req.SiteLang = "fr"
+	_, err := AuthoriseBrandUpdate(nil, storedBrand(), req, []string{"*"}, noLookups())
+	wantRefused(t, err, "SITE_LANG", true)
+	for _, value := range []string{"en", " en ", ""} {
+		req := echo(storedBrand())
+		req.SiteLang = value
+		if changed, err := AuthoriseBrandUpdate(nil, storedBrand(), req, []string{"*"}, noLookups()); err != nil || len(changed) != 0 {
+			t.Errorf("SITE_LANG %q echoed: changed %v, err %v; want nothing", value, changed, err)
+		}
+	}
+}
+
+// A sent SITE_LANG is stored trimmed; an empty one keeps what is stored.
+func TestProcessBrandConfigUpdate_SiteLang(t *testing.T) {
+	c := NewConfigService(nil)
+	updated, _, err := c.ProcessBrandConfigUpdate(t.TempDir(), &BrandConfigUpdateRequest{SiteLang: " fr-CA "}, storedBrand())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.SiteLang != "fr-CA" {
+		t.Errorf("SITE_LANG = %q, want fr-CA", updated.SiteLang)
+	}
+	updated, _, err = c.ProcessBrandConfigUpdate(t.TempDir(), &BrandConfigUpdateRequest{Slogan: "x"}, updated)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.SiteLang != "fr-CA" {
+		t.Errorf("SITE_LANG after a save without it = %q, want fr-CA", updated.SiteLang)
+	}
 }
 
 func TestAuthoriseBrandUpdate_JavascriptSocial_Rejected(t *testing.T) {

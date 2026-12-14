@@ -110,6 +110,7 @@ func registerTenantRoutes(
 	)
 	authHandlers := handlers.NewAuthHandlers(container.AuthService, container.Logger)
 	adminAccountHandlers := handlers.NewAdminAccountHandlers(container.AdminAccountService, container.Logger)
+	redirectHandlers := handlers.NewRedirectHandlers(container.RedirectService, container.Logger)
 	visitHandlers := handlers.NewVisitHandlers(container.SessionService, container.AuthService, container.Broadcaster, container.Logger)
 	stateHandlers := handlers.NewStateHandlers(container.EventProcessingService, container.Broadcaster, container.Logger)
 	dbHandlers := handlers.NewDBHandlers(container.DBService, container.Logger, container.TenantManager)
@@ -285,6 +286,7 @@ func registerTenantRoutes(
 		configGroup.GET("/brand/full", configHandlers.GetFullBrandConfig)
 		configGroup.GET("/advanced", configHandlers.GetAdvancedConfig)
 		configGroup.PUT("/advanced", authHandlers.AdminOnlyMiddleware(), configHandlers.UpdateAdvancedConfig)
+		configGroup.GET("/export", authHandlers.AdminOnlyMiddleware(), configHandlers.ExportContent)
 		configGroup.GET("/features", configHandlers.GetFeatures)
 		configGroup.PUT("/features", authHandlers.AdminOnlyMiddleware(), configHandlers.UpdateFeature)
 	}
@@ -385,6 +387,8 @@ func registerTenantRoutes(
 	}
 
 	// Authentication and system routes
+	api.POST("/contact", visitHandlers.PostContactMessage)
+
 	auth := api.Group("/auth")
 	{
 		auth.POST("/visit", visitHandlers.PostVisit)
@@ -450,6 +454,8 @@ func registerTenantRoutes(
 
 	// Content endpoints
 	api.GET("/content/full-map", contentMapHandlers.GetContentMap)
+	// Where an old page slug moved to: the site asks after a page miss.
+	api.GET("/redirects/:slug", redirectHandlers.Resolve)
 
 	// Admin endpoints
 	admin := api.Group("/admin")
@@ -458,6 +464,10 @@ func registerTenantRoutes(
 		admin.GET("/orphan-analysis", orphanHandlers.GetOrphanAnalysis)
 		admin.GET("/db/stats", dbHandlers.GetConnectionStats)
 		admin.GET("/pulse", analyticsHandlers.HandlePulse)
+		// Redirects for moved pages: whoever can rename a page can manage them.
+		admin.GET("/redirects", redirectHandlers.List)
+		admin.POST("/redirects", redirectHandlers.Add)
+		admin.DELETE("/redirects/:slug", redirectHandlers.Delete)
 		// Every lead's name and email, as a list and as a file: for admins.
 		admin.GET("/leads", authHandlers.AdminOnlyMiddleware(), analyticsHandlers.HandleLeadsList)
 		admin.GET("/leads/download", authHandlers.AdminOnlyMiddleware(), analyticsHandlers.HandleLeadsDownload)

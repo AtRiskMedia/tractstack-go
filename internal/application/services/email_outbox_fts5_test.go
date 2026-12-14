@@ -26,18 +26,18 @@ type fakeSender struct {
 }
 
 type fakeSend struct {
-	tenantID, subject, html, key string
-	to                           []string
+	tenantID, replyTo, subject, html, key string
+	to                                    []string
 }
 
-func (f *fakeSender) SendDynamicHTML(tenantID string, to []string, subject, html, key string) error {
+func (f *fakeSender) SendDynamicHTML(tenantID string, to []string, replyTo, subject, html, key string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.panicOnce {
 		f.panicOnce = false
 		panic("send exploded")
 	}
-	f.sends = append(f.sends, fakeSend{tenantID: tenantID, subject: subject, html: html, key: key, to: to})
+	f.sends = append(f.sends, fakeSend{tenantID: tenantID, replyTo: replyTo, subject: subject, html: html, key: key, to: to})
 	return f.fail
 }
 
@@ -333,6 +333,46 @@ func TestEmailOutboxPassesIdempotencyKey(t *testing.T) {
 	}
 }
 
+// A job's ReplyTo reaches the sender; a job without one sends none, and its template
+// data is not changed by the key that carries it.
+func TestEmailOutboxPassesReplyTo(t *testing.T) {
+	o := newOutboxTestSite(t)
+	sender := &fakeSender{}
+	w := o.worker(t, sender)
+	job := EmailJob{
+		To:           []string{"admin@example.com"},
+		Category:     "system",
+		TemplateName: "contact-message",
+		Data:         map[string]any{"ContactName": "Ada", "ContactEmail": "ada@example.com", "ContactMessage": "Hello"},
+		ReplyTo:      "ada@example.com",
+	}
+	if err := w.Enqueue(o.tenantCtx, job); err != nil {
+		t.Fatal(err)
+	}
+	if _, set := job.Data[emailoutbox.ReplyToKey]; set {
+		t.Error("the job's own data was changed")
+	}
+	if err := w.Enqueue(o.tenantCtx, resetEmailJob()); err != nil {
+		t.Fatal(err)
+	}
+	w.runPass(context.Background())
+	if sender.count() != 2 {
+		t.Fatalf("sends = %d, want 2", sender.count())
+	}
+	replies := map[string]string{}
+	for _, s := range sender.sends {
+		replies[s.subject] = s.replyTo
+	}
+	if replies["New message from your contact form"] != "ada@example.com" {
+		t.Errorf("contact message reply-to = %q, want ada@example.com (%v)", replies["New message from your contact form"], replies)
+	}
+	for subject, replyTo := range replies {
+		if subject != "New message from your contact form" && replyTo != "" {
+			t.Errorf("%q has reply-to %q, want none", subject, replyTo)
+		}
+	}
+}
+
 // A sent row keeps no data (no reset link outlives the send); a failed row keeps its
 // data until the purge, which removes both after 14 days.
 func TestEmailOutboxClearsDataOnSent(t *testing.T) {
@@ -415,6 +455,7 @@ func testEmailData() map[string]map[string]any {
 	}
 	return map[string]map[string]any{
 		"system/admin-password-reset":       {"DisplayName": "Ada", "ResetURL": "https://example.com/storykeep/reset?token=abc", "ExpiresMinutes": 60},
+		"system/contact-message":            {"ContactName": "Ada", "ContactEmail": "ada@example.com", "ContactMessage": "Hello </p><script>alert(1)</script>"},
 		"system/lead-activation":            {"FirstName": "Ada", "ActivationURL": "https://example.com/storykeep/init?token=abc"},
 		"system/lead-codeword-reset":        {"FirstName": "Ada", "ResetURL": "https://example.com/storykeep/profile?reset=abc", "ExpiresMinutes": 60},
 		"bookings/booking-confirmed":        booking,

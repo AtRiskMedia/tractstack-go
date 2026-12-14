@@ -25,6 +25,8 @@ type EmailJob struct {
 	Category     string
 	TemplateName string
 	Data         map[string]any
+	// ReplyTo is the address a reply goes to, when it is not the From address.
+	ReplyTo string
 }
 
 const (
@@ -90,12 +92,20 @@ func NewEmailWorker(
 // the write it reports. Call Wake once that write has landed.
 func (w *EmailWorker) Message(job EmailJob) *emailoutbox.Message {
 	now := w.now()
+	data := job.Data
+	if job.ReplyTo != "" {
+		data = make(map[string]any, len(job.Data)+1)
+		for k, v := range job.Data {
+			data[k] = v
+		}
+		data[emailoutbox.ReplyToKey] = job.ReplyTo
+	}
 	return &emailoutbox.Message{
 		ID:           security.GenerateULID(),
 		Category:     job.Category,
 		TemplateName: job.TemplateName,
 		Recipients:   job.To,
-		Data:         job.Data,
+		Data:         data,
 		Status:       emailoutbox.StatusPending,
 		NextRunAt:    now,
 		CreatedAt:    now,
@@ -252,7 +262,7 @@ func (w *EmailWorker) send(tenantCtx *tenant.Context, message *emailoutbox.Messa
 		return fmt.Errorf("failed to compile email: %w", err)
 	}
 
-	if err := w.emailService.SendDynamicHTML(tenantCtx.TenantID, message.Recipients, compiledSubject, finalHTML, message.ID); err != nil {
+	if err := w.emailService.SendDynamicHTML(tenantCtx.TenantID, message.Recipients, message.ReplyTo(), compiledSubject, finalHTML, message.ID); err != nil {
 		return fmt.Errorf("dispatch failed: %w", err)
 	}
 	return nil

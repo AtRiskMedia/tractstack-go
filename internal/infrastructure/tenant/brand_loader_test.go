@@ -51,3 +51,42 @@ func TestLoadBrandConfigMaxLengthDefault(t *testing.T) {
 		}
 	}
 }
+
+// A site that never chose a language (no brand.json, no SITE_LANG, an empty one) loads
+// English; a stored language stays.
+func TestLoadBrandConfigSiteLangDefault(t *testing.T) {
+	previous := pkgconfig.BackendPath
+	pkgconfig.BackendPath = t.TempDir()
+	t.Cleanup(func() { pkgconfig.BackendPath = previous })
+
+	tenantDir := filepath.Join(pkgconfig.BackendPath, "config", "default")
+	if err := os.MkdirAll(tenantDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	brandPath := filepath.Join(tenantDir, "brand.json")
+
+	brand, err := LoadBrandConfig("default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if brand.SiteLang != "en" {
+		t.Errorf("no brand.json: %q, want en", brand.SiteLang)
+	}
+
+	for _, c := range []struct{ name, body, want string }{
+		{"no SITE_LANG", `{"THEME":"light-bold"}`, "en"},
+		{"empty SITE_LANG", `{"SITE_LANG":""}`, "en"},
+		{"stored fr-CA", `{"SITE_LANG":"fr-CA"}`, "fr-CA"},
+	} {
+		if err := os.WriteFile(brandPath, []byte(c.body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		brand, err := LoadBrandConfig("default")
+		if err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		if brand.SiteLang != c.want {
+			t.Errorf("%s: %q, want %s", c.name, brand.SiteLang, c.want)
+		}
+	}
+}

@@ -110,6 +110,7 @@ var openRoutes = []string{
 	"GET /api/v1/config/brand/full",
 	"GET /api/v1/config/advanced",
 	"PUT /api/v1/config/advanced",
+	"GET /api/v1/config/export",
 	"GET /api/v1/config/features",
 	"PUT /api/v1/config/features",
 }

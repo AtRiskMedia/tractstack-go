@@ -31,6 +31,7 @@ type Container struct {
 	EpinetService               *services.EpinetService
 	ContentMapService           *services.ContentMapService
 	OrphanAnalysisService       *services.OrphanAnalysisService
+	RedirectService             *services.RedirectService
 	BeliefRegistryService       *services.BeliefRegistryService
 	WarmingService              *services.WarmingService
 	RegistryRebuildOrchestrator *services.RegistryRebuildOrchestrator
@@ -272,6 +273,7 @@ func NewContainer(tenantManager *tenant.Manager, cacheManager *manager.Manager) 
 		EpinetService:               epinetService,
 		ContentMapService:           contentMapService,
 		OrphanAnalysisService:       services.NewOrphanAnalysisService(logger),
+		RedirectService:             services.NewRedirectService(logger),
 		BeliefRegistryService:       beliefRegistryService,
 		WarmingService:              warmingService,
 		RegistryRebuildOrchestrator: registryRebuildOrchestrator,

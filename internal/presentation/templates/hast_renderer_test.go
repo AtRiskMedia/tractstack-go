@@ -98,3 +98,151 @@ func TestHastRendererRejectsBadNames(t *testing.T) {
 		t.Fatalf("plain element lost: %s", good)
 	}
 }
+
+func TestHastRendererKeepsAriaAndRole(t *testing.T) {
+	html := renderLive("", rendering.HTMLASTNode{Tag: "div", Attrs: map[string]string{
+		"aria-label":      "Opening hours: Mon–Fri & Sat?",
+		"aria-labelledby": "hours-title",
+		"aria-hidden":     "false",
+		"role":            "region",
+	}})
+	for _, want := range []string{
+		`aria-label="Opening hours: Mon–Fri &amp; Sat?"`,
+		`aria-labelledby="hours-title"`,
+		`aria-hidden="false"`,
+		`role="region"`,
+	} {
+		if !strings.Contains(html, want) {
+			t.Fatalf("%s lost: %s", want, html)
+		}
+	}
+
+	unknown := renderLive("", rendering.HTMLASTNode{Tag: "div", Attrs: map[string]string{
+		"aria-madeup": "x", "role": "region<script>", "class": "c",
+	}})
+	if strings.Contains(unknown, "aria-madeup") || strings.Contains(unknown, "role=") {
+		t.Fatalf("an unknown aria attribute or a role that is not plain tokens survived: %s", unknown)
+	}
+}
+
+func TestHastRendererKeepsExternalLinkLabel(t *testing.T) {
+	html := renderLive("", rendering.HTMLASTNode{Tag: "a", Attrs: map[string]string{
+		"href": "https://example.org/", "data-external": "true",
+	}, Children: []rendering.HTMLASTNode{{Tag: "text", Text: "Example"}}})
+	if !strings.Contains(html, `<span class="ml-1" aria-label="external link">↗</span>`) {
+		t.Fatalf("the external-link label lost its aria-label: %s", html)
+	}
+}
+
+func TestHastRendererKeepsFreeTextAlt(t *testing.T) {
+	for alt, want := range map[string]string{
+		"Q&A: how we work?":    `alt="Q&amp;A: how we work?"`,
+		"Before – after":       `alt="Before – after"`,
+		"Team offsite, 2026":   `alt="Team offsite, 2026"`,
+		`"quoted" <b>bold</b>`: `alt="&#34;quoted&#34; &lt;b&gt;bold&lt;/b&gt;"`,
+		"":                     `alt=""`,
+	} {
+		html := renderLive("", rendering.HTMLASTNode{Tag: "img", Attrs: map[string]string{"src": "/a.webp", "alt": alt}})
+		if !strings.Contains(html, want) || !strings.Contains(html, `src="/a.webp"`) {
+			t.Fatalf("alt %q: want %s in %s", alt, want, html)
+		}
+		if strings.Contains(html, "<b>") {
+			t.Fatalf("alt %q broke out of its attribute: %s", alt, html)
+		}
+	}
+}
+
+func TestHastRendererSrcset(t *testing.T) {
+	kept := []string{
+		"/media/images/2026-12/a_1920px.webp 1920w, /media/images/2026-12/a_1080px.webp 1080w, /media/images/2026-12/a_600px.webp 600w",
+		"https://cdn.example.org/a.webp 1x, https://cdn.example.org/a@2x.webp 2x",
+		"a.webp 1.5x, //cdn.example.org/b.webp",
+		"HTTPS://cdn.example.org/a.webp 600w",
+	}
+	for _, srcset := range kept {
+		html := renderLive("", rendering.HTMLASTNode{Tag: "img", Attrs: map[string]string{"src": "/a.webp", "srcset": srcset}})
+		if !strings.Contains(html, `srcset="`+srcset+`"`) {
+			t.Fatalf("srcset %q lost: %s", srcset, html)
+		}
+	}
+
+	dropped := []string{
+		"javascript:alert(1) 1x",
+		"/a.webp 600w, javascript:alert(1) 1200w",
+		"/a.webp 600w, JaVaScRiPt:alert(1)",
+		"data:image/svg+xml;base64,PHN2Zz48L3N2Zz4= 1x",
+		"/a.webp 600w, data:image/png;base64,AAAA 2x",
+		"vbscript:x",
+		"/a.webp 600w,",
+		", javascript:alert(1)",
+		"/a.webp 600w onerror=alert(1)",
+		"/a.webp 600w 2x",
+		"/a.webp six",
+		"/a.webp 1x, java\tscript:alert(1)",
+		"",
+	}
+	for _, srcset := range dropped {
+		html := renderLive("", rendering.HTMLASTNode{Tag: "img", Attrs: map[string]string{"src": "/a.webp", "srcset": srcset}})
+		if strings.Contains(html, "srcset") || !strings.Contains(html, `src="/a.webp"`) {
+			t.Fatalf("srcset %q: want it dropped and the image kept: %s", srcset, html)
+		}
+	}
+
+	upper := renderLive("", rendering.HTMLASTNode{Tag: "img", Attrs: map[string]string{"src": "/a.webp", "SRCSET": "javascript:alert(1) 1x"}})
+	if strings.Contains(strings.ToLower(upper), "srcset") {
+		t.Fatalf("an upper-case srcset skipped the check: %s", upper)
+	}
+	onOther := renderLive("", rendering.HTMLASTNode{Tag: "div", Attrs: map[string]string{"srcset": "/a.webp 1x", "class": "c"}})
+	if strings.Contains(onOther, "srcset") {
+		t.Fatalf("srcset survived on an element that is not an image: %s", onOther)
+	}
+}
+
+func TestHastRendererNofollowOnlyOnExternalLinks(t *testing.T) {
+	link := func(attrs map[string]string) string {
+		return renderLive("", rendering.HTMLASTNode{Tag: "a", Attrs: attrs,
+			Children: []rendering.HTMLASTNode{{Tag: "text", Text: "link"}}})
+	}
+	for _, href := range []string{"/about", "about", "#top", "?page=2", "mailto:hello@example.org"} {
+		if html := link(map[string]string{"href": href}); strings.Contains(html, "rel=") || !strings.Contains(html, "href=") {
+			t.Fatalf("link to %q: want its href and no rel: %s", href, html)
+		}
+	}
+	for _, href := range []string{"https://example.org/", "http://example.org/x", "//example.org/x",
+		`/\evil.com`, `\\evil.com`, "https:evil.com", "https:/evil.com", "HTTPS://evil.com", "evil.com/x"} {
+		if html := link(map[string]string{"href": href}); !strings.Contains(html, `rel="nofollow"`) {
+			t.Fatalf("link to %q: want rel nofollow: %s", href, html)
+		}
+	}
+	if html := link(map[string]string{"href": "https://example.org/", "data-external": "true"}); !strings.Contains(html, `rel="nofollow noopener"`) || !strings.Contains(html, `target="_blank"`) {
+		t.Fatalf("external link in a new tab: want nofollow and noopener: %s", html)
+	}
+	if html := link(map[string]string{"href": "/about", "rel": "nofollow"}); !strings.Contains(html, `rel="nofollow"`) {
+		t.Fatalf("an authored rel on an internal link was lost: %s", html)
+	}
+	if html := link(map[string]string{"href": `/\evil.com`, "rel": "me"}); !strings.Contains(html, `rel="me nofollow"`) || strings.Count(html, "rel=") != 1 {
+		t.Fatalf("an authored rel on a link off the site: want one rel with nofollow: %s", html)
+	}
+}
+
+func TestHastRendererStillStripsScript(t *testing.T) {
+	html := renderLive("",
+		rendering.HTMLASTNode{Tag: "script", Children: []rendering.HTMLASTNode{{Tag: "text", Text: "alert(1)"}}},
+		rendering.HTMLASTNode{Tag: "a", Attrs: map[string]string{"href": "javascript:alert(2)", "aria-label": "go"},
+			Children: []rendering.HTMLASTNode{{Tag: "text", Text: "link"}}},
+		rendering.HTMLASTNode{Tag: "img", Attrs: map[string]string{"src": "javascript:alert(3)", "alt": "x: y", "onerror": "alert(4)"}},
+		rendering.HTMLASTNode{Tag: "button", Attrs: map[string]string{"onclick": "alert(5)", "hx-get": "/x", "hx-on:click": "alert(6)", "role": "button"},
+			Children: []rendering.HTMLASTNode{{Tag: "text", Text: "press"}}},
+		rendering.HTMLASTNode{Tag: "p", Children: []rendering.HTMLASTNode{{Tag: "text", Text: "<script>alert(7)</script>"}}},
+	)
+	for _, banned := range []string{"<script", "alert(1)", "javascript:", "onerror", "onclick", "hx-", "alert(4)", "alert(5)", "alert(6)"} {
+		if strings.Contains(strings.ToLower(html), banned) {
+			t.Fatalf("%q survived: %s", banned, html)
+		}
+	}
+	for _, want := range []string{`aria-label="go"`, `alt="x: y"`, `role="button"`, "&lt;script&gt;alert(7)&lt;/script&gt;"} {
+		if !strings.Contains(html, want) {
+			t.Fatalf("%s lost: %s", want, html)
+		}
+	}
+}
