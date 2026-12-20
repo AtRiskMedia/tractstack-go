@@ -28,6 +28,20 @@ ALLOCATED_ASTRO_PORT=""
 PORTS_CONFIG_FILE="/home/t8k/etc/t8k-ports.conf"
 CHALLENGE_ALIAS=""
 STANDBY=false
+INCLUDE_EXAMPLES=false
+SETUP_CODE=""
+
+# ---------------------------------------------------------------------------------
+# TESTING PHASE. These two hold test values while the installer branch is tried on the
+# staging server. Before the merge to main they go back to GO_REPO_BRANCH="main" and
+# FRONTEND_PACKAGE_FILE="": a test in pkg/config fails on main while either still
+# holds a test value.
+# ---------------------------------------------------------------------------------
+# The tractstack-go branch a site's backend is cloned from.
+GO_REPO_BRANCH="installer"
+# A packed astro-tractstack (pnpm pack) to install the frontend from. Empty: the latest
+# release on npm. The installer copies the file into each site's folder.
+FRONTEND_PACKAGE_FILE="/opt/t8k-test/astro-tractstack.tgz"
 
 # The Go version the build needs: the "go" line of go.mod. A test in pkg/config fails
 # when the two differ.
@@ -215,6 +229,16 @@ valid_hostname() {
     [[ "$1" =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]]
 }
 
+# Interactive installs ask whether to include the example components; with arguments it
+# is the --examples flag.
+ask_examples() {
+  local answer=""
+  read -p "Include the example components (CodeHooks)? [y/N]: " answer </dev/tty
+  if [[ "$answer" =~ ^[Yy] ]]; then
+    INCLUDE_EXAMPLES=true
+  fi
+}
+
 # Ask for dedicated site info
 ask_dedicated_info() {
   echo
@@ -267,6 +291,10 @@ parse_cli_args() {
       ;;
     --standby)
       STANDBY=true
+      shift
+      ;;
+    --examples)
+      INCLUDE_EXAMPLES=true
       shift
       ;;
     --multi)
@@ -338,6 +366,7 @@ show_usage() {
   echo "  --challenge <domain>       Custom domain for DNS challenge"
   echo "  --standby                  Standby copy of a live site: skips the check that"
   echo "                             the domain reaches this host"
+  echo "  --examples                 Include the example components (CodeHooks) in the site"
   echo "  --non-interactive          Fail if manual verification needed"
   echo "  --help, -h                 Show this help message"
   echo
@@ -505,7 +534,7 @@ deploy_go_backend() {
       echo "Move it out of the way, then run the installer again."
       exit 1
     fi
-    sudo -i -u t8k git clone https://github.com/AtRiskMedia/tractstack-go.git "${src_dir}/tractstack-go"
+    sudo -i -u t8k git clone --branch "$GO_REPO_BRANCH" https://github.com/AtRiskMedia/tractstack-go.git "${src_dir}/tractstack-go"
   fi
 
   # Before anything that can fail: a site folder that holds a checkout always has the
@@ -541,18 +570,47 @@ EOF
   # here, so dedicated and multi installs copy it from its .env (sudo drops the worker's
   # environment). Self-host installs have no such file and keep the browser first run.
   local saas_env="/home/t8k/src/tractstack-saas/.env"
+  local has_provisioning_secret=false
   if [[ "${INSTALL_TYPE}" == "dedicated" || "${INSTALL_TYPE}" == "multi" ]] && sudo test -f "${saas_env}"; then
     local provisioning_secret
     provisioning_secret=$(sudo grep -m1 '^PROVISIONING_SECRET=' "${saas_env}" | cut -d= -f2- || true)
     if [[ -n "${provisioning_secret}" ]]; then
       echo "PROVISIONING_SECRET=${provisioning_secret}" | sudo -u t8k tee -a "${src_dir}/tractstack-go/.env" >/dev/null
+      has_provisioning_secret=true
     fi
+  fi
+
+  # Without that secret the site is set up from the browser, and a fresh site would
+  # belong to whoever opens it first. So the backend asks for this one-time code, which
+  # is printed at the end of the install.
+  SETUP_CODE=""
+  if [[ "$has_provisioning_secret" != true ]]; then
+    SETUP_CODE=$(python3 -c 'import secrets; print("-".join(secrets.token_hex(3) for _ in range(4)))')
+    echo "SETUP_CODE=${SETUP_CODE}" | sudo -u t8k tee -a "${src_dir}/tractstack-go/.env" >/dev/null
   fi
 
   echo -e "${BLUE}Building Go backend...${RESET}"
   sudo -i -u t8k bash -c "cd '${src_dir}/tractstack-go' && go build -tags sqlite_fts5 -o '${bin_dir}/tractstack-go' ./cmd/tractstack-go"
 
   echo -e "${GREEN}✅ Go backend deployed to ${bin_dir}/tractstack-go${RESET}"
+}
+
+# The command that creates the site's Astro project. The scaffolder (astro-tractstack's
+# create-tractstack) creates it in the empty folder it is run in, from the versions its
+# own release names, so the Astro version always belongs to the code that needs it.
+# --yes: every setting comes from the .env written first, and nothing is asked.
+# --no-build: the one build is the caller's. Examples only when asked for.
+# $1 is the packed package inside the site's folder during the testing phase, else empty.
+scaffolder_command() {
+  local args="--yes --no-build"
+  if [[ "$INCLUDE_EXAMPLES" == true ]]; then
+    args+=" --examples"
+  fi
+  if [[ -n "$1" ]]; then
+    echo "pnpm dlx '$1' ${args} --package '$1'"
+  else
+    echo "pnpm dlx astro-tractstack@latest ${args}"
+  fi
 }
 
 # Deploy Astro frontend
@@ -564,15 +622,9 @@ deploy_astro_frontend() {
   local src_dir="${base_dir}/src"
   local data_dir="${base_dir}/t8k-go-server"
 
-  echo -e "${BLUE}Creating Astro frontend project...${RESET}"
-  if [[ "${NON_INTERACTIVE}" == true ]]; then
-    sudo -i -u t8k bash -c "cd '${src_dir}' && pnpm create astro@latest my-tractstack --template minimal --typescript strict --install --git --yes"
-  else
-    sudo -i -u t8k bash -c "cd '${src_dir}' && pnpm create astro@latest my-tractstack --template minimal --typescript strict --install --git" </dev/tty
-  fi
-
-  echo -e "${BLUE}Installing TractStack integration...${RESET}"
-  sudo -i -u t8k bash -c "cd '${src_dir}/my-tractstack' && pnpm add astro-tractstack@latest"
+  # The scaffolder creates the project here. The folder starts empty and is never a git
+  # repository.
+  sudo -u t8k mkdir -p "${src_dir}/my-tractstack"
 
   echo -e "${BLUE}Creating Astro frontend configuration...${RESET}"
   sudo -u t8k tee "${src_dir}/my-tractstack/.env" >/dev/null <<EOF
@@ -587,14 +639,16 @@ EOF
     echo "PUBLIC_ENABLE_MULTI_TENANT=false" | sudo -u t8k tee -a "${src_dir}/my-tractstack/.env" >/dev/null
   fi
 
-  echo -e "${BLUE}Running TractStack setup...${RESET}"
-  if [[ "${NON_INTERACTIVE}" == true ]]; then
-    # We pipe 'y' to force non-TTY mode.
-    # The script detects no TTY and falls back to the --examples flag (True).
-    sudo -i -u t8k bash -c "cd '${src_dir}/my-tractstack' && echo 'y' | npx create-tractstack --examples"
-  else
-    sudo -i -u t8k bash -c "cd '${src_dir}/my-tractstack' && npx create-tractstack" </dev/tty
+  # Testing phase: the packed package is copied into the site's folder, written there by
+  # the t8k user itself.
+  local package_file=""
+  if [[ -n "$FRONTEND_PACKAGE_FILE" ]]; then
+    package_file="${src_dir}/astro-tractstack.tgz"
+    sudo cat "$FRONTEND_PACKAGE_FILE" | sudo -u t8k tee "$package_file" >/dev/null
   fi
+
+  echo -e "${BLUE}Creating the Astro project and installing TractStack...${RESET}"
+  sudo -i -u t8k bash -c "cd '${src_dir}/my-tractstack' && $(scaffolder_command "$package_file")"
 
   echo -e "${BLUE}Building Astro frontend for production...${RESET}"
   sudo -i -u t8k bash -c "cd '${src_dir}/my-tractstack' && pnpm build"
@@ -1174,20 +1228,24 @@ EOF
 
 # Quick install implementation
 quick_install() {
-  USER=$(whoami)
-  INSTALL_DIR="/home/$USER/t8k"
+  # Under the user's own home, wherever that is.
+  INSTALL_DIR="$HOME/t8k"
+  local data_dir="$INSTALL_DIR/t8k-go-server"
   echo -e "${BLUE}Starting TractStack quick installation...${RESET}"
   echo -e "Install directory: ${WHITE}$INSTALL_DIR${RESET}"
   if [[ -d "$INSTALL_DIR" ]]; then
     echo -e "${RED}❌ Directory $INSTALL_DIR already exists!${RESET}"
     exit 1
   fi
+  if [[ -n "$FRONTEND_PACKAGE_FILE" ]] && [[ ! -f "$FRONTEND_PACKAGE_FILE" ]]; then
+    echo -e "${RED}❌ This is a testing build of the installer: it installs the frontend from ${FRONTEND_PACKAGE_FILE}, which is not there.${RESET}"
+    exit 1
+  fi
 
   mkdir -p "$INSTALL_DIR/src"
   cd "$INSTALL_DIR/src"
   echo -e "${BLUE}Cloning and building Go backend...${RESET}"
-  git clone https://github.com/AtRiskMedia/tractstack-go.git
-  # NEW CONDITIONAL BLOCK
+  git clone --branch "$GO_REPO_BRANCH" https://github.com/AtRiskMedia/tractstack-go.git
   cd tractstack-go
 
   # Check if we're running in the non-interactive mode used by Docker.
@@ -1195,59 +1253,47 @@ quick_install() {
   if [[ "${NON_INTERACTIVE}" == true ]]; then
     echo -e "${BLUE}Creating Docker-specific Go backend configuration...${RESET}"
     tee .env >/dev/null <<EOF
-GO_BACKEND_PATH=/home/$USER/t8k/t8k-go-server/
+GO_BACKEND_PATH=${data_dir}/
 PORT=8080
 BIND_ADDRESS=0.0.0.0
 GIN_MODE=release
 EOF
   # Otherwise, use the standard configuration for local development.
   else
-    echo "GO_BACKEND_PATH=/home/$USER/t8k/t8k-go-server/" >.env
+    echo "GO_BACKEND_PATH=${data_dir}/" >.env
   fi
 
   echo -e "${BLUE}Building Go backend with embedded FTS5 support...${RESET}"
   go build -tags "sqlite_fts5" -o tractstack-go ./cmd/tractstack-go
 
-  echo -e "${BLUE}Creating Astro frontend project...${RESET}"
-  cd "$INSTALL_DIR/src"
-
-  # This if/else handles non-interactive mode for Docker
-  if [[ "${NON_INTERACTIVE}" == true ]]; then
-    pnpm create astro@latest my-tractstack --template minimal --typescript strict --install --yes --no-git
-  else
-    pnpm create astro@latest my-tractstack --template minimal --typescript strict --install --yes --no-git </dev/tty
-  fi
-
-  echo -e "${BLUE}Installing and configuring TractStack integration...${RESET}"
-  cd my-tractstack
-  pnpm add astro-tractstack@latest
-  echo "PRIVATE_GO_BACKEND_PATH=/home/$USER/t8k/t8k-go-server/" >.env
+  # The scaffolder creates the Astro project in the empty folder, from the settings
+  # written first. Nothing is asked, so no terminal is needed.
+  echo -e "${BLUE}Creating the Astro project and installing TractStack...${RESET}"
+  mkdir -p "$INSTALL_DIR/src/my-tractstack"
+  cd "$INSTALL_DIR/src/my-tractstack"
+  echo "PRIVATE_GO_BACKEND_PATH=${data_dir}/" >.env
   echo "PUBLIC_GO_BACKEND=http://localhost:8080" >>.env
   echo "PUBLIC_TENANTID=default" >>.env
   echo "PUBLIC_ENABLE_MULTI_TENANT=false" >>.env
 
-  # This if/else handles non-interactive mode for Docker
-  if [[ "${NON_INTERACTIVE}" == true ]]; then
-    # The --examples flag is passed to create-tractstack
-    echo "y" | npx create-tractstack --examples
-  else
-    npx create-tractstack </dev/tty
+  local package_file=""
+  if [[ -n "$FRONTEND_PACKAGE_FILE" ]]; then
+    package_file="$INSTALL_DIR/src/astro-tractstack.tgz"
+    cp "$FRONTEND_PACKAGE_FILE" "$package_file"
   fi
+  bash -c "$(scaffolder_command "$package_file")"
 
   echo -e "${BLUE}Building Astro project for whitelist extraction...${RESET}"
   pnpm build
 
   # Ensure config directory exists
-  mkdir -p "/home/$USER/t8k/t8k-go-server/config/default"
+  mkdir -p "${data_dir}/config/default"
   echo -e "${BLUE}Extracting Tailwind whitelist...${RESET}"
   # Extract whitelist from built assets
   python3 "$INSTALL_DIR/src/tractstack-go/pkg/scripts/extractTailwindWhitelist.py" \
     "$INSTALL_DIR/src/my-tractstack/dist" \
-    "/home/$USER/t8k/t8k-go-server/config/default/tailwindWhitelist.json" \
+    "${data_dir}/config/default/tailwindWhitelist.json" \
     "$INSTALL_DIR/src/tractstack-go/internal/presentation/templates"
-
-  echo -e "${BLUE}Removing default Astro index page...${RESET}"
-  rm -f "$INSTALL_DIR/src/my-tractstack/src/pages/index.astro"
 
   echo -e "\n${GREEN}🎉 TractStack installation complete!${RESET}\n"
   echo -e "${WHITE}To start your TractStack site:${RESET}"
@@ -1292,6 +1338,22 @@ production_install() {
   echo -e "   ${BLUE}https://${DOMAIN}:${ALLOCATED_GO_PORT}${RESET} (Go backend API)"
   echo -e "   ${BLUE}http://localhost:${ALLOCATED_ASTRO_PORT}${RESET} (Direct Astro access, on this host only)"
   echo -e "${WHITE}Ports that must stay open to visitors:${RESET} 80, 443 and ${ALLOCATED_GO_PORT} (browsers call the Go backend on it)."
+  print_setup_code
+}
+
+# The site has no admin yet. The code below is what proves it is the installer's owner
+# who creates one; the backend accepts it once.
+print_setup_code() {
+  if [[ -z "$SETUP_CODE" ]]; then
+    return 0
+  fi
+  echo
+  echo -e "${WHITE}Setup code:${RESET} ${GREEN}${SETUP_CODE}${RESET}"
+  echo -e "  Open ${BLUE}https://${DOMAIN}/storykeep/init${RESET} and enter it to create the admin account."
+  echo "  It works once. It is also SETUP_CODE in /home/t8k/sites/${SITE_ID}/src/tractstack-go/.env"
+  if [[ "${INSTALL_TYPE}" == "multi" ]]; then
+    echo "  When you set up tenant 'default' through the API, send it as \"setupCode\" in the request body."
+  fi
 }
 
 # Fetches one address until it answers as wanted, for up to a minute. $1 is what is
@@ -1681,6 +1743,9 @@ preflight_production() {
   preflight_os
   preflight_tools
   preflight_existing_site
+  if [[ -n "$FRONTEND_PACKAGE_FILE" ]] && ! sudo test -f "$FRONTEND_PACKAGE_FILE"; then
+    preflight_fail "This is a testing build of the installer: it installs the frontend from ${FRONTEND_PACKAGE_FILE}, which is not there."
+  fi
 
   # The challenge domain is written unquoted into the acme.sh command line.
   if [[ -n "$CHALLENGE_ALIAS" ]] && ! valid_hostname "$CHALLENGE_ALIAS"; then
@@ -1852,6 +1917,7 @@ main() {
     1)
       INSTALL_TYPE="quick"
       check_essential_prerequisites
+      ask_examples
       quick_install
       ;;
     2)
@@ -1886,6 +1952,8 @@ main() {
         ask_dedicated_info
         ;;
       esac
+
+      ask_examples
 
       # Every check runs in production_install's preflight, once the domain is known.
       production_install

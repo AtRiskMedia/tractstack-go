@@ -24,6 +24,8 @@ type SetupRequest struct {
 	TursoAuthToken    string `json:"tursoAuthToken,omitempty"`
 	Domain            string `json:"domain"`
 	AAIAPIKey         string `json:"aaiApiKey"`
+	// SetupCode is the one-time code the installer printed, for the browser first run.
+	SetupCode string `json:"setupCode"`
 }
 
 // MultiTenantHandlers contains the logic for managing multi-tenant lifecycle and routing.
@@ -55,7 +57,8 @@ func (h *MultiTenantHandlers) HandleGetCapacity(c *gin.Context) {
 	c.JSON(http.StatusOK, capacity)
 }
 
-// HandleSetupInitialize sets up a tenant: the browser first-run form for "default", or
+// HandleSetupInitialize sets up a tenant: the browser first-run form for "default", which
+// proves ownership with the installer's one-time setup code when the install has one, or
 // the SaaS node, which proves itself with X-Provisioning-Secret. A refusal answers its
 // own status and reason; a failure (rolled back) answers 500 with no detail.
 func (h *MultiTenantHandlers) HandleSetupInitialize(c *gin.Context) {
@@ -83,6 +86,7 @@ func (h *MultiTenantHandlers) HandleSetupInitialize(c *gin.Context) {
 		TursoAuthToken:    req.TursoAuthToken,
 		HydrationToken:    req.HydrationToken,
 		AAIAPIKey:         req.AAIAPIKey,
+		SetupCode:         req.SetupCode,
 	}, c.GetHeader("X-Provisioning-Secret"))
 
 	var refusal *services.SetupRefusal

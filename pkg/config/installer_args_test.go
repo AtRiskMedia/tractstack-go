@@ -107,11 +107,11 @@ func parseInstallerArgs(t *testing.T, args ...string) (string, int) {
 	t.Helper()
 	script := `set -euo pipefail
 RED='' GREEN='' BLUE='' YELLOW='' WHITE='' RESET=''
-INSTALL_TYPE="" DOMAIN="" NON_INTERACTIVE=false SITE_ID="" CHALLENGE_ALIAS="" STANDBY=false
+INSTALL_TYPE="" DOMAIN="" NON_INTERACTIVE=false SITE_ID="" CHALLENGE_ALIAS="" STANDBY=false INCLUDE_EXAMPLES=false
 ` + installerFunctions(t, "valid_dedicated_site_id", "parse_cli_args", "show_usage") +
 		installerAssignment(t, "SITE_ID_RULE") + `
 parse_cli_args "$@"
-echo "PARSED type=$INSTALL_TYPE domain=$DOMAIN site=$SITE_ID challenge=$CHALLENGE_ALIAS standby=$STANDBY"
+echo "PARSED type=$INSTALL_TYPE domain=$DOMAIN site=$SITE_ID challenge=$CHALLENGE_ALIAS standby=$STANDBY examples=$INCLUDE_EXAMPLES"
 `
 	return runBashScript(t, t.TempDir(), "args.sh", script, nil, args...)
 }
@@ -144,6 +144,9 @@ func TestInstallerArguments(t *testing.T) {
 		{"--quick", 0, "PARSED type=quick domain= site= challenge= standby=false"},
 		{"--prod --domain x.com --frobnicate", 1, "Unknown option: --frobnicate"},
 		{"--help", 0, "TractStack Installer"},
+		{"--prod --domain x.com", 0, "standby=false examples=false"},
+		{"--prod --domain x.com --examples", 0, "standby=false examples=true"},
+		{"--quick --examples --non-interactive", 0, "PARSED type=quick domain= site= challenge= standby=false examples=true"},
 	}
 	for _, c := range cases {
 		out, code := parseInstallerArgs(t, strings.Fields(c.args)...)
@@ -169,7 +172,7 @@ func TestInstallerUsage(t *testing.T) {
 	if strings.Contains(out, "v2") {
 		t.Errorf("the usage text still says v2:\n%s", out)
 	}
-	for _, flag := range []string{"--quick", "--prod", "--multi", "--dedicated", "--domain", "--challenge", "--standby", "--non-interactive", "--help"} {
+	for _, flag := range []string{"--quick", "--prod", "--multi", "--dedicated", "--domain", "--challenge", "--standby", "--examples", "--non-interactive", "--help"} {
 		if !strings.Contains(out, "  "+flag) {
 			t.Errorf("the usage text does not list %s", flag)
 		}

@@ -1,7 +1,8 @@
 # Dockerfile: A final, self-contained, and portable TractStack Sandbox appliance
 
-# 1. Start with a standard Debian Linux base image.
-FROM debian:bullseye-slim
+# 1. Start with the current stable Debian (13, "trixie"), the system the installer is
+# made for.
+FROM debian:trixie-slim
 
 # Set environment to prevent interactive prompts during package installation
 ENV DEBIAN_FRONTEND=noninteractive
@@ -24,12 +25,15 @@ RUN git clone https://github.com/ncopa/su-exec.git /tmp/su-exec \
     && rm -rf /tmp/su-exec
 
 # 4. Install Go, Node.js, pnpm, and Python dependencies.
-RUN curl -fsSL https://go.dev/dl/go1.22.5.linux-amd64.tar.gz | tar -C /usr/local -xz
+# Go: the version go.mod names (a test in pkg/config fails when the two differ).
+# Node.js: the current LTS line, 26; Astro 7 and astro-tractstack need 22.23.4 or newer.
+# pnpm: the latest release. bs4: Debian's own package (pip may not install system-wide).
+RUN curl -fsSL https://go.dev/dl/go1.26.10.linux-amd64.tar.gz | tar -C /usr/local -xz
 ENV PATH="/usr/local/go/bin:${PATH}"
-RUN curl -fsSL https://deb.nodesource.com/setup_20.x | bash -
+RUN curl -fsSL https://deb.nodesource.com/setup_26.x | bash -
 RUN apt-get install -y nodejs
-RUN npm install -g pnpm
-RUN apt-get install -y python3 python3-pip && pip3 install beautifulsoup4
+RUN npm install -g pnpm@latest
+RUN apt-get install -y python3 python3-bs4
 
 # 5. Create a dedicated, unprivileged user named 'sandbox'.
 RUN useradd --create-home --shell /bin/bash sandbox
