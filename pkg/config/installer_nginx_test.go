@@ -2,39 +2,26 @@ package config
 
 import (
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 )
 
 // renderNginx runs the installer's configure_nginx for one install type with every
-// system command stubbed, and returns the nginx config it would write.
+// system command replaced (the harness's standard stand-ins, with sudo keeping what
+// "sudo tee" is given), and returns the nginx config it would write.
 func renderNginx(t *testing.T, installType, siteID string) string {
 	t.Helper()
-	if _, err := exec.LookPath("bash"); err != nil {
-		t.Skip("bash not available")
-	}
-	installer, err := filepath.Abs("../scripts/t8k-install.sh")
-	if err != nil {
-		t.Fatal(err)
-	}
 	out := t.TempDir()
-	harness := `
-set -euo pipefail
+	script := standardStubs + `
 DOMAIN=example.com ALLOCATED_ASTRO_PORT=20000
-RED='' GREEN='' BLUE='' YELLOW='' WHITE='' RESET=''
 sudo() { if [[ "$1" == tee ]]; then cat >"$OUT/$(basename "$2")"; fi; }
-systemctl() { return 0; }
-cleanup_lock() { :; }
-eval "$(awk '$0 == "configure_nginx() {" {p=1; print; next} p && /^[a-zA-Z_]+\(\) \{$/ {exit} p {print}' "$INSTALLER")"
+` + installerFunctions(t, "configure_nginx") + `
 configure_nginx >/dev/null
 `
-	cmd := exec.Command("bash", "-c", harness)
-	cmd.Env = append(os.Environ(), "INSTALLER="+installer, "OUT="+out,
-		"INSTALL_TYPE="+installType, "SITE_ID="+siteID)
-	if b, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("configure_nginx %s: %v\n%s", installType, err, b)
+	if b, code := runBashScript(t, t.TempDir(), "nginx.sh", script,
+		[]string{"OUT=" + out, "INSTALL_TYPE=" + installType, "SITE_ID=" + siteID}); code != 0 {
+		t.Fatalf("configure_nginx %s: exit %d\n%s", installType, code, b)
 	}
 	config, err := os.ReadFile(filepath.Join(out, "t8k-"+siteID+".conf"))
 	if err != nil {
@@ -124,6 +111,16 @@ func TestInstallerNginxSiteFolders(t *testing.T) {
 		wildcard := strings.Contains(config, "server_name example.com *.example.com;")
 		if wildcard != (v.installType == "multi") {
 			t.Errorf("%s: answers for subdomains = %v", v.installType, wildcard)
+		}
+		// The site's certificate is in the site's own folder.
+		if n := strings.Count(config, "ssl_certificate /home/t8k/sites/"+v.siteID+"/certs/fullchain.pem;"); n != 2 {
+			t.Errorf("%s: %d server blocks use the site's own certificate, want 2", v.installType, n)
+		}
+		if n := strings.Count(config, "ssl_certificate_key /home/t8k/sites/"+v.siteID+"/certs/privkey.pem;"); n != 2 {
+			t.Errorf("%s: %d server blocks use the site's own key, want 2", v.installType, n)
+		}
+		if strings.Contains(config, "letsencrypt") {
+			t.Errorf("%s: the config names the old certificate folder", v.installType)
 		}
 		if strings.Contains(config, "/home/t8k/t8k-go-server") {
 			t.Errorf("%s: serves files from /home/t8k/t8k-go-server", v.installType)
