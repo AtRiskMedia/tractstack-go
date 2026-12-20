@@ -66,6 +66,7 @@ func (h *conciergeHost) run(script string) (string, int) {
 	cmd := exec.Command("bash", "-c", `source "$CONCIERGE"`+"\n"+script)
 	cmd.Env = append(os.Environ(),
 		"T8K_HOME="+h.home,
+		"T8K_SCRIPTS_DIR="+filepath.Join(h.home, "scripts"),
 		"CONCIERGE="+concierge,
 		"PATH="+h.bin+":"+os.Getenv("PATH"),
 	)

@@ -36,6 +36,9 @@ run_logged() {
 # The host directory that holds every install, each in sites/<site> under it (the
 # multi-tenant install is site default). Tests point it at a temp directory.
 T8K_HOME="${T8K_HOME:-/home/t8k}"
+# The root-owned folder this script and its helpers are installed in. A build never
+# changes it: t8k-upgrade.sh says when it is out of date.
+T8K_SCRIPTS_DIR="${T8K_SCRIPTS_DIR:-/usr/local/lib/t8k}"
 # CSV trigger mailbox (watched by t8k-build-watcher.path)
 STATE_DIR="$T8K_HOME/state"
 # Touched every HEARTBEAT_SECONDS while the concierge runs, so each install's Go can
@@ -328,7 +331,7 @@ build_astro_release() {
   local go_templates_dir="$BUILD_SRC_DIR/tractstack-go/internal/presentation/templates"
   local whitelist_output="$BUILD_DATA_DIR/config/default/tailwindWhitelist.json"
 
-  if python3 "$T8K_HOME/scripts/extractTailwindWhitelist.py" "$astro_dist_dir" "$whitelist_output" "$go_templates_dir"; then
+  if python3 "$T8K_SCRIPTS_DIR/extractTailwindWhitelist.py" "$astro_dist_dir" "$whitelist_output" "$go_templates_dir"; then
     log "Tailwind whitelist extracted successfully"
   else
     log_error "Failed to extract Tailwind whitelist"
@@ -529,15 +532,7 @@ process_build_command() {
     return 1
   }
 
-  # Update scripts after pulling
-  #log "Updating scripts from tractstack-go..."
-  #cp -r "$BUILD_SRC_DIR/tractstack-go/pkg/scripts/"* /home/t8k/scripts/ || {
-  #  log_error "Failed to update scripts from tractstack-go"
-  #  return 1
-  #}
-  #chmod +x /home/t8k/scripts/*.sh
-
-  log "Code pull and script update successful."
+  log "Code pull successful."
 
   # Execute build process
   local build_success=true

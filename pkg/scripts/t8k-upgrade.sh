@@ -8,7 +8,11 @@
 # pulls and builds tractstack-go, builds the frontend and restarts the install.
 #
 # Run it as the user that owns the installs, with that user's login environment:
-#   sudo -i -u t8k /home/t8k/scripts/t8k-upgrade.sh
+#   sudo -i -u t8k /usr/local/lib/t8k/t8k-upgrade.sh
+#
+# It also says whether the scripts in /usr/local/lib/t8k (this one, the concierge, the
+# installer, the uninstaller) differ from the newest site checkout, and prints the one
+# command that refreshes them. That folder is root's and no build changes it.
 
 set -euo pipefail
 
@@ -17,6 +21,8 @@ set -euo pipefail
 T8K_HOME="${T8K_HOME:-/home/t8k}"
 PORTS_CONFIG_FILE="$T8K_HOME/etc/t8k-ports.conf"
 STATE_DIR="$T8K_HOME/state"
+# The root-owned folder the operational scripts are installed in.
+T8K_SCRIPTS_DIR="${T8K_SCRIPTS_DIR:-/usr/local/lib/t8k}"
 # The concierge touches its heartbeat every 10 seconds while it runs; one older than
 # this means no concierge is running.
 HEARTBEAT_FILE="$T8K_HOME/log/concierge.heartbeat"
@@ -45,6 +51,44 @@ read_installed_sites() {
       SITES+=("$site_id")
     fi
   done <"$PORTS_CONFIG_FILE"
+}
+
+# Says whether the installed scripts differ from those of the newest site checkout (the
+# checkout whose last commit is the latest), and how to refresh them. It changes nothing:
+# the folder is root's, and refreshing it is the sysop's one command.
+report_scripts_folder() {
+  local site dir stamp newest_dir="" newest_stamp=0
+  for site in "${SITES[@]}"; do
+    dir="$(src_dir_for "$site")/tractstack-go"
+    [[ -d "$dir/pkg/scripts" ]] || continue
+    stamp=$(git -C "$dir" log -1 --format=%ct 2>/dev/null || echo 0)
+    if [[ "$stamp" =~ ^[0-9]+$ ]] && ((stamp > newest_stamp)); then
+      newest_stamp=$stamp
+      newest_dir="$dir/pkg/scripts"
+    fi
+  done
+  if [[ -z "$newest_dir" ]]; then
+    return 0
+  fi
+
+  local file name differing=()
+  for file in "$newest_dir"/*; do
+    [[ -f "$file" ]] || continue
+    name="${file##*/}"
+    if ! cmp -s "$file" "$T8K_SCRIPTS_DIR/$name"; then
+      differing+=("$name")
+    fi
+  done
+
+  if [[ ${#differing[@]} -eq 0 ]]; then
+    echo "Scripts in $T8K_SCRIPTS_DIR: the same as $newest_dir"
+  else
+    echo "Scripts in $T8K_SCRIPTS_DIR are out of date: ${differing[*]}"
+    echo "  differ from $newest_dir"
+    echo "  To refresh them, as a user with sudo:"
+    echo "    sudo cp $newest_dir/* $T8K_SCRIPTS_DIR/"
+  fi
+  echo
 }
 
 concierge_running() {
@@ -172,6 +216,8 @@ main() {
     log "No installs listed in $PORTS_CONFIG_FILE"
     exit 0
   fi
+
+  report_scripts_folder
 
   LATEST_ASTRO_TRACTSTACK=$(npm view astro-tractstack version 2>/dev/null || echo "?")
 

@@ -22,7 +22,8 @@ func installerSource(t *testing.T) string {
 }
 
 // installerFunctions returns the text of the named installer functions, each from its
-// "name() {" line to the first "}" in column 0.
+// "name() {" line to its closing "}": the last "}" in column 0 before the next function
+// starts (a function's here-documents may hold such a line of their own).
 func installerFunctions(t *testing.T, names ...string) string {
 	t.Helper()
 	lines := strings.Split(installerSource(t), "\n")
@@ -38,8 +39,15 @@ func installerFunctions(t *testing.T, names ...string) string {
 		if start < 0 {
 			t.Fatalf("t8k-install.sh has no function %s", name)
 		}
-		end := -1
+		next := len(lines)
 		for i := start + 1; i < len(lines); i++ {
+			if installerFuncDef.MatchString(lines[i]) {
+				next = i
+				break
+			}
+		}
+		end := -1
+		for i := next - 1; i > start; i-- {
 			if lines[i] == "}" {
 				end = i
 				break
@@ -52,6 +60,8 @@ func installerFunctions(t *testing.T, names ...string) string {
 	}
 	return strings.Join(out, "\n") + "\n"
 }
+
+var installerFuncDef = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*\(\) \{$`)
 
 // installerAssignment returns the one top-level line of the installer that assigns name.
 func installerAssignment(t *testing.T, name string) string {

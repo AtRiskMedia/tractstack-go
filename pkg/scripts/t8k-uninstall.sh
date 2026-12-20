@@ -10,6 +10,12 @@
 #   ./t8k-uninstall.sh main              # Remove the prod or multi install (site default)
 #   ./t8k-uninstall.sh all               # Remove every site and the shared services
 #   ./t8k-uninstall.sh --non-interactive # Run without prompts or ASCII art
+#
+# Removing a site also ends its certificate: its domain is taken off acme.sh's renewal
+# list and the certificate files are moved aside with the site.
+# "all" asks, at the end, whether to remove the t8k sudo rights and root's acme.sh.
+# Root's acme.sh folder holds the Cloudflare token, so it is the one thing deleted and
+# not moved aside.
 
 set -euo pipefail
 
@@ -32,6 +38,13 @@ SYSTEMD_DIR="${SYSTEMD_DIR:-/etc/systemd/system}"
 NGINX_DIR="${NGINX_DIR:-/etc/nginx}"
 PORTS_CONFIG_FILE="$T8K_HOME/etc/t8k-ports.conf"
 REMOVED_DIR="$T8K_HOME/removed"
+# What the installer sets up for root.
+ACME_HOME="${ACME_HOME:-/root/.acme.sh}"
+CERT_STORE="${CERT_STORE:-/etc/t8k/certs}"
+CERT_HOOK="${CERT_HOOK:-/etc/t8k/cert-hook.sh}"
+SUDOERS_FILE="${SUDOERS_FILE:-/etc/sudoers.d/t8k-services}"
+# Where a SaaS node keeps the script that removes the SaaS services.
+SAAS_UNINSTALLER="$T8K_HOME/src/tractstack-saas/pkg/scripts/t8k-saas-uninstall.sh"
 RUN_STAMP=$(date +%Y%m%d-%H%M%S)
 
 # Show TractStack ASCII art (only in interactive mode)
@@ -223,7 +236,7 @@ confirm_uninstall() {
     if systemctl list-unit-files | grep -q "tractstack-saas.service"; then
       echo -e "${RED}ERROR: SaaS Orchestrator detected.${RESET}"
       echo -e "${YELLOW}You cannot run a full system uninstall while the SaaS infrastructure is present.${RESET}"
-      echo -e "Please run: ${BLUE}sudo ./t8k-saas-uninstall.sh${RESET} first."
+      echo -e "Please run: ${BLUE}sudo ${SAAS_UNINSTALLER}${RESET} first."
       exit 1
     fi
     ;;
@@ -334,12 +347,50 @@ remove_nginx_config() {
   fi
 }
 
+# The domain a site is installed for, read from the certificate path in its Go .env.
+# Empty when the site has no such line.
+site_domain() {
+  local env_file="$T8K_HOME/sites/$1/src/tractstack-go/.env"
+  if [[ ! -f "$env_file" ]]; then
+    return 0
+  fi
+  sed -n 's#^SSL_CERT_PATH=.*/\([^/]*\)/fullchain\.pem$#\1#p' "$env_file" | head -1
+}
+
+# End a removed site's certificate: take its domain off acme.sh's renewal list, so it
+# is not renewed for a site that is gone, and move the certificate files aside. Called
+# before the site's folder is moved. Restoring the site means issuing a certificate again.
+remove_site_certificate() {
+  local site="$1"
+  local run_dir="$2"
+  local domain
+  domain=$(site_domain "$site")
+
+  if [[ ! "$domain" =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$ ]]; then
+    log "No domain found for site $site; its certificate, if any, is left as it is"
+    return 0
+  fi
+
+  if [[ -x "$ACME_HOME/acme.sh" ]]; then
+    if "$ACME_HOME/acme.sh" --home "$ACME_HOME" --remove -d "$domain"; then
+      log "Took $domain off acme.sh's renewal list"
+    else
+      log_error "acme.sh could not take $domain off its renewal list"
+    fi
+  else
+    log "No acme.sh at $ACME_HOME; $domain is on no renewal list of root's"
+  fi
+  move_aside "$T8K_HOME/etc/letsencrypt/live/$domain" "$run_dir/certificate/live"
+  move_aside "$CERT_STORE/$domain" "$run_dir/certificate/store"
+}
+
 # Take one site out of service and move its files to REMOVED_DIR/<site>-<time>/.
 remove_site() {
   local site="$1"
   local run_dir="${REMOVED_DIR}/${site}-${RUN_STAMP}"
 
   log "Starting site removal: $site"
+  remove_site_certificate "$site" "$run_dir"
   remove_pm2_process "$site"
   update_ports_config "$site" "$run_dir"
   remove_systemd_service "$site" "$run_dir"
@@ -390,13 +441,54 @@ remove_all() {
     log "Stopping PM2"
     sudo -i -u t8k pm2 kill >/dev/null 2>&1 || true
     if command -v pm2 &>/dev/null; then
-      pm2 unstartup systemd || true
+      pm2 unstartup systemd -u t8k --hp "$T8K_HOME" || true
     fi
   fi
 
   echo -e "${GREEN}Every TractStack site is out of service.${RESET}"
   echo "Removed files are in ${REMOVED_DIR}/."
   echo "The t8k user and ${T8K_HOME} were left in place; remove them yourself once you no longer need them."
+
+  offer_root_cleanup
+}
+
+# Asks one yes-or-no question; anything but y is no. Without a terminal to ask, no.
+ask_yes() {
+  local answer=""
+  if [[ "$NON_INTERACTIVE" == true ]]; then
+    return 1
+  fi
+  read -r -p "$1 [y/N]: " answer || return 1
+  [[ "$answer" =~ ^[Yy] ]]
+}
+
+# After "all": what the installer set up for root is left unless the sysop says
+# otherwise. The owner's own Cloudflare file under /root/.secrets is never touched.
+offer_root_cleanup() {
+  local shared_dir="${REMOVED_DIR}/shared-${RUN_STAMP}"
+
+  if [[ -e "$SUDOERS_FILE" ]]; then
+    if ask_yes "Remove the t8k user's sudo rights (${SUDOERS_FILE})?"; then
+      move_aside "$SUDOERS_FILE" "$shared_dir/sudoers.d"
+    else
+      echo "Left in place: ${SUDOERS_FILE}"
+    fi
+  fi
+
+  if [[ -d "$ACME_HOME" ]]; then
+    if ask_yes "Remove root's acme.sh (${ACME_HOME}: its cron job, its certificates and its saved Cloudflare token)?"; then
+      if [[ -x "$ACME_HOME/acme.sh" ]]; then
+        "$ACME_HOME/acme.sh" --home "$ACME_HOME" --uninstall || log_error "acme.sh --uninstall failed"
+      fi
+      # Deleted, not moved aside: the folder holds the Cloudflare token.
+      rm -rf -- "$ACME_HOME"
+      log "Deleted $ACME_HOME"
+      move_aside "$CERT_HOOK" "$shared_dir/etc-t8k"
+      move_aside "$CERT_STORE" "$shared_dir/etc-t8k"
+    else
+      echo "Left in place: ${ACME_HOME} (it goes on renewing whatever is on its list)"
+    fi
+  fi
 }
 
 # Validate target exists

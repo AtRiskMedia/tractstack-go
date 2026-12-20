@@ -27,6 +27,7 @@ PORTS_CONFIG_FILE="/home/t8k/etc/t8k-ports.conf"
 OS_RELEASE_FILE="$OS_RELEASE"
 CLOUDFLARE_SECRETS_FILE="$SECRETS"
 NGINX_BINARY="$NGINX"
+SCRIPTS_DIR="/usr/local/lib/t8k"
 
 command() {
   if [[ "${1:-}" == "-v" ]]; then
@@ -55,6 +56,14 @@ python3() {
       return 0
     fi
     return 1
+  fi
+  if [[ "$script" == *probe.bind* ]]; then
+    # The port-in-use test: 3 means something listens there.
+    echo "bind $2" >>"$CALLS"
+    if [[ " ${PORTS_BUSY:-} " == *" $2 "* ]]; then
+      return 3
+    fi
+    return 0
   fi
   if [[ "$script" == *serve_forever* ]]; then
     echo "listen $2" >>"$CALLS"
@@ -110,7 +119,7 @@ kill() { echo "kill $*" >>"$CALLS"; }
 // preflightFunctions are the installer functions the preflight tests run, as written.
 var preflightFunctions = []string{
 	"show_install_instructions", "installed_go_version", "installed_node_version",
-	"version_at_least", "valid_hostname", "compute_ports", "preflight_fail", "preflight_os",
+	"version_at_least", "valid_hostname", "compute_ports", "port_in_use", "preflight_fail", "preflight_os",
 	"preflight_tools", "preflight_existing_site", "cloudflare_secrets_usable",
 	"preflight_certificate", "resolve_name", "probe_listener", "probe_name",
 	"preflight_probe", "preflight_production", "check_service_user_tools",
@@ -180,7 +189,7 @@ func (h *preflightHost) run(function string) (string, int, string) {
 		installerAssignment(h.t, "REQUIRED_GO_VERSION") + "\n" +
 		installerAssignment(h.t, "REQUIRED_NODE_VERSION") + "\n" +
 		installerFunctions(h.t, preflightFunctions...) +
-		function + "\necho \"RETURNED go=${ALLOCATED_GO_PORT}\"\n"
+		function + "\necho \"RETURNED go=${ALLOCATED_GO_PORT} astro=${ALLOCATED_ASTRO_PORT}\"\n"
 	h.write("calls", "", 0o644)
 	var env []string
 	for k, v := range h.env {
@@ -308,7 +317,7 @@ func TestPreflightReportsEveryFailureAtOnce(t *testing.T) {
 		"nginx is not installed",
 		"systemd is not available",
 		"Site 'mysite' already exists at /home/t8k/sites/mysite/",
-		"      sudo /home/t8k/scripts/t8k-uninstall.sh site mysite\n",
+		"      sudo /usr/local/lib/t8k/t8k-uninstall.sh site mysite\n",
 		"No certificate is installed for example.com",
 		"      dns_cloudflare_api_token = <your Cloudflare API token>\n",
 		"(14 found)",
@@ -397,7 +406,7 @@ func TestPreflightExistingSite(t *testing.T) {
 		t.Fatalf("exit %d, want 1\n%s", code, out)
 	}
 	wantAll(t, "output", out, "Site 'default' already exists", "never installs over an existing site",
-		"      sudo /home/t8k/scripts/t8k-uninstall.sh site default\n", "(1 found)")
+		"      sudo /usr/local/lib/t8k/t8k-uninstall.sh site default\n", "(1 found)")
 	wantAll(t, "calls", calls, "sudo test -d /home/t8k/sites/default\n")
 
 	// The install from before every install moved to sites/<site> blocks site default only.
@@ -616,19 +625,25 @@ func TestPreflightProbeNames(t *testing.T) {
 // it, else the first free one. Working that out writes nothing.
 func TestPreflightProbePort(t *testing.T) {
 	cases := []struct {
-		installType, site, ports, port string
+		installType, site, ports, busy, port, astro string
 	}{
-		{"prod", "default", "", "10000"},
-		{"dedicated", "mysite", "", "10001"},
-		{"dedicated", "mysite", "default=10000,20000\nother=10001,20001", "10002"},
-		{"dedicated", "mysite", "default=10000,20000\nmysite=10007,20007", "10007"},
-		{"prod", "default", "other=10001,20001", "10000"},
-		{"multi", "default", "other=10000,20000", "10001"},
+		{"prod", "default", "", "", "10000", "20000"},
+		{"dedicated", "mysite", "", "", "10001", "20001"},
+		{"dedicated", "mysite", "default=10000,20000\nother=10001,20001", "", "10002", "20002"},
+		{"dedicated", "mysite", "default=10000,20000\nmysite=10007,20007", "", "10007", "20007"},
+		{"prod", "default", "other=10001,20001", "", "10000", "20000"},
+		{"multi", "default", "other=10000,20000", "", "10001", "20001"},
+		// A port something already listens on is passed over, for Go and for Astro.
+		{"prod", "default", "", "10000 10001 20000", "10002", "20001"},
+		{"dedicated", "mysite", "default=10000,20000", "10001 10002 20001", "10003", "20002"},
+		// The pair already recorded for the site is its own, in use or not.
+		{"dedicated", "mysite", "mysite=10007,20007", "10007 20007", "10007", "20007"},
 	}
 	for _, c := range cases {
 		h := newPreflightHost(t)
 		h.env["INSTALL_TYPE"] = c.installType
 		h.env["SITE_ID"] = c.site
+		h.env["PORTS_BUSY"] = c.busy
 		h.resolve("t8k-probe-01234567.example.com", "v4 203.0.113.10\n")
 		if c.ports != "" {
 			h.env["PORTS"] = c.ports
@@ -639,6 +654,7 @@ func TestPreflightProbePort(t *testing.T) {
 			t.Errorf("%s %s: exit %d\n%s", c.installType, c.site, code, out)
 		}
 		wantAll(t, c.installType+" "+c.site, calls, "listen "+c.port+"\n", "http://example.com:"+c.port+"/")
+		wantAll(t, c.installType+" "+c.site, out, "RETURNED go="+c.port+" astro="+c.astro+"\n")
 		wantNone(t, c.installType+" "+c.site, calls, "sudo bash", "sudo -u", "tee", "mkdir", "touch")
 	}
 }
@@ -993,13 +1009,13 @@ func TestInstallerRemovesItsEmptySiteFolder(t *testing.T) {
 func TestInstallerDeploysScriptsBeforeTheBuild(t *testing.T) {
 	body := installerFunctions(t, "deploy_go_backend")
 	clone := strings.Index(body, "git clone ")
-	scripts := strings.Index(body, `cp -r ${src_dir}/tractstack-go/pkg/scripts/* /home/t8k/scripts/`)
+	scripts := strings.Index(body, `cp -r ${src_dir}/tractstack-go/pkg/scripts/* ${SCRIPTS_DIR}/`)
 	env := strings.Index(body, `tee "${src_dir}/tractstack-go/.env"`)
 	build := strings.Index(body, "go build ")
 	if clone < 0 || scripts < 0 || env < 0 || build < 0 || !(clone < scripts && scripts < env && env < build) {
 		t.Errorf("deploy_go_backend order: clone %d, scripts %d, .env %d, build %d", clone, scripts, env, build)
 	}
-	if strings.Count(body, "/home/t8k/scripts/") != 2 {
+	if strings.Count(body, "cp -r ") != 1 {
 		t.Errorf("deploy_go_backend copies the scripts more than once")
 	}
 }
@@ -1026,7 +1042,10 @@ sudo() { return 0; }
 chown() { return 0; }
 ` + script
 	return runBashScript(t, t.TempDir(), "uninstall.sh", full, []string{"UNINSTALLER=" + uninstaller, "T8K_HOME=" + home,
-		"SYSTEMD_DIR=" + filepath.Join(home, "systemd"), "NGINX_DIR=" + filepath.Join(home, "nginx")})
+		"SYSTEMD_DIR=" + filepath.Join(home, "systemd"), "NGINX_DIR=" + filepath.Join(home, "nginx"),
+		"ACME_HOME=" + filepath.Join(home, "root-acme"), "CERT_STORE=" + filepath.Join(home, "etc-t8k", "certs"),
+		"CERT_HOOK=" + filepath.Join(home, "etc-t8k", "cert-hook.sh"), "SUDOERS_FILE=" + filepath.Join(home, "sudoers-t8k"),
+		"CALLS=" + filepath.Join(home, "calls")})
 }
 
 // "t8k-uninstall.sh site <id>" is the command the installer prints for a site that is

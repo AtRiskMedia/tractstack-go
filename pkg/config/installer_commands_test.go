@@ -15,7 +15,7 @@ var installerExternalCommands = map[string]bool{
 	"apk": true, "awk": true, "cat": true, "chmod": true, "curl": true, "cut": true,
 	"dirname": true, "dnf": true, "find": true, "git": true, "go": true, "grep": true, "head": true,
 	"id": true, "mkdir": true, "mktemp": true, "node": true, "npx": true, "pacman": true, "pnpm": true,
-	"python3": true, "rm": true, "sed": true, "sudo": true, "systemctl": true, "tail": true, "tee": true,
+	"python3": true, "rm": true, "sed": true, "sleep": true, "sudo": true, "systemctl": true, "tail": true, "tee": true,
 	"touch": true, "tr": true, "which": true, "zypper": true,
 }
 
