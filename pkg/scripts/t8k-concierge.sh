@@ -76,7 +76,7 @@ determine_build_paths() {
     log_error "The trigger names no site"
     return 1
   fi
-  if [[ ! "$site" =~ ^[a-z0-9-]{3,12}$ ]]; then
+  if [[ ! "$site" =~ ^[a-z0-9][a-z0-9-]{1,10}[a-z0-9]$ ]]; then
     log_error "Not a site id: $site"
     return 1
   fi
@@ -198,7 +198,7 @@ remove_release_dir() {
   local rel="${releases_dir#"$T8K_HOME"/sites/}"
   local site="${rel%%/*}"
 
-  if [[ ! "$site" =~ ^[a-z0-9-]{3,12}$ ]] ||
+  if [[ ! "$site" =~ ^[a-z0-9][a-z0-9-]{1,10}[a-z0-9]$ ]] ||
     [[ "$releases_dir" != "$T8K_HOME/sites/$site/src/my-tractstack/releases" ]] ||
     [[ "$dir" != "$releases_dir/$name" ]] ||
     [[ ! "$name" =~ ^[A-Za-z0-9_-]+$ ]] ||

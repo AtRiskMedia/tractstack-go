@@ -106,7 +106,11 @@ func refuse(kind SetupRefusalKind, message string) error {
 }
 
 var (
-	tenantIDPattern = regexp.MustCompile(`^[a-z0-9-]{3,12}$`)
+	// tenantIDPattern is the site id rule: 3 to 12 characters, lowercase letters and
+	// digits, with "-" only between the first and the last. A tenant id becomes the first
+	// part of a hostname. The installer, the concierge, the uninstaller, the upgrade
+	// script, extend_paths.go and the frontend's tenantResolver.ts hold the same rule.
+	tenantIDPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{1,10}[a-z0-9]$`)
 	// hydrationTokenPattern is a lowercase UUID, the form the SaaS hub generates.
 	hydrationTokenPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 	hostLabelPattern      = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
@@ -331,7 +335,7 @@ func (s *MultiTenantService) ProvisionTenant(req ProvisionRequest) error {
 // or cannot be provisioned. req.AdminEmail is already trimmed.
 func (s *MultiTenantService) validateProvisionRequest(req ProvisionRequest) error {
 	if !tenantIDPattern.MatchString(req.TenantID) {
-		return refuse(SetupInvalid, "The tenant ID must be 3-12 lowercase letters, digits or hyphens")
+		return refuse(SetupInvalid, "The tenant ID must be 3-12 characters: lowercase letters and digits, with hyphens only between the first and last")
 	}
 	if reservedTenantIDs[req.TenantID] {
 		return refuse(SetupInvalid, "This tenant ID is reserved")

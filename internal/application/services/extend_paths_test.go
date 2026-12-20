@@ -42,7 +42,7 @@ func TestPublishTarget_None_QuickInstall(t *testing.T) {
 }
 
 func TestPublishTarget_DedicatedInvalidSiteID(t *testing.T) {
-	// Outside ^[a-z0-9-]{3,12}$ → none
+	// Outside ^[a-z0-9][a-z0-9-]{1,10}[a-z0-9]$ → none
 	backend := "/home/t8k/sites/AB/t8k-go-server/"
 	if _, ok := PublishTargetFromBackend(backend); ok {
 		t.Fatal("expected none for invalid site id")

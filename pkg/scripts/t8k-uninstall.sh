@@ -72,7 +72,7 @@ check_root() {
 
 # A site id as the installer, Go and the concierge accept it.
 valid_site_id() {
-  [[ "$1" =~ ^[a-z0-9-]{3,12}$ ]]
+  [[ "$1" =~ ^[a-z0-9][a-z0-9-]{1,10}[a-z0-9]$ ]]
 }
 
 # Parse command line arguments
@@ -412,7 +412,11 @@ validate_target() {
       return 0
     fi
   done
-  echo -e "${RED}Site '$SITE_ID' is not in $PORTS_CONFIG_FILE${RESET}"
+  # A site whose install stopped part-way has a folder and may have no ports line yet.
+  if [[ -d "$T8K_HOME/sites/$SITE_ID" ]]; then
+    return 0
+  fi
+  echo -e "${RED}Site '$SITE_ID' is not in $PORTS_CONFIG_FILE and has no folder in $T8K_HOME/sites${RESET}"
   exit 1
 }
 

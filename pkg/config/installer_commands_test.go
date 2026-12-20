@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -11,8 +12,8 @@ import (
 // installerExternalCommands are the programs the installer expects on the host.
 var installerExternalCommands = map[string]bool{
 	"apk": true, "awk": true, "cat": true, "chmod": true, "curl": true, "cut": true,
-	"dirname": true, "dnf": true, "git": true, "go": true, "grep": true, "head": true,
-	"id": true, "mkdir": true, "mktemp": true, "npx": true, "pacman": true, "pnpm": true,
+	"dirname": true, "dnf": true, "find": true, "git": true, "go": true, "grep": true, "head": true,
+	"id": true, "mkdir": true, "mktemp": true, "node": true, "npx": true, "pacman": true, "pnpm": true,
 	"python3": true, "rm": true, "sed": true, "sudo": true, "systemctl": true, "tee": true,
 	"touch": true, "tr": true, "which": true, "zypper": true,
 }
@@ -93,5 +94,67 @@ func TestInstallerChangesUsersWithSudo(t *testing.T) {
 		if m := bare.FindStringSubmatch(l); m != nil {
 			t.Errorf("t8k-install.sh:%d runs %s without sudo", i+1, m[1])
 		}
+	}
+}
+
+// The Go version the installer asks for is the one go.mod names. A host with an older
+// Go passes a stale check and then fails in the build, with the site half set up.
+func TestInstallerGoVersionMatchesGoMod(t *testing.T) {
+	mod, err := os.ReadFile("../../go.mod")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := regexp.MustCompile(`(?m)^go ([0-9.]+)$`).FindStringSubmatch(string(mod))
+	if m == nil {
+		t.Fatal("go.mod has no go line")
+	}
+	want := `REQUIRED_GO_VERSION="` + m[1] + `"`
+	if got := installerAssignment(t, "REQUIRED_GO_VERSION"); got != want {
+		t.Errorf("t8k-install.sh has %s, go.mod needs %s", got, want)
+	}
+	// Every Go check goes through the constant: no version is written out beside it.
+	src := installerSource(t)
+	if n := strings.Count(src, `version_at_least "$full_version" "$REQUIRED_GO_VERSION"`) +
+		strings.Count(src, `version_at_least "$version" "$REQUIRED_GO_VERSION"`); n != 2 {
+		t.Errorf("%d Go version checks use REQUIRED_GO_VERSION, want 2 (quick and production)", n)
+	}
+	if regexp.MustCompile(`Go 1\.[0-9]+`).MatchString(src) {
+		t.Errorf("t8k-install.sh names a Go version outside REQUIRED_GO_VERSION")
+	}
+}
+
+// The Node version the installer asks for is three numeric parts, and the preflight
+// compares against it.
+func TestInstallerNodeVersionConstant(t *testing.T) {
+	m := regexp.MustCompile(`^REQUIRED_NODE_VERSION="([0-9]+)\.([0-9]+)\.([0-9]+)"$`).FindStringSubmatch(installerAssignment(t, "REQUIRED_NODE_VERSION"))
+	if m == nil {
+		t.Fatalf("REQUIRED_NODE_VERSION is not three numeric parts")
+	}
+	if major, _ := strconv.Atoi(m[1]); major < 22 {
+		t.Errorf("REQUIRED_NODE_VERSION major is %d, below 22", major)
+	}
+	if !strings.Contains(installerSource(t), `version_at_least "$version" "$REQUIRED_NODE_VERSION"`) {
+		t.Errorf("the preflight does not compare Node against REQUIRED_NODE_VERSION")
+	}
+}
+
+// Leftovers the installer no longer carries: a dry-run switch no flag could set, a
+// requirement for socat that nothing used, an nginx group it worked out and ignored,
+// and an install hint for sqlite3 that nothing asked for.
+func TestInstallerLeftoversRemoved(t *testing.T) {
+	src := installerSource(t)
+	for _, gone := range []string{"DRY_RUN", "socat", "NGINX_GROUP", "sqlite3)"} {
+		if strings.Contains(src, gone) {
+			t.Errorf("t8k-install.sh still has %s", gone)
+		}
+	}
+	// Every exit releases the lock through the EXIT trap; no exit path does it by hand.
+	body := regexp.MustCompile(`(?m)^\s+cleanup_lock$`).FindAllString(src, -1)
+	if len(body) != 1 {
+		t.Errorf("cleanup_lock is called %d times, want once (from cleanup_on_exit)", len(body))
+	}
+	// An EXIT trap set anywhere else would replace the one that releases the lock.
+	if n := len(regexp.MustCompile(`(?m)^\s*trap `).FindAllString(src, -1)); n != 1 {
+		t.Errorf("t8k-install.sh sets %d traps, want 1", n)
 	}
 }

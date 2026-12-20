@@ -35,7 +35,8 @@ func JobsDir(backendPath string) string {
 	return filepath.Join(InstallBase(backendPath), "jobs")
 }
 
-var siteID = regexp.MustCompile(`^[a-z0-9-]{3,12}$`)
+// siteID is the site id rule, as tenantIDPattern in multi_tenant_service.go.
+var siteID = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{1,10}[a-z0-9]$`)
 
 // PublishTarget names the install a rebuild trigger is for: its site id, the
 // directory under <T8KHome>/sites that holds it.

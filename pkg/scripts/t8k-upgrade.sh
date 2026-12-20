@@ -41,7 +41,7 @@ read_installed_sites() {
   local site_id port_pair
   SITES=()
   while IFS="=" read -r site_id port_pair; do
-    if [[ -n "$site_id" ]] && [[ "$site_id" =~ ^[a-z0-9-]{3,12}$ ]]; then
+    if [[ -n "$site_id" ]] && [[ "$site_id" =~ ^[a-z0-9][a-z0-9-]{1,10}[a-z0-9]$ ]]; then
       SITES+=("$site_id")
     fi
   done <"$PORTS_CONFIG_FILE"
