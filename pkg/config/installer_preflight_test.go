@@ -29,17 +29,23 @@ CLOUDFLARE_SECRETS_FILE="$SECRETS"
 NGINX_BINARY="$NGINX"
 SCRIPTS_DIR="/usr/local/lib/t8k"
 FRONTEND_PACKAGE_FILE="${FRONTEND_PACKAGE_FILE:-}"
+CERT_STORE="/etc/t8k/certs"
 
 command() {
   if [[ "${1:-}" == "-v" ]]; then
     if [[ " ${MISSING:-} " == *" $2 "* ]]; then
       return 1
     fi
-    echo "/opt/tools/bin/$2"
+    if [[ " ${HOME_TOOLS:-} " == *" $2 "* ]]; then
+      echo "/home/installer/.local/bin/$2"
+    else
+      echo "/opt/tools/bin/$2"
+    fi
     return 0
   fi
   builtin command "$@"
 }
+systemctl() { echo "systemd ${SYSTEMD_VERSION:-257} (257.13-1~deb13u1)"; }
 go() { echo "go version go${GO_VERSION} linux/amd64"; }
 node() { echo "v${NODE_VERSION}"; }
 python3() {
@@ -189,6 +195,7 @@ func (h *preflightHost) run(function string) (string, int, string) {
 	script := preflightStubs +
 		installerAssignment(h.t, "REQUIRED_GO_VERSION") + "\n" +
 		installerAssignment(h.t, "REQUIRED_NODE_VERSION") + "\n" +
+		installerAssignment(h.t, "REQUIRED_SYSTEMD_VERSION") + "\n" +
 		installerFunctions(h.t, preflightFunctions...) +
 		function + "\necho \"RETURNED go=${ALLOCATED_GO_PORT} astro=${ALLOCATED_ASTRO_PORT}\"\n"
 	h.write("calls", "", 0o644)
@@ -292,7 +299,7 @@ func TestPreflightReportsEveryFailureAtOnce(t *testing.T) {
 	h.write("os-release", "ID=arch\n", 0o644)
 	h.env["GO_VERSION"] = "1.25.7"
 	h.env["NODE_VERSION"] = "22.23.3"
-	h.env["MISSING"] = "cc gcc git pnpm pm2 crontab systemctl npm"
+	h.env["MISSING"] = "cc gcc git pnpm crontab systemctl npm"
 	h.env["BS4"] = "no"
 	h.env["NGINX"] = filepath.Join(h.dir, "no-nginx")
 	h.env["SITE_ID"] = "mysite"
@@ -311,7 +318,6 @@ func TestPreflightReportsEveryFailureAtOnce(t *testing.T) {
 		"Git is not installed",
 		"npm is not installed",
 		"pnpm is not installed",
-		"pm2 is not installed",
 		"crontab is not installed",
 		"sudo apt update && sudo apt install cron",
 		"The python3 module bs4 is not installed",
@@ -319,9 +325,9 @@ func TestPreflightReportsEveryFailureAtOnce(t *testing.T) {
 		"systemd is not available",
 		"Site 'mysite' already exists at /home/t8k/sites/mysite/",
 		"      sudo /usr/local/lib/t8k/t8k-uninstall.sh site mysite\n",
-		"No certificate is installed for example.com",
+		"No certificate is held for example.com",
 		"      dns_cloudflare_api_token = <your Cloudflare API token>\n",
-		"(14 found)",
+		"(13 found)",
 		"Nothing was created or changed on this host.")
 	wantNone(t, "output", out, "RETURNED", "This host is ready")
 	// With the site there, its Go port is the live site's: the probe is not run.
@@ -449,14 +455,14 @@ func TestPreflightCertificate(t *testing.T) {
 			h.env["EXISTING"] = h.env["SECRETS"]
 		}
 		if c.installed {
-			h.env["EXISTING"] += " /home/t8k/etc/letsencrypt/live/example.com/fullchain.pem"
+			h.env["EXISTING"] += " /etc/t8k/certs/example.com/fullchain.pem"
 		}
 		out, code, _ := h.run("preflight_production")
 		if code != c.code {
 			t.Errorf("%s: exit %d, want %d\n%s", c.name, code, c.code, out)
 		}
 		if c.code != 0 {
-			wantAll(t, c.name, out, "No certificate is installed for example.com", h.env["SECRETS"],
+			wantAll(t, c.name, out, "No certificate is held for example.com", h.env["SECRETS"],
 				"dns_cloudflare_api_token = <your Cloudflare API token>", "(1 found)")
 		}
 	}
@@ -474,7 +480,7 @@ func TestPreflightDomainIsAHostname(t *testing.T) {
 		if code != 1 || !strings.Contains(out, "is not a hostname") {
 			t.Errorf("domain %q: exit %d\n%s", domain, code, out)
 		}
-		wantNone(t, "calls for "+domain, calls, "letsencrypt", "listen", "curl", "resolve")
+		wantNone(t, "calls for "+domain, calls, "/etc/t8k/certs", "listen", "curl", "resolve")
 	}
 	for _, domain := range []string{"example.com", "a.b-c.example.co.uk", "xn--bcher-kva.example", "1example.com", "localhost"} {
 		h := newPreflightHost(t)
@@ -679,7 +685,7 @@ func TestPreflightStandbySkipsOnlyTheProbe(t *testing.T) {
 	if code != 1 {
 		t.Fatalf("standby on a host that is not ready: exit %d\n%s", code, out)
 	}
-	wantAll(t, "output", out, "Go 1.20.0 found", "already exists", "No certificate is installed", "(3 found)")
+	wantAll(t, "output", out, "Go 1.20.0 found", "already exists", "No certificate is held", "(3 found)")
 }
 
 // The two python programs of the probe parse. They are never run here: the test only
@@ -717,7 +723,7 @@ func TestServiceUserToolCheck(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit %d\n%s", code, out)
 	}
-	for _, tool := range []string{"go", "node", "pnpm", "npm", "git", "pm2", "python3"} {
+	for _, tool := range []string{"go", "node", "pnpm", "npm", "git", "python3"} {
 		wantAll(t, "calls", calls, "sudo -i -u t8k bash -c command -v "+tool+"\n")
 	}
 	wantAll(t, "calls", calls, "sudo -u t8k python3 -c import bs4\n")
@@ -958,7 +964,7 @@ exit 0
 // folders, so the next run is not stopped by "already exists". A folder that holds
 // anything is left whole, and so is a folder this run did not create.
 func TestInstallerRemovesItsEmptySiteFolder(t *testing.T) {
-	makeFolders := `  mkdir -p "$ROOT/sites/mysite"/{src,t8k-go-server,bin,jobs}` + "\n"
+	makeFolders := `  mkdir -p "$ROOT/sites/mysite"/{src,t8k-go-server,bin,jobs,certs}` + "\n"
 	cases := []struct {
 		name, main string
 		code       int
@@ -1002,7 +1008,12 @@ func TestInstallerRemovesItsEmptySiteFolder(t *testing.T) {
 	}
 	// setup_directories is where the folder is created and the run takes note of it.
 	wantAll(t, "setup_directories", installerFunctions(t, "setup_directories"),
-		`sudo -u t8k mkdir -p "/home/t8k/sites/${SITE_ID}"/{src,t8k-go-server,bin,jobs}`+"\n  SITE_FOLDER_CREATED=true\n")
+		`sudo -u t8k mkdir -p "/home/t8k/sites/${SITE_ID}"/{src,t8k-go-server,bin,jobs,certs}`+"\n  SITE_FOLDER_CREATED=true\n")
+	// The site's certificate folder is the t8k user's alone.
+	wantAll(t, "setup_directories", installerFunctions(t, "setup_directories"), `sudo -u t8k chmod 700 "/home/t8k/sites/${SITE_ID}/certs"`+"\n")
+	// Every folder setup_directories makes in the site is one the exit handler removes.
+	wantAll(t, "remove_empty_site_folder", installerFunctions(t, "remove_empty_site_folder"),
+		`rmdir "$base/src" "$base/t8k-go-server" "$base/bin" "$base/jobs" "$base/certs" "$base"`)
 }
 
 // The scripts folder, with the uninstaller in it, is filled straight after the
@@ -1093,4 +1104,35 @@ echo "accepted $1"
 	if string(ports) != "listed=10001,20001\n" {
 		t.Errorf("the ports file is now %q", ports)
 	}
+}
+
+// Each site runs in a box that needs systemd 257 or newer, and the tools a box runs
+// must not be inside a home folder, where the box cannot see them.
+func TestPreflightForTheBox(t *testing.T) {
+	for version, code := range map[string]int{"257": 0, "258": 0, "260": 0, "256": 1, "252": 1} {
+		h := newPreflightHost(t)
+		h.env["SYSTEMD_VERSION"] = version
+		out, got, _ := h.run("preflight_production")
+		if got != code {
+			t.Errorf("systemd %q: exit %d, want %d\n%s", version, got, code, out)
+		}
+		if code == 1 {
+			wantAll(t, "systemd "+version, out, "but 257 or newer is needed", "(1 found)")
+		}
+	}
+	for _, tool := range []string{"node", "pnpm", "python3"} {
+		h := newPreflightHost(t)
+		h.env["HOME_TOOLS"] = tool
+		out, code, _ := h.run("preflight_production")
+		if code != 1 || !strings.Contains(out, tool+" is at /home/installer/.local/bin/"+tool+", inside a home folder") {
+			t.Errorf("%s in a home folder: exit %d\n%s", tool, code, out)
+		}
+	}
+	// Go and git are used outside the box only.
+	h := newPreflightHost(t)
+	h.env["HOME_TOOLS"] = "go git npm"
+	if out, code, _ := h.run("preflight_production"); code != 0 {
+		t.Errorf("go, git and npm in a home folder: exit %d\n%s", code, out)
+	}
+	wantNone(t, "preflight", installerFunctions(t, "preflight_tools", "check_service_user_tools"), "pm2")
 }

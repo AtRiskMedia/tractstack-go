@@ -15,7 +15,7 @@ var installerExternalCommands = map[string]bool{
 	"apk": true, "awk": true, "bash": true, "cat": true, "cp": true, "chmod": true, "curl": true, "cut": true,
 	"dirname": true, "dnf": true, "find": true, "git": true, "go": true, "grep": true, "head": true,
 	"id": true, "mkdir": true, "mktemp": true, "node": true, "npx": true, "pacman": true, "pnpm": true,
-	"python3": true, "rm": true, "sed": true, "sleep": true, "sudo": true, "systemctl": true, "tail": true, "tee": true,
+	"python3": true, "readlink": true, "rm": true, "sed": true, "sleep": true, "sudo": true, "systemctl": true, "tail": true, "tee": true,
 	"touch": true, "tr": true, "which": true, "zypper": true,
 }
 
@@ -144,7 +144,7 @@ func TestInstallerNodeVersionConstant(t *testing.T) {
 // and an install hint for sqlite3 that nothing asked for.
 func TestInstallerLeftoversRemoved(t *testing.T) {
 	src := installerSource(t)
-	for _, gone := range []string{"DRY_RUN", "socat", "NGINX_GROUP", "sqlite3)"} {
+	for _, gone := range []string{"DRY_RUN", "socat", "NGINX_GROUP", "sqlite3)", "pm2", "PM2"} {
 		if strings.Contains(src, gone) {
 			t.Errorf("t8k-install.sh still has %s", gone)
 		}

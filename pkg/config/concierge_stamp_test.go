@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 const (
@@ -30,7 +31,17 @@ cp src/generated/buildStamp.ts "$3/server/stamp"
 cp src/generated/buildStamp.ts "$T8K_HOME/seen-stamp"
 `+after)
 	out, _ = h.run(`echo $$ >"$T8K_HOME/concierge.pid"; main`)
-	b, err := os.ReadFile(filepath.Join(h.home, stampPath))
+	// The build is the site's own unit: it ends by itself when the concierge is stopped,
+	// and puts the stamp back as it ends.
+	var b []byte
+	var err error
+	for i := 0; i < 40; i++ {
+		b, err = os.ReadFile(filepath.Join(h.home, stampPath))
+		if err == nil && !h.exists(filepath.Dir(stampPath)+"/buildStamp.ts.tmp") && (string(b) == previousStamp || h.exists("sites/abc/src/my-tractstack/dist")) {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 	if err != nil {
 		t.Fatalf("%v\n%s", err, out)
 	}

@@ -48,6 +48,8 @@ FRONTEND_PACKAGE_FILE="/opt/t8k-test/astro-tractstack.tgz"
 REQUIRED_GO_VERSION="1.26.10"
 # The Node version astro-tractstack and astro need.
 REQUIRED_NODE_VERSION="22.23.4"
+# The systemd version each site's box needs (PrivatePIDs=).
+REQUIRED_SYSTEMD_VERSION=257
 
 OS_RELEASE_FILE="/etc/os-release"
 NGINX_BINARY="/usr/sbin/nginx"
@@ -100,7 +102,7 @@ remove_empty_site_folder() {
   if [[ -n "$(sudo -n -u t8k find "$base" -mindepth 2 -print -quit 2>/dev/null || echo unknown)" ]]; then
     return 0
   fi
-  sudo -n -u t8k rmdir "$base/src" "$base/t8k-go-server" "$base/bin" "$base/jobs" "$base" 2>/dev/null || true
+  sudo -n -u t8k rmdir "$base/src" "$base/t8k-go-server" "$base/bin" "$base/jobs" "$base/certs" "$base" 2>/dev/null || true
 }
 
 cleanup_on_exit() {
@@ -503,9 +505,11 @@ allocate_ports() {
 setup_directories() {
   echo -e "${BLUE}Setting up directories...${RESET}"
 
-  sudo -u t8k mkdir -p "/home/t8k/sites/${SITE_ID}"/{src,t8k-go-server,bin,jobs}
+  sudo -u t8k mkdir -p "/home/t8k/sites/${SITE_ID}"/{src,t8k-go-server,bin,jobs,certs}
   SITE_FOLDER_CREATED=true
-  sudo -u t8k mkdir -p /home/t8k/{etc/letsencrypt,etc/pm2,log/letsencrypt,state}
+  # The site's certificate is its own: only the t8k user reads it.
+  sudo -u t8k chmod 700 "/home/t8k/sites/${SITE_ID}/certs"
+  sudo -u t8k mkdir -p /home/t8k/{etc,log,state}
 
   sudo mkdir -p "$SCRIPTS_DIR"
   sudo chown root:root "$SCRIPTS_DIR"
@@ -550,8 +554,8 @@ GO_BACKEND_PATH=${data_dir}/
 PORT=${ALLOCATED_GO_PORT}
 GIN_MODE=release
 SSL_ENABLED=true
-SSL_CERT_PATH=/home/t8k/etc/letsencrypt/live/${DOMAIN}/fullchain.pem
-SSL_KEY_PATH=/home/t8k/etc/letsencrypt/live/${DOMAIN}/privkey.pem
+SSL_CERT_PATH=/home/t8k/sites/${SITE_ID}/certs/fullchain.pem
+SSL_KEY_PATH=/home/t8k/sites/${SITE_ID}/certs/privkey.pem
 BIND_ADDRESS=0.0.0.0
 EOF
 
@@ -639,6 +643,11 @@ EOF
     echo "PUBLIC_ENABLE_MULTI_TENANT=false" | sudo -u t8k tee -a "${src_dir}/my-tractstack/.env" >/dev/null
   fi
 
+  # The site's own package store, beside the frontend folder: no file in node_modules
+  # is shared with another site. pnpm reads the setting from this file.
+  sudo -u t8k mkdir -p "${src_dir}/pnpm-store"
+  echo "storeDir: ../pnpm-store" | sudo -u t8k tee "${src_dir}/my-tractstack/pnpm-workspace.yaml" >/dev/null
+
   # Testing phase: the packed package is copied into the site's folder, written there by
   # the t8k user itself.
   local package_file=""
@@ -675,9 +684,6 @@ show_install_instructions() {
     brew) echo -e "  ${BLUE}brew install nginx${RESET}" ;;
     *) echo -e "  ${YELLOW}Please install nginx using your system's package manager.${RESET}" ;;
     esac
-    ;;
-  pm2)
-    echo -e "  ${BLUE}sudo npm install -g pm2${RESET}"
     ;;
   pnpm)
     echo -e "  ${BLUE}sudo npm install -g pnpm${RESET}"
@@ -775,7 +781,7 @@ create_t8k_user() {
   local sysctl_path=$(which systemctl)
 
   sudo bash -c "cat > /etc/sudoers.d/t8k-services << EOF
-t8k ALL=(root) NOPASSWD: ${sysctl_path} restart tractstack-go*, ${sysctl_path} reload tractstack-go*, ${sysctl_path} reload nginx
+t8k ALL=(root) NOPASSWD: ${sysctl_path} restart tractstack-go*, ${sysctl_path} reload tractstack-go*, ${sysctl_path} reload nginx, ${sysctl_path} restart tractstack-astro@*, ${sysctl_path} start tractstack-build@*
 EOF"
   sudo chmod 440 /etc/sudoers.d/t8k-services
 
@@ -805,16 +811,15 @@ setup_t8k_environment() {
 # >>> TractStack installer >>>
 # Written by the TractStack installer on every install. Do not edit between the markers.
 export PATH="${augmented_path}"
-export PM2_HOME="/home/t8k/.pm2"
 # <<< TractStack installer <<<
 EOF
 
   # systemd does not read .profile: the build watcher gets the same PATH from this file.
   sudo -u t8k mkdir -p "$(dirname "$BUILD_ENV_FILE")"
   sudo -u t8k tee "$BUILD_ENV_FILE" >/dev/null <<EOF
-# Written by the TractStack installer on every install; t8k-build-watcher.service loads it.
+# Written by the TractStack installer on every install. The build watcher and every
+# site's Astro server and build unit load it.
 PATH="${augmented_path}"
-PM2_HOME="/home/t8k/.pm2"
 EOF
 
   echo -e "${GREEN}✅ t8k user environment configured.${RESET}"
@@ -842,7 +847,7 @@ ACME_INSTALL_SH
   echo -e "${GREEN}✅ acme.sh ${ACME_SH_VERSION} installed.${RESET}"
 }
 
-# Writes CERT_HOOK. acme.sh runs "CERT_HOOK <domain>" as root after it has put a new key
+# Writes CERT_HOOK. acme.sh runs "CERT_HOOK <domain> <site>" as root after it has put a new key
 # and certificate into CERT_STORE/<domain>/. The copies in /home/t8k are written by the
 # t8k user itself, so nothing t8k puts in its own folder can point root at another file.
 write_cert_hook() {
@@ -852,17 +857,23 @@ write_cert_hook() {
   sudo tee "$CERT_HOOK" >/dev/null <<'CERT_HOOK_SH'
 #!/bin/bash
 # Written by the TractStack installer; a later install overwrites it.
-# acme.sh (root) runs this after every issue and renewal: cert-hook.sh <domain>
+# acme.sh (root) runs this after every issue and renewal: cert-hook.sh <domain> <site>
 set -euo pipefail
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 
 domain="${1:-}"
+site="${2:-}"
 if [[ ! "$domain" =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$ ]]; then
   echo "cert-hook: not a domain: ${domain}" >&2
   exit 1
 fi
+if [[ ! "$site" =~ ^[a-z0-9][a-z0-9-]{1,10}[a-z0-9]$ ]]; then
+  echo "cert-hook: not a site id: ${site}" >&2
+  exit 1
+fi
 store="/etc/t8k/certs/${domain}"
-live="/home/t8k/etc/letsencrypt/live/${domain}"
+# The site's own folder: its Go server sees no other site's key.
+live="/home/t8k/sites/${site}/certs"
 
 # Root reads its own copy; the t8k user writes its copy. Both new files are written
 # before either replaces the old one.
@@ -911,30 +922,21 @@ ACME_ISSUE_SH
 # Has acme.sh copy the key and certificate to CERT_STORE/<domain>/ and run CERT_HOOK, now
 # and after every renewal. --force here only copies the files again.
 install_certificate() {
-  sudo -H bash -s -- "$ACME_HOME" "$DOMAIN" "${CERT_STORE}/${DOMAIN}" "$CERT_HOOK" <<'ACME_INSTALL_CERT_SH'
+  sudo -H bash -s -- "$ACME_HOME" "$DOMAIN" "${CERT_STORE}/${DOMAIN}" "$CERT_HOOK" "$SITE_ID" <<'ACME_INSTALL_CERT_SH'
 set -euo pipefail
 unset SUDO_COMMAND SUDO_USER SUDO_UID SUDO_GID
 exec "$1/acme.sh" --home "$1" --install-cert --force -d "$2" -d "*.$2" \
   --key-file "$3/privkey.pem" \
   --fullchain-file "$3/fullchain.pem" \
-  --reloadcmd "$4 $2"
+  --reloadcmd "$4 $2 $5"
 ACME_INSTALL_CERT_SH
 }
 
 # A production install has a certificate when this returns, or the run stops here. The
 # preflight has already made sure of a usable Cloudflare file or an installed certificate.
 setup_ssl_certificates() {
-  local live_dir="/home/t8k/etc/letsencrypt/live/${DOMAIN}"
-
-  if sudo test -f "${live_dir}/fullchain.pem"; then
-    echo -e "${GREEN}✅ SSL certificates already installed.${RESET}"
-    return 0
-  fi
-
-  if ! cloudflare_secrets_usable; then
-    echo -e "${RED}❌ ${CLOUDFLARE_SECRETS_FILE} holds no Cloudflare API token, so no certificate can be issued for ${DOMAIN}.${RESET}"
-    exit 1
-  fi
+  local live_dir="/home/t8k/sites/${SITE_ID}/certs"
+  local store_dir="${CERT_STORE}/${DOMAIN}"
 
   install_acme_sh
   write_cert_hook
@@ -943,22 +945,33 @@ setup_ssl_certificates() {
     sudo systemctl start nginx 2>/dev/null || true
   fi
 
-  echo -e "${BLUE}Issuing the certificate for ${DOMAIN} and *.${DOMAIN}...${RESET}"
-  local acme_log status=0
-  acme_log=$(mktemp)
-  issue_certificate 2>&1 | tee "$acme_log" || status=${PIPESTATUS[0]}
-  if [[ $status -ne 0 ]] && [[ $status -ne 2 ]]; then
-    echo -e "${RED}❌ acme.sh could not issue the certificate for ${DOMAIN} (status ${status}). Its last lines:${RESET}"
-    tail -n 15 "$acme_log"
+  # A certificate root already holds for the domain is not ordered again.
+  if sudo test -f "${store_dir}/fullchain.pem" && sudo test -f "${store_dir}/privkey.pem"; then
+    echo -e "${GREEN}✅ A certificate for ${DOMAIN} is already in ${store_dir}.${RESET}"
+  else
+    if ! cloudflare_secrets_usable; then
+      echo -e "${RED}❌ ${CLOUDFLARE_SECRETS_FILE} holds no Cloudflare API token, so no certificate can be issued for ${DOMAIN}.${RESET}"
+      exit 1
+    fi
+
+    echo -e "${BLUE}Issuing the certificate for ${DOMAIN} and *.${DOMAIN}...${RESET}"
+    local acme_log status=0
+    acme_log=$(mktemp)
+    issue_certificate 2>&1 | tee "$acme_log" || status=${PIPESTATUS[0]}
+    if [[ $status -ne 0 ]] && [[ $status -ne 2 ]]; then
+      echo -e "${RED}❌ acme.sh could not issue the certificate for ${DOMAIN} (status ${status}). Its last lines:${RESET}"
+      tail -n 15 "$acme_log"
+      rm -f "$acme_log"
+      exit 1
+    fi
     rm -f "$acme_log"
-    exit 1
   fi
-  rm -f "$acme_log"
 
-  sudo mkdir -p "${CERT_STORE}/${DOMAIN}"
-  sudo chmod 700 "${CERT_STORE}/${DOMAIN}"
-  sudo -u t8k mkdir -p "$live_dir"
+  sudo mkdir -p "$store_dir"
+  sudo chmod 700 "$store_dir"
 
+  # acme.sh copies the pair to the store and runs the hook, which hands it to the site;
+  # it does the same after every renewal.
   if ! install_certificate; then
     echo -e "${RED}❌ acme.sh could not install the certificate for ${DOMAIN}.${RESET}"
     exit 1
@@ -1035,8 +1048,8 @@ server {
 server {
     listen 443 ssl http2;
     server_name www.${DOMAIN};
-    ssl_certificate /home/t8k/etc/letsencrypt/live/${DOMAIN}/fullchain.pem;
-    ssl_certificate_key /home/t8k/etc/letsencrypt/live/${DOMAIN}/privkey.pem;
+    ssl_certificate /home/t8k/sites/${SITE_ID}/certs/fullchain.pem;
+    ssl_certificate_key /home/t8k/sites/${SITE_ID}/certs/privkey.pem;
     return 301 https://${DOMAIN}\$request_uri;
 }
 
@@ -1049,8 +1062,8 @@ server {
 server {
     listen 443 ssl http2;
     server_name ${server_names};
-    ssl_certificate /home/t8k/etc/letsencrypt/live/${DOMAIN}/fullchain.pem;
-    ssl_certificate_key /home/t8k/etc/letsencrypt/live/${DOMAIN}/privkey.pem;
+    ssl_certificate /home/t8k/sites/${SITE_ID}/certs/fullchain.pem;
+    ssl_certificate_key /home/t8k/sites/${SITE_ID}/certs/privkey.pem;
     
     location / {
         proxy_pass http://127.0.0.1:${ALLOCATED_ASTRO_PORT};
@@ -1094,18 +1107,26 @@ EOF
   echo -e "${GREEN}✅ nginx configuration complete${RESET}"
 }
 
-# Configure systemd services
-configure_systemd_services() {
-  echo -e "${BLUE}Configuring systemd services...${RESET}"
+# The box every site unit runs in: a private view of the system. Of /home, /root and
+# /run/user the unit sees only what its own BindPaths lines name; it sees and signals no
+# other process; it cannot gain privileges (so sudo does not work inside); /tmp and
+# shared memory are its own; the rest of the system is read-only.
+site_box() {
+  cat <<EOF
+ProtectHome=tmpfs
+PrivateUsers=yes
+PrivatePIDs=yes
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateIPC=yes
+ProtectSystem=strict
+EOF
+}
 
-  # One unit template serves every site. Go reads the rest of its settings, including
-  # ENABLE_MULTI_TENANT for a multi-tenant site, from the .env in its working directory
-  # (written by deploy_go_backend).
-  local service_name="tractstack-go@${SITE_ID}"
-  local service_file="/etc/systemd/system/tractstack-go@.service"
-  local service_content
-  service_content=$(
-    cat <<EOF
+# The Go backend's unit. It sees its own site's folder, the build queue, and the
+# concierge's heartbeat.
+go_unit() {
+  cat <<EOF
 [Unit]
 Description=TractStack Go Backend (Site: %i)
 After=network.target
@@ -1118,33 +1139,128 @@ Group=t8k
 WorkingDirectory=/home/t8k/sites/%i/src/tractstack-go
 Environment=GO_BACKEND_PATH=/home/t8k/sites/%i/t8k-go-server/
 Environment=GIN_MODE=release
-ExecStart=/home/t8k/sites/%i/bin/tractstack-go
+ExecStart=/bin/sh -c '/home/t8k/sites/%i/bin/tractstack-go & wait'
 Restart=always
 RestartSec=5
+$(site_box)
+BindPaths=/home/t8k/sites/%i /home/t8k/state
+BindReadOnlyPaths=/home/t8k/log
+MemoryMax=512M
+MemorySwapMax=0
+TasksMax=256
+CPUQuota=100%
 [Install]
 WantedBy=multi-user.target
 EOF
-  )
+}
 
-  echo -e "${BLUE}Creating systemd service: ${service_name}${RESET}"
-  echo "$service_content" | sudo tee "$service_file" >/dev/null
+# The Astro server's unit. It sees its own site's frontend folder, read-only, and
+# nothing else of the site: not its data folder, not its settings, not its certificate.
+# The port is the site's own, from the site.env in its folder.
+astro_unit() {
+  cat <<EOF
+[Unit]
+Description=TractStack Astro Frontend (Site: %i)
+After=network.target
+StartLimitIntervalSec=300
+StartLimitBurst=10
+[Service]
+Type=simple
+User=t8k
+Group=t8k
+WorkingDirectory=/home/t8k/sites/%i/src/my-tractstack
+EnvironmentFile=${BUILD_ENV_FILE}
+EnvironmentFile=/home/t8k/sites/%i/site.env
+Environment=NODE_ENV=production
+Environment=HOST=127.0.0.1
+ExecStart=/bin/sh -c 'node dist/server/entry.mjs & wait'
+Restart=always
+RestartSec=5
+$(site_box)
+BindReadOnlyPaths=/home/t8k/sites/%i/src/my-tractstack
+MemoryMax=512M
+MemorySwapMax=0
+TasksMax=128
+CPUQuota=100%
+[Install]
+WantedBy=multi-user.target
+EOF
+}
+
+# The build unit: one run of t8k-site-build.sh for one site. It sees the site's frontend
+# folder and package store, read and write, and the Go templates, read-only. What to
+# build comes from the request file the concierge writes in the site's folder.
+build_unit() {
+  cat <<EOF
+[Unit]
+Description=TractStack Site Build (Site: %i)
+[Service]
+Type=oneshot
+User=t8k
+Group=t8k
+WorkingDirectory=/home/t8k/sites/%i/src/my-tractstack
+EnvironmentFile=${BUILD_ENV_FILE}
+EnvironmentFile=/home/t8k/sites/%i/build-request.env
+Environment=HOME=/tmp
+ExecStart=${SCRIPTS_DIR}/t8k-site-build.sh
+TimeoutStartSec=3600
+$(site_box)
+BindPaths=/home/t8k/sites/%i/src/my-tractstack /home/t8k/sites/%i/src/pnpm-store
+BindReadOnlyPaths=/home/t8k/sites/%i/src/tractstack-go/internal/presentation/templates
+EOF
+  # Testing phase: the packed package the site's package.json points at.
+  if [[ -n "$FRONTEND_PACKAGE_FILE" ]]; then
+    echo "BindReadOnlyPaths=-/home/t8k/sites/%i/src/astro-tractstack.tgz"
+  fi
+  cat <<EOF
+MemoryMax=4G
+MemorySwapMax=0
+TasksMax=256
+CPUQuota=200%
+EOF
+}
+
+# Configure systemd services
+configure_systemd_services() {
+  echo -e "${BLUE}Configuring systemd services...${RESET}"
+
+  # Three templates serve every site, and are written again on every install. What
+  # differs between sites lives in the site's own folder: Go reads its settings from the
+  # .env in its working directory (written by deploy_go_backend), and the Astro server
+  # takes its port from site.env.
+  local go_service="tractstack-go@${SITE_ID}"
+  local astro_service="tractstack-astro@${SITE_ID}"
+
+  echo -e "${BLUE}Writing the unit templates...${RESET}"
+  go_unit | sudo tee /etc/systemd/system/tractstack-go@.service >/dev/null
+  astro_unit | sudo tee /etc/systemd/system/tractstack-astro@.service >/dev/null
+  build_unit | sudo tee /etc/systemd/system/tractstack-build@.service >/dev/null
+
+  sudo -u t8k tee "/home/t8k/sites/${SITE_ID}/site.env" >/dev/null <<EOF
+# Written by the TractStack installer. tractstack-astro@${SITE_ID}.service loads it.
+PORT=${ALLOCATED_ASTRO_PORT}
+T8K_DOMAIN=${DOMAIN}
+EOF
 
   setup_build_watcher
 
   echo -e "${BLUE}Reloading systemd daemon...${RESET}"
   sudo systemctl daemon-reload
 
-  echo -e "${BLUE}Enabling and starting ${service_name}...${RESET}"
-  sudo systemctl enable "$service_name"
-  sudo systemctl start "$service_name"
+  local service_name
+  for service_name in "$go_service" "$astro_service"; do
+    echo -e "${BLUE}Enabling and starting ${service_name}...${RESET}"
+    sudo systemctl enable "$service_name"
+    sudo systemctl restart "$service_name"
 
-  if sudo systemctl is-active --quiet "$service_name"; then
-    echo -e "${GREEN}✅ ${service_name} is running${RESET}"
-  else
-    echo -e "${RED}⛌ ${service_name} failed to start${RESET}"
-    sudo journalctl -u "$service_name" -n 20 --no-pager
-    exit 1
-  fi
+    if sudo systemctl is-active --quiet "$service_name"; then
+      echo -e "${GREEN}✅ ${service_name} is running${RESET}"
+    else
+      echo -e "${RED}⛌ ${service_name} failed to start${RESET}"
+      sudo journalctl -u "$service_name" -n 20 --no-pager
+      exit 1
+    fi
+  done
 }
 
 # Setup build system file watcher. The two units are written on every install, so a
@@ -1180,50 +1296,6 @@ EOF
   sudo systemctl daemon-reload
   sudo systemctl enable t8k-build-watcher.path
   sudo systemctl start t8k-build-watcher.path
-}
-
-# Setup PM2 ecosystem
-setup_pm2_ecosystem() {
-  echo -e "${BLUE}Setting up PM2 ecosystem...${RESET}"
-
-  local ecosystem_file="/home/t8k/etc/pm2/ecosystem.config.js"
-
-  # Create ecosystem file as the t8k user
-  sudo -u t8k tee "$ecosystem_file" >/dev/null <<'EOF'
-const fs = require('fs');
-const path = require('path');
-const portsFile = '/home/t8k/etc/t8k-ports.conf';
-const apps = [];
-if (fs.existsSync(portsFile)) {
-  const portsContent = fs.readFileSync(portsFile, 'utf8');
-  portsContent.trim().split('\n').forEach(line => {
-    if (!line.includes('=')) return;
-    const [siteId, ports] = line.split('=');
-    const [, astroPort] = ports.split(',');
-    const appPath = `/home/t8k/sites/${siteId}/src/my-tractstack`;
-    const appName = `astro-${siteId}`;
-    if (fs.existsSync(path.join(appPath, 'dist/server/entry.mjs'))) {
-      apps.push({ name: appName, script: 'dist/server/entry.mjs', cwd: appPath, env: { NODE_ENV: 'production', PORT: astroPort, HOST: '127.0.0.1' } });
-    }
-  });
-}
-module.exports = { apps };
-EOF
-
-  echo -e "${BLUE}Starting or reloading PM2 ecosystem...${RESET}"
-  # --only: the file lists every site, and without it pm2 restarts every one of them.
-  sudo -i -u t8k pm2 startOrReload "$ecosystem_file" --only "astro-${SITE_ID}"
-
-  echo -e "${BLUE}Configuring PM2 startup service...${RESET}"
-  # This command must be run as root to create the systemd file, but we tell it to generate a service for user t8k
-  local pm2_path
-  pm2_path=$(command -v pm2)
-  sudo env PATH=$PATH:"$(dirname "$pm2_path")" "$pm2_path" startup systemd -u t8k --hp /home/t8k
-
-  echo -e "${BLUE}Saving process list for reboot...${RESET}"
-  sudo -i -u t8k pm2 save
-
-  echo -e "${GREEN}✅ PM2 ecosystem configured and running${RESET}"
 }
 
 # Quick install implementation
@@ -1327,7 +1399,6 @@ production_install() {
 
   configure_nginx
   configure_systemd_services
-  setup_pm2_ecosystem
   extract_initial_whitelist
 
   check_site_answers
@@ -1398,7 +1469,7 @@ check_site_answers() {
 
   if [[ "$failed" == true ]]; then
     echo -e "${RED}❌ The install finished its steps, but the site does not answer.${RESET}"
-    echo "Look at: sudo journalctl -u tractstack-go@${SITE_ID} -n 50, and sudo -i -u t8k pm2 logs astro-${SITE_ID}"
+    echo "Look at: sudo journalctl -u tractstack-go@${SITE_ID} -n 50, and sudo journalctl -u tractstack-astro@${SITE_ID} -n 50"
     echo "Ports 80, 443 and ${ALLOCATED_GO_PORT} must be open to this host."
     exit 1
   fi
@@ -1519,7 +1590,6 @@ preflight_tools() {
   if ! command -v git &>/dev/null; then preflight_fail "Git is not installed" "git"; fi
   if ! command -v npm &>/dev/null; then preflight_fail "npm is not installed"; fi
   if ! command -v pnpm &>/dev/null; then preflight_fail "pnpm is not installed" "pnpm"; fi
-  if ! command -v pm2 &>/dev/null; then preflight_fail "pm2 is not installed" "pm2"; fi
   if ! command -v curl &>/dev/null; then preflight_fail "curl is not installed" "curl"; fi
   if ! command -v tar &>/dev/null; then preflight_fail "tar is not installed" "tar"; fi
   if ! command -v openssl &>/dev/null; then
@@ -1534,7 +1604,31 @@ preflight_tools() {
     preflight_fail "The python3 module bs4 is not installed" "python3-bs4"
   fi
   if ! [[ -x "$NGINX_BINARY" ]]; then preflight_fail "nginx is not installed" "nginx"; fi
-  if ! command -v systemctl &>/dev/null; then preflight_fail "systemd is not available" "systemd"; fi
+  if ! command -v systemctl &>/dev/null; then
+    preflight_fail "systemd is not available" "systemd"
+  else
+    # Each site runs in a box that needs PrivatePIDs=, which systemd has from 257.
+    version=$(systemctl --version 2>/dev/null | head -1 | grep -o '[0-9][0-9]*' | head -1 || true)
+    if [[ -z "$version" ]] || ((version < REQUIRED_SYSTEMD_VERSION)); then
+      preflight_fail "systemd ${version:-of an unknown version} found, but ${REQUIRED_SYSTEMD_VERSION} or newer is needed (Debian 13 has it)"
+    fi
+  fi
+
+  # A site's servers and builds see nothing under /home, /root or /run/user, so the
+  # tools they run must live elsewhere.
+  local tool where
+  for tool in node pnpm python3; do
+    where=$(command -v "$tool" 2>/dev/null || true)
+    if [[ -z "$where" ]]; then
+      continue
+    fi
+    where=$(readlink -f "$where" 2>/dev/null || echo "$where")
+    case "$where" in
+    /home/* | /root/* | /run/user/*)
+      preflight_fail "${tool} is at ${where}, inside a home folder, where a site's servers and builds cannot see it. Install it system-wide (under /usr or /usr/local)"
+      ;;
+    esac
+  done
 }
 
 # The installer never installs over an existing site. /home/t8k is closed to the
@@ -1560,16 +1654,16 @@ cloudflare_secrets_usable() {
     sudo grep -Eq '^[[:space:]]*dns_cloudflare_api_token[[:space:]]*=[[:space:]]*[^[:space:]]' "$CLOUDFLARE_SECRETS_FILE"
 }
 
-# The install can get a certificate: one is already installed for the domain, or the
-# Cloudflare file is usable.
+# The install can get a certificate: root's store already holds one for the domain, or
+# the Cloudflare file is usable.
 preflight_certificate() {
-  if sudo test -f "/home/t8k/etc/letsencrypt/live/${DOMAIN}/fullchain.pem"; then
+  if sudo test -f "${CERT_STORE}/${DOMAIN}/fullchain.pem"; then
     return 0
   fi
   if cloudflare_secrets_usable; then
     return 0
   fi
-  preflight_fail "No certificate is installed for ${DOMAIN} and ${CLOUDFLARE_SECRETS_FILE} holds no Cloudflare API token. Create that file with this line:"$'\n'"      dns_cloudflare_api_token = <your Cloudflare API token>"
+  preflight_fail "No certificate is held for ${DOMAIN} and ${CLOUDFLARE_SECRETS_FILE} holds no Cloudflare API token. Create that file with this line:"$'\n'"      dns_cloudflare_api_token = <your Cloudflare API token>"
 }
 
 # The addresses a name resolves to, one per line as "v4 <address>", "v6 <address>" or
@@ -1791,7 +1885,7 @@ check_service_user_tools() {
   local tool where
   local missing=()
 
-  for tool in go node pnpm npm git pm2 python3; do
+  for tool in go node pnpm npm git python3; do
     if ! sudo -i -u t8k bash -c "command -v ${tool}" &>/dev/null; then
       where=$(command -v "$tool" 2>/dev/null || true)
       missing+=("${tool}: $(whoami) has it in ${where%/*}, and the t8k user cannot run it from there")

@@ -13,6 +13,7 @@ import (
 const certStubs = `set -euo pipefail
 RED='' GREEN='' BLUE='' YELLOW='' WHITE='' RESET=''
 DOMAIN="${DOMAIN:-example.com}"
+SITE_ID="${SITE_ID:-mysite}"
 CHALLENGE_ALIAS="${CHALLENGE_ALIAS:-}"
 CLOUDFLARE_SECRETS_FILE="$ROOT/cloudflare.ini"
 ACME_HOME="$ROOT/acme-home"
@@ -23,7 +24,7 @@ sudo() {
   case "$1" in
   test)
     # The live folder is the pretend acme.sh's to fill.
-    if [[ "$3" == /home/t8k/etc/letsencrypt/live/* ]]; then
+    if [[ "$3" == /home/t8k/sites/mysite/certs/* ]]; then
       [[ -f "$ROOT/live/${3##*/}" ]]
     else
       test "${@:2}"
@@ -144,8 +145,7 @@ func TestCertificateIssueAndInstallCommands(t *testing.T) {
 		"acme.sh --home $ROOT/acme-home --install-cert --force -d example.com -d *.example.com"+
 			" --key-file $ROOT/etc-t8k/certs/example.com/privkey.pem"+
 			" --fullchain-file $ROOT/etc-t8k/certs/example.com/fullchain.pem"+
-			" --reloadcmd $ROOT/etc-t8k/cert-hook.sh example.com\n",
-		"sudo -u t8k mkdir -p /home/t8k/etc/letsencrypt/live/example.com\n",
+			" --reloadcmd $ROOT/etc-t8k/cert-hook.sh example.com mysite\n",
 		"sudo chown root:root $ROOT/etc-t8k/cert-hook.sh\n")
 	// Token only: the account id is not invented. acme.sh does not see sudo.
 	if n := strings.Count(calls, "  env CF_Token=tok-123 CF_Account_ID=unset SUDO_COMMAND=unset SUDO_USER=unset"); n != 1 {
@@ -222,19 +222,22 @@ func TestCertificateIssueOutcomes(t *testing.T) {
 	// acme.sh reports success but the hook put nothing in the live folder.
 	h = newCertHost(t)
 	h.env["HOOK_COPIES_NOTHING"] = "yes"
-	if out, code, _ := h.run("setup_ssl_certificates"); code != 1 || !strings.Contains(out, "its files are not in /home/t8k/etc/letsencrypt/live/example.com") {
+	if out, code, _ := h.run("setup_ssl_certificates"); code != 1 || !strings.Contains(out, "its files are not in /home/t8k/sites/mysite/certs") {
 		t.Errorf("no files after the install: exit %d\n%s", code, out)
 	}
 }
 
-// A certificate already installed for the domain: nothing is asked of acme.sh. No
-// usable Cloudflare file and no certificate: the run stops, with no fallback.
+// A certificate root already holds for the domain is not ordered again; acme.sh still
+// installs it into this site, with the hook. No usable Cloudflare file and no
+// certificate: the run stops, with no fallback.
 func TestCertificateAlreadyInstalledOrNoToken(t *testing.T) {
 	h := newCertHost(t)
-	h.write("live/fullchain.pem", "x", 0o644)
+	h.write("etc-t8k/certs/example.com/fullchain.pem", "x", 0o644)
+	h.write("etc-t8k/certs/example.com/privkey.pem", "x", 0o600)
+	os.Remove(filepath.Join(h.dir, "cloudflare.ini"))
 	out, code, calls := h.run("setup_ssl_certificates")
-	if code != 0 || strings.Contains(calls, "acme.sh") || !strings.Contains(out, "already installed") {
-		t.Errorf("already installed: exit %d\n%s\n%s", code, out, calls)
+	if code != 0 || strings.Contains(calls, "--issue") || strings.Count(calls, "--install-cert") != 1 || !strings.Contains(out, "is already in") {
+		t.Errorf("already held: exit %d\n%s\n%s", code, out, calls)
 	}
 
 	for _, secrets := range []string{"", "dns_cloudflare_account_id = acct-9\n", "dns_cloudflare_api_token = \n"} {
@@ -250,7 +253,7 @@ func TestCertificateAlreadyInstalledOrNoToken(t *testing.T) {
 		}
 	}
 	wantNone(t, "t8k-install.sh", installerSource(t), "dns_manual", "manual DNS", "manual challenge",
-		"get.acme.sh", "/home/t8k/.acme.sh", "/home/t8k/.secrets", "T8K_SECRETS")
+		"get.acme.sh", "/home/t8k/.acme.sh", "/home/t8k/.secrets", "T8K_SECRETS", "/home/t8k/etc/letsencrypt")
 }
 
 // acme.sh is installed for root at the pinned release, from that release's download,
@@ -302,7 +305,7 @@ func renderCertHook(t *testing.T) (h *certHost, hook, local string) {
 	}
 	hook = string(raw)
 	local = strings.ReplaceAll(hook, "/etc/t8k/certs", filepath.Join(h.dir, "store"))
-	local = strings.ReplaceAll(local, "/home/t8k/etc/letsencrypt/live", filepath.Join(h.dir, "t8k-live"))
+	local = strings.ReplaceAll(local, "/home/t8k/sites", filepath.Join(h.dir, "t8k-sites"))
 	local = strings.Replace(local, "PATH=/usr/sbin:/usr/bin:/sbin:/bin\n", "", 1)
 	h.write("bin/runuser", "#!/bin/bash\necho \"runuser $1 $2 $3\" >>\"$CALLS\"\nshift 3\nexec \"$@\"\n", 0o755)
 	h.write("bin/systemctl", "#!/bin/bash\necho \"systemctl $*\" >>\"$CALLS\"\n", 0o755)
@@ -328,7 +331,7 @@ func (h *certHost) runHook(local string, args ...string) (string, int, string) {
 func TestCertHookHandsFilesToT8K(t *testing.T) {
 	h, hook, local := renderCertHook(t)
 	wantAll(t, "hook", hook, "#!/bin/bash\n", "set -euo pipefail\n", "PATH=/usr/sbin:/usr/bin:/sbin:/bin\n",
-		`store="/etc/t8k/certs/${domain}"`, `live="/home/t8k/etc/letsencrypt/live/${domain}"`, "systemctl reload nginx\n")
+		`store="/etc/t8k/certs/${domain}"`, `live="/home/t8k/sites/${site}/certs"`, "systemctl reload nginx\n")
 	// Root writes nothing under /home/t8k: every line that names the live folder runs as t8k.
 	for _, l := range strings.Split(hook, "\n") {
 		if strings.Contains(l, "${live}") && !strings.HasPrefix(strings.TrimSpace(l), "runuser -u t8k -- ") {
@@ -339,14 +342,15 @@ func TestCertHookHandsFilesToT8K(t *testing.T) {
 
 	h.write("store/example.com/privkey.pem", "NEW KEY\n", 0o600)
 	h.write("store/example.com/fullchain.pem", "NEW CHAIN\n", 0o644)
-	h.write("t8k-live/example.com/privkey.pem", "OLD KEY\n", 0o600)
-	h.write("t8k-live/example.com/fullchain.pem", "OLD CHAIN\n", 0o600)
-	out, code, calls := h.runHook(local, "example.com")
+	h.write("t8k-sites/mysite/certs/privkey.pem", "OLD KEY\n", 0o600)
+	h.write("t8k-sites/mysite/certs/fullchain.pem", "OLD CHAIN\n", 0o600)
+	h.write("t8k-sites/other/certs/privkey.pem", "OTHER SITE'S KEY\n", 0o600)
+	out, code, calls := h.runHook(local, "example.com", "mysite")
 	if code != 0 {
 		t.Fatalf("hook: exit %d\n%s", code, out)
 	}
 	for name, want := range map[string]string{"privkey.pem": "NEW KEY\n", "fullchain.pem": "NEW CHAIN\n"} {
-		path := filepath.Join(h.dir, "t8k-live/example.com", name)
+		path := filepath.Join(h.dir, "t8k-sites/mysite/certs", name)
 		got, err := os.ReadFile(path)
 		if err != nil || string(got) != want {
 			t.Errorf("%s holds %q (%v), want %q", name, got, err, want)
@@ -366,12 +370,12 @@ func TestCertHookHandsFilesToT8K(t *testing.T) {
 	// does not reload nginx.
 	h.write("store/example.com/privkey.pem", "NEWER KEY\n", 0o600)
 	os.Remove(filepath.Join(h.dir, "store/example.com/fullchain.pem"))
-	out, code, calls = h.runHook(local, "example.com")
+	out, code, calls = h.runHook(local, "example.com", "mysite")
 	if code == 0 || strings.Contains(calls, "systemctl") {
 		t.Errorf("hook with a file missing: exit %d\n%s\n%s", code, out, calls)
 	}
 	for name, want := range map[string]string{"privkey.pem": "NEW KEY\n", "fullchain.pem": "NEW CHAIN\n"} {
-		if got, _ := os.ReadFile(filepath.Join(h.dir, "t8k-live/example.com", name)); string(got) != want {
+		if got, _ := os.ReadFile(filepath.Join(h.dir, "t8k-sites/mysite/certs", name)); string(got) != want {
 			t.Errorf("after a failed hook %s holds %q, want %q still", name, got, want)
 		}
 	}
@@ -379,14 +383,24 @@ func TestCertHookHandsFilesToT8K(t *testing.T) {
 	// Anything that is not a domain is refused before a path is built from it.
 	// (Each of these names a folder that exists, so only the check refuses it.)
 	h.write("store/example.com/fullchain.pem", "NEW CHAIN\n", 0o644)
-	for _, dir := range []string{"store/Example.com", "store/-x.com", "store/x", "t8k-live/Example.com", "t8k-live/-x.com"} {
+	for _, dir := range []string{"store/Example.com", "store/-x.com", "store/x", "t8k-sites/Mysite/certs", "t8k-sites/-ab/certs", "t8k-sites/ab-/certs"} {
 		h.write(dir+"/privkey.pem", "K\n", 0o600)
 		h.write(dir+"/fullchain.pem", "C\n", 0o600)
 	}
 	for _, bad := range []string{"", "../../etc", "x/../example.com", "example.com/", "Example.com", "x;id", "-x.com"} {
-		out, code, calls = h.runHook(local, bad)
+		out, code, calls = h.runHook(local, bad, "mysite")
 		if code == 0 || calls != "" {
-			t.Errorf("hook %q: exit %d, calls %q\n%s", bad, code, calls, out)
+			t.Errorf("hook domain %q: exit %d, calls %q\n%s", bad, code, calls, out)
 		}
+	}
+	// The site is a site id, or nothing is copied: the certificate goes to one site.
+	for _, bad := range []string{"", "Mysite", "-ab", "ab-", "../other", "mysite/../other", "a", "my site"} {
+		out, code, calls = h.runHook(local, "example.com", bad)
+		if code == 0 || calls != "" {
+			t.Errorf("hook site %q: exit %d, calls %q\n%s", bad, code, calls, out)
+		}
+	}
+	if got, _ := os.ReadFile(filepath.Join(h.dir, "t8k-sites/other/certs/privkey.pem")); string(got) != "OTHER SITE'S KEY\n" {
+		t.Errorf("another site's key was changed: %q", got)
 	}
 }

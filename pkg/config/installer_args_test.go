@@ -284,7 +284,7 @@ func TestScriptsShareSiteIDRule(t *testing.T) {
 		t.Fatal("siteIDRule does not compile to the rule")
 	}
 	for name, want := range map[string]int{
-		"t8k-install.sh":   1,
+		"t8k-install.sh":   2, // the --dedicated argument, and the certificate hook it writes
 		"t8k-uninstall.sh": 1,
 		"t8k-upgrade.sh":   1,
 		"t8k-concierge.sh": 2,

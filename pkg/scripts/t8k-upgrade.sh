@@ -2,10 +2,13 @@
 
 # TractStack Upgrade
 # Lists every production install under /home/t8k (the sites etc/t8k-ports.conf holds,
-# each in sites/<site>), with what its frontend and backend are behind. For the install chosen by number, or
-# all of them with *, it moves every package of my-tractstack to its latest release
-# (pnpm update --latest, then pnpm install) and queues a build. The concierge then
-# pulls and builds tractstack-go, builds the frontend and restarts the install.
+# each in sites/<site>), with what its frontend and backend are behind. For the install
+# chosen by number, or all of them with *, it queues a build. The concierge then pulls
+# and builds tractstack-go, and the site's boxed build step moves astro-tractstack to its
+# latest release, installs, builds the frontend and the site restarts.
+#
+# This script runs no pnpm and nothing else inside a site's frontend folder: a site's own
+# code may have left anything there, and this script runs outside the site's box.
 #
 # Run it as the user that owns the installs, with that user's login environment:
 #   sudo -i -u t8k /usr/local/lib/t8k/t8k-upgrade.sh
@@ -23,10 +26,7 @@ PORTS_CONFIG_FILE="$T8K_HOME/etc/t8k-ports.conf"
 STATE_DIR="$T8K_HOME/state"
 # The root-owned folder the operational scripts are installed in.
 T8K_SCRIPTS_DIR="${T8K_SCRIPTS_DIR:-/usr/local/lib/t8k}"
-# The concierge touches its heartbeat every 10 seconds while it runs; one older than
-# this means no concierge is running.
-HEARTBEAT_FILE="$T8K_HOME/log/concierge.heartbeat"
-HEARTBEAT_STALE_SECONDS=30
+# Where a build trigger is written before it is moved into the state folder.
 RUN_DIR="$T8K_HOME/backups/upgrade-$(date +%Y%m%d-%H%M%S)"
 
 log() {
@@ -91,38 +91,27 @@ report_scripts_folder() {
   echo
 }
 
-concierge_running() {
-  [[ -f "$HEARTBEAT_FILE" ]] || return 1
-  local age=$(($(date +%s) - $(stat -c %Y "$HEARTBEAT_FILE")))
-  ((age < HEARTBEAT_STALE_SECONDS))
-}
-
-# pnpm must not change an install while the concierge builds it.
-wait_for_concierge() {
-  while concierge_running; do
-    log "The concierge is running; waiting for it to finish..."
-    sleep 10
-  done
-}
-
 # Read a site's state: SITE_FRONTEND and SITE_BACKEND are one line each for the menu,
 # and SITE_CURRENT is true only when nothing is behind: the installed astro-tractstack
-# is the latest release, no package has a newer release, and tractstack-go is at its
-# upstream. Anything that cannot be checked counts as behind.
+# is the latest release and tractstack-go is at its upstream. Anything that cannot be
+# checked counts as behind. The frontend's version is read from one JSON file; nothing
+# is run in the frontend folder.
 site_status() {
   local src="$1"
   local astro_dir="$src/my-tractstack"
   local go_dir="$src/tractstack-go"
-  local installed="" outdated="?" head="?" behind="?"
+  local installed="" head="?" behind="?"
+  local manifest="$astro_dir/node_modules/astro-tractstack/package.json"
   SITE_CURRENT=false
 
   if [[ ! -d "$astro_dir" ]]; then
     SITE_FRONTEND="frontend: no my-tractstack directory"
   else
-    installed=$(node -p "require('$astro_dir/node_modules/astro-tractstack/package.json').version" 2>/dev/null || echo "not installed")
-    outdated=$(cd "$astro_dir" && { pnpm outdated --format json 2>/dev/null || true; } |
-      node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{console.log(Object.keys(JSON.parse(s||"{}")).length)}catch(e){console.log("?")}})')
-    SITE_FRONTEND="frontend: astro-tractstack $installed (latest $LATEST_ASTRO_TRACTSTACK), $outdated package(s) with a newer release"
+    if [[ -f "$manifest" ]]; then
+      installed=$(sed -n 's/^[[:space:]]*"version":[[:space:]]*"\([^"]*\)".*/\1/p' "$manifest" | head -1)
+    fi
+    installed="${installed:-not installed}"
+    SITE_FRONTEND="frontend: astro-tractstack $installed (latest $LATEST_ASTRO_TRACTSTACK)"
   fi
 
   if [[ ! -d "$go_dir/.git" ]]; then
@@ -138,51 +127,9 @@ site_status() {
     fi
   fi
 
-  if [[ "$installed" == "$LATEST_ASTRO_TRACTSTACK" && "$outdated" == "0" && "$behind" == "0" ]]; then
+  if [[ "$installed" == "$LATEST_ASTRO_TRACTSTACK" && "$behind" == "0" ]]; then
     SITE_CURRENT=true
   fi
-}
-
-# Move every package of the install's my-tractstack to its latest release. On failure
-# the package files are put back as they were and installed again.
-upgrade_frontend() {
-  local site="$1"
-  local astro_dir
-  astro_dir="$(src_dir_for "$site")/my-tractstack"
-  local backup_dir="$RUN_DIR/$site"
-
-  if [[ ! -d "$astro_dir" ]]; then
-    log_error "$site: no my-tractstack directory at $astro_dir"
-    return 1
-  fi
-
-  wait_for_concierge
-
-  mkdir -p "$backup_dir"
-  local f
-  for f in package.json pnpm-lock.yaml pnpm-workspace.yaml; do
-    if [[ -f "$astro_dir/$f" ]]; then
-      cp -p "$astro_dir/$f" "$backup_dir/$f"
-    fi
-  done
-  log "$site: package files saved in $backup_dir"
-
-  log "$site: pnpm update --latest"
-  if (cd "$astro_dir" && pnpm update --latest && pnpm install); then
-    log "$site: packages updated"
-    return 0
-  fi
-
-  log_error "$site: the update failed; putting the package files back"
-  for f in package.json pnpm-lock.yaml pnpm-workspace.yaml; do
-    if [[ -f "$backup_dir/$f" ]]; then
-      cp -p "$backup_dir/$f" "$astro_dir/$f"
-    fi
-  done
-  if ! (cd "$astro_dir" && pnpm install); then
-    log_error "$site: pnpm install after putting the package files back failed"
-  fi
-  return 1
 }
 
 # Queue a build for the install. The file is written outside the state directory and
@@ -271,27 +218,13 @@ main() {
 
   mkdir -p "$RUN_DIR"
 
-  local upgraded=() failed=()
   for site in "${selected[@]}"; do
-    if upgrade_frontend "$site"; then
-      upgraded+=("$site")
-    else
-      failed+=("$site")
-    fi
-  done
-
-  # Builds are queued once every frontend is updated, so the concierge never runs while
-  # this script still changes an install.
-  for site in "${upgraded[@]}"; do
     queue_build "$site"
   done
 
   echo
-  log "Updated and queued for build: ${upgraded[*]:-none}"
-  if [[ ${#failed[@]} -gt 0 ]]; then
-    log_error "Not updated (package files put back, no build queued): ${failed[*]}"
-    exit 1
-  fi
+  log "Queued for build: ${selected[*]}"
+  log "Each build updates the site, in its own box. Follow it with: journalctl -u t8k-build-watcher -f"
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then

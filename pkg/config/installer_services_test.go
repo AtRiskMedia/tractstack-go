@@ -10,7 +10,7 @@ import (
 )
 
 // serviceStubs stand in for sudo and the system for the functions that set up the t8k
-// environment, the systemd units and pm2. Files the installer writes under /home/t8k
+// environment and the systemd units. Files the installer writes under /home/t8k
 // and /etc/systemd/system land under $ROOT; everything else is only recorded.
 const serviceStubs = `set -euo pipefail
 RED='' GREEN='' BLUE='' YELLOW='' WHITE='' RESET=''
@@ -74,7 +74,7 @@ func newServiceHost(t *testing.T) *serviceHost {
 	t.Helper()
 	dir := t.TempDir()
 	h := &serviceHost{t: t, dir: dir, env: map[string]string{"ROOT": dir, "CALLS": filepath.Join(dir, "calls")}}
-	for _, d := range []string{"home/etc/pm2", "systemd"} {
+	for _, d := range []string{"home/etc", "home/sites/mysite", "systemd"} {
 		if err := os.MkdirAll(filepath.Join(dir, d), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -95,8 +95,9 @@ func (h *serviceHost) run(function string) (string, int, string) {
 	h.t.Helper()
 	script := serviceStubs +
 		installerAssignment(h.t, "SCRIPTS_DIR") + "\n" + installerAssignment(h.t, "BUILD_ENV_FILE") + "\n" +
-		installerFunctions(h.t, "setup_t8k_environment", "configure_systemd_services", "setup_build_watcher",
-			"setup_pm2_ecosystem", "wait_for_answer", "check_site_answers") +
+		"FRONTEND_PACKAGE_FILE=\"${FRONTEND_PACKAGE_FILE:-}\"\n" +
+		installerFunctions(h.t, "setup_t8k_environment", "site_box", "go_unit", "astro_unit", "build_unit",
+			"configure_systemd_services", "setup_build_watcher", "wait_for_answer", "check_site_answers") +
 		function + "\necho RETURNED\n"
 	if err := os.WriteFile(filepath.Join(h.dir, "calls"), nil, 0o644); err != nil {
 		h.t.Fatal(err)
@@ -131,23 +132,11 @@ func TestScriptsFolderIsRootOwnedPath(t *testing.T) {
 	wantAll(t, "extend_rebuild.go", string(message), "that /usr/local/lib/t8k/t8k-concierge.sh is current")
 	wantNone(t, "extend_rebuild.go", string(message), "/home/t8k/scripts")
 	concierge, _ := os.ReadFile("../scripts/t8k-concierge.sh")
-	wantAll(t, "concierge", string(concierge), `T8K_SCRIPTS_DIR="${T8K_SCRIPTS_DIR:-/usr/local/lib/t8k}"`,
-		`python3 "$T8K_SCRIPTS_DIR/extractTailwindWhitelist.py"`)
-}
-
-// Installing a site starts or reloads that site's Astro process and no other.
-func TestPm2StartsOnlyThisSite(t *testing.T) {
-	h := newServiceHost(t)
-	out, code, calls := h.run("setup_pm2_ecosystem")
-	if code != 0 {
-		t.Fatalf("exit %d\n%s", code, out)
-	}
-	wantAll(t, "calls", calls, "sudo -i -u t8k pm2 startOrReload /home/t8k/etc/pm2/ecosystem.config.js --only astro-mysite\n")
-	for _, l := range strings.Split(calls, "\n") {
-		if strings.Contains(l, "startOrReload") && !strings.HasSuffix(l, " --only astro-mysite") {
-			t.Errorf("pm2 is started for every site: %s", l)
-		}
-	}
+	wantAll(t, "concierge", string(concierge), `T8K_SCRIPTS_DIR="${T8K_SCRIPTS_DIR:-/usr/local/lib/t8k}"`)
+	build, _ := os.ReadFile("../scripts/t8k-site-build.sh")
+	wantAll(t, "site build", string(build), `SCRIPTS_DIR="${T8K_SCRIPTS_DIR:-/usr/local/lib/t8k}"`,
+		`python3 "$SCRIPTS_DIR/extractTailwindWhitelist.py"`)
+	wantNone(t, "site build", string(build), "/home/t8k/scripts")
 }
 
 // The build watcher gets its PATH from a file the installer writes on every install,
@@ -175,15 +164,14 @@ func TestBuildEnvironmentWrittenEveryInstall(t *testing.T) {
 		if !strings.HasPrefix(m[1], "/opt/go/bin:/opt/node-22/bin:/home/installer/.local/share/pnpm:") {
 			t.Errorf("run %d: the build PATH does not start with the tool folders: %s", run, m[1])
 		}
-		wantAll(t, "build environment file", env, "PM2_HOME=\"/home/t8k/.pm2\"\n")
-		wantNone(t, "build environment file", env, "/stale", "export ")
+		wantNone(t, "build environment file", env, "/stale", "export ", "PM2")
 
 		profile := h.read("home/.profile")
 		if strings.Count(profile, "# >>> TractStack installer >>>") != 1 || strings.Count(profile, "# <<< TractStack installer <<<") != 1 {
 			t.Errorf("run %d: .profile does not hold exactly one installer block:\n%s", run, profile)
 		}
-		wantAll(t, ".profile", profile, "# mine\nexport EDITOR=vi\n", "alias ll='ls -l'\n", `export PATH="`+m[1]+`"`+"\n", `export PM2_HOME="/home/t8k/.pm2"`+"\n")
-		wantNone(t, ".profile", profile, "/old/go/bin", "automatically generated")
+		wantAll(t, ".profile", profile, "# mine\nexport EDITOR=vi\n", "alias ll='ls -l'\n", `export PATH="`+m[1]+`"`+"\n")
+		wantNone(t, ".profile", profile, "/old/go/bin", "automatically generated", "PM2_HOME")
 		if strings.Count(profile, "export PATH=") != 1 {
 			t.Errorf("run %d: .profile sets PATH %d times", run, strings.Count(profile, "export PATH="))
 		}
@@ -203,46 +191,121 @@ func unitSection(unit, name string) string {
 	return rest
 }
 
-// The Go unit waits between restarts and gives up after ten starts in five minutes.
-// The watcher unit loads the build environment file and runs the concierge from the
-// root-owned scripts folder; both watcher units are written again on every install.
-func TestSystemdUnits(t *testing.T) {
+// boxLines are the settings every site unit runs under.
+var boxLines = []string{"ProtectHome=tmpfs\n", "PrivateUsers=yes\n", "PrivatePIDs=yes\n", "NoNewPrivileges=yes\n",
+	"PrivateTmp=yes\n", "PrivateIPC=yes\n", "ProtectSystem=strict\n"}
+
+// unitBinds returns what one kind of bind line of a unit names, in order.
+func unitBinds(unit, key string) []string {
+	var out []string
+	for _, l := range strings.Split(unit, "\n") {
+		if strings.HasPrefix(l, key+"=") {
+			out = append(out, strings.Fields(strings.TrimPrefix(l, key+"="))...)
+		}
+	}
+	return out
+}
+
+// Each site's Go server, Astro server and build run in a box: of /home they see only
+// what is listed here, they see no other process, and they cannot gain privileges. The
+// three templates are written on every install, with the restart pacing and the limits.
+func TestSiteUnitsAreBoxed(t *testing.T) {
 	h := newServiceHost(t)
 	old := "[Service]\nEnvironment=PATH=/usr/local/go/bin:/usr/bin:/usr/local/bin:/bin\nExecStart=/home/t8k/scripts/t8k-concierge.sh\n"
-	if err := os.WriteFile(filepath.Join(h.dir, "systemd/t8k-build-watcher.service"), []byte(old), 0o644); err != nil {
-		t.Fatal(err)
+	for _, name := range []string{"t8k-build-watcher.service", "tractstack-go@.service"} {
+		if err := os.WriteFile(filepath.Join(h.dir, "systemd", name), []byte(old), 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
 	out, code, calls := h.run("configure_systemd_services")
 	if code != 0 {
 		t.Fatalf("exit %d\n%s", code, out)
 	}
-
 	goUnit := h.read("systemd/tractstack-go@.service")
-	wantAll(t, "Go unit [Unit]", unitSection(goUnit, "Unit"), "StartLimitIntervalSec=300\n", "StartLimitBurst=10\n")
-	wantAll(t, "Go unit [Service]", unitSection(goUnit, "Service"), "Restart=always\n", "RestartSec=5\n",
-		"ExecStart=/home/t8k/sites/%i/bin/tractstack-go\n", "User=t8k\n")
-	wantNone(t, "Go unit [Service]", unitSection(goUnit, "Service"), "StartLimit")
+	astroUnit := h.read("systemd/tractstack-astro@.service")
+	buildUnit := h.read("systemd/tractstack-build@.service")
+
+	type want struct {
+		unit, name      string
+		rw, ro          []string
+		service, absent []string
+	}
+	site := "/home/t8k/sites/%i"
+	for _, w := range []want{
+		{goUnit, "Go", []string{site, "/home/t8k/state"}, []string{"/home/t8k/log"},
+			[]string{"ExecStart=/bin/sh -c '/home/t8k/sites/%i/bin/tractstack-go & wait'\n", "Restart=always\n", "RestartSec=5\n",
+				"MemoryMax=512M\n", "MemorySwapMax=0\n", "TasksMax=256\n", "CPUQuota=100%\n", "WorkingDirectory=" + site + "/src/tractstack-go\n"},
+			[]string{"Restart=on-failure", "/home/t8k/etc"}},
+		{astroUnit, "Astro", nil, []string{site + "/src/my-tractstack"},
+			[]string{"ExecStart=/bin/sh -c 'node dist/server/entry.mjs & wait'\n", "Restart=always\n", "RestartSec=5\n",
+				"MemoryMax=512M\n", "MemorySwapMax=0\n", "TasksMax=128\n", "CPUQuota=100%\n", "Environment=HOST=127.0.0.1\n",
+				"Environment=NODE_ENV=production\n", "EnvironmentFile=/home/t8k/etc/t8k-build.env\n", "EnvironmentFile=" + site + "/site.env\n",
+				"WorkingDirectory=" + site + "/src/my-tractstack\n"},
+			[]string{"BindPaths=", "t8k-go-server", "Restart=on-failure", "pm2"}},
+		{buildUnit, "build", []string{site + "/src/my-tractstack", site + "/src/pnpm-store"},
+			[]string{site + "/src/tractstack-go/internal/presentation/templates"},
+			[]string{"Type=oneshot\n", "ExecStart=/usr/local/lib/t8k/t8k-site-build.sh\n", "Environment=HOME=/tmp\n", "TimeoutStartSec=3600\n",
+				"MemoryMax=4G\n", "MemorySwapMax=0\n", "TasksMax=256\n", "CPUQuota=200%\n", "EnvironmentFile=/home/t8k/etc/t8k-build.env\n",
+				"EnvironmentFile=" + site + "/build-request.env\n", "WorkingDirectory=" + site + "/src/my-tractstack\n"},
+			[]string{"t8k-go-server", "Restart=", "astro-tractstack.tgz"}},
+	} {
+		service := unitSection(w.unit, "Service")
+		wantAll(t, w.name+" unit box", service, boxLines...)
+		wantAll(t, w.name+" unit", service, append(w.service, "User=t8k\n", "Group=t8k\n")...)
+		wantNone(t, w.name+" unit", w.unit, w.absent...)
+		if got := unitBinds(service, "BindPaths"); strings.Join(got, " ") != strings.Join(w.rw, " ") {
+			t.Errorf("%s unit sees read-write %v, want %v", w.name, got, w.rw)
+		}
+		if got := unitBinds(service, "BindReadOnlyPaths"); strings.Join(got, " ") != strings.Join(w.ro, " ") {
+			t.Errorf("%s unit sees read-only %v, want %v", w.name, got, w.ro)
+		}
+	}
+	for name, unit := range map[string]string{"Go": goUnit, "Astro": astroUnit} {
+		wantAll(t, name+" unit [Unit]", unitSection(unit, "Unit"), "StartLimitIntervalSec=300\n", "StartLimitBurst=10\n")
+		wantNone(t, name+" unit [Service]", unitSection(unit, "Service"), "StartLimit")
+		wantAll(t, name+" unit [Install]", unit, "[Install]\nWantedBy=multi-user.target\n")
+	}
+
+	// What differs between sites is in the site's folder: the Astro port and the domain.
+	if got := h.read("home/sites/mysite/site.env"); !strings.HasSuffix(got, "PORT=20001\nT8K_DOMAIN=example.com\n") {
+		t.Errorf("site.env:\n%s", got)
+	}
 
 	watcher := h.read("systemd/t8k-build-watcher.service")
 	wantAll(t, "watcher unit", unitSection(watcher, "Service"), "EnvironmentFile=/home/t8k/etc/t8k-build.env\n",
 		"ExecStart=/usr/local/lib/t8k/t8k-concierge.sh\n", "User=t8k\n", "Type=oneshot\n")
 	wantNone(t, "watcher unit", watcher, "Environment=PATH", "/home/t8k/scripts")
 	wantAll(t, "watcher path unit", h.read("systemd/t8k-build-watcher.path"), "PathModified=/home/t8k/state\n", "Unit=t8k-build-watcher.service\n")
-	wantAll(t, "calls", calls, "sudo systemctl daemon-reload\n", "sudo systemctl enable t8k-build-watcher.path\n", "sudo systemctl enable tractstack-go@mysite\n")
+	wantAll(t, "calls", calls, "sudo systemctl daemon-reload\n", "sudo systemctl enable t8k-build-watcher.path\n",
+		"sudo systemctl enable tractstack-go@mysite\n", "sudo systemctl restart tractstack-go@mysite\n",
+		"sudo systemctl enable tractstack-astro@mysite\n", "sudo systemctl restart tractstack-astro@mysite\n")
+	wantNone(t, "calls", calls, "pm2", "enable tractstack-build")
 
-	// Where the host has it, systemd reads the three units without a complaint about a
-	// key or a section. (It also reports files and users this machine lacks; those
-	// lines are not about the unit text.)
+	// Testing phase: the build also sees the packed package the site installs from.
+	h.env["FRONTEND_PACKAGE_FILE"] = "/opt/t8k-test/astro-tractstack.tgz"
+	h.run("configure_systemd_services")
+	if got := unitBinds(h.read("systemd/tractstack-build@.service"), "BindReadOnlyPaths"); strings.Join(got, " ") !=
+		site+"/src/tractstack-go/internal/presentation/templates -"+site+"/src/astro-tractstack.tgz" {
+		t.Errorf("testing build unit sees read-only %v", got)
+	}
+
+	// The t8k user may restart a site's servers and start a site's build.
+	wantAll(t, "sudo rights", installerFunctions(t, "create_t8k_user"), "${sysctl_path} restart tractstack-astro@*",
+		"${sysctl_path} start tractstack-build@*", "${sysctl_path} restart tractstack-go*")
+
+	// Where the host has it, systemd reads the units without a complaint about a key or
+	// a section. (It also reports files and users this machine lacks; those lines are
+	// not about the unit text.)
 	if _, err := exec.LookPath("systemd-analyze"); err != nil {
 		t.Log("systemd-analyze not available; the units were not parsed by systemd")
 		return
 	}
-	for _, name := range []string{"tractstack-go@.service", "t8k-build-watcher.service", "t8k-build-watcher.path"} {
-		verify := name
-		if name == "tractstack-go@.service" {
+	for _, name := range []string{"tractstack-go@", "tractstack-astro@", "tractstack-build@", "t8k-build-watcher"} {
+		verify := name + ".service"
+		if strings.HasSuffix(name, "@") {
 			// A template is verified as an instance of itself.
-			verify = "tractstack-go@mysite.service"
-			if err := os.WriteFile(filepath.Join(h.dir, "systemd", verify), []byte(goUnit), 0o644); err != nil {
+			verify = name + "mysite.service"
+			if err := os.WriteFile(filepath.Join(h.dir, "systemd", verify), []byte(h.read("systemd/"+name+".service")), 0o644); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -291,7 +354,7 @@ func TestInstallEndsOnlyWhenTheSiteAnswers(t *testing.T) {
 		t.Errorf("Go was asked %d times, want 12", n)
 	}
 	wantAll(t, "output", out, "The Go backend does not answer at "+health, "The site answers at "+site,
-		"the site does not answer", "journalctl -u tractstack-go@mysite", "pm2 logs astro-mysite", "80, 443 and 10001")
+		"the site does not answer", "journalctl -u tractstack-go@mysite", "journalctl -u tractstack-astro@mysite", "80, 443 and 10001")
 
 	// What counts as an answer: /health must be 200; the site any status below 500.
 	for _, c := range []struct {
@@ -433,16 +496,17 @@ func uninstallHome(t *testing.T) string {
 	t.Helper()
 	home := t.TempDir()
 	files := map[string]string{
-		"etc/t8k-ports.conf":                                    "mysite=10001,20001\n",
-		"sites/mysite/src/tractstack-go/.env":                   "PORT=10001\nSSL_ENABLED=true\nSSL_CERT_PATH=/home/t8k/etc/letsencrypt/live/mysite.example.com/fullchain.pem\nSSL_KEY_PATH=/home/t8k/etc/letsencrypt/live/mysite.example.com/privkey.pem\n",
-		"etc/letsencrypt/live/mysite.example.com/fullchain.pem": "CHAIN\n",
-		"etc/letsencrypt/live/other.example.com/fullchain.pem":  "OTHER\n",
-		"etc-t8k/certs/mysite.example.com/privkey.pem":          "KEY\n",
-		"etc-t8k/certs/other.example.com/privkey.pem":           "OTHER KEY\n",
-		"etc-t8k/cert-hook.sh":                                  "#!/bin/bash\n",
-		"sudoers-t8k":                                           "t8k ALL=(root) NOPASSWD: ...\n",
-		"root-acme/account.conf":                                "SAVED_CF_Token='tok-123'\n",
-		"calls":                                                 "",
+		"etc/t8k-ports.conf":                           "mysite=10001,20001\n",
+		"sites/mysite/site.env":                        "PORT=20001\nT8K_DOMAIN=mysite.example.com\n",
+		"sites/mysite/src/tractstack-go/.env":          "PORT=10001\nSSL_ENABLED=true\nSSL_CERT_PATH=/home/t8k/sites/mysite/certs/fullchain.pem\n",
+		"sites/mysite/certs/fullchain.pem":             "CHAIN\n",
+		"sites/other/certs/fullchain.pem":              "OTHER\n",
+		"etc-t8k/certs/mysite.example.com/privkey.pem": "KEY\n",
+		"etc-t8k/certs/other.example.com/privkey.pem":  "OTHER KEY\n",
+		"etc-t8k/cert-hook.sh":                         "#!/bin/bash\n",
+		"sudoers-t8k":                                  "t8k ALL=(root) NOPASSWD: ...\n",
+		"root-acme/account.conf":                       "SAVED_CF_Token='tok-123'\n",
+		"calls":                                        "",
 	}
 	for rel, content := range files {
 		path := filepath.Join(home, rel)
@@ -478,18 +542,18 @@ func TestUninstallSiteEndsItsCertificate(t *testing.T) {
 	if want := "acme.sh --home " + filepath.Join(home, "root-acme") + " --remove -d mysite.example.com\n"; string(calls) != want {
 		t.Errorf("acme.sh calls %q, want %q", calls, want)
 	}
-	for _, gone := range []string{"sites/mysite", "etc/letsencrypt/live/mysite.example.com", "etc-t8k/certs/mysite.example.com"} {
+	for _, gone := range []string{"sites/mysite", "etc-t8k/certs/mysite.example.com"} {
 		if exists(filepath.Join(home, gone)) {
 			t.Errorf("%s is still in place", gone)
 		}
 	}
-	for _, pattern := range []string{"removed/mysite-*/mysite/src", "removed/mysite-*/certificate/live/mysite.example.com/fullchain.pem",
+	for _, pattern := range []string{"removed/mysite-*/mysite/src", "removed/mysite-*/mysite/certs/fullchain.pem",
 		"removed/mysite-*/certificate/store/mysite.example.com/privkey.pem"} {
 		if m, _ := filepath.Glob(filepath.Join(home, pattern)); len(m) != 1 {
 			t.Errorf("nothing at %s", pattern)
 		}
 	}
-	for _, kept := range []string{"etc/letsencrypt/live/other.example.com/fullchain.pem", "etc-t8k/certs/other.example.com/privkey.pem", "root-acme/acme.sh", "sudoers-t8k"} {
+	for _, kept := range []string{"sites/other/certs/fullchain.pem", "etc-t8k/certs/other.example.com/privkey.pem", "root-acme/acme.sh", "sudoers-t8k"} {
 		if !exists(filepath.Join(home, kept)) {
 			t.Errorf("%s was removed with another site", kept)
 		}
@@ -502,12 +566,26 @@ func TestUninstallSiteEndsItsCertificate(t *testing.T) {
 		t.Errorf("acme.sh fails: exit %d\n%s", code, out)
 	}
 
-	// A site with no certificate path in its .env (half-installed): no acme.sh call.
+	// A site from before each site kept its own certificate names its domain in its Go
+	// .env only.
+	home = uninstallHome(t)
+	os.Remove(filepath.Join(home, "sites/mysite/site.env"))
+	if err := os.WriteFile(filepath.Join(home, "sites/mysite/src/tractstack-go/.env"),
+		[]byte("SSL_CERT_PATH=/home/t8k/etc/letsencrypt/live/mysite.example.com/fullchain.pem\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runUninstallerFunctions(t, home, "remove_site mysite\n")
+	if calls, _ := os.ReadFile(filepath.Join(home, "calls")); !strings.Contains(string(calls), "--remove -d mysite.example.com\n") {
+		t.Errorf("older layout: acme.sh calls %q", calls)
+	}
+
+	// A site with no domain on record (half-installed): no acme.sh call.
 	home = uninstallHome(t)
 	os.Remove(filepath.Join(home, "sites/mysite/src/tractstack-go/.env"))
+	os.Remove(filepath.Join(home, "sites/mysite/site.env"))
 	out, code = runUninstallerFunctions(t, home, "remove_site mysite\n")
 	calls, _ = os.ReadFile(filepath.Join(home, "calls"))
-	if code != 0 || len(calls) != 0 || !exists(filepath.Join(home, "etc/letsencrypt/live/mysite.example.com")) {
+	if code != 0 || len(calls) != 0 || !exists(filepath.Join(home, "etc-t8k/certs/mysite.example.com")) {
 		t.Errorf("no .env: exit %d, calls %q\n%s", code, calls, out)
 	}
 }
@@ -577,11 +655,10 @@ func TestUninstallAllAsksBeforeRootCleanup(t *testing.T) {
 
 	src, _ := os.ReadFile("../scripts/t8k-uninstall.sh")
 	wantAll(t, "t8k-uninstall.sh", string(src),
-		`pm2 unstartup systemd -u t8k --hp "$T8K_HOME" || true`,
 		`SAAS_UNINSTALLER="$T8K_HOME/src/tractstack-saas/pkg/scripts/t8k-saas-uninstall.sh"`,
 		"Please run: ${BLUE}sudo ${SAAS_UNINSTALLER}${RESET} first.",
 		"Every TractStack site is out of service.")
-	wantNone(t, "t8k-uninstall.sh", string(src), "./t8k-saas-uninstall.sh")
+	wantNone(t, "t8k-uninstall.sh", string(src), "./t8k-saas-uninstall.sh", "pm2", "PM2")
 	// remove_all ends by offering the cleanup.
 	if body := string(src); !strings.Contains(body[strings.Index(body, "remove_all() {"):strings.Index(body, "ask_yes() {")], "\n  offer_root_cleanup\n}") {
 		t.Errorf("remove_all does not end by offering the cleanup")

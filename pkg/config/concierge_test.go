@@ -63,11 +63,16 @@ func (h *conciergeHost) run(script string) (string, int) {
 	if err != nil {
 		h.t.Fatal(err)
 	}
+	siteBuild, err := filepath.Abs("../scripts/t8k-site-build.sh")
+	if err != nil {
+		h.t.Fatal(err)
+	}
 	cmd := exec.Command("bash", "-c", `source "$CONCIERGE"`+"\n"+script)
 	cmd.Env = append(os.Environ(),
 		"T8K_HOME="+h.home,
 		"T8K_SCRIPTS_DIR="+filepath.Join(h.home, "scripts"),
 		"CONCIERGE="+concierge,
+		"SITE_BUILD="+siteBuild,
 		"PATH="+h.bin+":"+os.Getenv("PATH"),
 	)
 	out, err := cmd.CombinedOutput()
@@ -117,7 +122,7 @@ func TestConciergeScriptSyntax(t *testing.T) {
 	if _, err := exec.LookPath("bash"); err != nil {
 		t.Skip("bash not available")
 	}
-	for _, script := range []string{"../scripts/t8k-concierge.sh", "../scripts/t8k-install.sh", "../scripts/t8k-uninstall.sh", "../scripts/t8k-upgrade.sh"} {
+	for _, script := range []string{"../scripts/t8k-concierge.sh", "../scripts/t8k-install.sh", "../scripts/t8k-uninstall.sh", "../scripts/t8k-upgrade.sh", "../scripts/t8k-site-build.sh"} {
 		if out, err := exec.Command("bash", "-n", script).CombinedOutput(); err != nil {
 			t.Errorf("bash -n %s: %v\n%s", script, err, out)
 		}
@@ -333,7 +338,23 @@ func TestConciergePruneJobs(t *testing.T) {
 	}
 }
 
-// rebuildInstall prepares an install's source tree and the stand-ins for pnpm and pm2.
+// systemdStandIn is sudo for the concierge: "systemctl start tractstack-build@<site>"
+// runs the real site build script in the site's frontend folder with the request file's
+// settings, as the unit would (without the box); everything else is recorded.
+const systemdStandIn = `
+echo "sudo $*" >>"$T8K_HOME/sudo.log"
+if [[ "$1 $2" == "systemctl start" && "$3" == tractstack-build@* ]]; then
+  site="${3#tractstack-build@}"
+  cd "$T8K_HOME/sites/$site/src/my-tractstack" || exit 1
+  set -a
+  . "$T8K_HOME/sites/$site/build-request.env" || exit 1
+  set +a
+  exec bash "$SITE_BUILD"
+fi
+exit 0`
+
+// rebuildInstall prepares an install's source tree and the stand-ins for pnpm and for
+// sudo systemctl.
 func (h *conciergeHost) rebuildInstall(base string) {
 	h.write(filepath.Join(base, "src/my-tractstack/package.json"), "{}")
 	h.write(filepath.Join(base, "src/my-tractstack/pnpm-lock.yaml"), "")
@@ -345,7 +366,7 @@ if [[ "$1" == build ]]; then
   mkdir -p "$3/server" && echo "export {}" >"$3/server/entry.mjs"
   echo "stand-in build into $3"
 fi`)
-	h.standIn("pm2", `exit 0`)
+	h.standIn("sudo", systemdStandIn)
 	h.write("scripts/extractTailwindWhitelist.py", "import sys\nopen(sys.argv[2], 'w').write('{\"safelist\": []}')\n")
 }
 

@@ -154,7 +154,8 @@ prune_releases() {
   local astro_src_dir="$1"
   local releases_dir="$astro_src_dir/releases"
 
-  if [[ ! -d "$releases_dir" ]]; then
+  # A releases folder that is a link is not this site's own: nothing in it is deleted.
+  if [[ ! -d "$releases_dir" ]] || [[ -L "$releases_dir" ]]; then
     return 0
   fi
 
@@ -242,137 +243,128 @@ prune_jobs() {
   done
 }
 
-# The build stamp is compiled into the release, so it is written before the build. The
-# file also tells Go which build is live: until the release is swapped in, the previous
-# stamp is kept here and put back when the build fails or the concierge is stopped.
-STAMP_FILE=""
-STAMP_PREVIOUS=""
+# Everything that happens inside a site's frontend folder (the package install, the
+# build stamp, the build, the swap of dist, the Tailwind whitelist) is done by
+# t8k-site-build.sh in the site's own box, tractstack-build@<site>.service. A site's own
+# code runs during its build, so that folder may hold anything afterwards: this script
+# runs outside the box, as a user that can read every site, and so it runs nothing in
+# that folder and reads only what is checked below.
 
-# Replaced whole (temp file, then rename), so Go never reads half of it.
-write_stamp() {
-  printf '%s\n' "$2" >"$1.tmp.$$" && mv -f "$1.tmp.$$" "$1"
-}
-
-restore_stamp() {
-  if [[ -z "$STAMP_FILE" ]]; then
-    return 0
-  fi
-  if [[ -n "$STAMP_PREVIOUS" ]]; then
-    write_stamp "$STAMP_FILE" "$STAMP_PREVIOUS"
-  else
-    rm -f "$STAMP_FILE"
-  fi
-  STAMP_FILE=""
-}
-
-# Shared out-of-place Astro release build (both rebuild-frontend and build)
-# Usage: build_astro_release <release-name> <stamp-id>
-# Sets BUILD_WHITELIST_FAILED=1 on whitelist extract failure (non-fatal).
-build_astro_release() {
-  local release_name="$1"
-  local stamp_id="$2"
-  local astro_src_dir="$BUILD_SRC_DIR/my-tractstack"
+# True when the build left what it should have: the release is a real folder of the
+# site's releases, with its entry file, and dist points at it. Nothing in the path may
+# be a link except dist itself.
+release_is_live() {
+  local astro_src_dir="$1"
+  local release_name="$2"
   local release_dir="$astro_src_dir/releases/$release_name"
+
+  [[ -d "$astro_src_dir/releases" && ! -L "$astro_src_dir/releases" ]] &&
+    [[ -d "$release_dir" && ! -L "$release_dir" ]] &&
+    [[ -d "$release_dir/server" && ! -L "$release_dir/server" ]] &&
+    [[ -f "$release_dir/server/entry.mjs" && ! -L "$release_dir/server/entry.mjs" ]] &&
+    [[ -L "$astro_src_dir/dist" ]] &&
+    [[ "$(readlink "$astro_src_dir/dist")" == "releases/$release_name" ]]
+}
+
+# The path of a file the build left for this script, when it is a plain file in a
+# plain .t8k folder; nothing when a link is anywhere in it.
+build_output() {
+  local astro_src_dir="$1"
+  local name="$2"
+  local out_dir="$astro_src_dir/.t8k"
+
+  if [[ -d "$out_dir" && ! -L "$out_dir" && -f "$out_dir/$name" && ! -L "$out_dir/$name" ]]; then
+    echo "$out_dir/$name"
+  fi
+}
+
+# Runs one build of the site's frontend in the site's box and judges it by what it left.
+# Usage: run_site_build <build|rebuild> <release-name> <stamp-id>
+# Sets BUILD_WHITELIST_FAILED=1 when the build made no whitelist (non-fatal).
+run_site_build() {
+  local mode="$1"
+  local release_name="$2"
+  local stamp_id="$3"
+  local astro_src_dir="$BUILD_SRC_DIR/my-tractstack"
+  local unit="tractstack-build@${BUILD_SITE_ID}"
+  # In the site's folder, beside the frontend folder: the build cannot write it.
+  local request="$BUILD_BASE_DIR/build-request.env"
   BUILD_WHITELIST_FAILED=0
 
-  log "Building Astro release $release_name (stamp $stamp_id) in $astro_src_dir"
+  log "Building Astro release $release_name (stamp $stamp_id, $mode) for site $BUILD_SITE_ID"
 
   if [[ ! -d "$astro_src_dir" ]]; then
     log_error "Astro source directory not found: $astro_src_dir"
     return 1
   fi
 
-  cd "$astro_src_dir"
-
-  # First-run conversion: real dist directory → releases/legacy + symlink
-  if [[ -d dist && ! -L dist ]]; then
-    log "Converting dist directory to releases/legacy + symlink"
-    mkdir -p releases && mv dist releases/legacy && ln -s releases/legacy dist
-  fi
-
-  mkdir -p src/generated releases
   local built_at
   built_at=$(iso_now)
   # Same ISO for stamp and job records.
   JOB_BUILT_AT="$built_at"
 
-  local stamp_file="$astro_src_dir/src/generated/buildStamp.ts"
-  STAMP_PREVIOUS=$(cat "$stamp_file" 2>/dev/null || true)
-  STAMP_FILE="$stamp_file"
-  if ! write_stamp "$stamp_file" "export const buildStamp = { jobId: '${stamp_id}', builtAt: '${built_at}' };"; then
-    log_error "Could not write the build stamp: $stamp_file"
-    restore_stamp
+  if ! printf 'BUILD_MODE=%s\nRELEASE_NAME=%s\nSTAMP_ID=%s\nBUILT_AT=%s\n' "$mode" "$release_name" "$stamp_id" "$built_at" >"$request.tmp.$$" ||
+    ! mv -f "$request.tmp.$$" "$request"; then
+    log_error "Could not write the build request: $request"
     return 1
   fi
 
-  if ! run_logged pnpm build --outDir "releases/${release_name}"; then
-    restore_stamp
-    log_error "Astro build failed (symlink left unchanged; stamp put back)"
-    return 1
+  # The unit's own result is not the judge: in its box a crash can look like a clean end.
+  local unit_status=0
+  sudo systemctl start "$unit" || unit_status=$?
+  rm -f "$request"
+
+  local build_log
+  build_log=$(build_output "$astro_src_dir" build.log)
+  if [[ -n "$build_log" ]]; then
+    if [[ -n "${JOB_LOG:-}" ]]; then
+      head -c 4000000 "$build_log" >>"$JOB_LOG"
+    else
+      head -c 4000000 "$build_log"
+    fi
   fi
 
   if [[ -n "${JOB_JSON:-}" ]]; then
     write_job_record "$JOB_JSON" "swapping"
   fi
 
-  if [[ ! -f "$release_dir/server/entry.mjs" ]]; then
-    restore_stamp
-    log_error "Release entry missing: $release_dir/server/entry.mjs (symlink left unchanged; stamp put back)"
+  if ! release_is_live "$astro_src_dir" "$release_name"; then
+    log_error "The build of $release_name did not go live ($unit ended with status $unit_status; the site stays on its previous release)"
     return 1
   fi
+  log "Live: dist → releases/${release_name}"
 
-  ln -sfn "releases/${release_name}" dist.tmp && mv -Tf dist.tmp dist
-  # The new release is live, and so is its stamp.
-  STAMP_FILE=""
-  log "Swapped dist → releases/${release_name}"
-
-  log "Extracting Tailwind whitelist from built assets..."
-  local astro_dist_dir="$astro_src_dir/dist"
-  local go_templates_dir="$BUILD_SRC_DIR/tractstack-go/internal/presentation/templates"
+  # The whitelist the build made goes to the site's data folder, where Go reads it.
+  local whitelist
+  whitelist=$(build_output "$astro_src_dir" tailwindWhitelist.json)
   local whitelist_output="$BUILD_DATA_DIR/config/default/tailwindWhitelist.json"
-
-  if python3 "$T8K_SCRIPTS_DIR/extractTailwindWhitelist.py" "$astro_dist_dir" "$whitelist_output" "$go_templates_dir"; then
-    log "Tailwind whitelist extracted successfully"
+  if [[ -n "$whitelist" ]] && mkdir -p "$(dirname "$whitelist_output")" &&
+    head -c 20000000 "$whitelist" >"$whitelist_output.tmp.$$" && mv -f "$whitelist_output.tmp.$$" "$whitelist_output"; then
+    log "Tailwind whitelist installed"
   else
-    log_error "Failed to extract Tailwind whitelist"
+    log_error "The build left no Tailwind whitelist"
     BUILD_WHITELIST_FAILED=1
   fi
 
   prune_releases "$astro_src_dir"
-  log "Astro release built successfully: $release_dir"
+  log "Astro release built successfully: $astro_src_dir/releases/$release_name"
   return 0
 }
 
-# Sysop Astro path: pull / pnpm up / install, then shared release layout
+# Restarts the site's Astro server on its new release.
+restart_astro() {
+  local astro_service_name="tractstack-astro@${BUILD_SITE_ID}"
+  if sudo systemctl restart "$astro_service_name"; then
+    log "Restarted $astro_service_name"
+  else
+    log "Restart warning for $astro_service_name"
+  fi
+}
+
+# Sysop Astro path: the package update, the install and the build, as one boxed run
 build_astro_frontend() {
-  local astro_src_dir="$BUILD_SRC_DIR/my-tractstack"
   local release_name="build-$(date +%s)"
-
-  log "Building Astro frontend from $astro_src_dir"
-
-  if [[ ! -d "$astro_src_dir" ]]; then
-    log_error "Astro source directory not found: $astro_src_dir"
-    return 1
-  fi
-
-  # A site's frontend folder is not a git repository, and no git runs in it: git obeys
-  # the settings of the folder it runs in, and this folder holds the site's own code.
-  cd "$astro_src_dir"
-  log "Updating astro-tractstack to the latest version..."
-  if ! pnpm up astro-tractstack --latest; then
-    log_error "Failed to update astro-tractstack package"
-    return 1
-  fi
-  if ! pnpm install; then
-    log_error "pnpm install failed"
-    return 1
-  fi
-
-  if ! build_astro_release "$release_name" "$release_name"; then
-    return 1
-  fi
-
-  return 0
+  run_site_build build "$release_name" "$release_name"
 }
 
 # Author rebuild-frontend: no git pull, pnpm up, go build, or systemctl restart
@@ -403,37 +395,9 @@ process_rebuild_frontend() {
   write_job_record "$JOB_JSON" "started"
   log "rebuild-frontend job=$job_id site=$CSV_SITE"
 
-  cd "$astro_src_dir" || {
-    log_error "Astro source directory not found: $astro_src_dir"
-    write_job_record "$JOB_JSON" "failed" "\"log\":\"$JOB_LOG\""
-    rm -f "$csv_file"
-    prune_jobs "$jobs_dir"
-    JOB_LOG=""
-    JOB_JSON=""
-    return 1
-  }
-
   write_job_record "$JOB_JSON" "building"
 
-  mkdir -p releases
-  if [[ package.json -nt releases/.last-install ]] || [[ pnpm-lock.yaml -nt releases/.last-install ]]; then
-    log "package.json or lockfile newer than releases/.last-install; running pnpm install --frozen-lockfile"
-    if run_logged pnpm install --frozen-lockfile; then
-      touch releases/.last-install
-    else
-      log_error "pnpm install --frozen-lockfile failed"
-      write_job_record "$JOB_JSON" "failed" "\"log\":\"$JOB_LOG\""
-      rm -f "$csv_file"
-      prune_jobs "$jobs_dir"
-      JOB_LOG=""
-      JOB_JSON=""
-      return 1
-    fi
-  else
-    log "Skipping pnpm install (lockfile not newer than releases/.last-install)"
-  fi
-
-  if ! build_astro_release "$job_id" "$job_id"; then
+  if ! run_site_build rebuild "$job_id" "$job_id"; then
     write_job_record "$JOB_JSON" "failed" "\"log\":\"$JOB_LOG\""
     rm -f "$csv_file"
     prune_jobs "$jobs_dir"
@@ -449,13 +413,7 @@ process_rebuild_frontend() {
 
   write_job_record "$JOB_JSON" "reloading" "${extras[@]}"
 
-  local astro_process_name="astro-${BUILD_SITE_ID}"
-
-  if pm2 reload "$astro_process_name" >/dev/null 2>&1; then
-    log "Reloaded $astro_process_name"
-  else
-    log "PM2 reload warning for $astro_process_name"
-  fi
+  restart_astro
 
   local reloaded_at
   reloaded_at=$(iso_now)
@@ -541,7 +499,6 @@ process_build_command() {
     # Restart services
     log "Build successful. Restarting services..."
     local go_service_name="tractstack-go@${BUILD_SITE_ID}"
-    local astro_process_name="astro-${BUILD_SITE_ID}"
 
     if ! sudo systemctl restart "$go_service_name"; then
       log_error "Failed to restart $go_service_name"
@@ -549,11 +506,7 @@ process_build_command() {
     fi
     log "Restarted $go_service_name"
 
-    if pm2 reload "$astro_process_name" >/dev/null 2>&1; then
-      log "Reloaded $astro_process_name"
-    else
-      log "PM2 reload warning for $astro_process_name"
-    fi
+    restart_astro
 
     log "Build and restart completed successfully for site $BUILD_SITE_ID"
     # Remove processed file
@@ -582,7 +535,7 @@ start_heartbeat() {
     done
   ) &
   HEARTBEAT_PID=$!
-  trap 'kill "$HEARTBEAT_PID" 2>/dev/null || true; restore_stamp' EXIT
+  trap 'kill "$HEARTBEAT_PID" 2>/dev/null || true' EXIT
 }
 
 # Main function

@@ -274,25 +274,6 @@ move_aside() {
   log "Moved $path to $dest_dir/"
 }
 
-# Stop the site's frontend and save pm2's list, so it does not come back on reboot.
-remove_pm2_process() {
-  local site="$1"
-  local process_name="astro-${site}"
-
-  if ! id "t8k" &>/dev/null; then
-    log "User t8k does not exist, skipping PM2 cleanup"
-    return 0
-  fi
-
-  log "Removing PM2 process: $process_name"
-  if sudo -i -u t8k pm2 delete "$process_name" >/dev/null 2>&1; then
-    log "Deleted PM2 process $process_name"
-  else
-    log "No PM2 process $process_name"
-  fi
-  sudo -i -u t8k pm2 save >/dev/null 2>&1 || log_error "pm2 save failed"
-}
-
 # Take the site's line out of the ports config. The config as it was is kept in run_dir.
 update_ports_config() {
   local site="$1"
@@ -312,21 +293,24 @@ update_ports_config() {
   chown t8k:t8k "$PORTS_CONFIG_FILE" 2>/dev/null || true
 }
 
-# Stop and disable the site's Go service. The unit template serves every site and is
-# moved aside only when no site is left (remove_shared_services).
+# Stop and disable the site's Go and Astro services, and a build of it that is running.
+# The unit templates serve every site and are moved aside only when no site is left
+# (remove_shared_services).
 remove_systemd_service() {
   local site="$1"
   local run_dir="$2"
-  local service_name="tractstack-go@${site}.service"
+  local service_name
 
-  log "Stopping and disabling $service_name"
-  if systemctl is-active --quiet "$service_name" 2>/dev/null; then
-    systemctl stop "$service_name"
-  fi
-  if systemctl is-enabled --quiet "$service_name" 2>/dev/null; then
-    systemctl disable "$service_name"
-  fi
-  move_aside "$SYSTEMD_DIR/${service_name}.d" "$run_dir/systemd"
+  for service_name in "tractstack-astro@${site}.service" "tractstack-go@${site}.service" "tractstack-build@${site}.service"; do
+    log "Stopping and disabling $service_name"
+    if systemctl is-active --quiet "$service_name" 2>/dev/null; then
+      systemctl stop "$service_name"
+    fi
+    if systemctl is-enabled --quiet "$service_name" 2>/dev/null; then
+      systemctl disable "$service_name"
+    fi
+    move_aside "$SYSTEMD_DIR/${service_name}.d" "$run_dir/systemd"
+  done
   systemctl daemon-reload
 }
 
@@ -347,19 +331,25 @@ remove_nginx_config() {
   fi
 }
 
-# The domain a site is installed for, read from the certificate path in its Go .env.
-# Empty when the site has no such line.
+# The domain a site is installed for: T8K_DOMAIN in its site.env. A site installed
+# before each site kept its own certificate has it in the certificate path of its Go
+# .env. Empty when neither is there.
 site_domain() {
+  local site_env="$T8K_HOME/sites/$1/site.env"
   local env_file="$T8K_HOME/sites/$1/src/tractstack-go/.env"
-  if [[ ! -f "$env_file" ]]; then
-    return 0
+  local domain=""
+  if [[ -f "$site_env" ]]; then
+    domain=$(sed -n 's/^T8K_DOMAIN=//p' "$site_env" | head -1)
   fi
-  sed -n 's#^SSL_CERT_PATH=.*/\([^/]*\)/fullchain\.pem$#\1#p' "$env_file" | head -1
+  if [[ -z "$domain" ]] && [[ -f "$env_file" ]]; then
+    domain=$(sed -n 's#^SSL_CERT_PATH=.*/letsencrypt/live/\([^/]*\)/fullchain\.pem$#\1#p' "$env_file" | head -1)
+  fi
+  echo "$domain"
 }
 
 # End a removed site's certificate: take its domain off acme.sh's renewal list, so it
-# is not renewed for a site that is gone, and move the certificate files aside. Called
-# before the site's folder is moved. Restoring the site means issuing a certificate again.
+# is not renewed for a site that is gone, and move root's copy aside. The site's own copy
+# is in its folder and moves with it. Called before the site's folder is moved. Restoring the site means issuing a certificate again.
 remove_site_certificate() {
   local site="$1"
   local run_dir="$2"
@@ -391,7 +381,6 @@ remove_site() {
 
   log "Starting site removal: $site"
   remove_site_certificate "$site" "$run_dir"
-  remove_pm2_process "$site"
   update_ports_config "$site" "$run_dir"
   remove_systemd_service "$site" "$run_dir"
   remove_nginx_config "$site" "$run_dir"
@@ -423,10 +412,12 @@ remove_shared_services() {
   move_aside "$SYSTEMD_DIR/t8k-build-watcher.path" "$shared_dir/systemd"
   move_aside "$SYSTEMD_DIR/t8k-build-watcher.service" "$shared_dir/systemd"
   move_aside "$SYSTEMD_DIR/tractstack-go@.service" "$shared_dir/systemd"
+  move_aside "$SYSTEMD_DIR/tractstack-astro@.service" "$shared_dir/systemd"
+  move_aside "$SYSTEMD_DIR/tractstack-build@.service" "$shared_dir/systemd"
   systemctl daemon-reload
 }
 
-# Take every site out, then the shared services and pm2. The t8k user and /home/t8k
+# Take every site out, then the shared services. The t8k user and /home/t8k
 # stay: everything removed is in REMOVED_DIR.
 remove_all() {
   local sites site
@@ -436,14 +427,6 @@ remove_all() {
   done
 
   remove_shared_services
-
-  if id "t8k" &>/dev/null; then
-    log "Stopping PM2"
-    sudo -i -u t8k pm2 kill >/dev/null 2>&1 || true
-    if command -v pm2 &>/dev/null; then
-      pm2 unstartup systemd -u t8k --hp "$T8K_HOME" || true
-    fi
-  fi
 
   echo -e "${GREEN}Every TractStack site is out of service.${RESET}"
   echo "Removed files are in ${REMOVED_DIR}/."

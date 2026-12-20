@@ -10,6 +10,7 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/AtRiskMedia/tractstack-go/internal/presentation/http/middleware"
+	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 	"github.com/gin-gonic/gin"
 )
 
@@ -180,8 +181,19 @@ func (h *MultiTenantHandlers) HandleFetchSuitcase(c *gin.Context) {
 		return
 	}
 
-	// 3. Fetch the suitcase using the resolved token from the local agent
-	resp, err := suitcaseClient.Get(suitcaseAgentBase + "/api/local/suitcase/" + url.PathEscape(token))
+	// 3. Fetch the suitcase using the resolved token from the local agent. The agent
+	// answers only a caller that proves itself with the node's provisioning secret:
+	// anything on the host can reach it, a site's own code included.
+	agentRequest, err := http.NewRequest(http.MethodGet, suitcaseAgentBase+"/api/local/suitcase/"+url.PathEscape(token), nil)
+	if err != nil {
+		h.logger.System().Error("Failed to build the suitcase request", "error", err, "tenantId", tenantID)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch suitcase"})
+		return
+	}
+	if config.ProvisioningSecret != "" {
+		agentRequest.Header.Set("X-Provisioning-Secret", config.ProvisioningSecret)
+	}
+	resp, err := suitcaseClient.Do(agentRequest)
 	if err != nil {
 		h.logger.System().Error("Failed to fetch suitcase from agent", "error", err, "tenantId", tenantID)
 		c.JSON(http.StatusBadGateway, gin.H{"error": "Failed to connect to local agent"})
