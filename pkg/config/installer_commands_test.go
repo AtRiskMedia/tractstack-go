@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -14,7 +15,7 @@ var installerExternalCommands = map[string]bool{
 	"apk": true, "awk": true, "cat": true, "chmod": true, "curl": true, "cut": true,
 	"dirname": true, "dnf": true, "find": true, "git": true, "go": true, "grep": true, "head": true,
 	"id": true, "mkdir": true, "mktemp": true, "node": true, "npx": true, "pacman": true, "pnpm": true,
-	"python3": true, "rm": true, "sed": true, "sudo": true, "systemctl": true, "tee": true,
+	"python3": true, "rm": true, "sed": true, "sudo": true, "systemctl": true, "tail": true, "tee": true,
 	"touch": true, "tr": true, "which": true, "zypper": true,
 }
 
@@ -154,7 +155,10 @@ func TestInstallerLeftoversRemoved(t *testing.T) {
 		t.Errorf("cleanup_lock is called %d times, want once (from cleanup_on_exit)", len(body))
 	}
 	// An EXIT trap set anywhere else would replace the one that releases the lock.
-	if n := len(regexp.MustCompile(`(?m)^\s*trap `).FindAllString(src, -1)); n != 1 {
-		t.Errorf("t8k-install.sh sets %d traps, want 1", n)
+	// (The root shell that installs acme.sh is another process with a trap of its own.)
+	traps := regexp.MustCompile(`(?m)^\s*trap .*$`).FindAllString(src, -1)
+	want := []string{"  trap cleanup_on_exit EXIT", `trap 'rm -rf "$work"' EXIT`}
+	if !slices.Equal(traps, want) {
+		t.Errorf("t8k-install.sh sets the traps %q, want %q", traps, want)
 	}
 }

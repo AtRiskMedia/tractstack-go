@@ -39,6 +39,17 @@ OS_RELEASE_FILE="/etc/os-release"
 NGINX_BINARY="/usr/sbin/nginx"
 CLOUDFLARE_SECRETS_FILE="/root/.secrets/acme/cloudflare.ini"
 
+# acme.sh gets and renews every certificate. It is installed for root, at exactly this
+# release, so the Cloudflare token stays under /root. Raise the version by hand.
+ACME_SH_VERSION="3.1.8"
+ACME_HOME="/root/.acme.sh"
+# acme.sh (root) writes each domain's key and certificate to CERT_STORE/<domain>/, a
+# folder only root can change. CERT_HOOK, which acme.sh runs after every issue and
+# renewal, hands copies to the t8k user and reloads nginx. Root never writes into a
+# folder t8k owns.
+CERT_STORE="/etc/t8k/certs"
+CERT_HOOK="/etc/t8k/cert-hook.sh"
+
 cleanup_lock() {
   if [[ -n "${LOCK_FILE:-}" ]]; then
     if [[ -f "$LOCK_FILE" ]]; then
@@ -609,7 +620,7 @@ show_install_instructions() {
     *) echo -e "  ${YELLOW}Please install python3-beautifulsoup4 using your system's package manager.${RESET}" ;;
     esac
     ;;
-  build-essential | cron | curl | git)
+  build-essential | cron | curl | git | openssl | tar)
     case $PACKAGE_MANAGER in
     apt) echo -e "  ${BLUE}sudo apt update && sudo apt install ${dep}${RESET}" ;;
     *) echo -e "  ${YELLOW}Please install ${dep} using your system's package manager.${RESET}" ;;
@@ -704,108 +715,154 @@ EOF
   echo -e "${GREEN}✅ t8k user environment configured.${RESET}"
 }
 
-detect_cloudflare_secrets() {
-  echo -e "${BLUE}Detecting SSL configuration...${RESET}"
-
-  local SECRETS_FILE="/root/.secrets/acme/cloudflare.ini"
-
-  if sudo test -f "$SECRETS_FILE"; then
-    echo -e "${GREEN}✅ Found secrets at $SECRETS_FILE${RESET}"
-
-    # Verify content existence by checking the API token line without assigning it
-    if sudo grep 'dns_cloudflare_api_token' "$SECRETS_FILE" | grep -q '='; then
-      return 0
-    fi
+# Installs acme.sh for root at the pinned release, from the release's own download.
+# Nothing is done when that release is already there.
+install_acme_sh() {
+  if sudo grep -q "^VER=${ACME_SH_VERSION}\$" "${ACME_HOME}/acme.sh" 2>/dev/null; then
+    echo -e "${GREEN}✅ acme.sh ${ACME_SH_VERSION} is installed for root.${RESET}"
+    return 0
   fi
 
-  echo -e "${YELLOW}⚠️ Secrets not found or invalid. SSL issuance will use manual challenge.${RESET}"
-  return 1
+  echo -e "${BLUE}Installing acme.sh ${ACME_SH_VERSION} for root...${RESET}"
+  sudo -H bash -s -- "$ACME_SH_VERSION" "$ACME_HOME" <<'ACME_INSTALL_SH'
+set -euo pipefail
+version="$1"
+acme_home="$2"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+curl -fsSL "https://github.com/acmesh-official/acme.sh/archive/refs/tags/${version}.tar.gz" | tar -xz -C "$work"
+cd "$work/acme.sh-${version}"
+./acme.sh --install --home "$acme_home"
+ACME_INSTALL_SH
+  echo -e "${GREEN}✅ acme.sh ${ACME_SH_VERSION} installed.${RESET}"
 }
 
+# Writes CERT_HOOK. acme.sh runs "CERT_HOOK <domain>" as root after it has put a new key
+# and certificate into CERT_STORE/<domain>/. The copies in /home/t8k are written by the
+# t8k user itself, so nothing t8k puts in its own folder can point root at another file.
+write_cert_hook() {
+  sudo mkdir -p "$(dirname "$CERT_HOOK")" "$CERT_STORE"
+  sudo chmod 755 "$(dirname "$CERT_HOOK")"
+  sudo chmod 700 "$CERT_STORE"
+  sudo tee "$CERT_HOOK" >/dev/null <<'CERT_HOOK_SH'
+#!/bin/bash
+# Written by the TractStack installer; a later install overwrites it.
+# acme.sh (root) runs this after every issue and renewal: cert-hook.sh <domain>
+set -euo pipefail
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+domain="${1:-}"
+if [[ ! "$domain" =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$ ]]; then
+  echo "cert-hook: not a domain: ${domain}" >&2
+  exit 1
+fi
+store="/etc/t8k/certs/${domain}"
+live="/home/t8k/etc/letsencrypt/live/${domain}"
+
+# Root reads its own copy; the t8k user writes its copy. Both new files are written
+# before either replaces the old one.
+for file in privkey.pem fullchain.pem; do
+  runuser -u t8k -- sh -c 'umask 077 && cat >"$1.new"' sh "${live}/${file}" <"${store}/${file}"
+done
+for file in privkey.pem fullchain.pem; do
+  runuser -u t8k -- mv -f "${live}/${file}.new" "${live}/${file}"
+done
+
+systemctl reload nginx
+CERT_HOOK_SH
+  sudo chown root:root "$CERT_HOOK"
+  sudo chmod 755 "$CERT_HOOK"
+}
+
+# Asks Let's Encrypt for the certificate through the Cloudflare DNS API, as root. The
+# token is read from the Cloudflare file inside the root shell; the account id is used
+# when the file has one. No --force: when acme.sh already holds a valid certificate for
+# these names it says so (status 2) and no new one is ordered.
+issue_certificate() {
+  sudo -H bash -s -- "$ACME_HOME" "$CLOUDFLARE_SECRETS_FILE" "$DOMAIN" "$CHALLENGE_ALIAS" <<'ACME_ISSUE_SH'
+set -euo pipefail
+acme_home="$1"
+secrets="$2"
+domain="$3"
+challenge="$4"
+CF_Token=$(grep -E "^[[:space:]]*dns_cloudflare_api_token[[:space:]]*=" "$secrets" | head -1 | cut -d= -f2- | xargs || true)
+CF_Account_ID=$(grep -E "^[[:space:]]*dns_cloudflare_account_id[[:space:]]*=" "$secrets" | head -1 | cut -d= -f2- | xargs || true)
+export CF_Token
+if [[ -n "$CF_Account_ID" ]]; then
+  export CF_Account_ID
+else
+  unset CF_Account_ID
+fi
+# acme.sh stops when it sees it was started through sudo from a terminal.
+unset SUDO_COMMAND SUDO_USER SUDO_UID SUDO_GID
+args=(--issue -d "$domain" -d "*.$domain" --dns dns_cf --server letsencrypt --dnssleep 30)
+if [[ -n "$challenge" ]]; then
+  args+=(--challenge-alias "$challenge")
+fi
+exec "$acme_home/acme.sh" --home "$acme_home" "${args[@]}"
+ACME_ISSUE_SH
+}
+
+# Has acme.sh copy the key and certificate to CERT_STORE/<domain>/ and run CERT_HOOK, now
+# and after every renewal. --force here only copies the files again.
+install_certificate() {
+  sudo -H bash -s -- "$ACME_HOME" "$DOMAIN" "${CERT_STORE}/${DOMAIN}" "$CERT_HOOK" <<'ACME_INSTALL_CERT_SH'
+set -euo pipefail
+unset SUDO_COMMAND SUDO_USER SUDO_UID SUDO_GID
+exec "$1/acme.sh" --home "$1" --install-cert --force -d "$2" -d "*.$2" \
+  --key-file "$3/privkey.pem" \
+  --fullchain-file "$3/fullchain.pem" \
+  --reloadcmd "$4 $2"
+ACME_INSTALL_CERT_SH
+}
+
+# A production install has a certificate when this returns, or the run stops here. The
+# preflight has already made sure of a usable Cloudflare file or an installed certificate.
 setup_ssl_certificates() {
-  local ACME_HOME="/home/t8k/.acme.sh"
-  local DOMAIN_CERT_DIR="/home/t8k/etc/letsencrypt/live/${DOMAIN}"
-  local ROOT_SECRETS_FILE="/root/.secrets/acme/cloudflare.ini"
-  local T8K_SECRETS_DIR="/home/t8k/.secrets/acme"
-  local T8K_SECRETS_FILE="${T8K_SECRETS_DIR}/cloudflare.ini"
-  local install_success=false
+  local live_dir="/home/t8k/etc/letsencrypt/live/${DOMAIN}"
 
-  if ! sudo test -f "${ACME_HOME}/acme.sh"; then
-    sudo -i -u t8k curl https://get.acme.sh | sudo -i -u t8k sh
-  fi
-
-  if sudo test -f "${DOMAIN_CERT_DIR}/fullchain.pem"; then
+  if sudo test -f "${live_dir}/fullchain.pem"; then
     echo -e "${GREEN}✅ SSL certificates already installed.${RESET}"
     return 0
   fi
+
+  if ! cloudflare_secrets_usable; then
+    echo -e "${RED}❌ ${CLOUDFLARE_SECRETS_FILE} holds no Cloudflare API token, so no certificate can be issued for ${DOMAIN}.${RESET}"
+    exit 1
+  fi
+
+  install_acme_sh
+  write_cert_hook
 
   if command -v systemctl &>/dev/null; then
     sudo systemctl start nginx 2>/dev/null || true
   fi
 
-  if detect_cloudflare_secrets; then
-    if [[ ! -d "$T8K_SECRETS_DIR" ]]; then
-      sudo -u t8k mkdir -p "$T8K_SECRETS_DIR"
-    fi
-    sudo -u t8k chmod 700 "/home/t8k/.secrets"
-    sudo -u t8k chmod 700 "$T8K_SECRETS_DIR"
-
-    sudo cp "$ROOT_SECRETS_FILE" "$T8K_SECRETS_FILE"
-    sudo chown t8k:t8k "$T8K_SECRETS_FILE"
-    sudo chmod 600 "$T8K_SECRETS_FILE"
-
-    local INSTALL_DOMAINS="-d ${DOMAIN} -d *.${DOMAIN}"
-    # Added --force here
-    local ISSUE_CMD="${ACME_HOME}/acme.sh --issue --force ${INSTALL_DOMAINS} --dns dns_cf --server letsencrypt --dnssleep 30"
-
-    if [[ -n "${CHALLENGE_ALIAS}" ]]; then
-      ISSUE_CMD="${ISSUE_CMD} --challenge-alias ${CHALLENGE_ALIAS}"
-    fi
-
-    sudo -H -u t8k bash -c "
-      export CF_Token=\$(grep 'dns_cloudflare_api_token' '${T8K_SECRETS_FILE}' | cut -d'=' -f2 | xargs)
-      export CF_Account_ID=\$(grep 'dns_cloudflare_account_id' '${T8K_SECRETS_FILE}' | cut -d'=' -f2 | xargs)
-      
-      if [[ -n \"\$CF_Token\" ]] && [[ -n \"\$CF_Account_ID\" ]]; then
-        $ISSUE_CMD
-      fi
-    " || true
-
-    sudo -u t8k mkdir -p "$DOMAIN_CERT_DIR"
-
-    # Added --force here
-    if sudo -H -u t8k "${ACME_HOME}/acme.sh" --install-cert --force ${INSTALL_DOMAINS} \
-      --key-file "${DOMAIN_CERT_DIR}/privkey.pem" \
-      --fullchain-file "${DOMAIN_CERT_DIR}/fullchain.pem" \
-      --reloadcmd "sudo systemctl reload nginx"; then
-      install_success=true
-    fi
-  fi
-
-  if [[ "$install_success" == "false" ]]; then
-    if [[ "${NON_INTERACTIVE}" == true ]]; then
-      echo -e "${RED}❌ SSL generation failed (or secrets missing) and non-interactive mode prevents manual input.${RESET}"
-      exit 1
-    fi
-
-    echo -e "${YELLOW}⚠️ Falling back to manual DNS challenge...${RESET}"
-
-    sudo -u t8k mkdir -p "$DOMAIN_CERT_DIR"
-
-    # Manual Issue (Already had --force, kept it)
-    if sudo -i -u t8k bash -c "${ACME_HOME}/acme.sh --issue --force -d ${DOMAIN} -d *.${DOMAIN} --dns dns_manual --server letsencrypt"; then
-      # Added --force here (THIS WAS THE FAILURE POINT IN YOUR LOGS)
-      if sudo -H -u t8k "${ACME_HOME}/acme.sh" --install-cert --force -d ${DOMAIN} -d *.${DOMAIN} \
-        --key-file "${DOMAIN_CERT_DIR}/privkey.pem" \
-        --fullchain-file "${DOMAIN_CERT_DIR}/fullchain.pem" \
-        --reloadcmd "sudo systemctl reload nginx"; then
-        return 0
-      fi
-    fi
-
-    echo -e "${RED}❌ Failed to issue/install SSL certificates.${RESET}"
+  echo -e "${BLUE}Issuing the certificate for ${DOMAIN} and *.${DOMAIN}...${RESET}"
+  local acme_log status=0
+  acme_log=$(mktemp)
+  issue_certificate 2>&1 | tee "$acme_log" || status=${PIPESTATUS[0]}
+  if [[ $status -ne 0 ]] && [[ $status -ne 2 ]]; then
+    echo -e "${RED}❌ acme.sh could not issue the certificate for ${DOMAIN} (status ${status}). Its last lines:${RESET}"
+    tail -n 15 "$acme_log"
+    rm -f "$acme_log"
     exit 1
   fi
+  rm -f "$acme_log"
+
+  sudo mkdir -p "${CERT_STORE}/${DOMAIN}"
+  sudo chmod 700 "${CERT_STORE}/${DOMAIN}"
+  sudo -u t8k mkdir -p "$live_dir"
+
+  if ! install_certificate; then
+    echo -e "${RED}❌ acme.sh could not install the certificate for ${DOMAIN}.${RESET}"
+    exit 1
+  fi
+  if ! sudo test -f "${live_dir}/fullchain.pem" || ! sudo test -f "${live_dir}/privkey.pem"; then
+    echo -e "${RED}❌ The certificate for ${DOMAIN} was issued, but its files are not in ${live_dir}.${RESET}"
+    exit 1
+  fi
+  echo -e "${GREEN}✅ Certificate for ${DOMAIN} installed; acme.sh renews it.${RESET}"
 }
 
 configure_nginx() {
@@ -1163,7 +1220,6 @@ production_install() {
   check_service_user_tools
   setup_directories
 
-  detect_cloudflare_secrets || true
   setup_ssl_certificates
 
   allocate_ports
@@ -1300,6 +1356,10 @@ preflight_tools() {
   if ! command -v pnpm &>/dev/null; then preflight_fail "pnpm is not installed" "pnpm"; fi
   if ! command -v pm2 &>/dev/null; then preflight_fail "pm2 is not installed" "pm2"; fi
   if ! command -v curl &>/dev/null; then preflight_fail "curl is not installed" "curl"; fi
+  if ! command -v tar &>/dev/null; then preflight_fail "tar is not installed" "tar"; fi
+  if ! command -v openssl &>/dev/null; then
+    preflight_fail "openssl is not installed: acme.sh needs it to make keys" "openssl"
+  fi
   if ! command -v crontab &>/dev/null; then
     preflight_fail "crontab is not installed: acme.sh, which gets and renews the certificate, needs cron" "cron"
   fi

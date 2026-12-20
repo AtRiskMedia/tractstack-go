@@ -325,6 +325,8 @@ func TestPreflightMissingToolsOneByOne(t *testing.T) {
 		"go":      "Go is not installed",
 		"node":    "Node.js is not installed",
 		"curl":    "curl is not installed",
+		"tar":     "tar is not installed",
+		"openssl": "openssl is not installed",
 		"python3": "python3 is not installed",
 		"crontab": "crontab is not installed",
 		"git":     "Git is not installed",
