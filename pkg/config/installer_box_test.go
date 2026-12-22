@@ -107,7 +107,7 @@ func TestSiteBuildScript(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit %d\n%s", code, out)
 	}
-	if calls != "pnpm install --store-dir ../pnpm-store\npnpm build --outDir releases/build-1\n" {
+	if calls != "pnpm install --no-frozen-lockfile --store-dir ../pnpm-store\npnpm build --outDir releases/build-1\n" {
 		t.Errorf("pnpm calls:\n%s", calls)
 	}
 	if link, _ := os.Readlink(filepath.Join(b.dir, "dist")); link != "releases/build-1" {
@@ -267,7 +267,7 @@ func TestSiteBuildPackageUpdate(t *testing.T) {
 
 	b := newSiteBuild(t)
 	_, code, calls := b.run(strings.Replace(script, "\nUPDATE_FRONTEND_PACKAGE=false\n", "\nUPDATE_FRONTEND_PACKAGE=true\n", 1))
-	if code != 0 || calls != "pnpm up astro-tractstack --latest --store-dir ../pnpm-store\npnpm install --store-dir ../pnpm-store\npnpm build --outDir releases/build-1\n" {
+	if code != 0 || calls != "pnpm up astro-tractstack --latest --store-dir ../pnpm-store\npnpm install --no-frozen-lockfile --store-dir ../pnpm-store\npnpm build --outDir releases/build-1\n" {
 		t.Errorf("release value: exit %d, calls:\n%s", code, calls)
 	}
 	b = newSiteBuild(t)
@@ -418,7 +418,7 @@ if [[ "$1" == build ]]; then mkdir -p "$3/server" && echo "export {}" >"$3/serve
 	goDir := h.home + "/sites/abc/src/tractstack-go"
 	front := h.home + "/sites/abc/src/my-tractstack"
 	wantAll(t, "tools", string(tools), "git pull (in "+goDir+")\n", "go build -tags sqlite_fts5 -o "+h.home+"/sites/abc/bin/tractstack-go ./cmd/tractstack-go (in "+goDir+")\n",
-		"pnpm install --store-dir ../pnpm-store (in "+front+")\n")
+		"pnpm install --no-frozen-lockfile --store-dir ../pnpm-store (in "+front+")\n")
 	for _, l := range strings.Split(string(tools), "\n") {
 		if strings.HasPrefix(l, "git ") && strings.Contains(l, "my-tractstack") {
 			t.Errorf("git ran in the frontend folder: %s", l)
@@ -504,7 +504,9 @@ func TestUninstallerHandlesTheSiteUnits(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	out, code := runUninstallerFunctions(t, home, `systemctl() { echo "systemctl $*" >>"$T8K_HOME/systemctl.log"; [[ "$1" != is-enabled ]]; }
+	// No unit is "active": a running build and a server between restarts are not, and
+	// are stopped all the same.
+	out, code := runUninstallerFunctions(t, home, `systemctl() { echo "systemctl $*" >>"$T8K_HOME/systemctl.log"; [[ "$1" != is-enabled && "$1" != is-active ]]; }
 remove_site mysite
 remove_shared_services
 `)
@@ -534,7 +536,7 @@ func TestSiteHasItsOwnPackageStore(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit %d\n%s", code, out)
 	}
-	if got := h.read("home/sites/mysite/src/my-tractstack/pnpm-workspace.yaml"); got != "storeDir: ../pnpm-store\n" {
+	if got := h.read("home/sites/mysite/src/my-tractstack/pnpm-workspace.yaml"); got != "storeDir: ../pnpm-store\nallowBuilds:\n  esbuild: true\n" {
 		t.Errorf("pnpm-workspace.yaml: %q", got)
 	}
 	if !exists(filepath.Join(h.dir, "home/sites/mysite/src/pnpm-store")) {

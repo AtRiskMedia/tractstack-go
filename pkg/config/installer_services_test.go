@@ -244,7 +244,7 @@ func TestSiteUnitsAreBoxed(t *testing.T) {
 			[]string{"BindPaths=", "t8k-go-server", "Restart=on-failure", "pm2"}},
 		{buildUnit, "build", []string{site + "/src/my-tractstack", site + "/src/pnpm-store"},
 			[]string{site + "/src/tractstack-go/internal/presentation/templates"},
-			[]string{"Type=oneshot\n", "ExecStart=/usr/local/lib/t8k/t8k-site-build.sh\n", "Environment=HOME=/tmp\n", "TimeoutStartSec=3600\n",
+			[]string{"Type=oneshot\n", "ExecStart=/usr/local/lib/t8k/t8k-site-build.sh\n", "Environment=HOME=/tmp\n", "Environment=CI=true\n", "TimeoutStartSec=3600\n",
 				"MemoryMax=4G\n", "MemorySwapMax=0\n", "TasksMax=256\n", "CPUQuota=200%\n", "EnvironmentFile=/home/t8k/etc/t8k-build.env\n",
 				"EnvironmentFile=" + site + "/build-request.env\n", "WorkingDirectory=" + site + "/src/my-tractstack\n"},
 			[]string{"t8k-go-server", "Restart=", "astro-tractstack.tgz"}},
@@ -474,7 +474,7 @@ func TestUpgradeReportsScriptsFolder(t *testing.T) {
 	write("lib/t8k-concierge.sh", "old concierge\n")
 	write("sites/beta/src/tractstack-go/pkg/scripts/t8k-new.sh", "new script\n")
 	out = upgradeScriptReport(t, home)
-	wantAll(t, "report", out, "are out of date: t8k-concierge.sh t8k-new.sh\n", "differ from "+beta+"/pkg/scripts\n",
+	wantAll(t, "report", out, "differ from "+beta+"/pkg/scripts: t8k-concierge.sh t8k-new.sh\n", "If it is the newer of the two",
 		"    sudo cp "+beta+"/pkg/scripts/* "+filepath.Join(home, "lib")+"/\n")
 	if got, _ := os.ReadFile(filepath.Join(home, "lib/t8k-concierge.sh")); string(got) != "old concierge\n" {
 		t.Errorf("the upgrade script changed the scripts folder itself")
@@ -534,6 +534,16 @@ func exists(path string) bool {
 // certificate is not touched.
 func TestUninstallSiteEndsItsCertificate(t *testing.T) {
 	home := uninstallHome(t)
+	// acme.sh's own folder for each domain: it holds the domain's key.
+	for _, name := range []string{"mysite.example.com_ecc/mysite.example.com.key", "other.example.com_ecc/other.example.com.key"} {
+		path := filepath.Join(home, "root-acme", name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("KEY\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	out, code := runUninstallerFunctions(t, home, "remove_site mysite\n")
 	if code != 0 {
 		t.Fatalf("remove_site: exit %d\n%s", code, out)
@@ -542,18 +552,20 @@ func TestUninstallSiteEndsItsCertificate(t *testing.T) {
 	if want := "acme.sh --home " + filepath.Join(home, "root-acme") + " --remove -d mysite.example.com\n"; string(calls) != want {
 		t.Errorf("acme.sh calls %q, want %q", calls, want)
 	}
-	for _, gone := range []string{"sites/mysite", "etc-t8k/certs/mysite.example.com"} {
+	for _, gone := range []string{"sites/mysite", "etc-t8k/certs/mysite.example.com", "root-acme/mysite.example.com_ecc"} {
 		if exists(filepath.Join(home, gone)) {
 			t.Errorf("%s is still in place", gone)
 		}
 	}
 	for _, pattern := range []string{"removed/mysite-*/mysite/src", "removed/mysite-*/mysite/certs/fullchain.pem",
-		"removed/mysite-*/certificate/store/mysite.example.com/privkey.pem"} {
+		"removed/mysite-*/certificate/store/mysite.example.com/privkey.pem",
+		"removed/mysite-*/certificate/acme/mysite.example.com_ecc/mysite.example.com.key"} {
 		if m, _ := filepath.Glob(filepath.Join(home, pattern)); len(m) != 1 {
 			t.Errorf("nothing at %s", pattern)
 		}
 	}
-	for _, kept := range []string{"sites/other/certs/fullchain.pem", "etc-t8k/certs/other.example.com/privkey.pem", "root-acme/acme.sh", "sudoers-t8k"} {
+	for _, kept := range []string{"sites/other/certs/fullchain.pem", "etc-t8k/certs/other.example.com/privkey.pem", "root-acme/acme.sh", "sudoers-t8k",
+		"root-acme/other.example.com_ecc/other.example.com.key"} {
 		if !exists(filepath.Join(home, kept)) {
 			t.Errorf("%s was removed with another site", kept)
 		}

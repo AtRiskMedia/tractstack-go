@@ -99,7 +99,9 @@ remove_empty_site_folder() {
     return 0
   fi
   local base="/home/t8k/sites/${SITE_ID}"
-  if [[ -n "$(sudo -n -u t8k find "$base" -mindepth 2 -print -quit 2>/dev/null || echo unknown)" ]]; then
+  # From /: find fails when it is started in a folder the t8k user cannot enter, such
+  # as the installing user's home.
+  if [[ -n "$(cd / && sudo -n -u t8k find "$base" -mindepth 2 -print -quit 2>/dev/null || echo unknown)" ]]; then
     return 0
   fi
   sudo -n -u t8k rmdir "$base/src" "$base/t8k-go-server" "$base/bin" "$base/jobs" "$base/certs" "$base" 2>/dev/null || true
@@ -644,9 +646,10 @@ EOF
   fi
 
   # The site's own package store, beside the frontend folder: no file in node_modules
-  # is shared with another site. pnpm reads the setting from this file.
+  # is shared with another site. pnpm reads the setting from this file. esbuild's build
+  # script is allowed there too: pnpm 12 fails an install that leaves it undecided.
   sudo -u t8k mkdir -p "${src_dir}/pnpm-store"
-  echo "storeDir: ../pnpm-store" | sudo -u t8k tee "${src_dir}/my-tractstack/pnpm-workspace.yaml" >/dev/null
+  printf 'storeDir: ../pnpm-store\nallowBuilds:\n  esbuild: true\n' | sudo -u t8k tee "${src_dir}/my-tractstack/pnpm-workspace.yaml" >/dev/null
 
   # Testing phase: the packed package is copied into the site's folder, written there by
   # the t8k user itself.
@@ -1190,6 +1193,8 @@ EOF
 # The build unit: one run of t8k-site-build.sh for one site. It sees the site's frontend
 # folder and package store, read and write, and the Go templates, read-only. What to
 # build comes from the request file the concierge writes in the site's folder.
+# CI=true: there is no terminal, and without it pnpm stops with a question it cannot ask
+# when it has to make node_modules again (after the package store moved, for one).
 build_unit() {
   cat <<EOF
 [Unit]
@@ -1202,6 +1207,7 @@ WorkingDirectory=/home/t8k/sites/%i/src/my-tractstack
 EnvironmentFile=${BUILD_ENV_FILE}
 EnvironmentFile=/home/t8k/sites/%i/build-request.env
 Environment=HOME=/tmp
+Environment=CI=true
 ExecStart=${SCRIPTS_DIR}/t8k-site-build.sh
 TimeoutStartSec=3600
 $(site_box)
@@ -1657,7 +1663,7 @@ cloudflare_secrets_usable() {
 # The install can get a certificate: root's store already holds one for the domain, or
 # the Cloudflare file is usable.
 preflight_certificate() {
-  if sudo test -f "${CERT_STORE}/${DOMAIN}/fullchain.pem"; then
+  if sudo test -f "${CERT_STORE}/${DOMAIN}/fullchain.pem" && sudo test -f "${CERT_STORE}/${DOMAIN}/privkey.pem"; then
     return 0
   fi
   if cloudflare_secrets_usable; then
@@ -1899,7 +1905,7 @@ check_service_user_tools() {
     echo -e "${RED}❌ The t8k user builds and runs every site and cannot use these:${RESET}"
     printf '  - %s\n' "${missing[@]}"
     echo "Install them where every user can reach them (not inside a home folder), then run the installer again."
-    echo "So far only the t8k user, its .profile and /etc/sudoers.d/t8k-services exist; none of them blocks the next run."
+    echo "So far only the t8k user, its .profile, /home/t8k/etc/t8k-build.env and /etc/sudoers.d/t8k-services exist; none of them blocks the next run."
     exit 1
   fi
 

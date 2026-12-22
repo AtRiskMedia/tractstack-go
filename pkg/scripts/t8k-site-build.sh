@@ -103,7 +103,9 @@ site_build() {
     else
       echo "Testing build: astro-tractstack is left at the version installed"
     fi
-    pnpm install --store-dir "$STORE_DIR"
+    # Not frozen: the build unit sets CI=true, under which pnpm would refuse to bring
+    # the lockfile up to a package.json that was changed (a clone, a hand edit).
+    pnpm install --no-frozen-lockfile --store-dir "$STORE_DIR"
     touch releases/.last-install
   elif [[ package.json -nt releases/.last-install ]] || [[ pnpm-lock.yaml -nt releases/.last-install ]]; then
     echo "package.json or lockfile newer than releases/.last-install; running pnpm install --frozen-lockfile"

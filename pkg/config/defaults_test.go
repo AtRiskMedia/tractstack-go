@@ -293,3 +293,18 @@ func TestDBPoolDefaults(t *testing.T) {
 		t.Fatalf("pool defaults = %d open, %d idle; want 40 and 10", DBMaxOpenConns, DBMaxIdleConns)
 	}
 }
+
+// A value that lets someone in is never written to the log. SETUP_CODE makes the first
+// person who presents it the site's admin.
+func TestSecretKeysAreNotLogged(t *testing.T) {
+	for _, key := range []string{"SETUP_CODE", "PROVISIONING_SECRET", "JWT_SECRET", "TURSO_AUTH_TOKEN", "AES_KEY", "ADMIN_PASSWORD"} {
+		if !isSecretKey(key) {
+			t.Errorf("%s is logged with its value", key)
+		}
+	}
+	for _, key := range []string{"PORT", "BIND_ADDRESS", "SSL_CERT_PATH"} {
+		if isSecretKey(key) {
+			t.Errorf("%s is treated as a secret", key)
+		}
+	}
+}

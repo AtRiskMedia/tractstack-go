@@ -303,9 +303,9 @@ remove_systemd_service() {
 
   for service_name in "tractstack-astro@${site}.service" "tractstack-go@${site}.service" "tractstack-build@${site}.service"; do
     log "Stopping and disabling $service_name"
-    if systemctl is-active --quiet "$service_name" 2>/dev/null; then
-      systemctl stop "$service_name"
-    fi
+    # Stopped whatever state it is in: a build that is running and a server between two
+    # restarts are both "activating", not "active".
+    systemctl stop "$service_name" 2>/dev/null || true
     if systemctl is-enabled --quiet "$service_name" 2>/dev/null; then
       systemctl disable "$service_name"
     fi
@@ -372,6 +372,11 @@ remove_site_certificate() {
   fi
   move_aside "$T8K_HOME/etc/letsencrypt/live/$domain" "$run_dir/certificate/live"
   move_aside "$CERT_STORE/$domain" "$run_dir/certificate/store"
+  # acme.sh keeps the domain's key in its own folder after --remove, and refuses to order
+  # a certificate for the domain again while the key is there: a later install of the
+  # same domain would stop at its certificate.
+  move_aside "$ACME_HOME/${domain}_ecc" "$run_dir/certificate/acme"
+  move_aside "$ACME_HOME/$domain" "$run_dir/certificate/acme"
 }
 
 # Take one site out of service and move its files to REMOVED_DIR/<site>-<time>/.

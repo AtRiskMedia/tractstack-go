@@ -447,6 +447,12 @@ func TestPreflightCertificate(t *testing.T) {
 		{"no file, certificate installed", "", true, 0},
 		{"empty token, certificate installed", "dns_cloudflare_api_token =\n", true, 0},
 	}
+	// A chain without its key is not a certificate the install can use.
+	half := newPreflightHost(t)
+	half.env["EXISTING"] = "/etc/t8k/certs/example.com/fullchain.pem"
+	if out, code, _ := half.run("preflight_production"); code != 1 || !strings.Contains(out, "No certificate is held for example.com") {
+		t.Errorf("chain without key: exit %d, want 1 with the certificate failure\n%s", code, out)
+	}
 	for _, c := range cases {
 		h := newPreflightHost(t)
 		h.env["EXISTING"] = ""
@@ -455,7 +461,7 @@ func TestPreflightCertificate(t *testing.T) {
 			h.env["EXISTING"] = h.env["SECRETS"]
 		}
 		if c.installed {
-			h.env["EXISTING"] += " /etc/t8k/certs/example.com/fullchain.pem"
+			h.env["EXISTING"] += " /etc/t8k/certs/example.com/fullchain.pem /etc/t8k/certs/example.com/privkey.pem"
 		}
 		out, code, _ := h.run("preflight_production")
 		if code != c.code {
@@ -1013,7 +1019,9 @@ func TestInstallerRemovesItsEmptySiteFolder(t *testing.T) {
 	wantAll(t, "setup_directories", installerFunctions(t, "setup_directories"), `sudo -u t8k chmod 700 "/home/t8k/sites/${SITE_ID}/certs"`+"\n")
 	// Every folder setup_directories makes in the site is one the exit handler removes.
 	wantAll(t, "remove_empty_site_folder", installerFunctions(t, "remove_empty_site_folder"),
-		`rmdir "$base/src" "$base/t8k-go-server" "$base/bin" "$base/jobs" "$base/certs" "$base"`)
+		`rmdir "$base/src" "$base/t8k-go-server" "$base/bin" "$base/jobs" "$base/certs" "$base"`,
+		// From /: find fails when started in a folder the t8k user cannot enter.
+		`$(cd / && sudo -n -u t8k find "$base" -mindepth 2 -print -quit`)
 }
 
 // The scripts folder, with the uninstaller in it, is filled straight after the

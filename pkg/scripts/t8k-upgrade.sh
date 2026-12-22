@@ -83,9 +83,9 @@ report_scripts_folder() {
   if [[ ${#differing[@]} -eq 0 ]]; then
     echo "Scripts in $T8K_SCRIPTS_DIR: the same as $newest_dir"
   else
-    echo "Scripts in $T8K_SCRIPTS_DIR are out of date: ${differing[*]}"
-    echo "  differ from $newest_dir"
-    echo "  To refresh them, as a user with sudo:"
+    echo "Scripts in $T8K_SCRIPTS_DIR differ from $newest_dir: ${differing[*]}"
+    echo "  That checkout is as of the site's last build. If it is the newer of the two, refresh"
+    echo "  the scripts, as a user with sudo (if the scripts are the newer, build the site instead):"
     echo "    sudo cp $newest_dir/* $T8K_SCRIPTS_DIR/"
   fi
   echo

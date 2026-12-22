@@ -379,6 +379,13 @@ process_rebuild_frontend() {
     rm -f "$csv_file"
     return 1
   fi
+  # The id becomes a file name in the site's jobs folder. Every site's Go server can
+  # write a trigger, so it is checked before it is used in a path.
+  if [[ ! "$job_id" =~ ^[A-Za-z0-9_-]+$ ]]; then
+    log_error "rebuild-frontend: job id is not a plain name"
+    rm -f "$csv_file"
+    return 1
+  fi
 
   if ! determine_build_paths "$CSV_SITE"; then
     return 1

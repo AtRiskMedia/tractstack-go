@@ -414,6 +414,28 @@ func TestConciergeRebuildUsesInstallJobsDir(t *testing.T) {
 	}
 }
 
+// A job id is a file name in the site's jobs folder: one that is not a plain name is
+// refused before it reaches a path, and its trigger is removed.
+func TestConciergeRefusesAJobIDThatIsAPath(t *testing.T) {
+	h := newConciergeHost(t)
+	h.rebuildInstall("sites/abc")
+	h.write("sites/abc/t8k-go-server/config/default/.keep", "")
+	h.write("state/build-X.csv", "site=abc,command=rebuild-frontend,job=../../../planted\n")
+
+	out, code := h.run(`main`)
+	if code != 1 || !strings.Contains(out, "job id is not a plain name") {
+		t.Fatalf("exit %d, want 1 with the refusal\n%s", code, out)
+	}
+	if h.exists("state/build-X.csv") {
+		t.Error("the refused trigger was left behind")
+	}
+	for _, planted := range []string{"planted.json", "planted.log", "sites/planted.json", "sites/planted.log", "sites/abc/planted.log"} {
+		if h.exists(planted) {
+			t.Errorf("%s was written outside the jobs folder", planted)
+		}
+	}
+}
+
 // A trigger naming no site is refused and left behind, and the site's trigger after it
 // still runs.
 func TestConciergeTriggerWithoutSite(t *testing.T) {
