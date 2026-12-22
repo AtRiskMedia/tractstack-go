@@ -1864,8 +1864,9 @@ prepare_failed() {
 # leaves alone every tool the server already has in a new enough version: Debian's
 # packages for what Debian carries, Go REQUIRED_GO_VERSION from go.dev into
 # /usr/local/go, Node.js from NodeSource's packages, pnpm with npm. It says what it
-# will install and asks first, unless --non-interactive. The preflight that follows is
-# still the judge of whether the server is ready. On any other system this does
+# will install and installs only after a yes typed at the terminal; with
+# --non-interactive it installs nothing. The preflight that follows is still the judge
+# of whether the server is ready. On any other system this does
 # nothing, and the preflight reports what is missing.
 prepare_debian_server() {
   local os_id="" os_version=""
@@ -1934,13 +1935,16 @@ prepare_debian_server() {
     echo "  - pnpm, the latest release, with npm install -g"
   fi
 
-  if [[ "${NON_INTERACTIVE}" != true ]]; then
-    local answer=""
-    answer=$(ask_at_terminal "Install these now? [y/N]: ")
-    if [[ ! "$answer" =~ ^[Yy]([Ee][Ss])?$ ]]; then
-      echo "Nothing was installed."
-      return 0
-    fi
+  # Nothing is ever installed without a yes typed at the terminal.
+  if [[ "${NON_INTERACTIVE}" == true ]]; then
+    echo "With --non-interactive the installer installs none of it. Run it without --non-interactive to be asked, or install it yourself."
+    return 0
+  fi
+  local answer=""
+  answer=$(ask_at_terminal "Install these now? [y/N]: ")
+  if [[ ! "$answer" =~ ^[Yy]([Ee][Ss])?$ ]]; then
+    echo "Nothing was installed."
+    return 0
   fi
 
   if [[ "$need_go" == true && "$arch" != "amd64" && "$arch" != "arm64" ]]; then

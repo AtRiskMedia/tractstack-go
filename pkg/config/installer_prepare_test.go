@@ -51,8 +51,7 @@ func TestPrepareCleanDebian13(t *testing.T) {
 	work := filepath.Join(h.dir, "work")
 	h.env["MISSING"] = everyTool
 	h.env["NGINX"] = filepath.Join(h.dir, "no-nginx")
-	h.env["NON_INTERACTIVE"] = "true"
-	out, code, calls := h.prepare("none", `echo "prepared=$PREPARED_SERVER"`)
+	out, code, calls := h.prepare("y", `echo "prepared=$PREPARED_SERVER"`)
 	if code != 0 {
 		t.Fatalf("exit %d\n%s", code, out)
 	}
@@ -76,7 +75,7 @@ func TestPrepareCleanDebian13(t *testing.T) {
 	}
 
 	h.env["ARCH"] = "arm64"
-	_, _, calls = h.prepare("none", "")
+	_, _, calls = h.prepare("y", "")
 	wantAll(t, "arm64 calls", calls, "https://go.dev/dl/go"+goVersion+".linux-arm64.tar.gz\n")
 }
 
@@ -98,7 +97,6 @@ func TestPrepareLeavesAReadyOrForeignServerAlone(t *testing.T) {
 		h := newPreflightHost(t)
 		h.write("os-release", release, 0o644)
 		h.env["MISSING"] = everyTool
-		h.env["NON_INTERACTIVE"] = "true"
 		out, code, calls := h.prepare("none", "")
 		if code != 0 || calls != "" || strings.Contains(out, "install") {
 			t.Errorf("%s: exit %d, calls %q\n%s", name, code, calls, out)
@@ -128,11 +126,10 @@ func TestPrepareInstallsOnlyWhatIsMissing(t *testing.T) {
 	}
 	for _, c := range cases {
 		h := newPreflightHost(t)
-		h.env["NON_INTERACTIVE"] = "true"
 		for k, v := range c.env {
 			h.env[k] = v
 		}
-		out, code, calls := h.prepare("none", "")
+		out, code, calls := h.prepare("y", "")
 		if code != 0 {
 			t.Errorf("%s: exit %d\n%s", c.name, code, out)
 		}
@@ -172,6 +169,22 @@ func TestPrepareAsksFirst(t *testing.T) {
 	wantAll(t, "after no", out, "pnpm is not installed", "Nothing was created or changed on this host.")
 }
 
+// With --non-interactive nobody can be asked, so nothing is installed: the installer
+// lists what is missing, and the preflight then stops the run with nothing changed.
+func TestPrepareNeverInstallsUnasked(t *testing.T) {
+	h := newPreflightHost(t)
+	h.env["MISSING"] = everyTool
+	h.env["NGINX"] = filepath.Join(h.dir, "no-nginx")
+	h.env["NON_INTERACTIVE"] = "true"
+	out, code, calls := h.prepare("none", `echo "prepared=$PREPARED_SERVER"`+"\npreflight_production\n")
+	if code != 1 {
+		t.Fatalf("exit %d\n%s", code, out)
+	}
+	wantNone(t, "calls", calls, "apt-get", "curl", "npm", "tar", "nodesource", "sudo bash", "rm -rf")
+	wantAll(t, "output", out, "Debian packages: git curl", "With --non-interactive the installer installs none of it.",
+		"prepared=false\n", "Go is not installed", "pnpm is not installed", "Nothing was created or changed on this host.")
+}
+
 // A step that fails stops the run there, says which step, and installs nothing after it.
 func TestPrepareStopsAtAFailedStep(t *testing.T) {
 	cases := []struct {
@@ -192,9 +205,8 @@ func TestPrepareStopsAtAFailedStep(t *testing.T) {
 		h := newPreflightHost(t)
 		h.env["MISSING"] = everyTool
 		h.env["NGINX"] = filepath.Join(h.dir, "no-nginx")
-		h.env["NON_INTERACTIVE"] = "true"
 		h.env["FAIL"], h.env["DOWNLOADS"], h.env["ARCH"] = c.fail, c.downloads, c.arch
-		out, code, calls := h.prepare("none", "echo WENT ON\n")
+		out, code, calls := h.prepare("y", "echo WENT ON\n")
 		if code != 1 || strings.Contains(out, "WENT ON") {
 			t.Errorf("%s: exit %d\n%s", c.name, code, out)
 		}
@@ -208,9 +220,8 @@ func TestPrepareStopsAtAFailedStep(t *testing.T) {
 func TestPreflightAfterPreparationSaysWhatStays(t *testing.T) {
 	h := newPreflightHost(t)
 	h.env["MISSING"] = "pnpm"
-	h.env["NON_INTERACTIVE"] = "true"
 	// The stand-in for command still reports pnpm missing after the stand-in install.
-	out, code, _ := h.prepare("none", "preflight_production\n")
+	out, code, _ := h.prepare("y", "preflight_production\n")
 	if code != 1 {
 		t.Fatalf("exit %d\n%s", code, out)
 	}
