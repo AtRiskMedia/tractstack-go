@@ -51,6 +51,12 @@ REQUIRED_NODE_VERSION="22.23.4"
 # The systemd version each site's box needs (PrivatePIDs=).
 REQUIRED_SYSTEMD_VERSION=257
 
+# The Node.js line a server without a usable Node.js gets, from NodeSource's packages.
+# The Docker image installs the same line.
+NODE_INSTALL_LINE="26"
+# True once prepare_debian_server has installed something on this server.
+PREPARED_SERVER=false
+
 OS_RELEASE_FILE="/etc/os-release"
 NGINX_BINARY="/usr/sbin/nginx"
 CLOUDFLARE_SECRETS_FILE="/root/.secrets/acme/cloudflare.ini"
@@ -1392,6 +1398,7 @@ production_install() {
   echo -e "Type: ${WHITE}${INSTALL_TYPE}${RESET}, Domain: ${WHITE}${DOMAIN}${RESET}"
   echo -e "Site ID: ${WHITE}${SITE_ID}${RESET}"
 
+  prepare_debian_server
   preflight_production
 
   create_t8k_user
@@ -1838,6 +1845,148 @@ preflight_probe() {
   exec {probe_fd}<&-
 }
 
+# Ask one question at the terminal (the installer's own input may be a pipe) and print
+# the answer; no terminal is no answer.
+ask_at_terminal() {
+  local line=""
+  read -r -p "$1" line </dev/tty || true
+  echo "$line"
+}
+
+prepare_failed() {
+  echo -e "${RED}❌ Preparing this server stopped: $1${RESET}"
+  echo "What was installed before that stays. No site was created. Fix the cause and run the installer again."
+  exit 1
+}
+
+# A clean Debian 13 has none of the tools a production install needs, and its own Go
+# and Node.js packages are too old. This installs what is missing, system-wide, and
+# leaves alone every tool the server already has in a new enough version: Debian's
+# packages for what Debian carries, Go REQUIRED_GO_VERSION from go.dev into
+# /usr/local/go, Node.js from NodeSource's packages, pnpm with npm. It says what it
+# will install and asks first, unless --non-interactive. The preflight that follows is
+# still the judge of whether the server is ready. On any other system this does
+# nothing, and the preflight reports what is missing.
+prepare_debian_server() {
+  local os_id="" os_version=""
+  if [[ -f "$OS_RELEASE_FILE" ]]; then
+    os_id=$(. "$OS_RELEASE_FILE" && echo "${ID:-}") || true
+    os_version=$(. "$OS_RELEASE_FILE" && echo "${VERSION_ID:-}") || true
+  fi
+  if [[ "$os_id" != "debian" || "${os_version%%.*}" != "13" ]]; then
+    return 0
+  fi
+
+  local packages=() need_go=false need_node=false need_pnpm=false version
+  command -v git &>/dev/null || packages+=(git)
+  command -v curl &>/dev/null || packages+=(curl ca-certificates)
+  command -v tar &>/dev/null || packages+=(tar)
+  command -v openssl &>/dev/null || packages+=(openssl)
+  command -v crontab &>/dev/null || packages+=(cron)
+  if ! command -v cc &>/dev/null && ! command -v gcc &>/dev/null; then
+    packages+=(build-essential)
+  fi
+  if ! command -v python3 &>/dev/null; then
+    packages+=(python3 python3-bs4)
+  elif ! python3 -c "import bs4" &>/dev/null; then
+    packages+=(python3-bs4)
+  fi
+  [[ -x "$NGINX_BINARY" ]] || packages+=(nginx)
+
+  if ! command -v go &>/dev/null; then
+    need_go=true
+  else
+    version=$(installed_go_version)
+    if [[ -z "$version" ]] || ! version_at_least "$version" "$REQUIRED_GO_VERSION"; then
+      need_go=true
+    fi
+  fi
+  if ! command -v node &>/dev/null; then
+    need_node=true
+  else
+    version=$(installed_node_version)
+    if [[ -z "$version" ]] || ! version_at_least "$version" "$REQUIRED_NODE_VERSION"; then
+      need_node=true
+    fi
+  fi
+  command -v pnpm &>/dev/null || need_pnpm=true
+
+  if [[ ${#packages[@]} -eq 0 && "$need_go" == false && "$need_node" == false && "$need_pnpm" == false ]]; then
+    return 0
+  fi
+
+  local arch=""
+  if [[ "$need_go" == true ]]; then
+    arch=$(dpkg --print-architecture 2>/dev/null || true)
+  fi
+
+  echo -e "${BLUE}This server lacks some of what a production install needs. The installer can install it:${RESET}"
+  if [[ ${#packages[@]} -gt 0 ]]; then
+    echo "  - Debian packages: ${packages[*]}"
+  fi
+  if [[ "$need_go" == true ]]; then
+    echo "  - Go ${REQUIRED_GO_VERSION}, from https://go.dev/dl/, into /usr/local/go (replacing a Go that is there), with go and gofmt linked in /usr/local/bin"
+  fi
+  if [[ "$need_node" == true ]]; then
+    echo "  - Node.js ${NODE_INSTALL_LINE}, from NodeSource's packages (deb.nodesource.com, added to this server's package sources)"
+  fi
+  if [[ "$need_pnpm" == true ]]; then
+    echo "  - pnpm, the latest release, with npm install -g"
+  fi
+
+  if [[ "${NON_INTERACTIVE}" != true ]]; then
+    local answer=""
+    answer=$(ask_at_terminal "Install these now? [y/N]: ")
+    if [[ ! "$answer" =~ ^[Yy]([Ee][Ss])?$ ]]; then
+      echo "Nothing was installed."
+      return 0
+    fi
+  fi
+
+  if [[ "$need_go" == true && "$arch" != "amd64" && "$arch" != "arm64" ]]; then
+    prepare_failed "this installer knows no Go download for the architecture '${arch:-unknown}'. Install Go ${REQUIRED_GO_VERSION} or newer by hand"
+  fi
+
+  PREPARED_SERVER=true
+  local work
+  work=$(mktemp -d)
+
+  if [[ ${#packages[@]} -gt 0 ]]; then
+    echo -e "${BLUE}Installing Debian packages...${RESET}"
+    sudo apt-get update || prepare_failed "apt-get update failed"
+    sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y "${packages[@]}" ||
+      prepare_failed "apt-get could not install: ${packages[*]}"
+  fi
+
+  if [[ "$need_go" == true ]]; then
+    echo -e "${BLUE}Installing Go ${REQUIRED_GO_VERSION}...${RESET}"
+    curl -fsSL -o "$work/go.tar.gz" "https://go.dev/dl/go${REQUIRED_GO_VERSION}.linux-${arch}.tar.gz" ||
+      prepare_failed "Go ${REQUIRED_GO_VERSION} could not be downloaded from go.dev"
+    # go.dev: never unpack over an existing /usr/local/go.
+    sudo rm -rf /usr/local/go || prepare_failed "the Go in /usr/local/go could not be removed"
+    sudo tar -C /usr/local -xzf "$work/go.tar.gz" || prepare_failed "Go could not be unpacked into /usr/local"
+    sudo ln -sf /usr/local/go/bin/go /usr/local/go/bin/gofmt /usr/local/bin/ ||
+      prepare_failed "go could not be linked into /usr/local/bin"
+  fi
+
+  if [[ "$need_node" == true ]]; then
+    echo -e "${BLUE}Installing Node.js ${NODE_INSTALL_LINE}...${RESET}"
+    curl -fsSL -o "$work/nodesource.sh" "https://deb.nodesource.com/setup_${NODE_INSTALL_LINE}.x" ||
+      prepare_failed "NodeSource's set-up script could not be downloaded"
+    sudo bash "$work/nodesource.sh" || prepare_failed "NodeSource's set-up script failed"
+    sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y nodejs || prepare_failed "apt-get could not install nodejs"
+  fi
+
+  if [[ "$need_pnpm" == true ]]; then
+    echo -e "${BLUE}Installing pnpm...${RESET}"
+    sudo npm install -g pnpm@latest || prepare_failed "npm could not install pnpm"
+  fi
+
+  rm -rf "$work"
+  hash -r
+  echo -e "${GREEN}✅ The missing tools are installed.${RESET}"
+}
+
 preflight_production() {
   echo -e "${BLUE}Checking this host before anything is changed...${RESET}"
   PREFLIGHT_FAILURES=()
@@ -1878,7 +2027,11 @@ preflight_production() {
         show_install_instructions "${PREFLIGHT_HINTS[$i]}"
       fi
     done
-    echo "Nothing was created or changed on this host."
+    if [[ "${PREPARED_SERVER:-false}" == true ]]; then
+      echo "No site was created. What the installer installed to prepare this server stays."
+    else
+      echo "Nothing was created or changed on this host."
+    fi
     exit 1
   fi
 

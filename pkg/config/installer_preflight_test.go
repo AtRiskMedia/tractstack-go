@@ -157,7 +157,7 @@ func newPreflightHost(t *testing.T) *preflightHost {
 	t.Helper()
 	dir := t.TempDir()
 	h := &preflightHost{t: t, dir: dir, env: map[string]string{}}
-	h.write("os-release", "PRETTY_NAME=\"Debian GNU/Linux 13 (trixie)\"\nID=debian\n", 0o644)
+	h.write("os-release", "PRETTY_NAME=\"Debian GNU/Linux 13 (trixie)\"\nVERSION_ID=\"13\"\nID=debian\n", 0o644)
 	h.write("cloudflare.ini", "dns_cloudflare_api_token = abc123\n", 0o600)
 	h.write("nginx", "#!/bin/sh\n", 0o755)
 	h.write("calls", "", 0o644)

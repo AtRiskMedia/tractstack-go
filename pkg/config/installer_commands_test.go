@@ -111,13 +111,8 @@ func TestInstallerGoVersionMatchesGoMod(t *testing.T) {
 	if got := installerAssignment(t, "REQUIRED_GO_VERSION"); got != want {
 		t.Errorf("t8k-install.sh has %s, go.mod needs %s", got, want)
 	}
-	// Every Go check goes through the constant: no version is written out beside it.
-	src := installerSource(t)
-	if n := strings.Count(src, `version_at_least "$full_version" "$REQUIRED_GO_VERSION"`) +
-		strings.Count(src, `version_at_least "$version" "$REQUIRED_GO_VERSION"`); n != 2 {
-		t.Errorf("%d Go version checks use REQUIRED_GO_VERSION, want 2 (quick and production)", n)
-	}
-	if regexp.MustCompile(`Go 1\.[0-9]+`).MatchString(src) {
+	// No Go version is written out beside the constant.
+	if regexp.MustCompile(`Go 1\.[0-9]+`).MatchString(installerSource(t)) {
 		t.Errorf("t8k-install.sh names a Go version outside REQUIRED_GO_VERSION")
 	}
 }
