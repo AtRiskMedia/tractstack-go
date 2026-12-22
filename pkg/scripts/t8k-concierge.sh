@@ -558,8 +558,11 @@ main() {
   start_heartbeat
 
   # Process build-*.csv files in name order (chronological for ULIDs), then look again:
-  # a trigger written while a build was running is picked up by this same run. A file
-  # is handled once per run, so one that fails and stays behind cannot loop.
+  # a trigger written while a build was running is picked up by this same run. A
+  # trigger that fails is deleted: left behind, it would run again before every later
+  # build of any site. The failure is in the journal (and, for a rebuild, in the site's
+  # job record); to try again, queue the build again. A file is also handled once per
+  # run, so one that cannot be deleted cannot loop.
   declare -A handled=()
   local processed=0
   local failed=0
@@ -586,6 +589,11 @@ main() {
       else
         failed=$((failed + 1))
         log_error "Failed to process: $file"
+        if rm -f "$file"; then
+          log "Deleted the failed trigger: $file"
+        else
+          log_error "Could not delete the failed trigger: $file"
+        fi
       fi
     done
   done

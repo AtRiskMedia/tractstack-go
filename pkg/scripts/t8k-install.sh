@@ -783,8 +783,11 @@ create_t8k_user() {
 
   local sysctl_path=$(which systemctl)
 
+  # Each right names one unit of one site. The arguments are regular expressions (sudo
+  # 1.9.10 and later), because a sudoers wildcard also matches spaces and would let more
+  # unit names follow the first.
   sudo bash -c "cat > /etc/sudoers.d/t8k-services << EOF
-t8k ALL=(root) NOPASSWD: ${sysctl_path} restart tractstack-go*, ${sysctl_path} reload tractstack-go*, ${sysctl_path} reload nginx, ${sysctl_path} restart tractstack-astro@*, ${sysctl_path} start tractstack-build@*
+t8k ALL=(root) NOPASSWD: ${sysctl_path} ^restart tractstack-go@[A-Za-z0-9_-]+(\.service)?\$, ${sysctl_path} ^reload tractstack-go@[A-Za-z0-9_-]+(\.service)?\$, ${sysctl_path} reload nginx, ${sysctl_path} ^restart tractstack-astro@[A-Za-z0-9_-]+(\.service)?\$, ${sysctl_path} ^start tractstack-build@[A-Za-z0-9_-]+(\.service)?\$
 EOF"
   sudo chmod 440 /etc/sudoers.d/t8k-services
 

@@ -227,9 +227,9 @@ main
 	}
 }
 
-// A trigger that fails and stays behind is tried once per run, and later triggers
-// still run.
-func TestConciergeRescanSkipsFailed(t *testing.T) {
+// A trigger that fails is tried once and deleted, so it cannot run again before a later
+// build, and later triggers still run.
+func TestConciergeDeletesFailedTrigger(t *testing.T) {
 	h := newConciergeHost(t)
 	h.write("state/build-A.csv", "site=abc,command=build\n")
 	h.write("state/build-B.csv", "site=abc,command=build\n")
@@ -250,8 +250,34 @@ main
 	if string(b) != "ran build-A.csv\nran build-B.csv\n" {
 		t.Fatalf("processed %q, want A once and B once\n%s", b, out)
 	}
-	if !h.exists("state/build-A.csv") {
-		t.Fatal("the failed trigger was removed")
+	if h.exists("state/build-A.csv") {
+		t.Fatal("the failed trigger was left behind")
+	}
+	if !strings.Contains(out, "Deleted the failed trigger: "+filepath.Join(h.home, "state/build-A.csv")) {
+		t.Fatalf("the deletion is not in the log:\n%s", out)
+	}
+
+	// The next run finds nothing to do: the failed build is not repeated.
+	out, code = h.run(`
+process_build_command() { echo "ran $(basename "$1")" >>"$T8K_HOME/ran.log"; return 1; }
+main
+`)
+	b, _ = os.ReadFile(filepath.Join(h.home, "ran.log"))
+	if code != 0 || string(b) != "ran build-A.csv\nran build-B.csv\n" || !strings.Contains(out, "No build files found") {
+		t.Fatalf("second run: exit %d, ran %q\n%s", code, b, out)
+	}
+}
+
+// A real build that fails (here: the site's folder is missing) leaves no trigger behind.
+func TestConciergeFailedBuildLeavesNoTrigger(t *testing.T) {
+	h := newConciergeHost(t)
+	h.write("state/build-A.csv", "site=nosuch,command=build\n")
+	out, code := h.run(`main`)
+	if code != 1 || !strings.Contains(out, "Processed: 0, Failed: 1") {
+		t.Fatalf("exit %d\n%s", code, out)
+	}
+	if h.exists("state/build-A.csv") {
+		t.Fatalf("the failed trigger was left behind\n%s", out)
 	}
 }
 
@@ -436,7 +462,7 @@ func TestConciergeRefusesAJobIDThatIsAPath(t *testing.T) {
 	}
 }
 
-// A trigger naming no site is refused and left behind, and the site's trigger after it
+// A trigger naming no site is refused and deleted, and the site's trigger after it
 // still runs.
 func TestConciergeTriggerWithoutSite(t *testing.T) {
 	h := newConciergeHost(t)
@@ -456,8 +482,8 @@ func TestConciergeTriggerWithoutSite(t *testing.T) {
 	if h.exists("state/build-JOB2.csv") {
 		t.Fatal("the site's trigger was not removed")
 	}
-	if !h.exists("state/build-JOB1.csv") {
-		t.Fatal("the trigger naming no site was removed")
+	if h.exists("state/build-JOB1.csv") {
+		t.Fatal("the trigger naming no site was left behind")
 	}
 	if !strings.Contains(out, "The trigger names no site") || !strings.Contains(out, "Processed: 1, Failed: 1") {
 		t.Fatalf("output:\n%s", out)

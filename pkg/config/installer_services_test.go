@@ -289,10 +289,6 @@ func TestSiteUnitsAreBoxed(t *testing.T) {
 		t.Errorf("testing build unit sees read-only %v", got)
 	}
 
-	// The t8k user may restart a site's servers and start a site's build.
-	wantAll(t, "sudo rights", installerFunctions(t, "create_t8k_user"), "${sysctl_path} restart tractstack-astro@*",
-		"${sysctl_path} start tractstack-build@*", "${sysctl_path} restart tractstack-go*")
-
 	// Where the host has it, systemd reads the units without a complaint about a key or
 	// a section. (It also reports files and users this machine lacks; those lines are
 	// not about the unit text.)
@@ -674,5 +670,93 @@ func TestUninstallAllAsksBeforeRootCleanup(t *testing.T) {
 	// remove_all ends by offering the cleanup.
 	if body := string(src); !strings.Contains(body[strings.Index(body, "remove_all() {"):strings.Index(body, "ask_yes() {")], "\n  offer_root_cleanup\n}") {
 		t.Errorf("remove_all does not end by offering the cleanup")
+	}
+}
+
+// The t8k user may restart a site's two servers, start a site's build and reload nginx,
+// and nothing else: each right names one unit of one site. (A sudoers wildcard also
+// matches spaces, so "restart tractstack-go*" allowed any further unit names after the
+// first.) The function is run with stand-ins and the file it writes is read back.
+func TestServiceUserSudoRightsNameOneUnit(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "t8k-services")
+	script := `BLUE= GREEN= YELLOW= RESET= NON_INTERACTIVE=true PACKAGE_MANAGER=apt
+which() { echo /usr/bin/systemctl; }
+id() { if [[ "$1" == -nG ]]; then echo "www-data t8k"; fi; }
+sudo() { if [[ "$1" == bash ]]; then bash -c "${3//\/etc\/sudoers.d\/t8k-services/$SUDOERS_OUT}"; fi; }
+` + installerFunctions(t, "create_t8k_user") + "create_t8k_user\n"
+	if out, code := runBashScript(t, dir, "user.sh", script, []string{"SUDOERS_OUT=" + file}); code != 0 {
+		t.Fatalf("create_t8k_user exited %d:\n%s", code, out)
+	}
+	raw, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const head = "t8k ALL=(root) NOPASSWD: "
+	line := strings.TrimSuffix(string(raw), "\n")
+	if !strings.HasPrefix(line, head) || strings.Contains(line, "\n") {
+		t.Fatalf("sudoers file:\n%s", raw)
+	}
+
+	// sudo joins the arguments with one space and matches the whole string: against the
+	// regular expression when the rule's arguments start with ^, else literally (no rule
+	// here may hold a wildcard).
+	type rule struct {
+		exact   string
+		pattern *regexp.Regexp
+	}
+	var rules []rule
+	for _, command := range strings.Split(strings.TrimPrefix(line, head), ", ") {
+		args, ok := strings.CutPrefix(command, "/usr/bin/systemctl ")
+		if !ok {
+			t.Fatalf("a right for something other than systemctl: %q", command)
+		}
+		switch {
+		case strings.HasPrefix(args, "^"):
+			if !strings.HasSuffix(args, "$") {
+				t.Fatalf("a pattern without its end anchor: %q", args)
+			}
+			rules = append(rules, rule{pattern: regexp.MustCompile(args)})
+		case strings.ContainsAny(args, "*?[]\\"):
+			t.Fatalf("a wildcard in a right: %q", args)
+		default:
+			rules = append(rules, rule{exact: args})
+		}
+	}
+	allowed := func(args string) bool {
+		for _, r := range rules {
+			if (r.pattern != nil && r.pattern.MatchString(args)) || (r.pattern == nil && r.exact == args) {
+				return true
+			}
+		}
+		return false
+	}
+
+	for _, args := range []string{
+		"restart tractstack-go@mysite", "restart tractstack-astro@mysite", "start tractstack-build@mysite",
+		"restart tractstack-go@a-site_2.service", "reload tractstack-go@mysite", "reload nginx",
+	} {
+		if !allowed(args) {
+			t.Errorf("systemctl %s is not allowed", args)
+		}
+	}
+	for _, args := range []string{
+		"restart tractstack-go@mysite nginx", "restart tractstack-astro@mysite ssh", "start tractstack-build@mysite cron",
+		"restart tractstack-go@mysite --host=other", "restart tractstack-go", "restart tractstack-go@", "restart tractstack-go-evil",
+		"restart nginx", "start tractstack-go@mysite", "stop tractstack-go@mysite", "restart tractstack-build@mysite",
+		"start tractstack-build@mysite.timer", "reload nginx ssh", "restart tractstack-astro@../x", "--now restart tractstack-go@mysite",
+	} {
+		if allowed(args) {
+			t.Errorf("systemctl %s is allowed", args)
+		}
+	}
+
+	// Where the host has it, visudo reads the file without a complaint.
+	if _, err := exec.LookPath("visudo"); err != nil {
+		t.Log("visudo not available; the sudoers file was not parsed by sudo")
+		return
+	}
+	if out, err := exec.Command("visudo", "-cf", file).CombinedOutput(); err != nil {
+		t.Errorf("visudo: %v\n%s", err, out)
 	}
 }
