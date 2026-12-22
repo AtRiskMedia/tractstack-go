@@ -1905,7 +1905,8 @@ prepare_failed() {
 # will install and installs only after a yes typed at the terminal; with
 # --non-interactive it installs nothing. The preflight that follows is still the judge
 # of whether the server is ready. On any other system this does
-# nothing, and the preflight reports what is missing.
+# nothing, and the preflight reports what is missing. A quick install is prepared the
+# same way, without openssl, cron and nginx; its own check of the tools follows.
 prepare_debian_server() {
   local os_id="" os_version=""
   if [[ -f "$OS_RELEASE_FILE" ]]; then
@@ -1916,22 +1917,14 @@ prepare_debian_server() {
     return 0
   fi
 
-  local packages=() need_go=false need_node=false need_pnpm=false version
-  command -v git &>/dev/null || packages+=(git)
-  command -v curl &>/dev/null || packages+=(curl ca-certificates)
-  command -v tar &>/dev/null || packages+=(tar)
-  command -v openssl &>/dev/null || packages+=(openssl)
-  command -v crontab &>/dev/null || packages+=(cron)
-  if ! command -v cc &>/dev/null && ! command -v gcc &>/dev/null; then
-    packages+=(build-essential)
+  # A quick install serves nothing to the outside and gets no certificate: it needs no
+  # openssl, cron or nginx.
+  local quick=false
+  if [[ "${INSTALL_TYPE:-}" == "quick" ]]; then
+    quick=true
   fi
-  if ! command -v python3 &>/dev/null; then
-    packages+=(python3 python3-bs4)
-  elif ! python3 -c "import bs4" &>/dev/null; then
-    packages+=(python3-bs4)
-  fi
-  [[ -x "$NGINX_BINARY" ]] || packages+=(nginx)
 
+  local packages=() need_go=false need_node=false need_pnpm=false version
   if ! command -v go &>/dev/null; then
     need_go=true
   else
@@ -1950,6 +1943,29 @@ prepare_debian_server() {
   fi
   command -v pnpm &>/dev/null || need_pnpm=true
 
+  # A production install needs curl and tar itself. A quick install does not: there
+  # they are installed only to fetch and unpack Go or Node.js.
+  command -v git &>/dev/null || packages+=(git)
+  if [[ "$quick" == false || "$need_go" == true || "$need_node" == true ]]; then
+    command -v curl &>/dev/null || packages+=(curl ca-certificates)
+    command -v tar &>/dev/null || packages+=(tar)
+  fi
+  if [[ "$quick" == false ]]; then
+    command -v openssl &>/dev/null || packages+=(openssl)
+    command -v crontab &>/dev/null || packages+=(cron)
+  fi
+  if ! command -v cc &>/dev/null && ! command -v gcc &>/dev/null; then
+    packages+=(build-essential)
+  fi
+  if ! command -v python3 &>/dev/null; then
+    packages+=(python3 python3-bs4)
+  elif ! python3 -c "import bs4" &>/dev/null; then
+    packages+=(python3-bs4)
+  fi
+  if [[ "$quick" == false ]]; then
+    [[ -x "$NGINX_BINARY" ]] || packages+=(nginx)
+  fi
+
   if [[ ${#packages[@]} -eq 0 && "$need_go" == false && "$need_node" == false && "$need_pnpm" == false ]]; then
     return 0
   fi
@@ -1959,7 +1975,7 @@ prepare_debian_server() {
     arch=$(dpkg --print-architecture 2>/dev/null || true)
   fi
 
-  echo -e "${BLUE}This server lacks some of what a production install needs. The installer can install it:${RESET}"
+  echo -e "${BLUE}This server lacks some of what the install needs. The installer can install it:${RESET}"
   if [[ ${#packages[@]} -gt 0 ]]; then
     echo "  - Debian packages: ${packages[*]}"
   fi
@@ -1976,6 +1992,12 @@ prepare_debian_server() {
   # Nothing is ever installed without a yes typed at the terminal.
   if [[ "${NON_INTERACTIVE}" == true ]]; then
     echo "With --non-interactive the installer installs none of it. Run it without --non-interactive to be asked, or install it yourself."
+    return 0
+  fi
+  # A production install has already made sure of sudo; a quick install uses it for
+  # nothing else.
+  if [[ "$quick" == true ]] && ! sudo -v 2>/dev/null; then
+    echo "Installing it needs sudo, which $(whoami) does not have here. Install it yourself, or run the installer as a user with sudo."
     return 0
   fi
   local answer=""
@@ -2179,6 +2201,7 @@ main() {
   if ! is_interactive "$@"; then
     parse_cli_args "$@"
     if [[ "${INSTALL_TYPE}" == "quick" ]]; then
+      prepare_debian_server
       check_essential_prerequisites
       quick_install
     else
@@ -2214,6 +2237,7 @@ main() {
     case $choice in
     1)
       INSTALL_TYPE="quick"
+      prepare_debian_server
       check_essential_prerequisites
       ask_examples
       quick_install

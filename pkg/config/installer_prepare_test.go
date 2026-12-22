@@ -185,6 +185,83 @@ func TestPrepareNeverInstallsUnasked(t *testing.T) {
 		"prepared=false\n", "Go is not installed", "pnpm is not installed", "Nothing was created or changed on this host.")
 }
 
+// A quick install is prepared too, by the same question, without the packages only a
+// production install needs. It uses sudo for nothing else, so a user without sudo is
+// told so and nothing is installed; and never without a person to ask.
+func TestPrepareQuickInstall(t *testing.T) {
+	goVersion := requiredVersion(t, "REQUIRED_GO_VERSION")
+	h := newPreflightHost(t)
+	h.env["INSTALL_TYPE"] = "quick"
+	h.env["MISSING"] = everyTool
+	h.env["NGINX"] = filepath.Join(h.dir, "no-nginx")
+	work := filepath.Join(h.dir, "work")
+	out, code, calls := h.prepare("y", `echo "prepared=$PREPARED_SERVER"`)
+	if code != 0 {
+		t.Fatalf("exit %d\n%s", code, out)
+	}
+	want := "sudo -v\n" +
+		"sudo apt-get update\n" +
+		"sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y git curl ca-certificates tar build-essential python3 python3-bs4\n" +
+		"curl -fsSL -o " + work + "/go.tar.gz https://go.dev/dl/go" + goVersion + ".linux-amd64.tar.gz\n" +
+		"sudo rm -rf /usr/local/go\n" +
+		"sudo tar -C /usr/local -xzf " + work + "/go.tar.gz\n" +
+		"sudo ln -sf /usr/local/go/bin/go /usr/local/go/bin/gofmt /usr/local/bin/\n" +
+		"curl -fsSL -o " + work + "/nodesource.sh https://deb.nodesource.com/setup_26.x\n" +
+		"sudo bash " + work + "/nodesource.sh\n" +
+		"sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y nodejs\n" +
+		"sudo npm install -g pnpm@latest\n"
+	if calls != want {
+		t.Errorf("calls:\n%s\nwant:\n%s", calls, want)
+	}
+	wantAll(t, "output", out, "prepared=true\n")
+	wantNone(t, "output", out, "nginx", "openssl", "cron", "production")
+
+	// It installs nothing a quick install does not rely on: with Go and Node.js there,
+	// no curl and no tar, which only fetch and unpack those two.
+	h = newPreflightHost(t)
+	h.env["INSTALL_TYPE"] = "quick"
+	h.env["MISSING"] = "curl tar openssl crontab pnpm git"
+	h.env["NGINX"] = filepath.Join(h.dir, "no-nginx")
+	_, _, calls = h.prepare("y", "")
+	if calls != "python3 -c import bs4\nsudo -v\nsudo apt-get update\nsudo env DEBIAN_FRONTEND=noninteractive apt-get install -y git\nsudo npm install -g pnpm@latest\n" {
+		t.Errorf("quick with Go and Node.js present:\n%s", calls)
+	}
+	// A production install on the same server needs all of them itself.
+	h = newPreflightHost(t)
+	h.env["MISSING"] = "curl tar openssl crontab pnpm git"
+	h.env["NGINX"] = filepath.Join(h.dir, "no-nginx")
+	_, _, calls = h.prepare("y", "")
+	wantAll(t, "production", calls, "apt-get install -y git curl ca-certificates tar openssl cron nginx\n")
+
+	// No sudo: told so, not asked, nothing installed.
+	h = newPreflightHost(t)
+	h.env["INSTALL_TYPE"] = "quick"
+	h.env["MISSING"] = "pnpm go"
+	h.env["FAIL"] = "-v"
+	out, code, calls = h.prepare("none", `echo "prepared=$PREPARED_SERVER"`)
+	if code != 0 || calls != "python3 -c import bs4\nsudo -v\n" {
+		t.Errorf("no sudo: exit %d, calls %q\n%s", code, calls, out)
+	}
+	wantAll(t, "no sudo", out, "Installing it needs sudo, which ", "prepared=false\n")
+
+	// Nobody to ask (the Docker image's run): nothing installed, sudo not even tried.
+	h = newPreflightHost(t)
+	h.env["INSTALL_TYPE"] = "quick"
+	h.env["MISSING"] = "pnpm go"
+	h.env["NON_INTERACTIVE"] = "true"
+	out, code, calls = h.prepare("none", `echo "prepared=$PREPARED_SERVER"`)
+	if code != 0 || strings.Contains(calls, "sudo") || !strings.Contains(out, "installs none of it") {
+		t.Errorf("non-interactive: exit %d, calls %q\n%s", code, calls, out)
+	}
+
+	// A production install asks sudo nothing here: it made sure of it before.
+	h = newPreflightHost(t)
+	h.env["MISSING"] = "pnpm"
+	if _, _, calls := h.prepare("y", ""); strings.Contains(calls, "sudo -v") {
+		t.Errorf("a production install checked sudo again:\n%s", calls)
+	}
+}
+
 // A step that fails stops the run there, says which step, and installs nothing after it.
 func TestPrepareStopsAtAFailedStep(t *testing.T) {
 	cases := []struct {
