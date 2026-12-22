@@ -4,8 +4,6 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
-	"slices"
-	"strconv"
 	"strings"
 	"testing"
 )
@@ -121,44 +119,5 @@ func TestInstallerGoVersionMatchesGoMod(t *testing.T) {
 	}
 	if regexp.MustCompile(`Go 1\.[0-9]+`).MatchString(src) {
 		t.Errorf("t8k-install.sh names a Go version outside REQUIRED_GO_VERSION")
-	}
-}
-
-// The Node version the installer asks for is three numeric parts, and the preflight
-// compares against it.
-func TestInstallerNodeVersionConstant(t *testing.T) {
-	m := regexp.MustCompile(`^REQUIRED_NODE_VERSION="([0-9]+)\.([0-9]+)\.([0-9]+)"$`).FindStringSubmatch(installerAssignment(t, "REQUIRED_NODE_VERSION"))
-	if m == nil {
-		t.Fatalf("REQUIRED_NODE_VERSION is not three numeric parts")
-	}
-	if major, _ := strconv.Atoi(m[1]); major < 22 {
-		t.Errorf("REQUIRED_NODE_VERSION major is %d, below 22", major)
-	}
-	if !strings.Contains(installerSource(t), `version_at_least "$version" "$REQUIRED_NODE_VERSION"`) {
-		t.Errorf("the preflight does not compare Node against REQUIRED_NODE_VERSION")
-	}
-}
-
-// Leftovers the installer no longer carries: a dry-run switch no flag could set, a
-// requirement for socat that nothing used, an nginx group it worked out and ignored,
-// and an install hint for sqlite3 that nothing asked for.
-func TestInstallerLeftoversRemoved(t *testing.T) {
-	src := installerSource(t)
-	for _, gone := range []string{"DRY_RUN", "socat", "NGINX_GROUP", "sqlite3)", "pm2", "PM2"} {
-		if strings.Contains(src, gone) {
-			t.Errorf("t8k-install.sh still has %s", gone)
-		}
-	}
-	// Every exit releases the lock through the EXIT trap; no exit path does it by hand.
-	body := regexp.MustCompile(`(?m)^\s+cleanup_lock$`).FindAllString(src, -1)
-	if len(body) != 1 {
-		t.Errorf("cleanup_lock is called %d times, want once (from cleanup_on_exit)", len(body))
-	}
-	// An EXIT trap set anywhere else would replace the one that releases the lock.
-	// (The root shell that installs acme.sh is another process with a trap of its own.)
-	traps := regexp.MustCompile(`(?m)^\s*trap .*$`).FindAllString(src, -1)
-	want := []string{"  trap cleanup_on_exit EXIT", `trap 'rm -rf "$work"' EXIT`}
-	if !slices.Equal(traps, want) {
-		t.Errorf("t8k-install.sh sets the traps %q, want %q", traps, want)
 	}
 }

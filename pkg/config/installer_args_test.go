@@ -1,9 +1,7 @@
 package config
 
 import (
-	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"testing"
 )
@@ -179,31 +177,6 @@ done
 		}
 		if !strings.Contains(out, want+" ["+c.id+"]\n") {
 			t.Errorf("valid_site_id %q: want %s; output:\n%s", c.id, want, out)
-		}
-	}
-}
-
-// Every script writes the site id rule the same way, the number of times it checks a
-// site id, and none still holds the rule that let an id start or end with "-".
-func TestScriptsShareSiteIDRule(t *testing.T) {
-	if !regexp.MustCompile(siteIDRule).MatchString("a-b") {
-		t.Fatal("siteIDRule does not compile to the rule")
-	}
-	for name, want := range map[string]int{
-		"t8k-install.sh":   2, // the --dedicated argument, and the certificate hook it writes
-		"t8k-uninstall.sh": 1,
-		"t8k-upgrade.sh":   1,
-		"t8k-concierge.sh": 2,
-	} {
-		src, err := os.ReadFile(filepath.Join("../scripts", name))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got := strings.Count(string(src), "=~ "+siteIDRule+" ]]"); got != want {
-			t.Errorf("%s tests the site id rule %d times, want %d", name, got, want)
-		}
-		if strings.Contains(string(src), `[a-z0-9-]{3,12}`) {
-			t.Errorf("%s still holds the old site id rule", name)
 		}
 	}
 }

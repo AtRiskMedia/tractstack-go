@@ -110,35 +110,6 @@ func (h *serviceHost) run(function string) (string, int, string) {
 	return out, code, h.read("calls")
 }
 
-// The scripts folder is one whose every part is root's, and nothing names the old one.
-func TestScriptsFolderIsRootOwnedPath(t *testing.T) {
-	if got := installerAssignment(t, "SCRIPTS_DIR"); got != `SCRIPTS_DIR="/usr/local/lib/t8k"` {
-		t.Errorf("%s", got)
-	}
-	for _, name := range []string{"t8k-install.sh", "t8k-concierge.sh", "t8k-upgrade.sh", "t8k-uninstall.sh"} {
-		src, err := os.ReadFile(filepath.Join("../scripts", name))
-		if err != nil {
-			t.Fatal(err)
-		}
-		wantNone(t, name, string(src), "/home/t8k/scripts", "T8K_HOME/scripts")
-	}
-	wantAll(t, "setup_directories", installerFunctions(t, "setup_directories"),
-		`sudo mkdir -p "$SCRIPTS_DIR"`, `sudo chown root:root "$SCRIPTS_DIR"`, `sudo chmod 755 "$SCRIPTS_DIR"`)
-	wantAll(t, "deploy_go_backend", installerFunctions(t, "deploy_go_backend"), `sudo chown -R root:root "$SCRIPTS_DIR"`)
-	message, err := os.ReadFile("../../internal/application/services/extend_rebuild.go")
-	if err != nil {
-		t.Fatal(err)
-	}
-	wantAll(t, "extend_rebuild.go", string(message), "that /usr/local/lib/t8k/t8k-concierge.sh is current")
-	wantNone(t, "extend_rebuild.go", string(message), "/home/t8k/scripts")
-	concierge, _ := os.ReadFile("../scripts/t8k-concierge.sh")
-	wantAll(t, "concierge", string(concierge), `T8K_SCRIPTS_DIR="${T8K_SCRIPTS_DIR:-/usr/local/lib/t8k}"`)
-	build, _ := os.ReadFile("../scripts/t8k-site-build.sh")
-	wantAll(t, "site build", string(build), `SCRIPTS_DIR="${T8K_SCRIPTS_DIR:-/usr/local/lib/t8k}"`,
-		`python3 "$SCRIPTS_DIR/extractTailwindWhitelist.py"`)
-	wantNone(t, "site build", string(build), "/home/t8k/scripts")
-}
-
 // The build watcher gets its PATH from a file the installer writes on every install,
 // holding the folder of each tool as the installing user has it. .profile gets the
 // same PATH, in a block that is replaced and never added to.

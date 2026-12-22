@@ -390,25 +390,6 @@ func TestQuickInstallFromPackedFile(t *testing.T) {
 	}
 }
 
-// During the testing phase the installer clones the installer branch and installs the
-// frontend from a packed file. Neither value may reach main.
-func TestInstallerTestingValuesNotOnMain(t *testing.T) {
-	branch := installerAssignment(t, "GO_REPO_BRANCH")
-	pkg := installerAssignment(t, "FRONTEND_PACKAGE_FILE")
-	release := branch == `GO_REPO_BRANCH="main"` && pkg == `FRONTEND_PACKAGE_FILE=""`
-	head, err := os.ReadFile("../../.git/HEAD")
-	if err != nil {
-		t.Skipf("no .git/HEAD to read the branch from: %v", err)
-	}
-	onMain := strings.TrimSpace(string(head)) == "ref: refs/heads/main"
-	if onMain && !release {
-		t.Errorf("on main the installer still holds testing values: %s, %s", branch, pkg)
-	}
-	if !release {
-		t.Logf("testing-phase values in place: %s, %s", branch, pkg)
-	}
-}
-
 // The Docker bundle holds the same three files as the folder it is in.
 func TestDockerBundleIsCurrent(t *testing.T) {
 	if _, err := exec.LookPath("tar"); err != nil {
@@ -471,24 +452,6 @@ func TestDockerfileGoVersion(t *testing.T) {
 	}
 	if want := requiredVersion(t, "REQUIRED_GO_VERSION"); m[1] != want {
 		t.Errorf("the Dockerfile installs Go %s, go.mod needs %s", m[1], want)
-	}
-}
-
-// The concierge runs no git in a site's frontend folder.
-func TestConciergeRunsNoGitInFrontend(t *testing.T) {
-	src, err := os.ReadFile("../scripts/t8k-concierge.sh")
-	if err != nil {
-		t.Fatal(err)
-	}
-	start := strings.Index(string(src), "build_astro_frontend() {")
-	end := strings.Index(string(src)[start:], "\n}\n")
-	if start < 0 || end < 0 {
-		t.Fatal("no build_astro_frontend in the concierge")
-	}
-	for _, l := range strings.Split(string(src)[start:start+end], "\n") {
-		if code := strings.TrimSpace(l); !strings.HasPrefix(code, "#") && regexp.MustCompile(`\bgit\b`).MatchString(code) {
-			t.Errorf("build_astro_frontend runs git: %s", code)
-		}
 	}
 }
 

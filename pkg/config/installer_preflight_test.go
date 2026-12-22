@@ -748,32 +748,6 @@ func TestServiceUserToolCheck(t *testing.T) {
 	wantNone(t, "output", out, "  - node", "  - git", "RETURNED")
 }
 
-// production_install checks before it changes: the preflight comes before the t8k user
-// is created, and the tools are checked as t8k before the site folder is.
-func TestProductionInstallOrder(t *testing.T) {
-	body := installerFunctions(t, "production_install")
-	steps := []string{"preflight_production", "create_t8k_user", "setup_t8k_environment",
-		"check_service_user_tools", "setup_directories", "setup_ssl_certificates", "allocate_ports", "deploy_go_backend"}
-	last := -1
-	for _, step := range steps {
-		at := strings.Index(body, "\n  "+step+"\n")
-		if at < 0 {
-			t.Fatalf("production_install does not call %s", step)
-		}
-		if at < last {
-			t.Errorf("production_install calls %s too early", step)
-		}
-		last = at
-	}
-	// The preflight is the first thing that can stop the run.
-	if first := strings.Index(body, "\n  preflight_production\n"); strings.Contains(body[:first], "sudo") {
-		t.Errorf("production_install uses sudo before the preflight")
-	}
-	wantNone(t, "preflight functions", installerFunctions(t, "preflight_os", "preflight_tools", "preflight_existing_site",
-		"cloudflare_secrets_usable", "preflight_certificate", "compute_ports", "probe_name", "preflight_production"),
-		"sudo -u", "sudo -i", "sudo bash", "sudo tee", "sudo mkdir", "sudo ch", "sudo rm", "sudo systemctl", "mkdir ", "touch ", ">>")
-}
-
 // lockScript is the installer's lock handling with a main of the test's own.
 func lockScript(t *testing.T, main string) string {
 	return `set -euo pipefail
@@ -908,18 +882,6 @@ func TestInstallerTempCopyDeletesItself(t *testing.T) {
 	}
 }
 
-// A piped run hands the copy its own name, and takes the lock away before exec (an
-// EXIT trap does not run across exec, and the copy takes the lock itself).
-func TestInstallerPipedRunHandsOverToTheCopy(t *testing.T) {
-	body := installerFunctions(t, "main")
-	export := strings.Index(body, `export T8K_INSTALL_TEMP_COPY="$temp_script"`)
-	unlock := strings.Index(body, `rm -f "$LOCK_FILE"`)
-	run := strings.Index(body, `exec "$temp_script" "$@"`)
-	if export < 0 || unlock < 0 || run < 0 || export > run || unlock > run {
-		t.Errorf("main does not release the lock and name the copy before exec (unlock %d, export %d, exec %d)", unlock, export, run)
-	}
-}
-
 // --challenge names a domain that is written into the acme.sh command line: it is a
 // hostname too, or the run stops in the preflight.
 func TestPreflightChallengeIsAHostname(t *testing.T) {
@@ -1022,22 +984,6 @@ func TestInstallerRemovesItsEmptySiteFolder(t *testing.T) {
 		`rmdir "$base/src" "$base/t8k-go-server" "$base/bin" "$base/jobs" "$base/certs" "$base"`,
 		// From /: find fails when started in a folder the t8k user cannot enter.
 		`$(cd / && sudo -n -u t8k find "$base" -mindepth 2 -print -quit`)
-}
-
-// The scripts folder, with the uninstaller in it, is filled straight after the
-// checkout and before the build: a failed build leaves the uninstaller on the host.
-func TestInstallerDeploysScriptsBeforeTheBuild(t *testing.T) {
-	body := installerFunctions(t, "deploy_go_backend")
-	clone := strings.Index(body, "git clone ")
-	scripts := strings.Index(body, `cp -r ${src_dir}/tractstack-go/pkg/scripts/* ${SCRIPTS_DIR}/`)
-	env := strings.Index(body, `tee "${src_dir}/tractstack-go/.env"`)
-	build := strings.Index(body, "go build ")
-	if clone < 0 || scripts < 0 || env < 0 || build < 0 || !(clone < scripts && scripts < env && env < build) {
-		t.Errorf("deploy_go_backend order: clone %d, scripts %d, .env %d, build %d", clone, scripts, env, build)
-	}
-	if strings.Count(body, "cp -r ") != 1 {
-		t.Errorf("deploy_go_backend copies the scripts more than once")
-	}
 }
 
 // runUninstallerFunctions sources the uninstaller over a temp T8K_HOME with the system

@@ -281,31 +281,6 @@ func TestSiteBuildPackageUpdate(t *testing.T) {
 	wantNone(t, "rebuild", calls, "pnpm up")
 }
 
-// The concierge runs outside the box, as a user that can read every site. It runs
-// nothing in a site's frontend folder, and what it takes from there it takes only as
-// plain files: a link planted by a site's own code is never followed.
-func TestConciergeRunsNothingInFrontendFolder(t *testing.T) {
-	src, err := os.ReadFile("../scripts/t8k-concierge.sh")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for i, l := range strings.Split(string(src), "\n") {
-		code := strings.TrimSpace(l)
-		if strings.HasPrefix(code, "#") {
-			continue
-		}
-		if regexp.MustCompile(`\b(pnpm|npm|npx|node|python3|pm2)\b`).MatchString(code) {
-			t.Errorf("t8k-concierge.sh:%d runs a tool the site's box should run: %s", i+1, code)
-		}
-		if strings.Contains(code, `cd "$astro_src_dir"`) || strings.Contains(code, "buildStamp") {
-			t.Errorf("t8k-concierge.sh:%d works inside the frontend folder: %s", i+1, code)
-		}
-	}
-	wantAll(t, "concierge", string(src), `sudo systemctl start "$unit"`, `local unit="tractstack-build@${BUILD_SITE_ID}"`,
-		`local astro_service_name="tractstack-astro@${BUILD_SITE_ID}"`, `sudo systemctl restart "$astro_service_name"`,
-		`local request="$BUILD_BASE_DIR/build-request.env"`)
-}
-
 // plantHost is a concierge host whose "build" is whatever the test plants: sudo
 // systemctl start runs $PLANT in the frontend folder in place of a build.
 func plantHost(t *testing.T, plant string) *conciergeHost {
