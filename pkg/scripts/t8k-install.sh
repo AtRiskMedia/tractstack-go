@@ -1280,6 +1280,10 @@ EOF
 
 # Setup build system file watcher. The two units are written on every install, so a
 # host set up by an earlier installer gets the environment file and the scripts path.
+# PathExistsGlob is there for a trigger written while the concierge is on its way out:
+# when the concierge ends, systemd looks at the path unit's paths again and starts it
+# once more while a trigger is waiting. The concierge deletes every trigger it has
+# handled, failed ones too, so nothing is left to start it for.
 setup_build_watcher() {
   local path_unit="/etc/systemd/system/t8k-build-watcher.path"
   local service_unit="/etc/systemd/system/t8k-build-watcher.service"
@@ -1290,6 +1294,7 @@ setup_build_watcher() {
 Description=TractStack Build Watcher
 [Path]
 PathModified=/home/t8k/state
+PathExistsGlob=/home/t8k/state/build-*.csv
 Unit=t8k-build-watcher.service
 [Install]
 WantedBy=multi-user.target
@@ -1449,18 +1454,35 @@ print_setup_code() {
 wait_for_answer() {
   local what="$1" url="$2" want="$3"
   shift 3
-  local try status=""
+  local try answer status="" redirect="" refused=false
   for ((try = 1; try <= 12; try++)); do
-    status=$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 3 --max-time 5 "$@" "$url" || true)
+    answer=$(curl -s -o /dev/null -w '%{http_code} %{redirect_url}' --connect-timeout 3 --max-time 5 "$@" "$url" || true)
+    status="${answer%% *}"
+    redirect=""
+    if [[ "$answer" == *" "* ]]; then
+      redirect="${answer#* }"
+    fi
     if [[ "$status" =~ $want ]]; then
-      echo -e "${GREEN}✅ ${what} answers at ${url} (HTTP ${status}).${RESET}"
-      return 0
+      # REFUSED_REDIRECT, when the caller sets it, is where an answer must not send the
+      # visitor.
+      if [[ -n "${REFUSED_REDIRECT:-}" && "$redirect" =~ $REFUSED_REDIRECT ]]; then
+        refused=true
+      else
+        echo -e "${GREEN}✅ ${what} answers at ${url} (HTTP ${status}).${RESET}"
+        return 0
+      fi
+    else
+      refused=false
     fi
     if ((try < 12)); then
       sleep 5
     fi
   done
-  echo -e "${RED}❌ ${what} does not answer at ${url} (last HTTP status: ${status:-none}).${RESET}"
+  if [[ "$refused" == true ]]; then
+    echo -e "${RED}❌ ${what} answers at ${url}, but only by sending the visitor to ${redirect}.${RESET}"
+  else
+    echo -e "${RED}❌ ${what} does not answer at ${url} (last HTTP status: ${status:-none}).${RESET}"
+  fi
   return 1
 }
 
@@ -1481,7 +1503,23 @@ check_site_answers() {
   # /health is the Go backend's liveness route. The site must give any answer of its
   # own: a status of 500 or more is nginx or Astro failing.
   wait_for_answer "The Go backend" "https://${DOMAIN}:${ALLOCATED_GO_PORT}/health" '^200$' "${go_extra[@]}" || failed=true
-  wait_for_answer "The site" "https://${DOMAIN}/" '^[1-4][0-9][0-9]$' "${site_extra[@]}" || failed=true
+
+  # The frontend asks the Go backend before it shows any page, and sends the visitor to
+  # its maintenance page when the backend does not answer it: a new site that works
+  # sends the visitor to the first-run form. So a redirect to /maint is the frontend
+  # failing to reach the backend. A standby's frontend asks the backend under the
+  # domain's name, which is the live server, so there the redirect says nothing about
+  # this machine and is not looked at.
+  local refused_redirect='/maint([?#]|$)'
+  if [[ "$STANDBY" == true ]]; then
+    refused_redirect=""
+  fi
+  local site_ok=true
+  REFUSED_REDIRECT="$refused_redirect" wait_for_answer "The site" "https://${DOMAIN}/" '^[1-4][0-9][0-9]$' "${site_extra[@]}" || site_ok=false
+  if [[ "$site_ok" == false ]]; then
+    failed=true
+    echo "If the site sends visitors to /maint, its frontend cannot reach the Go backend: see PUBLIC_GO_BACKEND in /home/t8k/sites/${SITE_ID}/src/my-tractstack/.env."
+  fi
 
   if [[ "$failed" == true ]]; then
     echo -e "${RED}❌ The install finished its steps, but the site does not answer.${RESET}"

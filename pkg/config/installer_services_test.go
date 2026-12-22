@@ -57,9 +57,9 @@ curl() {
   local url="${*: -1}" tries
   tries=$(grep -c -F -- " $url" "$CALLS" || true)
   if [[ "$url" == *"/health" ]]; then
-    if ((tries >= ${GO_ANSWERS_AFTER:-1})); then echo -n "${GO_STATUS:-200}"; else echo -n "000"; return 7; fi
+    if ((tries >= ${GO_ANSWERS_AFTER:-1})); then echo -n "${GO_STATUS:-200} "; else echo -n "000 "; return 7; fi
   else
-    echo -n "${SITE_STATUS:-200}"
+    echo -n "${SITE_STATUS:-200} ${SITE_REDIRECT:-}"
   fi
 }
 `
@@ -246,7 +246,8 @@ func TestSiteUnitsAreBoxed(t *testing.T) {
 	wantAll(t, "watcher unit", unitSection(watcher, "Service"), "EnvironmentFile=/home/t8k/etc/t8k-build.env\n",
 		"ExecStart=/usr/local/lib/t8k/t8k-concierge.sh\n", "User=t8k\n", "Type=oneshot\n")
 	wantNone(t, "watcher unit", watcher, "Environment=PATH", "/home/t8k/scripts")
-	wantAll(t, "watcher path unit", h.read("systemd/t8k-build-watcher.path"), "PathModified=/home/t8k/state\n", "Unit=t8k-build-watcher.service\n")
+	wantAll(t, "watcher path unit", h.read("systemd/t8k-build-watcher.path"), "PathModified=/home/t8k/state\n",
+		"PathExistsGlob=/home/t8k/state/build-*.csv\n", "Unit=t8k-build-watcher.service\n")
 	wantAll(t, "calls", calls, "sudo systemctl daemon-reload\n", "sudo systemctl enable t8k-build-watcher.path\n",
 		"sudo systemctl enable tractstack-go@mysite\n", "sudo systemctl restart tractstack-go@mysite\n",
 		"sudo systemctl enable tractstack-astro@mysite\n", "sudo systemctl restart tractstack-astro@mysite\n")
@@ -296,8 +297,8 @@ func TestInstallEndsOnlyWhenTheSiteAnswers(t *testing.T) {
 	if code != 0 || !strings.Contains(out, "RETURNED") {
 		t.Fatalf("both answer: exit %d\n%s", code, out)
 	}
-	wantAll(t, "calls", calls, "curl -s -o /dev/null -w %{http_code} --connect-timeout 3 --max-time 5 "+health+"\n",
-		"curl -s -o /dev/null -w %{http_code} --connect-timeout 3 --max-time 5 "+site+"\n")
+	wantAll(t, "calls", calls, "curl -s -o /dev/null -w %{http_code} %{redirect_url} --connect-timeout 3 --max-time 5 "+health+"\n",
+		"curl -s -o /dev/null -w %{http_code} %{redirect_url} --connect-timeout 3 --max-time 5 "+site+"\n")
 	wantNone(t, "calls", calls, "--resolve", "-k", "--insecure", "http://", "sleep")
 	wantAll(t, "output", out, "The Go backend answers at "+health+" (HTTP 200)", "The site answers at "+site+" (HTTP 200)")
 
@@ -337,6 +338,40 @@ func TestInstallEndsOnlyWhenTheSiteAnswers(t *testing.T) {
 		if out, code, _ := h.run("check_site_answers"); code != c.code {
 			t.Errorf("Go %s, site %s: exit %d, want %d\n%s", c.goStatus, c.siteStatus, code, c.code, out)
 		}
+	}
+
+	// The frontend sends the visitor to its maintenance page when it cannot reach the Go
+	// backend, and to the first-run form when it can and the site is new. The first
+	// fails the install after twelve tries; any other redirect is an answer.
+	for _, c := range []struct {
+		redirect string
+		code     int
+	}{
+		{"https://example.com/storykeep/init", 0}, {"https://example.com/maint?from=%2F", 1}, {"https://example.com/maint", 1},
+		{"https://example.com/maintenance-notes", 0}, {"https://example.com/storykeep", 0}, {"", 0},
+	} {
+		h = newServiceHost(t)
+		h.env["SITE_STATUS"] = "302"
+		h.env["SITE_REDIRECT"] = c.redirect
+		out, code, calls := h.run("check_site_answers")
+		if code != c.code {
+			t.Errorf("redirect to %q: exit %d, want %d\n%s", c.redirect, code, c.code, out)
+		}
+		if c.code == 1 {
+			wantAll(t, "redirect to "+c.redirect, out, "The site answers at "+site+", but only by sending the visitor to "+c.redirect,
+				"PUBLIC_GO_BACKEND in /home/t8k/sites/mysite/src/my-tractstack/.env", "the site does not answer")
+			if n := strings.Count(calls, " "+site+"\n"); n != 12 {
+				t.Errorf("redirect to %q: the site was asked %d times, want 12", c.redirect, n)
+			}
+		}
+	}
+	// A standby's frontend asks the live server's backend, so its redirect is not judged.
+	h = newServiceHost(t)
+	h.env["STANDBY"] = "true"
+	h.env["SITE_STATUS"] = "302"
+	h.env["SITE_REDIRECT"] = "https://example.com/maint?from=%2F"
+	if out, code, _ := h.run("check_site_answers"); code != 0 {
+		t.Errorf("standby sent to /maint: exit %d, want 0\n%s", code, out)
 	}
 
 	// A standby asks this machine, under the domain's name, so the certificate is still
