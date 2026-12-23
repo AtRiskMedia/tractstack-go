@@ -63,10 +63,16 @@ func (h *conciergeHost) run(script string) (string, int) {
 	if err != nil {
 		h.t.Fatal(err)
 	}
+	siteBuild, err := filepath.Abs("../scripts/t8k-site-build.sh")
+	if err != nil {
+		h.t.Fatal(err)
+	}
 	cmd := exec.Command("bash", "-c", `source "$CONCIERGE"`+"\n"+script)
 	cmd.Env = append(os.Environ(),
 		"T8K_HOME="+h.home,
+		"T8K_SCRIPTS_DIR="+filepath.Join(h.home, "scripts"),
 		"CONCIERGE="+concierge,
+		"SITE_BUILD="+siteBuild,
 		"PATH="+h.bin+":"+os.Getenv("PATH"),
 	)
 	out, err := cmd.CombinedOutput()
@@ -116,7 +122,7 @@ func TestConciergeScriptSyntax(t *testing.T) {
 	if _, err := exec.LookPath("bash"); err != nil {
 		t.Skip("bash not available")
 	}
-	for _, script := range []string{"../scripts/t8k-concierge.sh", "../scripts/t8k-install.sh", "../scripts/t8k-uninstall.sh", "../scripts/t8k-upgrade.sh"} {
+	for _, script := range []string{"../scripts/t8k-concierge.sh", "../scripts/t8k-install.sh", "../scripts/t8k-uninstall.sh", "../scripts/t8k-upgrade.sh", "../scripts/t8k-site-build.sh"} {
 		if out, err := exec.Command("bash", "-n", script).CombinedOutput(); err != nil {
 			t.Errorf("bash -n %s: %v\n%s", script, err, out)
 		}
@@ -221,9 +227,9 @@ main
 	}
 }
 
-// A trigger that fails and stays behind is tried once per run, and later triggers
-// still run.
-func TestConciergeRescanSkipsFailed(t *testing.T) {
+// A trigger that fails is tried once and deleted, so it cannot run again before a later
+// build, and later triggers still run.
+func TestConciergeDeletesFailedTrigger(t *testing.T) {
 	h := newConciergeHost(t)
 	h.write("state/build-A.csv", "site=abc,command=build\n")
 	h.write("state/build-B.csv", "site=abc,command=build\n")
@@ -244,8 +250,34 @@ main
 	if string(b) != "ran build-A.csv\nran build-B.csv\n" {
 		t.Fatalf("processed %q, want A once and B once\n%s", b, out)
 	}
-	if !h.exists("state/build-A.csv") {
-		t.Fatal("the failed trigger was removed")
+	if h.exists("state/build-A.csv") {
+		t.Fatal("the failed trigger was left behind")
+	}
+	if !strings.Contains(out, "Deleted the failed trigger: "+filepath.Join(h.home, "state/build-A.csv")) {
+		t.Fatalf("the deletion is not in the log:\n%s", out)
+	}
+
+	// The next run finds nothing to do: the failed build is not repeated.
+	out, code = h.run(`
+process_build_command() { echo "ran $(basename "$1")" >>"$T8K_HOME/ran.log"; return 1; }
+main
+`)
+	b, _ = os.ReadFile(filepath.Join(h.home, "ran.log"))
+	if code != 0 || string(b) != "ran build-A.csv\nran build-B.csv\n" || !strings.Contains(out, "No build files found") {
+		t.Fatalf("second run: exit %d, ran %q\n%s", code, b, out)
+	}
+}
+
+// A real build that fails (here: the site's folder is missing) leaves no trigger behind.
+func TestConciergeFailedBuildLeavesNoTrigger(t *testing.T) {
+	h := newConciergeHost(t)
+	h.write("state/build-A.csv", "site=nosuch,command=build\n")
+	out, code := h.run(`main`)
+	if code != 1 || !strings.Contains(out, "Processed: 0, Failed: 1") {
+		t.Fatalf("exit %d\n%s", code, out)
+	}
+	if h.exists("state/build-A.csv") {
+		t.Fatalf("the failed trigger was left behind\n%s", out)
 	}
 }
 
@@ -332,7 +364,23 @@ func TestConciergePruneJobs(t *testing.T) {
 	}
 }
 
-// rebuildInstall prepares an install's source tree and the stand-ins for pnpm and pm2.
+// systemdStandIn is sudo for the concierge: "systemctl start tractstack-build@<site>"
+// runs the real site build script in the site's frontend folder with the request file's
+// settings, as the unit would (without the box); everything else is recorded.
+const systemdStandIn = `
+echo "sudo $*" >>"$T8K_HOME/sudo.log"
+if [[ "$1 $2" == "systemctl start" && "$3" == tractstack-build@* ]]; then
+  site="${3#tractstack-build@}"
+  cd "$T8K_HOME/sites/$site/src/my-tractstack" || exit 1
+  set -a
+  . "$T8K_HOME/sites/$site/build-request.env" || exit 1
+  set +a
+  exec bash "$SITE_BUILD"
+fi
+exit 0`
+
+// rebuildInstall prepares an install's source tree and the stand-ins for pnpm and for
+// sudo systemctl.
 func (h *conciergeHost) rebuildInstall(base string) {
 	h.write(filepath.Join(base, "src/my-tractstack/package.json"), "{}")
 	h.write(filepath.Join(base, "src/my-tractstack/pnpm-lock.yaml"), "")
@@ -344,7 +392,7 @@ if [[ "$1" == build ]]; then
   mkdir -p "$3/server" && echo "export {}" >"$3/server/entry.mjs"
   echo "stand-in build into $3"
 fi`)
-	h.standIn("pm2", `exit 0`)
+	h.standIn("sudo", systemdStandIn)
 	h.write("scripts/extractTailwindWhitelist.py", "import sys\nopen(sys.argv[2], 'w').write('{\"safelist\": []}')\n")
 }
 
@@ -392,7 +440,29 @@ func TestConciergeRebuildUsesInstallJobsDir(t *testing.T) {
 	}
 }
 
-// A trigger naming no site is refused and left behind, and the site's trigger after it
+// A job id is a file name in the site's jobs folder: one that is not a plain name is
+// refused before it reaches a path, and its trigger is removed.
+func TestConciergeRefusesAJobIDThatIsAPath(t *testing.T) {
+	h := newConciergeHost(t)
+	h.rebuildInstall("sites/abc")
+	h.write("sites/abc/t8k-go-server/config/default/.keep", "")
+	h.write("state/build-X.csv", "site=abc,command=rebuild-frontend,job=../../../planted\n")
+
+	out, code := h.run(`main`)
+	if code != 1 || !strings.Contains(out, "job id is not a plain name") {
+		t.Fatalf("exit %d, want 1 with the refusal\n%s", code, out)
+	}
+	if h.exists("state/build-X.csv") {
+		t.Error("the refused trigger was left behind")
+	}
+	for _, planted := range []string{"planted.json", "planted.log", "sites/planted.json", "sites/planted.log", "sites/abc/planted.log"} {
+		if h.exists(planted) {
+			t.Errorf("%s was written outside the jobs folder", planted)
+		}
+	}
+}
+
+// A trigger naming no site is refused and deleted, and the site's trigger after it
 // still runs.
 func TestConciergeTriggerWithoutSite(t *testing.T) {
 	h := newConciergeHost(t)
@@ -412,8 +482,8 @@ func TestConciergeTriggerWithoutSite(t *testing.T) {
 	if h.exists("state/build-JOB2.csv") {
 		t.Fatal("the site's trigger was not removed")
 	}
-	if !h.exists("state/build-JOB1.csv") {
-		t.Fatal("the trigger naming no site was removed")
+	if h.exists("state/build-JOB1.csv") {
+		t.Fatal("the trigger naming no site was left behind")
 	}
 	if !strings.Contains(out, "The trigger names no site") || !strings.Contains(out, "Processed: 1, Failed: 1") {
 		t.Fatalf("output:\n%s", out)

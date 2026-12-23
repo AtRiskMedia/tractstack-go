@@ -25,7 +25,7 @@ const (
 	rebuildLiveWindow   = 30 * time.Second
 	rebuildLogTailLines = 200
 
-	rebuildNotPickedUpMsg  = "the build watcher did not pick up this job: check systemctl status t8k-build-watcher.path and that /home/t8k/scripts/t8k-concierge.sh is current"
+	rebuildNotPickedUpMsg  = "the build watcher did not pick up this job: check systemctl status t8k-build-watcher.path and that /usr/local/lib/t8k/t8k-concierge.sh is current"
 	rebuildTriggerLostMsg  = "build trigger lost: the job's trigger file disappeared before the build started"
 	rebuildInterruptedMsg  = "build interrupted: the build concierge stopped before the job finished"
 	rebuildStatusQueued    = "queued"

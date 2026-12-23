@@ -9,6 +9,9 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"os"
+	"sync"
+	"time"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/application/container"
 	"github.com/AtRiskMedia/tractstack-go/internal/presentation/http/routes"
@@ -20,6 +23,86 @@ type Server struct {
 	httpServer *http.Server
 	listener   net.Listener
 	container  *container.Container
+}
+
+// certCheckInterval is how often, at most, a handshake looks at the certificate files.
+var certCheckInterval = 10 * time.Second
+
+// certReloader serves the certificate pair from two files and follows them: when a
+// renewal replaces the files, the next handshake serves the new pair, with no restart.
+type certReloader struct {
+	certPath, keyPath string
+
+	mu        sync.Mutex
+	cert      *tls.Certificate
+	certStamp fileStamp
+	keyStamp  fileStamp
+	checked   time.Time
+}
+
+// fileStamp tells one version of a file from the next.
+type fileStamp struct {
+	modTime time.Time
+	size    int64
+}
+
+func stampOf(path string) (fileStamp, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return fileStamp{}, err
+	}
+	return fileStamp{modTime: info.ModTime(), size: info.Size()}, nil
+}
+
+// newCertReloader loads the pair once; a pair that cannot be loaded is an error.
+func newCertReloader(certPath, keyPath string) (*certReloader, error) {
+	r := &certReloader{certPath: certPath, keyPath: keyPath}
+	if err := r.load(); err != nil {
+		return nil, err
+	}
+	r.checked = time.Now()
+	return r, nil
+}
+
+// load reads the pair and keeps it with the stamps of the files it came from. The
+// stamps are taken first: a file replaced during the read is seen as changed next time.
+func (r *certReloader) load() error {
+	certStamp, err := stampOf(r.certPath)
+	if err != nil {
+		return err
+	}
+	keyStamp, err := stampOf(r.keyPath)
+	if err != nil {
+		return err
+	}
+	cert, err := tls.LoadX509KeyPair(r.certPath, r.keyPath)
+	if err != nil {
+		return err
+	}
+	r.cert, r.certStamp, r.keyStamp = &cert, certStamp, keyStamp
+	return nil
+}
+
+// GetCertificate is tls.Config.GetCertificate. When either file has changed it loads
+// the pair again. A pair that does not load (a renewal caught between its two files, a
+// file missing) leaves the certificate in use, and the files are looked at again later.
+func (r *certReloader) GetCertificate(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if time.Since(r.checked) >= certCheckInterval {
+		r.checked = time.Now()
+		certStamp, certErr := stampOf(r.certPath)
+		keyStamp, keyErr := stampOf(r.keyPath)
+		if certErr != nil || keyErr != nil || certStamp != r.certStamp || keyStamp != r.keyStamp {
+			if err := r.load(); err != nil {
+				log.Printf("SSL certificate %s changed but could not be loaded, keeping the one in use: %v", r.certPath, err)
+			} else {
+				log.Printf("SSL certificate %s reloaded", r.certPath)
+			}
+		}
+	}
+	return r.cert, nil
 }
 
 // Listener is a bound socket, with the TLS certificate already loaded when SSL is on.
@@ -37,11 +120,11 @@ func Listen(addr string) (*Listener, error) {
 		if config.SSLCertPath == "" || config.SSLKeyPath == "" {
 			return nil, errors.New("SSL_ENABLED is true but SSL_CERT_PATH or SSL_KEY_PATH is empty")
 		}
-		cert, err := tls.LoadX509KeyPair(config.SSLCertPath, config.SSLKeyPath)
+		reloader, err := newCertReloader(config.SSLCertPath, config.SSLKeyPath)
 		if err != nil {
 			return nil, fmt.Errorf("failed to load SSL certificate %s: %w", config.SSLCertPath, err)
 		}
-		tlsConfig = &tls.Config{Certificates: []tls.Certificate{cert}}
+		tlsConfig = &tls.Config{GetCertificate: reloader.GetCertificate}
 	}
 
 	ln, err := net.Listen("tcp", addr)

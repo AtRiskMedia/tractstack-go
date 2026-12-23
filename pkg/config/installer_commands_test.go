@@ -10,10 +10,10 @@ import (
 
 // installerExternalCommands are the programs the installer expects on the host.
 var installerExternalCommands = map[string]bool{
-	"apk": true, "awk": true, "cat": true, "chmod": true, "curl": true, "cut": true,
-	"dirname": true, "dnf": true, "git": true, "go": true, "grep": true, "head": true,
-	"id": true, "mkdir": true, "mktemp": true, "npx": true, "pacman": true, "pnpm": true,
-	"python3": true, "rm": true, "sed": true, "sudo": true, "systemctl": true, "tee": true,
+	"apk": true, "awk": true, "bash": true, "cat": true, "cp": true, "chmod": true, "curl": true, "cut": true,
+	"dirname": true, "dnf": true, "find": true, "git": true, "go": true, "grep": true, "head": true,
+	"id": true, "mkdir": true, "mktemp": true, "node": true, "npx": true, "pacman": true, "pnpm": true,
+	"python3": true, "readlink": true, "rm": true, "sed": true, "sleep": true, "sudo": true, "systemctl": true, "tail": true, "tee": true,
 	"touch": true, "tr": true, "which": true, "zypper": true,
 }
 
@@ -93,5 +93,26 @@ func TestInstallerChangesUsersWithSudo(t *testing.T) {
 		if m := bare.FindStringSubmatch(l); m != nil {
 			t.Errorf("t8k-install.sh:%d runs %s without sudo", i+1, m[1])
 		}
+	}
+}
+
+// The Go version the installer asks for is the one go.mod names. A host with an older
+// Go passes a stale check and then fails in the build, with the site half set up.
+func TestInstallerGoVersionMatchesGoMod(t *testing.T) {
+	mod, err := os.ReadFile("../../go.mod")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := regexp.MustCompile(`(?m)^go ([0-9.]+)$`).FindStringSubmatch(string(mod))
+	if m == nil {
+		t.Fatal("go.mod has no go line")
+	}
+	want := `REQUIRED_GO_VERSION="` + m[1] + `"`
+	if got := installerAssignment(t, "REQUIRED_GO_VERSION"); got != want {
+		t.Errorf("t8k-install.sh has %s, go.mod needs %s", got, want)
+	}
+	// No Go version is written out beside the constant.
+	if regexp.MustCompile(`Go 1\.[0-9]+`).MatchString(installerSource(t)) {
+		t.Errorf("t8k-install.sh names a Go version outside REQUIRED_GO_VERSION")
 	}
 }

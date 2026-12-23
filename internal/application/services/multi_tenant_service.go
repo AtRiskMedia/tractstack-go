@@ -3,6 +3,8 @@ package services
 
 import (
 	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -63,6 +65,9 @@ type ProvisionRequest struct {
 	TursoDatabaseURL  string
 	TursoAuthToken    string
 	AAIAPIKey         string
+	// SetupCode is the one-time code the installer printed, presented by the browser
+	// first-run form.
+	SetupCode string
 }
 
 // CapacityResult defines the output for the capacity check.
@@ -106,7 +111,11 @@ func refuse(kind SetupRefusalKind, message string) error {
 }
 
 var (
-	tenantIDPattern = regexp.MustCompile(`^[a-z0-9-]{3,12}$`)
+	// tenantIDPattern is the site id rule: 3 to 12 characters, lowercase letters and
+	// digits, with "-" only between the first and the last. A tenant id becomes the first
+	// part of a hostname. The installer, the concierge, the uninstaller, the upgrade
+	// script, extend_paths.go and the frontend's tenantResolver.ts hold the same rule.
+	tenantIDPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{1,10}[a-z0-9]$`)
 	// hydrationTokenPattern is a lowercase UUID, the form the SaaS hub generates.
 	hydrationTokenPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 	hostLabelPattern      = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
@@ -166,6 +175,54 @@ func (s *MultiTenantService) AuthorizeInitialize(tenantID, presentedSecret strin
 	return nil
 }
 
+// setupCodeMarker is the file that records a used setup code, by its hash.
+func setupCodeMarker() string {
+	return filepath.Join(pkgconfig.BackendPath, "config", "setup-code.used")
+}
+
+func setupCodeHash(code string) string {
+	sum := sha256.Sum256([]byte(code))
+	return hex.EncodeToString(sum[:])
+}
+
+// setupCodeNeeded reports whether this install asks for the one-time setup code: it has
+// one, and no provisioning secret (with a secret, the SaaS node is the caller and
+// AuthorizeInitialize has already checked it).
+func setupCodeNeeded() bool {
+	return pkgconfig.SetupCode != "" && pkgconfig.ProvisioningSecret == ""
+}
+
+// authorizeSetupCode refuses a first-run setup that does not present the install's
+// one-time setup code, or presents it after it was used. Without it, whoever opens a
+// fresh site first becomes its admin.
+func authorizeSetupCode(presented string) error {
+	if !setupCodeNeeded() {
+		return nil
+	}
+	if !hmac.Equal([]byte(strings.TrimSpace(presented)), []byte(pkgconfig.SetupCode)) {
+		return refuse(SetupForbidden, "The setup code is missing or wrong. It was printed at the end of the install, and is SETUP_CODE in the Go backend's .env")
+	}
+	used, err := os.ReadFile(setupCodeMarker())
+	if err == nil && strings.TrimSpace(string(used)) == setupCodeHash(pkgconfig.SetupCode) {
+		return refuse(SetupForbidden, "The setup code has already been used")
+	}
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("reading the setup code marker: %w", err)
+	}
+	return nil
+}
+
+// consumeSetupCode records that the install's setup code has been used.
+func consumeSetupCode() error {
+	if !setupCodeNeeded() {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(setupCodeMarker()), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(setupCodeMarker(), []byte(setupCodeHash(pkgconfig.SetupCode)+"\n"), 0o600)
+}
+
 // InitializeTenant runs one initialize: authorize, then, under initMu, validate,
 // provision and activate. A *SetupRefusal means nothing was written. Any other error
 // means something was written and has been rolled back, so the same call can be retried.
@@ -176,6 +233,15 @@ func (s *MultiTenantService) InitializeTenant(req ProvisionRequest, presentedSec
 
 	s.initMu.Lock()
 	defer s.initMu.Unlock()
+
+	// Under the lock, so two requests with the code cannot both pass.
+	if err := authorizeSetupCode(req.SetupCode); err != nil {
+		var refusal *SetupRefusal
+		if errors.As(err, &refusal) {
+			return err
+		}
+		return fmt.Errorf("setup code check failed: %w", err)
+	}
 
 	var prior *tenant.Info
 	if info, ok := s.tenantManager.GetDetector().GetRegistry().Tenants[req.TenantID]; ok {
@@ -193,6 +259,11 @@ func (s *MultiTenantService) InitializeTenant(req ProvisionRequest, presentedSec
 	if err := s.ActivateTenant(req.TenantID); err != nil {
 		s.rollbackInitialize(req.TenantID, prior)
 		return fmt.Errorf("activation failed: %w", err)
+	}
+	// The site is set up. A code that cannot be marked used is logged, not undone: the
+	// tenant is active, so a second setup is refused as already set up anyway.
+	if err := consumeSetupCode(); err != nil {
+		s.logger.Tenant().Error("Could not record the setup code as used", "error", err)
 	}
 	return nil
 }
@@ -331,7 +402,7 @@ func (s *MultiTenantService) ProvisionTenant(req ProvisionRequest) error {
 // or cannot be provisioned. req.AdminEmail is already trimmed.
 func (s *MultiTenantService) validateProvisionRequest(req ProvisionRequest) error {
 	if !tenantIDPattern.MatchString(req.TenantID) {
-		return refuse(SetupInvalid, "The tenant ID must be 3-12 lowercase letters, digits or hyphens")
+		return refuse(SetupInvalid, "The tenant ID must be 3-12 characters: lowercase letters and digits, with hyphens only between the first and last")
 	}
 	if reservedTenantIDs[req.TenantID] {
 		return refuse(SetupInvalid, "This tenant ID is reserved")

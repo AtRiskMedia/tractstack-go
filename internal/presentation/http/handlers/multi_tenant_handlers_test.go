@@ -82,9 +82,13 @@ func TestFetchSuitcaseRejectsNonUUIDToken(t *testing.T) {
 
 func TestFetchSuitcaseEscapesToken(t *testing.T) {
 	const token = "0b6f2c1e-8d3a-4f5b-9c7e-1a2b3c4d5e6f"
-	var path string
+	var path, secret string
+	previousSecret := config.ProvisioningSecret
+	config.ProvisioningSecret = handlerTestSecret
+	t.Cleanup(func() { config.ProvisioningSecret = previousSecret })
 	agent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		path = r.URL.EscapedPath()
+		secret = r.Header.Get("X-Provisioning-Secret")
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`{"panes":[]}`))
@@ -97,6 +101,10 @@ func TestFetchSuitcaseEscapesToken(t *testing.T) {
 	}
 	if path != "/api/local/suitcase/"+token {
 		t.Fatalf("agent path %q", path)
+	}
+	// The agent answers only a caller that proves itself with the node's secret.
+	if secret != handlerTestSecret {
+		t.Fatalf("the agent was sent the secret %q, want the node's provisioning secret", secret)
 	}
 }
 

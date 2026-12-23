@@ -10,6 +10,7 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/AtRiskMedia/tractstack-go/internal/presentation/http/middleware"
+	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 	"github.com/gin-gonic/gin"
 )
 
@@ -24,6 +25,8 @@ type SetupRequest struct {
 	TursoAuthToken    string `json:"tursoAuthToken,omitempty"`
 	Domain            string `json:"domain"`
 	AAIAPIKey         string `json:"aaiApiKey"`
+	// SetupCode is the one-time code the installer printed, for the browser first run.
+	SetupCode string `json:"setupCode"`
 }
 
 // MultiTenantHandlers contains the logic for managing multi-tenant lifecycle and routing.
@@ -55,7 +58,8 @@ func (h *MultiTenantHandlers) HandleGetCapacity(c *gin.Context) {
 	c.JSON(http.StatusOK, capacity)
 }
 
-// HandleSetupInitialize sets up a tenant: the browser first-run form for "default", or
+// HandleSetupInitialize sets up a tenant: the browser first-run form for "default", which
+// proves ownership with the installer's one-time setup code when the install has one, or
 // the SaaS node, which proves itself with X-Provisioning-Secret. A refusal answers its
 // own status and reason; a failure (rolled back) answers 500 with no detail.
 func (h *MultiTenantHandlers) HandleSetupInitialize(c *gin.Context) {
@@ -83,6 +87,7 @@ func (h *MultiTenantHandlers) HandleSetupInitialize(c *gin.Context) {
 		TursoAuthToken:    req.TursoAuthToken,
 		HydrationToken:    req.HydrationToken,
 		AAIAPIKey:         req.AAIAPIKey,
+		SetupCode:         req.SetupCode,
 	}, c.GetHeader("X-Provisioning-Secret"))
 
 	var refusal *services.SetupRefusal
@@ -176,8 +181,19 @@ func (h *MultiTenantHandlers) HandleFetchSuitcase(c *gin.Context) {
 		return
 	}
 
-	// 3. Fetch the suitcase using the resolved token from the local agent
-	resp, err := suitcaseClient.Get(suitcaseAgentBase + "/api/local/suitcase/" + url.PathEscape(token))
+	// 3. Fetch the suitcase using the resolved token from the local agent. The agent
+	// answers only a caller that proves itself with the node's provisioning secret:
+	// anything on the host can reach it, a site's own code included.
+	agentRequest, err := http.NewRequest(http.MethodGet, suitcaseAgentBase+"/api/local/suitcase/"+url.PathEscape(token), nil)
+	if err != nil {
+		h.logger.System().Error("Failed to build the suitcase request", "error", err, "tenantId", tenantID)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch suitcase"})
+		return
+	}
+	if config.ProvisioningSecret != "" {
+		agentRequest.Header.Set("X-Provisioning-Secret", config.ProvisioningSecret)
+	}
+	resp, err := suitcaseClient.Do(agentRequest)
 	if err != nil {
 		h.logger.System().Error("Failed to fetch suitcase from agent", "error", err, "tenantId", tenantID)
 		c.JSON(http.StatusBadGateway, gin.H{"error": "Failed to connect to local agent"})

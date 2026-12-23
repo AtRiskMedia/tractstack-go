@@ -124,7 +124,7 @@ func Err() error {
 // isSecretKey reports whether a key's value must never be logged.
 func isSecretKey(key string) bool {
 	upper := strings.ToUpper(key)
-	for _, word := range []string{"SECRET", "PASSWORD", "TOKEN", "KEY"} {
+	for _, word := range []string{"SECRET", "PASSWORD", "TOKEN", "KEY", "SETUP_CODE"} {
 		if strings.Contains(upper, word) {
 			return true
 		}
@@ -382,6 +382,10 @@ var (
 	// server initializes no tenant but "default".
 	ProvisioningSecret string
 
+	// SetupCode is the one-time code the installer prints. When it is set and no
+	// provisioning secret is, the first-run setup of "default" needs it, once.
+	SetupCode string
+
 	// ExposeAnalytics indicates whether analytics data should be exposed via API.
 	ExposeAnalytics bool
 
@@ -512,6 +516,7 @@ func load() {
 
 	// Tenant provisioning (SaaS node)
 	ProvisioningSecret = getEnvString("PROVISIONING_SECRET", "")
+	SetupCode = getEnvString("SETUP_CODE", "")
 
 	// Analytics Configuration
 	ExposeAnalytics = getEnvBool("EXPOSE_ANALYTICS", false)
