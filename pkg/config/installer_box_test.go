@@ -107,7 +107,7 @@ func TestSiteBuildScript(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit %d\n%s", code, out)
 	}
-	if calls != "pnpm install --no-frozen-lockfile --store-dir ../pnpm-store\npnpm build --outDir releases/build-1\n" {
+	if calls != "pnpm up astro-tractstack --latest --store-dir ../pnpm-store\npnpm install --no-frozen-lockfile --store-dir ../pnpm-store\npnpm build --outDir releases/build-1\n" {
 		t.Errorf("pnpm calls:\n%s", calls)
 	}
 	if link, _ := os.Readlink(filepath.Join(b.dir, "dist")); link != "releases/build-1" {

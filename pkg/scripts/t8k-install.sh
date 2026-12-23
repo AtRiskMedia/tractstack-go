@@ -31,17 +31,13 @@ STANDBY=false
 INCLUDE_EXAMPLES=false
 SETUP_CODE=""
 
-# ---------------------------------------------------------------------------------
-# TESTING PHASE. These two hold test values while the installer branch is tried on the
-# staging server. Before the merge to main they go back to GO_REPO_BRANCH="main" and
-# FRONTEND_PACKAGE_FILE="": a test in pkg/config fails on main while either still
-# holds a test value.
-# ---------------------------------------------------------------------------------
+# The two values a release holds. To try unreleased work on a staging server, a branch
+# may name itself here and a packed package; both go back to these before the merge.
 # The tractstack-go branch a site's backend is cloned from.
-GO_REPO_BRANCH="installer"
+GO_REPO_BRANCH="main"
 # A packed astro-tractstack (pnpm pack) to install the frontend from. Empty: the latest
 # release on npm. The installer copies the file into each site's folder.
-FRONTEND_PACKAGE_FILE="/opt/t8k-test/astro-tractstack.tgz"
+FRONTEND_PACKAGE_FILE=""
 
 # The Go version the build needs: the "go" line of go.mod. A test in pkg/config fails
 # when the two differ.

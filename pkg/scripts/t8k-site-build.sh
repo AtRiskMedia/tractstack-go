@@ -20,13 +20,10 @@
 
 set -euo pipefail
 
-# ---------------------------------------------------------------------------------
-# TESTING PHASE. While the installer branch is tried on the staging server the frontend
-# package comes from a packed file, so a build must not move the site to npm's latest
-# release. Before the merge to main this goes back to true: a test in pkg/config fails
-# on main while it is false.
-# ---------------------------------------------------------------------------------
-UPDATE_FRONTEND_PACKAGE=false
+# A build moves the site to npm's latest astro-tractstack. false only while unreleased
+# work is tried on a staging server from a packed file, and true again before the merge:
+# a test in pkg/config fails on main while it is false.
+UPDATE_FRONTEND_PACKAGE=true
 
 # The site's own package store, beside the frontend folder.
 STORE_DIR="${T8K_STORE_DIR:-../pnpm-store}"
