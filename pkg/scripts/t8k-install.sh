@@ -650,8 +650,11 @@ EOF
   # The site's own package store, beside the frontend folder: no file in node_modules
   # is shared with another site. pnpm reads the setting from this file. esbuild's build
   # script is allowed there too: pnpm 12 fails an install that leaves it undecided.
+  # astro-tractstack is exempt from pnpm's wait for new releases (a day, from pnpm 11
+  # on): without that, on the day of a release the scaffolder and every build get the
+  # release before it. Every other package keeps the wait.
   sudo -u t8k mkdir -p "${src_dir}/pnpm-store"
-  printf 'storeDir: ../pnpm-store\nallowBuilds:\n  esbuild: true\n' | sudo -u t8k tee "${src_dir}/my-tractstack/pnpm-workspace.yaml" >/dev/null
+  printf 'storeDir: ../pnpm-store\nallowBuilds:\n  esbuild: true\nminimumReleaseAgeExclude:\n  - astro-tractstack\n' | sudo -u t8k tee "${src_dir}/my-tractstack/pnpm-workspace.yaml" >/dev/null
 
   # Testing phase: the packed package is copied into the site's folder, written there by
   # the t8k user itself.
@@ -1363,6 +1366,10 @@ EOF
   echo "PUBLIC_GO_BACKEND=http://localhost:8080" >>.env
   echo "PUBLIC_TENANTID=default" >>.env
   echo "PUBLIC_ENABLE_MULTI_TENANT=false" >>.env
+  # astro-tractstack is exempt from pnpm's wait for new releases (a day, from pnpm 11
+  # on): without that, on the day of a release pnpm runs the scaffolder of the release
+  # before it. pnpm reads this where the scaffolder is started.
+  printf 'minimumReleaseAgeExclude:\n  - astro-tractstack\n' >pnpm-workspace.yaml
 
   local package_file=""
   if [[ -n "$FRONTEND_PACKAGE_FILE" ]]; then

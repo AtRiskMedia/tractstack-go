@@ -511,7 +511,7 @@ func TestSiteHasItsOwnPackageStore(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit %d\n%s", code, out)
 	}
-	if got := h.read("home/sites/mysite/src/my-tractstack/pnpm-workspace.yaml"); got != "storeDir: ../pnpm-store\nallowBuilds:\n  esbuild: true\n" {
+	if got := h.read("home/sites/mysite/src/my-tractstack/pnpm-workspace.yaml"); got != "storeDir: ../pnpm-store\nallowBuilds:\n  esbuild: true\nminimumReleaseAgeExclude:\n  - astro-tractstack\n" {
 		t.Errorf("pnpm-workspace.yaml: %q", got)
 	}
 	if !exists(filepath.Join(h.dir, "home/sites/mysite/src/pnpm-store")) {

@@ -287,7 +287,7 @@ func quickInstall(t *testing.T, env map[string]string) (home, out string, code i
 	stubs := map[string]string{
 		"git":     "echo \"git $*\" >>\"$CALLS\"\nmkdir -p tractstack-go\n",
 		"go":      "echo \"go $*\" >>\"$CALLS\"\n",
-		"pnpm":    "echo \"pnpm $* (in $PWD)\" >>\"$CALLS\"\n",
+		"pnpm":    "echo \"pnpm $* (in $PWD)\" >>\"$CALLS\"\nif [[ \"$1\" == dlx ]]; then echo \"settings at dlx: $(tr '\\n' '~' <pnpm-workspace.yaml 2>/dev/null)\" >>\"$CALLS\"; fi\n",
 		"python3": "echo \"python3 $*\" >>\"$CALLS\"\n",
 	}
 	for name, body := range stubs {
@@ -344,6 +344,8 @@ func TestQuickInstall(t *testing.T) {
 		t.Errorf("not one scaffolder run and one build:\n%s", calls)
 	}
 	wantNone(t, "calls", calls, "create astro", "npx", "--examples", "pnpm add")
+	// pnpm holds a release back for a day; the package is exempt before the scaffolder runs.
+	wantAll(t, "calls", calls, "settings at dlx: minimumReleaseAgeExclude:~  - astro-tractstack~\n")
 	wantNone(t, "quick_install", installerFunctions(t, "quick_install"), "/dev/tty", "/home/$USER", "index.astro", "create astro", `echo "y"`)
 	wantAll(t, "output", out, "cd "+home+"/t8k/src/tractstack-go && ./tractstack-go")
 
