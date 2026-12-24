@@ -33,6 +33,8 @@ type Manager struct {
 	sessionsStore  *stores.SessionsStore
 	fragmentsStore *stores.FragmentsStore
 	logger         *logging.ChanneledLogger
+	// now is the clock GetRangeCacheStatus reads; tests replace it.
+	now func() time.Time
 }
 
 // NewManager creates a new cache manager with initialized internal stores.
@@ -48,6 +50,7 @@ func NewManager(logger *logging.ChanneledLogger) *Manager {
 		sessionsStore:  stores.NewSessionsStore(logger),
 		fragmentsStore: stores.NewFragmentsStore(logger),
 		logger:         logger,
+		now:            time.Now,
 	}
 }
 
@@ -120,9 +123,9 @@ const recentRefreshHours = 24
 // "refresh_current" (the recent-hours refresh) when every missing hour is within the
 // newest recentRefreshHours hours, and "load_range" (the full warm) otherwise.
 func (m *Manager) GetRangeCacheStatus(tenantID string, epinetIDs []string, startHour, endHour int) types.RangeCacheStatus {
-	hourKeys := utilities.GetHourKeysForCustomRange(startHour, endHour)
+	now := m.now().UTC()
+	hourKeys := utilities.GetHourKeysForCustomRangeAt(now, startHour, endHour)
 
-	now := time.Now().UTC()
 	currentHour := time.Date(now.Year(), now.Month(), now.Day(), now.Hour(), 0, 0, 0, time.UTC)
 	currentHourKey := utilities.FormatHourKey(currentHour)
 	recentCutoff := currentHour.Add(-time.Duration(recentRefreshHours-1) * time.Hour)
@@ -162,12 +165,12 @@ func (m *Manager) GetRangeCacheStatus(tenantID string, epinetIDs []string, start
 
 		for hourKey, bin := range foundBins {
 			if hourKey == currentHourKey {
-				if time.Since(bin.ComputedAt) > config.CurrentHourTTL {
+				if now.Sub(bin.ComputedAt) > config.CurrentHourTTL {
 					addMissing(hourKey)
 				}
 				continue
 			}
-			if time.Since(bin.ComputedAt) > config.AnalyticsBinTTL {
+			if now.Sub(bin.ComputedAt) > config.AnalyticsBinTTL {
 				addMissing(hourKey)
 				continue
 			}

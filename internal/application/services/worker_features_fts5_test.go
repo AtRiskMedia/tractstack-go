@@ -7,13 +7,14 @@ import (
 	"time"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/database"
+	"github.com/AtRiskMedia/tractstack-go/internal/testsupport"
 )
 
 // The booking worker queries its repository directly, not through a service, so its
 // case runs on a real schema: an expired pending booking is deleted with the feature on
 // and kept with the switch off or a module disconnected. CreateSchema needs FTS5.
 func TestBookingCleanupSkipsATenantWhoseFeatureIsOff(t *testing.T) {
-	logger := workerTestLogger(t)
+	logger := testsupport.QuietLogger(t)
 	site := newWorkerTestSite(t, nil)
 	worker := NewBookingReconciliationWorker(site.manager, NewBookingService(logger, nil, nil, nil), logger)
 

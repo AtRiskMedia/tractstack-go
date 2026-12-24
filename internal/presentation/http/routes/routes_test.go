@@ -9,9 +9,9 @@ import (
 	"testing"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/application/container"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/AtRiskMedia/tractstack-go/internal/presentation/http/handlers"
+	"github.com/AtRiskMedia/tractstack-go/internal/testsupport"
 	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 	"github.com/gin-gonic/gin"
 )
@@ -38,13 +38,7 @@ func newFullRouterWith(t *testing.T, extend func(*container.Container)) *gin.Eng
 	if _, err := tenant.EnsureTenantRegistry(); err != nil {
 		t.Fatal(err)
 	}
-	loggerConfig := logging.DefaultLoggerConfig()
-	loggerConfig.OutputToFile = false
-	loggerConfig.OutputToConsole = false
-	logger, err := logging.NewChanneledLogger(loggerConfig)
-	if err != nil {
-		t.Fatal(err)
-	}
+	logger := testsupport.QuietLogger(t)
 	tm, err := tenant.NewManager(logger)
 	if err != nil {
 		t.Fatal(err)

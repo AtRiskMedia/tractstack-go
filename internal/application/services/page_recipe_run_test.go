@@ -12,9 +12,6 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 )
 
-// The tenant context of the running test.
-var recipeRunTestCtx *tenant.Context
-
 // recipeTestUserMessage returns the user message of the gateway's last call.
 func recipeTestUserMessage(t *testing.T, gateway *recipeTestGateway) string {
 	t.Helper()
@@ -35,7 +32,7 @@ func recipeTestUserMessage(t *testing.T, gateway *recipeTestGateway) string {
 
 // setupRecipeRunTest gives the recipe test tenant a database holding two
 // videos with a transcript each, and the seed recipe as a tenant recipe.
-func setupRecipeRunTest(t *testing.T) (*PageRecipeService, *TranscriptService, *recipeTestGateway, func() (string, string)) {
+func setupRecipeRunTest(t *testing.T) (*PageRecipeService, *TranscriptService, *recipeTestGateway, func() (string, string), *tenant.Context) {
 	t.Helper()
 	gateway := newRecipeTestGateway(t)
 	service, _, tenantCtx := setupRecipeTest(t, gateway.server.URL)
@@ -55,16 +52,14 @@ func setupRecipeRunTest(t *testing.T) (*PageRecipeService, *TranscriptService, *
 	if err := service.SaveRecipe(tenantCtx.TenantID, "bunny-video", "video-moments", loadSeedRecipe(t)); err != nil {
 		t.Fatal(err)
 	}
-	recipeRunTestCtx = tenantCtx
 	transcripts := NewTranscriptService(tenantCtx.Logger)
 	return service, transcripts, gateway, func() (string, string) {
 		return storeTestTranscript(t, tenantCtx, "video-1"), storeTestTranscript(t, tenantCtx, "video-2")
-	}
+	}, tenantCtx
 }
 
 func TestRunSectionFillsPromptAndChecksQuotes(t *testing.T) {
-	service, transcripts, gateway, store := setupRecipeRunTest(t)
-	tenantCtx := recipeRunTestCtx
+	service, transcripts, gateway, store, tenantCtx := setupRecipeRunTest(t)
 	first, second := store()
 
 	moment, err := transcripts.CreateMoment(tenantCtx, first, MomentInput{
@@ -187,8 +182,7 @@ func TestRunSectionFillsPromptAndChecksQuotes(t *testing.T) {
 // with a correction inside the moment and with a moved selection, and not with a rename.
 // Asking for it calls no model.
 func TestRecipeInputHash(t *testing.T) {
-	service, transcripts, gateway, store := setupRecipeRunTest(t)
-	tenantCtx := recipeRunTestCtx
+	service, transcripts, gateway, store, tenantCtx := setupRecipeRunTest(t)
 	first, _ := store()
 
 	moment, err := transcripts.CreateMoment(tenantCtx, first, MomentInput{

@@ -4,13 +4,11 @@ package sale
 
 import (
 	"database/sql"
-	"log/slog"
 	"testing"
 	"time"
 
 	saleEntity "github.com/AtRiskMedia/tractstack-go/internal/domain/entities/sale"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/database"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
+	"github.com/AtRiskMedia/tractstack-go/internal/testsupport"
 	_ "github.com/mattn/go-sqlite3"
 )
 
@@ -18,23 +16,8 @@ const testTenant = "test-tenant"
 
 func setupSaleRepo(t *testing.T) (*SQLSaleRepository, *sql.DB) {
 	t.Helper()
-	db, err := sql.Open("sqlite3", ":memory:")
-	if err != nil {
-		t.Fatal(err)
-	}
-	db.SetMaxOpenConns(1)
-	t.Cleanup(func() { _ = db.Close() })
-	if err := database.NewTableCreator().CreateSchema(t.Context(), db); err != nil {
-		t.Fatalf("schema creation failed: %v", err)
-	}
-	logger, err := logging.NewChanneledLogger(&logging.LoggerConfig{
-		DefaultLevel:    slog.LevelError,
-		ChannelLevels:   make(map[logging.Channel]slog.Level),
-		TimestampFormat: time.RFC3339,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	db := testsupport.SchemaDB(t)
+	logger := testsupport.QuietLogger(t)
 	return NewSaleRepository(db, logger), db
 }
 

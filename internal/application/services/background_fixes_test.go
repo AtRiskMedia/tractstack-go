@@ -15,6 +15,7 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/manager"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/types"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
+	"github.com/AtRiskMedia/tractstack-go/internal/testsupport"
 	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 )
 
@@ -106,7 +107,7 @@ func TestProcessBase64AssetsReplaceSameNameKeepsFile(t *testing.T) {
 	// test sleeps, which is the order that used to delete the new file (the old remove ran
 	// in a goroutine, after the write). The synchronous remove has nothing left to run.
 	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
-	service := NewConfigService(workerTestLogger(t))
+	service := NewConfigService(testsupport.QuietLogger(t))
 	got, replaced, err := service.processBase64Assets(media, request, current)
 	if err != nil {
 		t.Fatal(err)
@@ -135,7 +136,7 @@ func TestProcessBase64AssetsReplaceSameNameKeepsFile(t *testing.T) {
 // returns it and does not hang. A tenant context with no database makes every search
 // goroutine panic.
 func TestFanOutPanicReturnsError(t *testing.T) {
-	logger := workerTestLogger(t)
+	logger := testsupport.QuietLogger(t)
 	cacheManager := manager.NewManager(logger)
 	cacheManager.InitializeTenant(workerTestTenant)
 	cacheManager.SetFullContentMap(workerTestTenant, []types.FullContentMapItem{{ID: "sf-1", Type: "StoryFragment"}}, types.ContentVersion{})
@@ -193,7 +194,7 @@ func TestYouTubeWorkerStartWaitsForBroadcastLoop(t *testing.T) {
 	}
 	start := func(t *testing.T) (context.CancelFunc, chan struct{}) {
 		t.Helper()
-		worker := NewYouTubeWorker(nil, nil, workerTestLogger(t))
+		worker := NewYouTubeWorker(nil, nil, testsupport.QuietLogger(t))
 		ctx, cancel := context.WithCancel(context.Background())
 		returned := make(chan struct{})
 		go func() {

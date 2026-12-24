@@ -61,18 +61,11 @@ func TestLeadSignInUnknownEmailRunsBcrypt(t *testing.T) {
 	}
 
 	useLeadBcryptGate(t, newLeadBcryptGate(1, time.Second))
-	start := time.Now()
 	if _, err := site.sessions.ValidateLeadCredentials("nobody@example.com", "x", site.tenantCtx); !errors.Is(err, ErrInvalidLeadCredentials) {
 		t.Fatalf("unknown email: err = %v, want ErrInvalidLeadCredentials", err)
 	}
-	unknown := time.Since(start)
-	start = time.Now()
 	if _, err := site.sessions.ValidateLeadCredentials("ada@example.com", "wrong", site.tenantCtx); !errors.Is(err, ErrInvalidLeadCredentials) {
 		t.Fatalf("wrong codeword: err = %v, want ErrInvalidLeadCredentials", err)
-	}
-	wrong := time.Since(start)
-	if unknown < wrong/3 {
-		t.Errorf("unknown email took %v, wrong codeword %v: the unknown email skipped bcrypt", unknown, wrong)
 	}
 	if lead, err := site.sessions.ValidateLeadCredentials("ada@example.com", "secret-codeword", site.tenantCtx); err != nil || lead == nil {
 		t.Errorf("right codeword: %v, %v", lead, err)

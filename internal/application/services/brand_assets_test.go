@@ -13,6 +13,7 @@ import (
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/types"
 	mediapkg "github.com/AtRiskMedia/tractstack-go/internal/infrastructure/media"
+	"github.com/AtRiskMedia/tractstack-go/internal/testsupport"
 )
 
 func strPtr(s string) *string { return &s }
@@ -68,7 +69,7 @@ func assertBrandFiles(t *testing.T, brandDir string, want ...string) {
 // A brand save that omits the five asset fields keeps every file and every path.
 func TestProcessBase64AssetsOmittedFieldKeepsFile(t *testing.T) {
 	media, brandDir, current := brandMedia(t)
-	service := NewConfigService(workerTestLogger(t))
+	service := NewConfigService(testsupport.QuietLogger(t))
 
 	got, replaced, err := service.processBase64Assets(media, &BrandConfigUpdateRequest{}, current)
 	if err != nil {
@@ -88,7 +89,7 @@ func TestProcessBase64AssetsOmittedFieldKeepsFile(t *testing.T) {
 // A brand save that echoes the stored values keeps every file.
 func TestProcessBase64AssetsUnchangedValueKeepsFile(t *testing.T) {
 	media, brandDir, current := brandMedia(t)
-	service := NewConfigService(workerTestLogger(t))
+	service := NewConfigService(testsupport.QuietLogger(t))
 	request := &BrandConfigUpdateRequest{
 		Logo:     strPtr(current.Logo),
 		Wordmark: strPtr(current.Wordmark),
@@ -113,7 +114,7 @@ func TestProcessBase64AssetsUnchangedValueKeepsFile(t *testing.T) {
 // the returned paths (after the config is saved).
 func TestProcessBase64AssetsEmptyFieldRemovesFile(t *testing.T) {
 	media, brandDir, current := brandMedia(t)
-	service := NewConfigService(workerTestLogger(t))
+	service := NewConfigService(testsupport.QuietLogger(t))
 	request := &BrandConfigUpdateRequest{Logo: strPtr(""), OG: strPtr("")}
 
 	got, replaced, err := service.processBase64Assets(media, request, current)
@@ -139,7 +140,7 @@ func TestProcessBase64AssetsEmptyFieldRemovesFile(t *testing.T) {
 // written, and a stored path outside images/brand is never removed.
 func TestBrandAssetForeignPathRejected(t *testing.T) {
 	media, brandDir, current := brandMedia(t)
-	service := NewConfigService(workerTestLogger(t))
+	service := NewConfigService(testsupport.QuietLogger(t))
 	outside := filepath.Join(filepath.Dir(media), "env.json")
 	if err := os.WriteFile(outside, []byte("{}"), 0o644); err != nil {
 		t.Fatal(err)
@@ -172,7 +173,7 @@ func TestBrandAssetForeignPathRejected(t *testing.T) {
 // decides. Its file keeps the drawing and loses the script.
 func TestBrandFaviconSVGIsSanitised(t *testing.T) {
 	media, brandDir, current := brandMedia(t)
-	service := NewConfigService(workerTestLogger(t))
+	service := NewConfigService(testsupport.QuietLogger(t))
 	svg := `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" onload="alert(1)"><script>alert(2)</script><foreignObject><p>x</p></foreignObject><rect width="16" height="16" fill="red"/></svg>`
 	request := &BrandConfigUpdateRequest{FaviconBase64: "data:image/svg+xml;base64," + base64.StdEncoding.EncodeToString([]byte(svg))}
 

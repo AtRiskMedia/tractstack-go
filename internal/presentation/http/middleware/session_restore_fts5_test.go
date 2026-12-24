@@ -3,17 +3,15 @@
 package middleware
 
 import (
-	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
-	"time"
 
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/security"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
+	"github.com/AtRiskMedia/tractstack-go/internal/testsupport"
 	pkgconfig "github.com/AtRiskMedia/tractstack-go/pkg/config"
 	"github.com/gin-gonic/gin"
 )
@@ -43,14 +41,7 @@ func TestTenantMiddlewareRestoresSessionWithBeliefState(t *testing.T) {
 	write("default/env.json", `{"JWT_SECRET":"test-secret-for-the-fingerprint-cookie"}`)
 	write("default/brand.json", `{"ADMIN_EMAIL":"admin@example.com"}`)
 
-	logger, err := logging.NewChanneledLogger(&logging.LoggerConfig{
-		DefaultLevel:    slog.LevelError,
-		ChannelLevels:   make(map[logging.Channel]slog.Level),
-		TimestampFormat: time.RFC3339,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	logger := testsupport.QuietLogger(t)
 	manager, err := tenant.NewManager(logger)
 	if err != nil {
 		t.Fatal(err)

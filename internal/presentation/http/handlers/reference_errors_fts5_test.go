@@ -12,9 +12,8 @@ import (
 
 	"github.com/AtRiskMedia/tractstack-go/internal/application/services"
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/repositories"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/manager"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/database"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
+	"github.com/AtRiskMedia/tractstack-go/internal/testsupport/tenanttest"
 	"github.com/gin-gonic/gin"
 	_ "github.com/mattn/go-sqlite3"
 )
@@ -47,16 +46,8 @@ func TestDeleteHandlersReturn409OnErrInUse(t *testing.T) {
 		}
 	}
 
-	logger := quietLogger(t)
-	cm := manager.NewManager(logger)
-	cm.InitializeTenant("default")
-	tenantCtx := &tenant.Context{
-		TenantID:     "default",
-		Config:       &tenant.Config{TenantID: "default"},
-		Database:     &tenant.Database{Conn: db, TenantID: "default"},
-		CacheManager: cm,
-		Logger:       logger,
-	}
+	tenantCtx := tenanttest.Context(t, "default", db)
+	logger := tenantCtx.Logger
 	setTenant := func(c *gin.Context) { c.Set("tenant", tenantCtx) }
 	router := gin.New()
 	router.DELETE("/menus/:id", setTenant, NewMenuHandlers(services.NewMenuService(logger), logger).DeleteMenu)

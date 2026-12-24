@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/database"
+	"github.com/AtRiskMedia/tractstack-go/internal/testsupport"
 	pkgconfig "github.com/AtRiskMedia/tractstack-go/pkg/config"
 	"github.com/gin-gonic/gin"
 )
@@ -27,7 +28,7 @@ func newBootManager(t *testing.T, multiTenant bool, tenants map[string]string) (
 	useMultiTenant(t, multiTenant)
 	writeTestRegistry(t, tenants)
 
-	m, err := NewManager(quietLogger(t))
+	m, err := NewManager(testsupport.QuietLogger(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -47,13 +48,6 @@ func requestFor(tenantID string) *gin.Context {
 	c.Request = httptest.NewRequest("GET", "/api/v1/health", nil)
 	c.Request.Header.Set("X-Tenant-ID", tenantID)
 	return c
-}
-
-func isCached(m *Manager, tenantID string) bool {
-	m.globalMutex.RLock()
-	defer m.globalMutex.RUnlock()
-	_, ok := m.contexts[tenantID]
-	return ok
 }
 
 func mainAdminCount(t *testing.T, ctx *Context) int {

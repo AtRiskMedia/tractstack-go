@@ -4,14 +4,12 @@ package bulk
 
 import (
 	"database/sql"
-	"log/slog"
 	"path/filepath"
 	"testing"
-	"time"
 
 	schema "github.com/AtRiskMedia/tractstack-go/internal/infrastructure/database"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/database"
+	"github.com/AtRiskMedia/tractstack-go/internal/testsupport"
 	_ "github.com/mattn/go-sqlite3"
 )
 
@@ -36,14 +34,7 @@ func TestContentMapCarriesEpinetPromoted(t *testing.T) {
 			t.Fatalf("%s: %v", statement, err)
 		}
 	}
-	logger, err := logging.NewChanneledLogger(&logging.LoggerConfig{
-		DefaultLevel:    slog.LevelError,
-		ChannelLevels:   make(map[logging.Channel]slog.Level),
-		TimestampFormat: time.RFC3339,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	logger := testsupport.QuietLogger(t)
 
 	items, err := NewContentMapBuilder(&database.DB{DB: db}, logger).BuildContentMap("default")
 	if err != nil {

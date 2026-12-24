@@ -11,9 +11,14 @@ import (
 
 const rangeStatusTenant = "range-status-tenant"
 
+// rangeStatusNow is the time every range-status test runs at: half past an hour, so
+// that no result depends on the minute the test is run in.
+var rangeStatusNow = time.Date(2026, 12, 1, 10, 30, 0, 0, time.UTC)
+
 func newRangeStatusManager(t *testing.T) *Manager {
 	t.Helper()
 	m := NewManager(nil)
+	m.now = func() time.Time { return rangeStatusNow }
 	m.InitializeTenant(rangeStatusTenant)
 	return m
 }
@@ -22,7 +27,7 @@ func storeFreshBins(m *Manager, epinetID string, hourKeys []string) {
 	for _, hourKey := range hourKeys {
 		m.SetHourlyEpinetBin(rangeStatusTenant, epinetID, hourKey, &types.HourlyEpinetBin{
 			Data:       &types.HourlyEpinetData{Steps: map[string]*types.HourlyEpinetStepData{}},
-			ComputedAt: time.Now().UTC(),
+			ComputedAt: rangeStatusNow,
 		})
 	}
 }
@@ -31,7 +36,7 @@ func storeFreshBins(m *Manager, epinetID string, hourKeys []string) {
 // missing, even when the first epinet is complete. Each missing hour is listed once.
 func TestRangeCacheStatusChecksEveryEpinet(t *testing.T) {
 	m := newRangeStatusManager(t)
-	hourKeys := utilities.GetHourKeysForCustomRange(168, 0)
+	hourKeys := utilities.GetHourKeysForCustomRangeAt(rangeStatusNow, 168, 0)
 	storeFreshBins(m, "first", hourKeys)
 	storeFreshBins(m, "second", hourKeys[:len(hourKeys)-30])
 	storeFreshBins(m, "third", hourKeys[:len(hourKeys)-30])
@@ -64,7 +69,7 @@ func TestRangeCacheStatusChecksEveryEpinet(t *testing.T) {
 // further back takes the full warm. An expired current hour is missing.
 func TestRangeCacheStatusRecentGapAction(t *testing.T) {
 	m := newRangeStatusManager(t)
-	hourKeys := utilities.GetHourKeysForCustomRange(168, 0) // oldest first
+	hourKeys := utilities.GetHourKeysForCustomRangeAt(rangeStatusNow, 168, 0) // oldest first
 	newest := len(hourKeys) - 1
 
 	storeFreshBins(m, "e", hourKeys[:newest-23]) // offsets 24..168 present, 0..23 missing
@@ -83,7 +88,7 @@ func TestRangeCacheStatusRecentGapAction(t *testing.T) {
 	storeFreshBins(m3, "e", hourKeys)
 	m3.SetHourlyEpinetBin(rangeStatusTenant, "e", hourKeys[newest], &types.HourlyEpinetBin{
 		Data:       &types.HourlyEpinetData{Steps: map[string]*types.HourlyEpinetStepData{}},
-		ComputedAt: time.Now().UTC().Add(-time.Hour),
+		ComputedAt: rangeStatusNow.Add(-time.Hour),
 	})
 	status = m3.GetRangeCacheStatus(rangeStatusTenant, []string{"e"}, 168, 0)
 	if status.Action != "refresh_current" || !slices.Equal(status.MissingHours, []string{hourKeys[newest]}) || !status.CurrentHourExpired {
@@ -96,13 +101,13 @@ func TestRangeCacheStatusRecentGapAction(t *testing.T) {
 // recent-hours refresh, once. A bin computed after that is final.
 func TestRangeCacheStatusRefreshesClosedHour(t *testing.T) {
 	m := newRangeStatusManager(t)
-	hourKeys := utilities.GetHourKeysForCustomRange(48, 0)
+	hourKeys := utilities.GetHourKeysForCustomRangeAt(rangeStatusNow, 48, 0)
 	storeFreshBins(m, "epinet", hourKeys)
 	if got := m.GetRangeCacheStatus(rangeStatusTenant, []string{"epinet"}, 48, 0); got.Action != "proceed" {
 		t.Fatalf("fresh bins: %+v; want proceed", got)
 	}
 
-	currentHour := time.Now().UTC().Truncate(time.Hour)
+	currentHour := rangeStatusNow.Truncate(time.Hour)
 	store := func(hour time.Time, computedAt time.Time) {
 		m.SetHourlyEpinetBin(rangeStatusTenant, "epinet", utilities.FormatHourKey(hour), &types.HourlyEpinetBin{
 			Data:       &types.HourlyEpinetData{Steps: map[string]*types.HourlyEpinetStepData{}},
@@ -142,7 +147,7 @@ func TestRangeCacheStatusRefreshesClosedHour(t *testing.T) {
 // start of another.
 func TestDeleteEpinetBins(t *testing.T) {
 	m := newRangeStatusManager(t)
-	hourKeys := utilities.GetHourKeysForCustomRange(3, 0)
+	hourKeys := utilities.GetHourKeysForCustomRangeAt(rangeStatusNow, 3, 0)
 	storeFreshBins(m, "ep", hourKeys)
 	storeFreshBins(m, "ep2", hourKeys)
 

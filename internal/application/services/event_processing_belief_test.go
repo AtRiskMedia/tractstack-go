@@ -2,7 +2,6 @@ package services
 
 import (
 	"database/sql"
-	"log/slog"
 	"strings"
 	"sync"
 	"testing"
@@ -14,6 +13,7 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/types"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
+	"github.com/AtRiskMedia/tractstack-go/internal/testsupport"
 	_ "github.com/mattn/go-sqlite3"
 )
 
@@ -62,16 +62,7 @@ func setupBeliefTest(t *testing.T) *beliefTest {
 		}
 	}
 
-	logger, err := logging.NewChanneledLogger(&logging.LoggerConfig{
-		OutputToFile:    false,
-		OutputToConsole: false,
-		DefaultLevel:    slog.LevelError,
-		ChannelLevels:   make(map[logging.Channel]slog.Level),
-		TimestampFormat: time.RFC3339,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	logger := testsupport.QuietLogger(t)
 	cm := manager.NewManager(logger)
 	cm.InitializeTenant(beliefTestTenant)
 
@@ -138,7 +129,7 @@ func beliefEvent(slug, verb, object string) domainEvents.Event {
 
 func TestProcessBeliefConcurrentWithReaders(t *testing.T) {
 	bt := setupBeliefTest(t)
-	deadline := time.Now().Add(time.Second)
+	const rounds = 100 // each writer and each reader
 	events := []domainEvents.Event{beliefEvent(beliefTestSlug, "BELIEVES_YES", beliefTestSlug)}
 
 	var wg sync.WaitGroup
@@ -147,7 +138,7 @@ func TestProcessBeliefConcurrentWithReaders(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			verbs := []string{"BELIEVES_YES", "BELIEVES_NO"}
-			for j := 0; time.Now().Before(deadline); j++ {
+			for j := range rounds {
 				ev := beliefEvent(beliefTestSlug, verbs[(i+j)%2], beliefTestSlug)
 				if _, err := bt.events.processBelief(bt.tenantCtx, beliefTestSession, ev); err != nil {
 					t.Error(err)
@@ -159,7 +150,7 @@ func TestProcessBeliefConcurrentWithReaders(t *testing.T) {
 	for i := range 8 {
 		go func() {
 			defer wg.Done()
-			for time.Now().Before(deadline) {
+			for range rounds {
 				switch i % 3 {
 				case 0:
 					beliefs, _ := bt.sessions.GetUserBeliefs(bt.tenantCtx, beliefTestSession)

@@ -14,6 +14,7 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/entities/emailoutbox"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/database"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
+	"github.com/AtRiskMedia/tractstack-go/internal/testsupport"
 )
 
 // fakeSender stands in for Resend. It records every send and answers with fail's error
@@ -79,7 +80,7 @@ func newOutboxTestSite(t *testing.T) *outboxTestSite {
 // worker builds an outbox worker over the site's database, on the site's clock.
 func (o *outboxTestSite) worker(t *testing.T, sender *fakeSender) *EmailWorker {
 	t.Helper()
-	logger := workerTestLogger(t)
+	logger := testsupport.QuietLogger(t)
 	w := NewEmailWorker(sender, NewEmailTemplateService(tenant.NewLocalEmailConfigLoader(), logger), o.site.manager, logger)
 	w.now = func() time.Time { return o.now }
 	return w
@@ -472,7 +473,7 @@ func testEmailData() map[string]map[string]any {
 func TestEmailOutboxDataRoundTripCompilesShippedTemplates(t *testing.T) {
 	o := newOutboxTestSite(t)
 	w := o.worker(t, &fakeSender{})
-	templates := NewEmailTemplateService(tenant.NewLocalEmailConfigLoader(), workerTestLogger(t))
+	templates := NewEmailTemplateService(tenant.NewLocalEmailConfigLoader(), testsupport.QuietLogger(t))
 	brand := o.tenantCtx.Config.BrandConfig
 
 	shipped, err := filepath.Glob(filepath.Join("pkg", "emails", "*", "*.json"))

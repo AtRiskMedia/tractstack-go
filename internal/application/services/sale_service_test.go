@@ -218,7 +218,6 @@ func TestOrdersPaidMismatchedLinesDoesNotConfirm(t *testing.T) {
 	if sale := s.sale(t, "9001"); sale == nil || sale.BookingID == nil || *sale.BookingID != "B1" {
 		t.Errorf("sale = %+v, want one linked to B1", sale)
 	}
-	time.Sleep(50 * time.Millisecond)
 	if mail := queuedMail(t, s.mail, 1); len(mail) != 1 || mail[0].TemplateName != "payment-review" || mail[0].To[0] != "owner@example.com" {
 		t.Errorf("mail = %v, want one payment-review to the admin", mailTemplates(mail))
 	}
@@ -239,7 +238,6 @@ func TestOrdersPaidRedeliveryIsNoop(t *testing.T) {
 	}
 
 	s.process(t, paidOrder(9001, "B1", 100))
-	time.Sleep(50 * time.Millisecond)
 	if more := queuedMail(t, s.mail, 0); len(more) != 0 {
 		t.Errorf("redelivery mail = %v", mailTemplates(more))
 	}
@@ -266,7 +264,6 @@ func TestOrdersPaidWithoutTraceIDStoresSale(t *testing.T) {
 	if len(sale.Products) != 1 || sale.Products[0].ResourceID != "product-poster" {
 		t.Errorf("lines = %+v", sale.Products)
 	}
-	time.Sleep(50 * time.Millisecond)
 	if mail := queuedMail(t, s.mail, 0); len(mail) != 0 {
 		t.Errorf("mail = %v", mailTemplates(mail))
 	}
@@ -282,7 +279,6 @@ func TestOrdersPaidOrphanMailsOnce(t *testing.T) {
 	if sale := s.sale(t, "9004"); sale == nil || sale.TraceID != "01JGONE0000000000000000000" || sale.BookingID != nil {
 		t.Errorf("sale = %+v", sale)
 	}
-	time.Sleep(50 * time.Millisecond)
 	if mail := queuedMail(t, s.mail, 1); len(mail) != 1 || mail[0].TemplateName != "orphaned-payment" {
 		t.Errorf("mail = %v, want one orphaned-payment", mailTemplates(mail))
 	}
@@ -354,7 +350,6 @@ func TestOrdersPaidCancelledBookingNotReconfirmed(t *testing.T) {
 	if s.sale(t, "9001") == nil {
 		t.Error("sale not recorded")
 	}
-	time.Sleep(50 * time.Millisecond)
 	mail := queuedMail(t, s.mail, 1)
 	if len(mail) != 1 || mail[0].TemplateName != "payment-review" || !strings.Contains(mail[0].Data["Reason"].(string), "cancelled") {
 		t.Errorf("mail = %+v, want one payment-review saying cancelled", mail)
@@ -384,7 +379,6 @@ func TestOrdersPaidSecondOrderSameTraceID(t *testing.T) {
 	if err != nil || b == nil || b.Status != booking.StatusConfirmed || b.ShopifyOrderID == nil || *b.ShopifyOrderID != "9001" {
 		t.Errorf("booking = %+v, want confirmed by 9001", b)
 	}
-	time.Sleep(50 * time.Millisecond)
 	if mail := queuedMail(t, s.mail, 1); len(mail) != 1 || mail[0].TemplateName != "payment-review" {
 		t.Errorf("mail = %v, want one payment-review", mailTemplates(mail))
 	}
@@ -487,7 +481,6 @@ func TestRefundPartialKeepsBooking(t *testing.T) {
 	if got := s.bookingStatus(t, "B1"); got != booking.StatusConfirmed {
 		t.Errorf("booking = %s, want CONFIRMED", got)
 	}
-	time.Sleep(50 * time.Millisecond)
 	if mail := queuedMail(t, s.mail, 0); len(mail) != 0 {
 		t.Errorf("mail = %v", mailTemplates(mail))
 	}
@@ -557,7 +550,6 @@ func TestOrdersPaidAfterRefundKeepsRefunded(t *testing.T) {
 	if got := s.bookingStatus(t, "B1"); got != booking.StatusCancelled {
 		t.Errorf("booking = %s, want CANCELLED", got)
 	}
-	time.Sleep(50 * time.Millisecond)
 	if mail := queuedMail(t, s.mail, 0); len(mail) != 0 {
 		t.Errorf("mail = %v", mailTemplates(mail))
 	}
@@ -578,7 +570,6 @@ func TestOrdersCancelledCancelsBooking(t *testing.T) {
 		t.Errorf("booking = %s, want CANCELLED", got)
 	}
 	waitForGoogleSync(t, s.tenantCtx, "B1", booking.GoogleSyncDeleteSynced)
-	time.Sleep(50 * time.Millisecond)
 	if mail := queuedMail(t, s.mail, 1); len(mail) != 1 || mail[0].TemplateName != "booking-cancelled" {
 		t.Errorf("mail = %v, want one cancellation", mailTemplates(mail))
 	}

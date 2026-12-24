@@ -3,14 +3,12 @@
 package handlers
 
 import (
-	"database/sql"
 	"net/http"
 	"testing"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/application/services"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/manager"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/database"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
+	"github.com/AtRiskMedia/tractstack-go/internal/testsupport"
+	"github.com/AtRiskMedia/tractstack-go/internal/testsupport/tenanttest"
 	"github.com/gin-gonic/gin"
 	_ "github.com/mattn/go-sqlite3"
 )
@@ -21,25 +19,9 @@ func TestSocialImagePathCheckedOnEveryWriter(t *testing.T) {
 	tempBackend(t)
 	gin.SetMode(gin.TestMode)
 
-	db, err := sql.Open("sqlite3", ":memory:")
-	if err != nil {
-		t.Fatal(err)
-	}
-	db.SetMaxOpenConns(1)
-	t.Cleanup(func() { _ = db.Close() })
-	if err := database.NewTableCreator().CreateSchema(t.Context(), db); err != nil {
-		t.Fatalf("schema creation failed: %v", err)
-	}
-	logger := quietLogger(t)
-	cm := manager.NewManager(logger)
-	cm.InitializeTenant("default")
-	tenantCtx := &tenant.Context{
-		TenantID:     "default",
-		Config:       &tenant.Config{TenantID: "default"},
-		Database:     &tenant.Database{Conn: db, TenantID: "default"},
-		CacheManager: cm,
-		Logger:       logger,
-	}
+	db := testsupport.SchemaDB(t)
+	tenantCtx := tenanttest.Context(t, "default", db)
+	logger := tenantCtx.Logger
 
 	handlers := NewStoryFragmentHandlers(services.NewStoryFragmentService(logger, nil, nil), nil, nil, logger)
 	router := gin.New()

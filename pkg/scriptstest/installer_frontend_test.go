@@ -1,4 +1,4 @@
-package config
+package scriptstest
 
 import (
 	"os"
@@ -214,7 +214,7 @@ func TestInstallerSetupCode(t *testing.T) {
 		out, _, _ = h.run("deploy_go_backend; print_setup_code")
 		wantAll(t, installType+" Go .env", h.read("home/sites/"+site+"/src/tractstack-go/.env"), "SETUP_CODE=0a1b2c-3d4e5f-a0b1c2-d3e4f5\n")
 		if strings.Contains(out, `send it as "setupCode" in the request body`) != (installType == "multi") {
-			t.Errorf("%s: the API hint is shown = %v\n%s", installType, installType != "multi", out)
+			t.Errorf("%s: the API hint is shown = %v\n%s", installType, installType == "multi", out)
 		}
 	}
 
@@ -358,10 +358,6 @@ func TestQuickInstall(t *testing.T) {
 	wantAll(t, "calls", calls, "pnpm dlx astro-tractstack@latest --yes --no-build --examples (in ")
 
 	// An install that is already there is left alone.
-	root := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(root, "t8k"), 0o755); err != nil {
-		t.Fatal(err)
-	}
 	// (quickInstall makes its own home; this checks the guard's text only.)
 	wantAll(t, "quick_install", installerFunctions(t, "quick_install"), `if [[ -d "$INSTALL_DIR" ]]; then`, `INSTALL_DIR="$HOME/t8k"`)
 }

@@ -12,6 +12,7 @@ import (
 	persistenceUser "github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/user"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/security"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
+	"github.com/AtRiskMedia/tractstack-go/internal/testsupport"
 	"github.com/golang-jwt/jwt/v5"
 	_ "github.com/mattn/go-sqlite3"
 	"golang.org/x/crypto/bcrypt"
@@ -238,12 +239,26 @@ func TestAdminAccount_CapabilityMatrix(t *testing.T) {
 func TestRequestPasswordReset_NoResendNoOp(t *testing.T) {
 	ctx, db := setupAuthTenant(t, "env-password-ok")
 	defer db.Close()
-	auth := &AuthService{}
+	// The email worker is not nil, and setupAuthTenant stores an admin with this
+	// email, so only hasResend decides whether a token is written.
+	auth := &AuthService{emailWorker: NewEmailWorker(nil, nil, nil, testsupport.QuietLogger(t))}
+	tokens := func() int {
+		t.Helper()
+		var count int
+		if err := db.QueryRow(`SELECT COUNT(*) FROM admin_tokens`).Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		return count
+	}
+
 	auth.RequestPasswordReset("editor@example.com", ctx, false)
-	var count int
-	_ = db.QueryRow(`SELECT COUNT(*) FROM admin_tokens`).Scan(&count)
-	if count != 0 {
+	if count := tokens(); count != 0 {
 		t.Fatalf("expected no tokens without resend, got %d", count)
+	}
+
+	auth.RequestPasswordReset("editor@example.com", ctx, true)
+	if count := tokens(); count != 1 {
+		t.Fatalf("expected one token with resend, got %d", count)
 	}
 }
 
@@ -297,7 +312,7 @@ func TestConsumePasswordReset_MainUpdatesEnvHash(t *testing.T) {
 	useResilienceBackend(t)
 	ctx, db := setupAuthTenant(t, "env-password-ok")
 	defer db.Close()
-	logger := workerTestLogger(t)
+	logger := testsupport.QuietLogger(t)
 	auth := &AuthService{configService: NewConfigService(logger)}
 
 	repo := persistenceUser.NewSQLAdminRepository(&database.DB{DB: db}, nil)
@@ -389,29 +404,24 @@ func baseAdminClaims() map[string]any {
 	}
 }
 
-func TestValidateTokenRejectsMissingSub(t *testing.T) {
-	for _, role := range []string{"admin", "editor"} {
-		claims := baseAdminClaims()
-		claims["role"] = role
-		delete(claims, "sub")
-		if validateClaimsWithoutDatabase(t, claims) {
-			t.Errorf("%s token without sub accepted", role)
-		}
-	}
-}
-
-func TestValidateTokenRejectsSubWithoutTV(t *testing.T) {
-	claims := baseAdminClaims()
-	delete(claims, "tv")
-	if validateClaimsWithoutDatabase(t, claims) {
-		t.Fatal("token without tv accepted")
-	}
-}
-
-func TestValidateTokenRejectsMissingExp(t *testing.T) {
-	claims := baseAdminClaims()
-	delete(claims, "exp")
-	if validateClaimsWithoutDatabase(t, claims) {
-		t.Fatal("token without exp accepted")
+func TestValidateTokenRejectsMissingClaim(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		role    string
+		missing string
+	}{
+		{"admin without sub", "admin", "sub"},
+		{"editor without sub", "editor", "sub"},
+		{"sub without tv", "admin", "tv"},
+		{"without exp", "admin", "exp"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			claims := baseAdminClaims()
+			claims["role"] = tc.role
+			delete(claims, tc.missing)
+			if validateClaimsWithoutDatabase(t, claims) {
+				t.Errorf("%s token without %s accepted", tc.role, tc.missing)
+			}
+		})
 	}
 }

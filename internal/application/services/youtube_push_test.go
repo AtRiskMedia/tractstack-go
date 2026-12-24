@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
+	"github.com/AtRiskMedia/tractstack-go/internal/testsupport"
 	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 )
 
@@ -282,7 +283,7 @@ func newHubTestSite(t *testing.T, changes map[string]any) *hubTestSite {
 
 // newService is the service as a Go start makes it: nothing remembered.
 func (s *hubTestSite) newService() *YouTubeService {
-	logger := workerTestLogger(s.t)
+	logger := testsupport.QuietLogger(s.t)
 	return NewYouTubeService(logger, NewGoogleOAuthService(logger), NewConfigService(logger), nil)
 }
 

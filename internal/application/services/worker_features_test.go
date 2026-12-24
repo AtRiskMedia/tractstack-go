@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
+	"github.com/AtRiskMedia/tractstack-go/internal/testsupport"
 	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 )
 
@@ -69,7 +69,7 @@ func newWorkerTestSite(t *testing.T, changes map[string]any) *workerTestSite {
 
 	site := &workerTestSite{t: t, dir: filepath.Join(config.BackendPath, "config", workerTestTenant)}
 	site.write(changes)
-	manager, err := tenant.NewManager(workerTestLogger(t))
+	manager, err := tenant.NewManager(testsupport.QuietLogger(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -109,18 +109,6 @@ func (s *workerTestSite) rewrite(changes map[string]any) {
 	s.manager.ReloadTenant(workerTestTenant)
 }
 
-func workerTestLogger(t *testing.T) *logging.ChanneledLogger {
-	t.Helper()
-	loggerConfig := logging.DefaultLoggerConfig()
-	loggerConfig.OutputToFile = false
-	loggerConfig.OutputToConsole = false
-	logger, err := logging.NewChanneledLogger(loggerConfig)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return logger
-}
-
 // reachesWork runs one worker pass for a tenant and reports whether it went on to its
 // work. The workers here have nil services, so a pass that is not skipped panics at its
 // service call; a skipped pass makes no service call and no query.
@@ -135,7 +123,7 @@ func reachesWork(pass func()) (reached bool) {
 }
 
 func TestTenantFeatureEnabled(t *testing.T) {
-	logger := workerTestLogger(t)
+	logger := testsupport.QuietLogger(t)
 	site := newWorkerTestSite(t, nil)
 
 	for _, feature := range tenant.Features {
@@ -188,7 +176,7 @@ func TestTenantFeatureEnabled(t *testing.T) {
 // goes on to its work when the feature is on. The booking worker queries its repository
 // directly; its case is TestBookingCleanupSkipsATenantWhoseFeatureIsOff (fts5 build).
 func TestWorkersSkipATenantWhoseFeatureIsOff(t *testing.T) {
-	logger := workerTestLogger(t)
+	logger := testsupport.QuietLogger(t)
 	site := newWorkerTestSite(t, nil)
 	shopifyWorker := NewShopifyReconciliationWorker(nil, site.manager, logger)
 	// The reconcile pass reads when the tenant last succeeded before it calls the service.
@@ -239,7 +227,7 @@ func TestWorkersSkipATenantWhoseFeatureIsOff(t *testing.T) {
 // What is stored about a channel is refreshed or deleted whether or not the YouTube
 // feature is on; only the push renewal follows the feature.
 func TestYouTubeReconciliationFollowsTheModule(t *testing.T) {
-	logger := workerTestLogger(t)
+	logger := testsupport.QuietLogger(t)
 	// Past the purge window, so a deletion pass goes on to delete (and reaches the
 	// service) instead of waiting.
 	disconnectedAt := time.Now().UTC().Add(-config.YouTubeRevokedPurgeAfter - time.Hour).Format(time.RFC3339)

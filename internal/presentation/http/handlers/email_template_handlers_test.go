@@ -11,6 +11,7 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/application/services"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/types"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
+	"github.com/AtRiskMedia/tractstack-go/internal/testsupport"
 	"github.com/gin-gonic/gin"
 )
 
@@ -18,7 +19,7 @@ func emailTemplateRouter(t *testing.T) (*gin.Engine, string) {
 	t.Helper()
 	dir := tempBackend(t)
 	gin.SetMode(gin.TestMode)
-	logger := quietLogger(t)
+	logger := testsupport.QuietLogger(t)
 	handlers := NewEmailTemplateHandlers(services.NewEmailTemplateService(tenant.NewLocalEmailConfigLoader(), logger), logger)
 	router := gin.New()
 	tenantCtx := &tenant.Context{TenantID: "default", Config: &tenant.Config{TenantID: "default", BrandConfig: &types.BrandConfig{SiteURL: "https://site.example"}}}

@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
+	"github.com/AtRiskMedia/tractstack-go/internal/testsupport"
 	pkgconfig "github.com/AtRiskMedia/tractstack-go/pkg/config"
 	"github.com/gin-gonic/gin"
 )
@@ -31,7 +32,7 @@ func corsRouter(t *testing.T, multiTenant bool, registry string) *gin.Engine {
 	if err := os.WriteFile(path, []byte(registry), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	manager, err := tenant.NewManager(quietLogger(t))
+	manager, err := tenant.NewManager(testsupport.QuietLogger(t))
 	if err != nil {
 		t.Fatal(err)
 	}

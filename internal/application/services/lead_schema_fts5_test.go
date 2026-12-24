@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/security"
+	"github.com/AtRiskMedia/tractstack-go/internal/testsupport"
 )
 
 // On the full schema: leads has no encrypted_code column, a lead stores and reads back
@@ -43,7 +44,7 @@ func TestCreateLeadStoresNoEncryptedCode(t *testing.T) {
 		}
 	}
 
-	auth := NewAuthService(workerTestLogger(t), nil, nil)
+	auth := NewAuthService(testsupport.QuietLogger(t), nil, nil)
 	result, err := auth.CreateLead("Ada", "ada@example.com", "secret-codeword", "major", "", tenantCtx)
 	if err != nil {
 		t.Fatal(err)

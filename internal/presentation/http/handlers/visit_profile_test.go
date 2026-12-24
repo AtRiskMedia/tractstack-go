@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"database/sql"
 	"encoding/json"
-	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -14,9 +13,9 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/manager"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/types"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/messaging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/security"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
+	"github.com/AtRiskMedia/tractstack-go/internal/testsupport"
 	"github.com/gin-gonic/gin"
 	_ "github.com/mattn/go-sqlite3"
 )
@@ -49,14 +48,7 @@ func newVisitTestSite(t *testing.T) *visitTestSite {
 			t.Fatal(err)
 		}
 	}
-	logger, err := logging.NewChanneledLogger(&logging.LoggerConfig{
-		DefaultLevel:    slog.LevelError,
-		ChannelLevels:   make(map[logging.Channel]slog.Level),
-		TimestampFormat: time.RFC3339,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	logger := testsupport.QuietLogger(t)
 	aesKey, err := security.GenerateSecureKey(64)
 	if err != nil {
 		t.Fatal(err)

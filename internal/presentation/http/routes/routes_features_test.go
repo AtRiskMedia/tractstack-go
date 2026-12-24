@@ -20,9 +20,9 @@ import (
 
 	"github.com/AtRiskMedia/tractstack-go/internal/application/container"
 	"github.com/AtRiskMedia/tractstack-go/internal/application/services"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/AtRiskMedia/tractstack-go/internal/presentation/http/handlers"
+	"github.com/AtRiskMedia/tractstack-go/internal/testsupport"
 	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 	"github.com/gin-gonic/gin"
 )
@@ -195,13 +195,7 @@ func newRoutesTestSiteWith(t *testing.T, env map[string]any, extend func(*contai
 	site.writeJSON("env.json", env)
 	site.writeJSON("brand.json", map[string]any{"ADMIN_EMAIL": "a@example.com", "ADMIN_EMAIL_NAME": "Site", "SCHEDULING": map[string]any{"timezone": "UTC"}})
 
-	loggerConfig := logging.DefaultLoggerConfig()
-	loggerConfig.OutputToFile = false
-	loggerConfig.OutputToConsole = false
-	logger, err := logging.NewChanneledLogger(loggerConfig)
-	if err != nil {
-		t.Fatal(err)
-	}
+	logger := testsupport.QuietLogger(t)
 	configService := services.NewConfigService(logger)
 	appContainer := &container.Container{
 		Logger:        logger,

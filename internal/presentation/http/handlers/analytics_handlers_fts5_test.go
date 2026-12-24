@@ -3,20 +3,16 @@
 package handlers
 
 import (
-	"database/sql"
 	"encoding/json"
-	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"testing"
-	"time"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/application/services"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/manager"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/types"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/database"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
+	"github.com/AtRiskMedia/tractstack-go/internal/testsupport"
+	"github.com/AtRiskMedia/tractstack-go/internal/testsupport/tenanttest"
 	"github.com/gin-gonic/gin"
 	_ "github.com/mattn/go-sqlite3"
 )
@@ -28,40 +24,15 @@ func newAnalyticsTestRouter(t *testing.T, tenantID string, epinetIDs ...string) 
 	t.Helper()
 	gin.SetMode(gin.TestMode)
 
-	db, err := sql.Open("sqlite3", ":memory:")
-	if err != nil {
-		t.Fatal(err)
-	}
-	db.SetMaxOpenConns(1)
-	t.Cleanup(func() { _ = db.Close() })
-	if err := database.NewTableCreator().CreateSchema(t.Context(), db); err != nil {
-		t.Fatalf("schema creation failed: %v", err)
-	}
+	db := testsupport.SchemaDB(t)
 	for _, id := range epinetIDs {
 		if _, err := db.Exec(`INSERT INTO epinets (id, title, options_payload) VALUES (?, ?, ?)`, id, "Epinet "+id, "[]"); err != nil {
 			t.Fatal(err)
 		}
 	}
 
-	logger, err := logging.NewChanneledLogger(&logging.LoggerConfig{
-		OutputToFile:    false,
-		OutputToConsole: false,
-		DefaultLevel:    slog.LevelError,
-		ChannelLevels:   make(map[logging.Channel]slog.Level),
-		TimestampFormat: time.RFC3339,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	cm := manager.NewManager(logger)
-	cm.InitializeTenant(tenantID)
-	tenantCtx := &tenant.Context{
-		TenantID:     tenantID,
-		Config:       &tenant.Config{TenantID: tenantID},
-		Database:     &tenant.Database{Conn: db, TenantID: tenantID},
-		CacheManager: cm,
-		Logger:       logger,
-	}
+	tenantCtx := tenanttest.Context(t, tenantID, db)
+	logger := tenantCtx.Logger
 
 	warming := &services.WarmingService{}
 	h := NewAnalyticsHandlers(

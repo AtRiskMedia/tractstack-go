@@ -8,6 +8,7 @@ import (
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/database"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
+	"github.com/AtRiskMedia/tractstack-go/internal/testsupport"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -25,7 +26,7 @@ func siteWithSchema(t *testing.T, changes map[string]any) (*workerTestSite, *ten
 // The main admin's new token is minted from the stored hash, not the request context's
 // old one, so it is valid on the next request (which gets the published context).
 func TestChangeOwnPasswordUsesNewHash(t *testing.T) {
-	logger := workerTestLogger(t)
+	logger := testsupport.QuietLogger(t)
 	oldHash, err := bcrypt.GenerateFromPassword([]byte("old-password-1"), bcrypt.DefaultCost)
 	if err != nil {
 		t.Fatal(err)
@@ -61,7 +62,7 @@ func TestChangeOwnPasswordUsesNewHash(t *testing.T) {
 // A push notification handled through a context from before Disconnect YouTube records
 // its time without putting the channel keys or tokens back.
 func TestDisconnectYouTubeNotUndoneByStaleWrite(t *testing.T) {
-	logger := workerTestLogger(t)
+	logger := testsupport.QuietLogger(t)
 	site, stale := siteWithSchema(t, nil)
 	configService := NewConfigService(logger)
 	resources := NewResourceService(logger, NewImageFileService(logger))
@@ -99,7 +100,7 @@ func TestDisconnectYouTubeUnsubscribesTheSubscribedCallback(t *testing.T) {
 	if err := database.NewTableCreator().CreateSchema(t.Context(), tenantCtx.Database.Conn); err != nil {
 		t.Fatal(err)
 	}
-	logger := workerTestLogger(t)
+	logger := testsupport.QuietLogger(t)
 	site.youtube.resourceService = NewResourceService(logger, NewImageFileService(logger))
 
 	if err := site.subscribe(hubTestBase); err != nil {

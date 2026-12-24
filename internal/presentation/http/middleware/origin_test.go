@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
+	"github.com/AtRiskMedia/tractstack-go/internal/testsupport"
 	"github.com/gin-gonic/gin"
 )
 
@@ -66,7 +67,7 @@ func originRouter(t *testing.T, ctx *tenant.Context) *gin.Engine {
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
 	router.Use(func(c *gin.Context) { c.Set("tenant", ctx) })
-	router.Use(TenantOriginMiddleware(quietLogger(t)))
+	router.Use(TenantOriginMiddleware(testsupport.QuietLogger(t)))
 	router.Any("/api/v1/thing", func(c *gin.Context) { c.Status(http.StatusOK) })
 	return router
 }

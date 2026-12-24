@@ -169,6 +169,8 @@ func TestGuardYouTubeVideoUpdate(t *testing.T) {
 }
 
 func TestYouTubePurgeDeadline(t *testing.T) {
+	previous := config.YouTubeRevokedPurgeAfter
+	t.Cleanup(func() { config.YouTubeRevokedPurgeAfter = previous })
 	config.YouTubeRevokedPurgeAfter = 30 * 24 * time.Hour
 	at := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
 

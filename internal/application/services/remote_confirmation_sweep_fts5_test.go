@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/entities/booking"
+	"github.com/AtRiskMedia/tractstack-go/internal/testsupport"
 	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 )
 
@@ -58,7 +59,7 @@ func TestRemoteConfirmationSweepSendsUnsent(t *testing.T) {
 	store("past", remote, past, lost, booking.GoogleSyncSynced, false)
 	store("already-sent", remote, future, lost, booking.GoogleSyncSynced, true)
 
-	logger := workerTestLogger(t)
+	logger := testsupport.QuietLogger(t)
 	service := NewBookingService(logger, nil, o.worker(t, &fakeSender{}), nil)
 	worker := NewBookingReconciliationWorker(o.site.manager, service, logger)
 	worker.performCleanup(workerTestTenant)

@@ -5,13 +5,11 @@ package transcript
 import (
 	"database/sql"
 	"encoding/json"
-	"log/slog"
 	"testing"
-	"time"
 
 	entity "github.com/AtRiskMedia/tractstack-go/internal/domain/entities/transcript"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/database"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
+	"github.com/AtRiskMedia/tractstack-go/internal/testsupport"
 	_ "github.com/mattn/go-sqlite3"
 )
 
@@ -22,32 +20,13 @@ const testTenant = "test-tenant"
 func setupTranscriptRepo(t *testing.T) (*SQLTranscriptRepository, *sql.DB) {
 	t.Helper()
 
-	db, err := sql.Open("sqlite3", ":memory:")
-	if err != nil {
-		t.Fatal(err)
-	}
-	// One connection, so every query sees the same in-memory database.
-	db.SetMaxOpenConns(1)
-	t.Cleanup(func() { _ = db.Close() })
-
-	if err := database.NewTableCreator().CreateSchema(t.Context(), db); err != nil {
-		t.Fatalf("schema creation failed: %v", err)
-	}
+	db := testsupport.SchemaDB(t)
 	// Running it again must be harmless: every statement is IF NOT EXISTS.
 	if err := database.NewTableCreator().CreateSchema(t.Context(), db); err != nil {
 		t.Fatalf("second schema creation failed: %v", err)
 	}
 
-	logger, err := logging.NewChanneledLogger(&logging.LoggerConfig{
-		OutputToFile:    false,
-		OutputToConsole: false,
-		DefaultLevel:    slog.LevelError,
-		ChannelLevels:   make(map[logging.Channel]slog.Level),
-		TimestampFormat: time.RFC3339,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	logger := testsupport.QuietLogger(t)
 	return NewTranscriptRepository(db, logger), db
 }
 

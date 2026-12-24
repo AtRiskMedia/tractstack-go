@@ -263,7 +263,6 @@ func TestConfirmPaidSameOrderIsNoop(t *testing.T) {
 	if err := service.ConfirmPaidBooking(tenantCtx, "paid", "1002"); !errors.Is(err, ErrBookingNotConfirmable) {
 		t.Errorf("another order: %v, want not confirmable", err)
 	}
-	time.Sleep(50 * time.Millisecond)
 	if more := queuedMail(t, mail, 0); len(more) != 0 {
 		t.Errorf("further mail = %+v", more)
 	}

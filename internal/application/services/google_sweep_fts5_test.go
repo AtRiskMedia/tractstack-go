@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/entities/booking"
+	"github.com/AtRiskMedia/tractstack-go/internal/testsupport"
 )
 
 // The booking worker's pass finishes calendar work, and does it before it sends a lost
@@ -37,7 +38,7 @@ func TestBookingWorkerFinishesCalendarWorkFirst(t *testing.T) {
 		}
 	}
 
-	logger := workerTestLogger(t)
+	logger := testsupport.QuietLogger(t)
 	resources := NewResourceService(logger, nil)
 	service := NewBookingService(logger, resources, o.worker(t, &fakeSender{}), NewGoogleCalendarService(logger, nil, nil))
 	NewBookingReconciliationWorker(o.site.manager, service, logger).performCleanup(workerTestTenant)

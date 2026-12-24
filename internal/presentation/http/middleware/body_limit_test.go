@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+
+	"github.com/AtRiskMedia/tractstack-go/internal/testsupport"
 )
 
 // countingReader counts the bytes read from it.
@@ -31,7 +33,7 @@ func bodyRouter(t *testing.T, defaultCap int64, caps map[string]BodyCap) (*gin.E
 	gin.SetMode(gin.TestMode)
 	var readErr error
 	router := gin.New()
-	router.Use(BodyLimit(quietLogger(t), defaultCap, caps))
+	router.Use(BodyLimit(testsupport.QuietLogger(t), defaultCap, caps))
 	answer := func(c *gin.Context) {
 		body, err := io.ReadAll(c.Request.Body)
 		readErr = err

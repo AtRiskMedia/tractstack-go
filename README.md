@@ -18,6 +18,12 @@ Choose **1) Quick Install** for a developer copy. Requirements and the productio
 - [`astro-tractstack`](https://github.com/AtRiskMedia/astro-tractstack): the Astro package, editor and StoryKeep
 - [`tractstack-docs`](https://github.com/AtRiskMedia/tractstack-docs): the documentation
 
+## Tests
+
+- `make test` runs every test, with the `fts5` build tag and the one test that builds only without it. Run it before every commit.
+- `make test-race` runs the same suite under the race detector. Run it before a release and after any change to the caches or the session code.
+- `shellcheck` must be installed, or `TestScriptsPassShellcheck` is skipped.
+
 ## Licence
 
 `tractstack-go`: O'Saasy (MIT with one condition: no competing hosted service). `astro-tractstack`: MIT. `tractstack-docs`: FSL-1.1-MIT.

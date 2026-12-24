@@ -5,7 +5,6 @@ package content_test
 import (
 	"database/sql"
 	"errors"
-	"log/slog"
 	"path/filepath"
 	"slices"
 	"testing"
@@ -18,6 +17,7 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/fts"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/content"
+	"github.com/AtRiskMedia/tractstack-go/internal/testsupport"
 	_ "github.com/mattn/go-sqlite3"
 )
 
@@ -61,14 +61,7 @@ func newFKFixture(t *testing.T) *fkFixture {
 			t.Fatalf("%s: %v", statement, err)
 		}
 	}
-	logger, err := logging.NewChanneledLogger(&logging.LoggerConfig{
-		DefaultLevel:    slog.LevelError,
-		ChannelLevels:   make(map[logging.Channel]slog.Level),
-		TimestampFormat: time.RFC3339,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	logger := testsupport.QuietLogger(t)
 	cache := manager.NewManager(logger)
 	cache.InitializeTenant(fkTenant)
 	return &fkFixture{db: db, cache: cache, logger: logger, fts: fts.NewService(logger)}

@@ -4,20 +4,15 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/database"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/tursoretry/tursotest"
+	"github.com/AtRiskMedia/tractstack-go/internal/testsupport"
 )
 
 // A scan whose read is cut short returns the error. Its partial list would show content
 // that is in use as unused, and unused content may be deleted.
 func TestScansReturnACutRead(t *testing.T) {
-	config := logging.DefaultLoggerConfig()
-	config.OutputToFile, config.OutputToConsole = false, false
-	logger, err := logging.NewChanneledLogger(config)
-	if err != nil {
-		t.Fatal(err)
-	}
+	logger := testsupport.QuietLogger(t)
 	type scan func(*DependencyScanner) error
 	dependencies := func(f func(*DependencyScanner, string) (map[string][]string, error)) scan {
 		return func(ds *DependencyScanner) error { _, err := f(ds, "default"); return err }

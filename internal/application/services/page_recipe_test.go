@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -15,8 +14,8 @@ import (
 	"time"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/types"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
+	"github.com/AtRiskMedia/tractstack-go/internal/testsupport"
 	pkgconfig "github.com/AtRiskMedia/tractstack-go/pkg/config"
 )
 
@@ -77,16 +76,7 @@ func setupRecipeTest(t *testing.T, gatewayURL string) (*PageRecipeService, *AAIS
 	pkgconfig.BackendPath = t.TempDir()
 	t.Cleanup(func() { pkgconfig.BackendPath = previous })
 
-	logger, err := logging.NewChanneledLogger(&logging.LoggerConfig{
-		OutputToFile:    false,
-		OutputToConsole: false,
-		DefaultLevel:    slog.LevelError,
-		ChannelLevels:   make(map[logging.Channel]slog.Level),
-		TimestampFormat: time.RFC3339,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	logger := testsupport.QuietLogger(t)
 
 	aaiService := NewAAIService(logger)
 	aaiService.gatewayBaseURL = gatewayURL

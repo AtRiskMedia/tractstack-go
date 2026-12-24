@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/AtRiskMedia/tractstack-go/internal/testsupport"
 	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 )
 
@@ -48,7 +49,7 @@ func newRebuildTestSite(t *testing.T, site string) *rebuildTestSite {
 		rebuildNow = time.Now
 	})
 
-	logger := workerTestLogger(t)
+	logger := testsupport.QuietLogger(t)
 	s := &rebuildTestSite{home: home, base: base, rebuild: NewExtendRebuildService(logger), history: NewExtendHistoryService(logger)}
 	s.rebuild.SetHistory(s.history)
 	return s

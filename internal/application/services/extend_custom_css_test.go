@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/AtRiskMedia/tractstack-go/internal/testsupport"
 	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 )
 
@@ -23,7 +24,7 @@ func TestCustomCSSStaleSaveIsRefused(t *testing.T) {
 		t.Fatal(err)
 	}
 	mediaPath := filepath.Join(site.backend, "config", "default", "media")
-	if err := NewConfigService(workerTestLogger(t)).updateBrandColorsInCustomCSS(mediaPath, testBrandColours); err != nil {
+	if err := NewConfigService(testsupport.QuietLogger(t)).updateBrandColorsInCustomCSS(mediaPath, testBrandColours); err != nil {
 		t.Fatal(err)
 	}
 
@@ -81,7 +82,7 @@ func TestCustomCSSWritersShareWriteMutex(t *testing.T) {
 
 	writers := map[string]func() error{
 		"brand save": func() error {
-			return NewConfigService(workerTestLogger(t)).updateBrandColorsInCustomCSS(mediaPath, testBrandColours)
+			return NewConfigService(testsupport.QuietLogger(t)).updateBrandColorsInCustomCSS(mediaPath, testBrandColours)
 		},
 		"extend save": func() error {
 			_, err := site.css.Put(site.ctx, ":root { --brand-1: #000000; }")

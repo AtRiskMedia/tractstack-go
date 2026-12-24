@@ -1,4 +1,4 @@
-package config
+package scriptstest
 
 import (
 	"encoding/json"
@@ -116,17 +116,6 @@ func (h *conciergeHost) names(rel string) []string {
 		names[i] = e.Name()
 	}
 	return names
-}
-
-func TestConciergeScriptSyntax(t *testing.T) {
-	if _, err := exec.LookPath("bash"); err != nil {
-		t.Skip("bash not available")
-	}
-	for _, script := range []string{"../scripts/t8k-concierge.sh", "../scripts/t8k-install.sh", "../scripts/t8k-uninstall.sh", "../scripts/t8k-upgrade.sh", "../scripts/t8k-site-build.sh"} {
-		if out, err := exec.Command("bash", "-n", script).CombinedOutput(); err != nil {
-			t.Errorf("bash -n %s: %v\n%s", script, err, out)
-		}
-	}
 }
 
 // Sourcing the script runs nothing: no build, no heartbeat, no exit.

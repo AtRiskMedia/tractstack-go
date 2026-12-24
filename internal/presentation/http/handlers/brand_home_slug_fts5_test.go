@@ -3,17 +3,16 @@
 package handlers
 
 import (
-	"database/sql"
 	"net/http"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/application/services"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/manager"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/types"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/database"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
+	"github.com/AtRiskMedia/tractstack-go/internal/testsupport"
+	"github.com/AtRiskMedia/tractstack-go/internal/testsupport/tenanttest"
 	"github.com/gin-gonic/gin"
 	_ "github.com/mattn/go-sqlite3"
 )
@@ -30,15 +29,7 @@ func TestUpdateBrandConfig_HomeSlugChange_InvalidatesHTMLChunks(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	db, err := sql.Open("sqlite3", ":memory:")
-	if err != nil {
-		t.Fatal(err)
-	}
-	db.SetMaxOpenConns(1)
-	t.Cleanup(func() { _ = db.Close() })
-	if err := database.NewTableCreator().CreateSchema(t.Context(), db); err != nil {
-		t.Fatalf("schema creation failed: %v", err)
-	}
+	db := testsupport.SchemaDB(t)
 	for _, statement := range []string{
 		`INSERT INTO tractstacks (id, title, slug) VALUES ('01JTS', 'T', 'HELLO')`,
 		`INSERT INTO storyfragments (id, title, slug, tractstack_id) VALUES ('01JHOME', 'Home', 'home', '01JTS')`,
@@ -49,21 +40,14 @@ func TestUpdateBrandConfig_HomeSlugChange_InvalidatesHTMLChunks(t *testing.T) {
 		}
 	}
 
-	logger := quietLogger(t)
-	cm := manager.NewManager(logger)
-	cm.InitializeTenant("default")
 	cfg, err := tenant.LoadTenantConfig("default", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	tenantCtx := &tenant.Context{
-		TenantID:     "default",
-		Config:       cfg,
-		Database:     &tenant.Database{Conn: db, TenantID: "default"},
-		CacheManager: cm,
-		Logger:       logger,
-		Domains:      []string{"*"},
-	}
+	tenantCtx := tenanttest.Context(t, "default", db)
+	tenantCtx.Config = cfg
+	tenantCtx.Domains = []string{"*"}
+	logger, cm := tenantCtx.Logger, tenantCtx.CacheManager
 	router := gin.New()
 	router.PUT("/config/brand", func(c *gin.Context) {
 		c.Set("tenant", tenantCtx)

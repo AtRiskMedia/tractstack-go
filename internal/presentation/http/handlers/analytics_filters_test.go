@@ -11,10 +11,10 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/entities/content"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/manager"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/types"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/security"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/utilities"
+	"github.com/AtRiskMedia/tractstack-go/internal/testsupport"
 	"github.com/gin-gonic/gin"
 )
 
@@ -23,13 +23,7 @@ import (
 // show; it is mapped back to the visitor among the epinet's visitors of the range.
 func TestParseSankeyFiltersReadsUserID(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	loggerConfig := logging.DefaultLoggerConfig()
-	loggerConfig.OutputToFile = false
-	loggerConfig.OutputToConsole = false
-	logger, err := logging.NewChanneledLogger(loggerConfig)
-	if err != nil {
-		t.Fatal(err)
-	}
+	logger := testsupport.QuietLogger(t)
 	cm := manager.NewManager(logger)
 	cm.InitializeTenant("tenant")
 	tenantCtx := &tenant.Context{TenantID: "tenant", Config: &tenant.Config{TenantID: "tenant", JWTSecret: "secret"}, CacheManager: cm, Logger: logger}

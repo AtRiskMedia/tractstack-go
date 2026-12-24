@@ -3,21 +3,16 @@
 package handlers
 
 import (
-	"database/sql"
 	"encoding/json"
-	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/application/services"
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/entities/transcript"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/manager"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/database"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
+	"github.com/AtRiskMedia/tractstack-go/internal/testsupport"
+	"github.com/AtRiskMedia/tractstack-go/internal/testsupport/tenanttest"
 	"github.com/gin-gonic/gin"
 	_ "github.com/mattn/go-sqlite3"
 )
@@ -29,34 +24,9 @@ func TestUpdateTranscriptMomentVersionOverHTTP(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	const tenantID = "moment-test"
 
-	db, err := sql.Open("sqlite3", ":memory:")
-	if err != nil {
-		t.Fatal(err)
-	}
-	db.SetMaxOpenConns(1)
-	t.Cleanup(func() { _ = db.Close() })
-	if err := database.NewTableCreator().CreateSchema(t.Context(), db); err != nil {
-		t.Fatalf("schema creation failed: %v", err)
-	}
-	logger, err := logging.NewChanneledLogger(&logging.LoggerConfig{
-		OutputToFile:    false,
-		OutputToConsole: false,
-		DefaultLevel:    slog.LevelError,
-		ChannelLevels:   make(map[logging.Channel]slog.Level),
-		TimestampFormat: time.RFC3339,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	cacheManager := manager.NewManager(logger)
-	cacheManager.InitializeTenant(tenantID)
-	tenantCtx := &tenant.Context{
-		TenantID:     tenantID,
-		Config:       &tenant.Config{TenantID: tenantID},
-		Database:     &tenant.Database{Conn: db, TenantID: tenantID},
-		CacheManager: cacheManager,
-		Logger:       logger,
-	}
+	db := testsupport.SchemaDB(t)
+	tenantCtx := tenanttest.Context(t, tenantID, db)
+	logger := tenantCtx.Logger
 
 	words := `[["one",0,900,0.9],["two",1000,1900,0.9],["three",2000,2900,0.9],["four",3000,3900,0.9],["five",4000,4900,0.9],["six",5000,5900,0.9]]`
 	transcriptID, err := tenantCtx.TranscriptRepo().Store(tenantID, &transcript.Transcript{

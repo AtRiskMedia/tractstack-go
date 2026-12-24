@@ -204,31 +204,26 @@ func TestAuthoriseBrandUpdate_WildcardTenantLocalhostSiteURL_Accepted(t *testing
 	}
 }
 
-func TestAuthoriseBrandUpdate_InvalidTheme_Rejected(t *testing.T) {
-	req := echo(storedBrand())
-	req.Theme = "Default"
-	_, err := AuthoriseBrandUpdate(brandEditor, storedBrand(), req, []string{"*"}, noLookups())
-	wantRefused(t, err, "THEME", false)
-
-	req = echo(storedBrand())
-	req.WordmarkMode = "banner"
-	_, err = AuthoriseBrandUpdate(brandEditor, storedBrand(), req, []string{"*"}, noLookups())
-	wantRefused(t, err, "WORDMARK_MODE", false)
-
-	req = echo(storedBrand())
-	req.BrandColours = "10120d,fcfcfc"
-	_, err = AuthoriseBrandUpdate(brandEditor, storedBrand(), req, []string{"*"}, noLookups())
-	wantRefused(t, err, "BRAND_COLOURS", false)
-
-	req = echo(storedBrand())
-	req.Scheduling.Timezone = "Mars/Olympus"
-	_, err = AuthoriseBrandUpdate(brandAdmin, storedBrand(), req, []string{"*"}, noLookups())
-	wantRefused(t, err, "SCHEDULING", false)
-
-	req = echo(storedBrand())
-	req.Scheduling.BufferGapsMinutes = -5
-	_, err = AuthoriseBrandUpdate(brandAdmin, storedBrand(), req, []string{"*"}, noLookups())
-	wantRefused(t, err, "SCHEDULING", false)
+func TestAuthoriseBrandUpdate_InvalidValue_Rejected(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		set       func(req *BrandConfigUpdateRequest)
+		principal *AdminPrincipal
+		field     string
+	}{
+		{"theme", func(req *BrandConfigUpdateRequest) { req.Theme = "Default" }, brandEditor, "THEME"},
+		{"wordmark mode", func(req *BrandConfigUpdateRequest) { req.WordmarkMode = "banner" }, brandEditor, "WORDMARK_MODE"},
+		{"brand colours", func(req *BrandConfigUpdateRequest) { req.BrandColours = "10120d,fcfcfc" }, brandEditor, "BRAND_COLOURS"},
+		{"scheduling timezone", func(req *BrandConfigUpdateRequest) { req.Scheduling.Timezone = "Mars/Olympus" }, brandAdmin, "SCHEDULING"},
+		{"scheduling buffer", func(req *BrandConfigUpdateRequest) { req.Scheduling.BufferGapsMinutes = -5 }, brandAdmin, "SCHEDULING"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := echo(storedBrand())
+			tc.set(req)
+			_, err := AuthoriseBrandUpdate(tc.principal, storedBrand(), req, []string{"*"}, noLookups())
+			wantRefused(t, err, tc.field, false)
+		})
+	}
 }
 
 // SITE_LANG is the editor's, like the slogan: a well-formed language tag is accepted

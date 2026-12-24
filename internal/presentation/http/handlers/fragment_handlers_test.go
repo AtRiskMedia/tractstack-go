@@ -10,8 +10,8 @@ import (
 
 	"github.com/AtRiskMedia/tractstack-go/internal/application/services"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/types"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
+	"github.com/AtRiskMedia/tractstack-go/internal/testsupport"
 	"github.com/gin-gonic/gin"
 )
 
@@ -20,13 +20,7 @@ import (
 func newFragmentTestRouter(t *testing.T) *gin.Engine {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
-	loggerConfig := logging.DefaultLoggerConfig()
-	loggerConfig.OutputToFile = false
-	loggerConfig.OutputToConsole = false
-	logger, err := logging.NewChanneledLogger(loggerConfig)
-	if err != nil {
-		t.Fatal(err)
-	}
+	logger := testsupport.QuietLogger(t)
 	h := NewFragmentHandlers(services.NewFragmentService(nil, nil, nil, logger, nil), logger)
 
 	router := gin.New()

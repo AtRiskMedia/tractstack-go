@@ -8,8 +8,8 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/application/services"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/manager"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/types"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
+	"github.com/AtRiskMedia/tractstack-go/internal/testsupport"
 	"github.com/gin-gonic/gin"
 )
 
@@ -17,13 +17,7 @@ import (
 // browser then serves its cached copy); any other client gets the payload.
 func TestOrphanAnalysisNotModifiedOnMatchingETag(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	loggerConfig := logging.DefaultLoggerConfig()
-	loggerConfig.OutputToFile = false
-	loggerConfig.OutputToConsole = false
-	logger, err := logging.NewChanneledLogger(loggerConfig)
-	if err != nil {
-		t.Fatal(err)
-	}
+	logger := testsupport.QuietLogger(t)
 	cm := manager.NewManager(logger)
 	cm.InitializeTenant("default")
 	cm.SetOrphanAnalysis("default", &types.OrphanAnalysisPayload{Status: "complete"}, `"v1"`, types.ContentVersion{})

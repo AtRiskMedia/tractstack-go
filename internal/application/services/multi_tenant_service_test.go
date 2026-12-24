@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
+	"github.com/AtRiskMedia/tractstack-go/internal/testsupport"
 	pkgconfig "github.com/AtRiskMedia/tractstack-go/pkg/config"
 )
 
@@ -46,7 +47,7 @@ func useProvisioningAssets(t *testing.T) {
 // Re-initialising an inactive "default" whose old context is cached: activation must
 // work on the config ProvisionTenant just wrote (A06-4).
 func TestProvisionTenantReloadsCachedContext(t *testing.T) {
-	logger := workerTestLogger(t)
+	logger := testsupport.QuietLogger(t)
 	useResilienceBackend(t)
 	useProvisioningAssets(t)
 	writeBackendFile(t, "t8k/tenants.json", `{"tenants":{"default":{"tenantId":"default","domains":["*"],"status":"inactive"}}}`)

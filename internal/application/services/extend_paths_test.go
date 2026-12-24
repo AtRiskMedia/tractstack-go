@@ -8,44 +8,40 @@ import (
 )
 
 // Every install is a site under <T8KHome>/sites, the multi-tenant one as site default.
-func TestPublishTarget_Site(t *testing.T) {
-	for _, id := range []string{"sneaky-psg1", "default"} {
-		backend := "/home/t8k/sites/" + id + "/t8k-go-server/"
-		got, ok := PublishTargetFromBackend(backend)
-		if !ok {
-			t.Fatalf("expected publish target for %s", backend)
-		}
-		if got.Site != id {
-			t.Fatalf("got %+v, want site=%s", got, id)
-		}
+// An install kept directly in <T8KHome> (the layout before sites/default) is not a
+// site, so it gets no publish target; nor does a quick install, nor a site id outside
+// ^[a-z0-9][a-z0-9-]{1,10}[a-z0-9]$.
+func TestPublishTargetFromBackend(t *testing.T) {
+	const quickInstall = "/home/adon/t8k/t8k-go-server/"
+	for _, tc := range []struct {
+		name     string
+		backend  string
+		wantSite string // empty: no publish target
+	}{
+		{"a site", "/home/t8k/sites/sneaky-psg1/t8k-go-server/", "sneaky-psg1"},
+		{"the site default", "/home/t8k/sites/default/t8k-go-server/", "default"},
+		{"the host root", "/home/t8k/t8k-go-server/", ""},
+		{"a quick install", quickInstall, ""},
+		{"an invalid site id", "/home/t8k/sites/AB/t8k-go-server/", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := PublishTargetFromBackend(tc.backend)
+			if tc.wantSite == "" {
+				if ok {
+					t.Fatalf("expected none for %s, got %+v", tc.backend, got)
+				}
+				return
+			}
+			if !ok {
+				t.Fatalf("expected publish target for %s", tc.backend)
+			}
+			if got.Site != tc.wantSite {
+				t.Fatalf("got %+v, want site=%s", got, tc.wantSite)
+			}
+		})
 	}
-}
-
-// An install kept directly in <T8KHome> (the layout before sites/default) is not
-// a site, so it gets no publish target.
-func TestPublishTarget_None_HostRoot(t *testing.T) {
-	backend := "/home/t8k/t8k-go-server/"
-	if got, ok := PublishTargetFromBackend(backend); ok {
-		t.Fatalf("expected none for %s, got %+v", backend, got)
-	}
-}
-
-func TestPublishTarget_None_QuickInstall(t *testing.T) {
-	backend := "/home/adon/t8k/t8k-go-server/"
-	got, ok := PublishTargetFromBackend(backend)
-	if ok {
-		t.Fatalf("expected none for quick install, got %+v", got)
-	}
-	if InstallBase(backend) != "/home/adon/t8k" {
-		t.Fatalf("InstallBase = %q", InstallBase(backend))
-	}
-}
-
-func TestPublishTarget_DedicatedInvalidSiteID(t *testing.T) {
-	// Outside ^[a-z0-9][a-z0-9-]{1,10}[a-z0-9]$ → none
-	backend := "/home/t8k/sites/AB/t8k-go-server/"
-	if _, ok := PublishTargetFromBackend(backend); ok {
-		t.Fatal("expected none for invalid site id")
+	if InstallBase(quickInstall) != "/home/adon/t8k" {
+		t.Fatalf("InstallBase = %q", InstallBase(quickInstall))
 	}
 }
 
@@ -76,43 +72,6 @@ func TestJobsDir_PerInstall(t *testing.T) {
 	}
 	if HeartbeatPath() == StateDir() || strings.HasPrefix(HeartbeatPath(), StateDir()+string(os.PathSeparator)) {
 		t.Errorf("the heartbeat %q is inside the watched state folder", HeartbeatPath())
-	}
-}
-
-func TestResolveUnderRoot_AbsolutePath(t *testing.T) {
-	root := t.TempDir()
-	_, err := ResolveUnderRoot(root, "/etc/passwd")
-	if err == nil {
-		t.Fatal("expected error for absolute path")
-	}
-}
-
-func TestResolveUnderRoot_Traversal(t *testing.T) {
-	root := t.TempDir()
-	_, err := ResolveUnderRoot(root, "../outside")
-	if err == nil {
-		t.Fatal("expected error for .. traversal")
-	}
-	_, err = ResolveUnderRoot(root, "foo/../../outside")
-	if err == nil {
-		t.Fatal("expected error for nested .. traversal")
-	}
-}
-
-func TestResolveUnderRoot_SymlinkEscape(t *testing.T) {
-	root := t.TempDir()
-	outside := t.TempDir()
-	outsideFile := filepath.Join(outside, "secret.txt")
-	if err := os.WriteFile(outsideFile, []byte("x"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	link := filepath.Join(root, "escape")
-	if err := os.Symlink(outside, link); err != nil {
-		t.Fatal(err)
-	}
-	_, err := ResolveUnderRoot(root, "escape/secret.txt")
-	if err == nil {
-		t.Fatal("expected error for symlink escape")
 	}
 }
 

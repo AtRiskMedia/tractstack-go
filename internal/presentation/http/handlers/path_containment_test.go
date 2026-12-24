@@ -16,23 +16,11 @@ import (
 	"testing"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/application/services"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
+	"github.com/AtRiskMedia/tractstack-go/internal/testsupport"
 	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 	"github.com/gin-gonic/gin"
 )
-
-func quietLogger(t *testing.T) *logging.ChanneledLogger {
-	t.Helper()
-	loggerConfig := logging.DefaultLoggerConfig()
-	loggerConfig.OutputToFile = false
-	loggerConfig.OutputToConsole = false
-	logger, err := logging.NewChanneledLogger(loggerConfig)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return logger
-}
 
 // tempBackend points config.BackendPath at a temp folder holding config/default.
 func tempBackend(t *testing.T) string {
@@ -83,7 +71,7 @@ func TestEmailTemplateRoutesRejectDotDot(t *testing.T) {
 	}
 
 	gin.SetMode(gin.TestMode)
-	logger := quietLogger(t)
+	logger := testsupport.QuietLogger(t)
 	handlers := NewEmailTemplateHandlers(services.NewEmailTemplateService(tenant.NewLocalEmailConfigLoader(), logger), logger)
 	router := gin.Default()
 	tenantCtx := &tenant.Context{TenantID: "default", Config: &tenant.Config{TenantID: "default", BrandConfig: nil}}
@@ -118,7 +106,7 @@ func TestEmailTemplateRoutesRejectDotDot(t *testing.T) {
 func imageFileRouter(t *testing.T) *gin.Engine {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
-	handlers := NewImageFileHandlers(nil, quietLogger(t))
+	handlers := NewImageFileHandlers(nil, testsupport.QuietLogger(t))
 	router := gin.New()
 	tenantCtx := &tenant.Context{TenantID: "default", Config: &tenant.Config{TenantID: "default"}}
 	setTenant := func(c *gin.Context) { c.Set("tenant", tenantCtx) }
@@ -350,7 +338,7 @@ func TestBrandSaveEchoKeepsAssets(t *testing.T) {
 // does not match the bytes, too many bytes or too many pixels, and writes nothing.
 func TestImageUploadRefusalsAre400(t *testing.T) {
 	site := newFeaturesTestSite(t, devLikeEnv(), devLikeBrand())
-	logger := quietLogger(t)
+	logger := testsupport.QuietLogger(t)
 	imageHandlers := NewImageFileHandlers(nil, logger)
 	resourceHandlers := NewResourceHandlers(nil, nil, logger)
 	tenantCtx := &tenant.Context{TenantID: "default", Config: &tenant.Config{TenantID: "default"}}

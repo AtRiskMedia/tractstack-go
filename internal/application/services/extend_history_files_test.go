@@ -14,6 +14,7 @@ import (
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/types"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
+	"github.com/AtRiskMedia/tractstack-go/internal/testsupport"
 	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 )
 
@@ -34,7 +35,7 @@ func newHistoryTestSite(t *testing.T) *historyTestSite {
 	t.Helper()
 	backend, srcRoot, tenantID, cleanup := withHistoryFixture(t)
 	t.Cleanup(cleanup)
-	logger := workerTestLogger(t)
+	logger := testsupport.QuietLogger(t)
 	site := &historyTestSite{
 		backend:  backend,
 		srcRoot:  srcRoot,
@@ -634,7 +635,7 @@ func TestCustomCSSWritersLeaveNoSideFiles(t *testing.T) {
 	}
 	mediaPath := filepath.Join(site.backend, "config", "default", "media")
 	colours := "222222,333333,444444,555555,666666,777777,888888,999999"
-	if err := NewConfigService(workerTestLogger(t)).updateBrandColorsInCustomCSS(mediaPath, colours); err != nil {
+	if err := NewConfigService(testsupport.QuietLogger(t)).updateBrandColorsInCustomCSS(mediaPath, colours); err != nil {
 		t.Fatal(err)
 	}
 	if got := mustRead(t, css); got != ":root { --brand-1: #222222; }" {

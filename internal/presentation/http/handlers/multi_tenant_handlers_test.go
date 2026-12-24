@@ -13,25 +13,13 @@ import (
 
 	"github.com/AtRiskMedia/tractstack-go/internal/application/services"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/types"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
+	"github.com/AtRiskMedia/tractstack-go/internal/testsupport"
 	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 	"github.com/gin-gonic/gin"
 )
 
 const handlerTestSecret = "node-secret-for-tests"
-
-func quietHandlerLogger(t *testing.T) *logging.ChanneledLogger {
-	t.Helper()
-	loggerConfig := logging.DefaultLoggerConfig()
-	loggerConfig.OutputToFile = false
-	loggerConfig.OutputToConsole = false
-	logger, err := logging.NewChanneledLogger(loggerConfig)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return logger
-}
 
 // suitcaseRouter serves GET /setup/suitcase for a tenant whose stored hydration token is
 // token, with the local agent replaced by agent.
@@ -42,7 +30,7 @@ func suitcaseRouter(t *testing.T, token string, agent *httptest.Server) *gin.Eng
 	suitcaseAgentBase = agent.URL
 	t.Cleanup(func() { suitcaseAgentBase, suitcaseClient = previousBase, previousClient })
 
-	handlers := NewMultiTenantHandlers(nil, quietHandlerLogger(t))
+	handlers := NewMultiTenantHandlers(nil, testsupport.QuietLogger(t))
 	router := gin.New()
 	router.Use(func(c *gin.Context) {
 		c.Set("tenant", &tenant.Context{TenantID: "default", Config: &tenant.Config{
@@ -141,7 +129,7 @@ func initializeRouter(t *testing.T) *gin.Engine {
 		t.Fatal(err)
 	}
 
-	logger := quietHandlerLogger(t)
+	logger := testsupport.QuietLogger(t)
 	manager, err := tenant.NewManager(logger)
 	if err != nil {
 		t.Fatal(err)

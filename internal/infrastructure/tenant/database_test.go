@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"errors"
-	"log/slog"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -13,24 +12,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/tursoretry/tursotest"
+	"github.com/AtRiskMedia/tractstack-go/internal/testsupport"
 )
-
-func quietLogger(t *testing.T) *logging.ChanneledLogger {
-	t.Helper()
-	logger, err := logging.NewChanneledLogger(&logging.LoggerConfig{
-		OutputToFile:    false,
-		OutputToConsole: false,
-		DefaultLevel:    slog.LevelError,
-		ChannelLevels:   make(map[logging.Channel]slog.Level),
-		TimestampFormat: time.RFC3339,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return logger
-}
 
 func dropFromPool(t *testing.T, cfg *Config) {
 	t.Helper()
@@ -50,7 +34,7 @@ func TestNewDatabaseRetriesTursoQuery(t *testing.T) {
 	cfg := &Config{TenantID: "turso-retry-test", TursoEnabled: true, TursoDatabase: srv.URL, TursoToken: "token"}
 	t.Cleanup(func() { dropFromPool(t, cfg) })
 
-	db, err := NewDatabase(cfg, quietLogger(t))
+	db, err := NewDatabase(cfg, testsupport.QuietLogger(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -75,7 +59,7 @@ func TestNewDatabaseRefusesStoredURLWithQuery(t *testing.T) {
 	cfg := &Config{TenantID: "turso-query-test", TursoEnabled: true, TursoDatabase: "libsql://db.turso.io?unknown=1", TursoToken: "token", SQLitePath: sqlitePath}
 	t.Cleanup(func() { dropFromPool(t, cfg) })
 
-	_, err := NewDatabase(cfg, quietLogger(t))
+	_, err := NewDatabase(cfg, testsupport.QuietLogger(t))
 	if !errors.Is(err, ErrTursoURL) || !strings.Contains(err.Error(), "turso-query-test") {
 		t.Fatalf("got %v, want the URL refusal naming the tenant", err)
 	}
@@ -116,7 +100,7 @@ func (idleConn) Close() error                        { return nil }
 func (idleConn) Begin() (driver.Tx, error)           { return nil, errors.New("not used") }
 
 func TestPingNewTursoConnection(t *testing.T) {
-	logger := quietLogger(t)
+	logger := testsupport.QuietLogger(t)
 	cases := []struct {
 		name      string
 		failures  int
@@ -188,7 +172,7 @@ func TestNewDatabaseReuseKeepsPoolOnPingFailure(t *testing.T) {
 	poolMutex.Unlock()
 	t.Cleanup(func() { dropFromPool(t, cfg) })
 
-	db, err := NewDatabase(cfg, quietLogger(t))
+	db, err := NewDatabase(cfg, testsupport.QuietLogger(t))
 	if err != nil {
 		t.Fatalf("a failed ping on a pooled connection returned %v", err)
 	}
@@ -210,7 +194,7 @@ func TestNewDatabaseReuseKeepsPoolOnPingFailure(t *testing.T) {
 func TestNewDatabaseConcurrentCreateSinglePool(t *testing.T) {
 	cfg := &Config{TenantID: "concurrent-create-test", SQLitePath: filepath.Join(t.TempDir(), "tractstack.db")}
 	t.Cleanup(func() { dropFromPool(t, cfg) })
-	logger := quietLogger(t)
+	logger := testsupport.QuietLogger(t)
 
 	conns := make([]*sql.DB, 16)
 	var wg sync.WaitGroup
@@ -246,7 +230,7 @@ func newSQLiteTenant(t *testing.T, tenantID string) *sql.DB {
 	t.Helper()
 	cfg := &Config{TenantID: tenantID, SQLitePath: filepath.Join(t.TempDir(), "db", "tractstack.db")}
 	t.Cleanup(func() { dropFromPool(t, cfg) })
-	db, err := NewDatabase(cfg, quietLogger(t))
+	db, err := NewDatabase(cfg, testsupport.QuietLogger(t))
 	if err != nil {
 		t.Fatal(err)
 	}

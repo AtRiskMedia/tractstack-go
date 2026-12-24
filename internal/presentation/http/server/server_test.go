@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
 	"github.com/AtRiskMedia/tractstack-go/internal/presentation/http/middleware"
+	"github.com/AtRiskMedia/tractstack-go/internal/testsupport"
 	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 	"github.com/gin-gonic/gin"
 )
@@ -119,13 +119,7 @@ func TestListenFailsWhenSSLPathMissing(t *testing.T) {
 func TestShutdownEndsStreams(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	withSSL(t, false, "", "")
-	cfg := logging.DefaultLoggerConfig()
-	cfg.OutputToFile = false
-	cfg.OutputToConsole = false
-	logger, err := logging.NewChanneledLogger(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
+	logger := testsupport.QuietLogger(t)
 
 	ln, err := Listen("127.0.0.1:0")
 	if err != nil {

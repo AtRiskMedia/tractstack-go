@@ -21,6 +21,7 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/security"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/utilities"
+	"github.com/AtRiskMedia/tractstack-go/internal/testsupport"
 	_ "github.com/mattn/go-sqlite3"
 )
 
@@ -53,7 +54,7 @@ func newAnalyticsFixture(t *testing.T, now time.Time) *analyticsFixture {
 	if err := database.NewTableCreator().CreateSchema(t.Context(), db); err != nil {
 		t.Fatal(err)
 	}
-	logger := workerTestLogger(t)
+	logger := testsupport.QuietLogger(t)
 	cm := manager.NewManager(logger)
 	cm.InitializeTenant(fixtureTenant)
 	f := &analyticsFixture{

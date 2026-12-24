@@ -11,6 +11,7 @@ import (
 
 	"github.com/AtRiskMedia/tractstack-go/internal/application/services"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
+	"github.com/AtRiskMedia/tractstack-go/internal/testsupport"
 	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 	"github.com/gin-gonic/gin"
 )
@@ -19,7 +20,7 @@ import (
 // carries absolute paths, goes to the log only.
 func TestExtendErrorWriters_DefaultBranchGeneric(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	logger := quietLogger(t)
+	logger := testsupport.QuietLogger(t)
 	leak := &os.PathError{Op: "open", Path: "/home/t8k/t8k-go-server/config/default/extend-history/files/e1/custom/a.css", Err: os.ErrNotExist}
 	writers := map[string]func(*gin.Context, error){
 		"assets":     (&ExtendAssetHandlers{logger: logger}).writeAssetError,
@@ -47,8 +48,8 @@ func TestExtendErrorWriters_DefaultBranchGeneric(t *testing.T) {
 func TestAssetHistoryRoutes_NamespaceAndGenericError(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	dir := tempBackend(t)
-	history := services.NewExtendHistoryService(quietLogger(t))
-	handlers := NewExtendHistoryHandlers(history, nil, services.NewExtendRebuildService(quietLogger(t)), nil, quietLogger(t))
+	history := services.NewExtendHistoryService(testsupport.QuietLogger(t))
+	handlers := NewExtendHistoryHandlers(history, nil, services.NewExtendRebuildService(testsupport.QuietLogger(t)), nil, testsupport.QuietLogger(t))
 	tenantCtx := &tenant.Context{TenantID: "default", Config: &tenant.Config{TenantID: "default"}}
 	setTenant := func(c *gin.Context) { c.Set("tenant", tenantCtx) }
 	router := gin.New()

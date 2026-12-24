@@ -7,13 +7,14 @@ import (
 	"testing"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
+	"github.com/AtRiskMedia/tractstack-go/internal/testsupport"
 	pkgconfig "github.com/AtRiskMedia/tractstack-go/pkg/config"
 )
 
 // A token with a URL that is not a Turso database's own address is refused before
 // anything is written: no env.json, no brand.json, no registry row.
 func TestProvisionTenantRefusesFileURLWithToken(t *testing.T) {
-	logger := workerTestLogger(t)
+	logger := testsupport.QuietLogger(t)
 	useResilienceBackend(t)
 	writeBackendFile(t, "t8k/tenants.json", `{"tenants":{"default":{"tenantId":"default","domains":["*"],"status":"active"}}}`)
 	manager, err := tenant.NewManager(logger)

@@ -9,6 +9,7 @@ import (
 
 	"github.com/AtRiskMedia/tractstack-go/internal/application/services"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
+	"github.com/AtRiskMedia/tractstack-go/internal/testsupport"
 	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 	"github.com/gin-gonic/gin"
 )
@@ -57,7 +58,7 @@ func TestGeneralHealth_NoFrontendBuild(t *testing.T) {
 	base := publishHost(t)
 	writeFile(t, filepath.Join(base, "jobs", "latest.json"), `{"status":"succeeded","jobId":"JOB1","builtAt":"2026-12-01T10:00:03Z"}`)
 
-	handlers := NewDBHandlers(nil, quietLogger(t), nil)
+	handlers := NewDBHandlers(nil, testsupport.QuietLogger(t), nil)
 	tenantCtx := &tenant.Context{TenantID: "default", Status: "active", Config: &tenant.Config{TenantID: "default"}}
 	router := gin.New()
 	router.GET("/health", func(c *gin.Context) { c.Set("tenant", tenantCtx) }, handlers.GetGeneralHealth)
@@ -86,7 +87,7 @@ func TestGetSitePoints_SettlesAndUsesStoredBuildTime(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	base := publishHost(t)
 	writeFile(t, filepath.Join(base, "src", "my-tractstack", "src", "custom", "Keep.astro"), "keep")
-	logger := quietLogger(t)
+	logger := testsupport.QuietLogger(t)
 	history := services.NewExtendHistoryService(logger)
 	rebuild := services.NewExtendRebuildService(logger)
 	rebuild.SetHistory(history)

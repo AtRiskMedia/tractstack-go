@@ -9,8 +9,8 @@ import (
 	"time"
 
 	domain "github.com/AtRiskMedia/tractstack-go/internal/domain/analytics"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/database"
+	"github.com/AtRiskMedia/tractstack-go/internal/testsupport"
 )
 
 // failingDriver refuses every statement with a busy error and counts the attempts.
@@ -55,13 +55,7 @@ func TestStoreActionEventFailureIsNotRetried(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
-	loggerConfig := logging.DefaultLoggerConfig()
-	loggerConfig.OutputToFile = false
-	loggerConfig.OutputToConsole = false
-	logger, err := logging.NewChanneledLogger(loggerConfig)
-	if err != nil {
-		t.Fatal(err)
-	}
+	logger := testsupport.QuietLogger(t)
 	repo := NewSQLEventRepository(&database.DB{DB: db}, logger)
 
 	err = repo.StoreActionEvent(&domain.ActionEvent{ObjectID: "page", ObjectType: "StoryFragment", Verb: "PAGEVIEWED", FingerprintID: "f", VisitID: "v", CreatedAt: time.Now()})

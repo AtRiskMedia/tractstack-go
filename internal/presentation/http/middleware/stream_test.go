@@ -10,22 +10,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
 	"github.com/gin-gonic/gin"
-)
 
-// quietLogger is a logger that writes nowhere.
-func quietLogger(t *testing.T) *logging.ChanneledLogger {
-	t.Helper()
-	cfg := logging.DefaultLoggerConfig()
-	cfg.OutputToFile = false
-	cfg.OutputToConsole = false
-	logger, err := logging.NewChanneledLogger(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return logger
-}
+	"github.com/AtRiskMedia/tractstack-go/internal/testsupport"
+)
 
 // protocols runs a test over HTTP/1.1 (plain) and over HTTP/2 (TLS), as the installer
 // serves browsers.
@@ -95,7 +83,7 @@ func countEvents(t *testing.T, client *http.Client, url string) int {
 
 func TestStreamOutlivesServerTimeouts(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	logger := quietLogger(t)
+	logger := testsupport.QuietLogger(t)
 	for _, proto := range protocols {
 		t.Run(proto.name, func(t *testing.T) {
 			router := gin.New()
@@ -117,7 +105,7 @@ func TestStreamMiddlewareEndsWithStreamContext(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	streamCtx, cancelStreams := context.WithCancel(context.Background())
 	router := gin.New()
-	router.GET("/stream", StreamMiddleware(streamCtx, quietLogger(t)), streamHandler)
+	router.GET("/stream", StreamMiddleware(streamCtx, testsupport.QuietLogger(t)), streamHandler)
 	srv, client := startServer(t, router, false, 0, 0)
 
 	time.AfterFunc(500*time.Millisecond, cancelStreams)
@@ -139,7 +127,7 @@ func slowAnswer(c *gin.Context) {
 
 func TestNoWriteDeadlineOutlivesWriteTimeout(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	logger := quietLogger(t)
+	logger := testsupport.QuietLogger(t)
 	for _, proto := range protocols {
 		t.Run(proto.name, func(t *testing.T) {
 			router := gin.New()

@@ -2,17 +2,15 @@ package middleware
 
 import (
 	"encoding/json"
-	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
 	"testing"
-	"time"
 
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
+	"github.com/AtRiskMedia/tractstack-go/internal/testsupport"
 	pkgconfig "github.com/AtRiskMedia/tractstack-go/pkg/config"
 	"github.com/gin-gonic/gin"
 )
@@ -38,14 +36,7 @@ func TestTenantMiddlewareUnavailableReturns503(t *testing.T) {
 	write("t8k/tenants.json", `{"tenants":{"broken":{"tenantId":"broken","domains":["*"],"status":"active"}}}`)
 	write("broken/env.json", `{`)
 
-	logger, err := logging.NewChanneledLogger(&logging.LoggerConfig{
-		DefaultLevel:    slog.LevelError,
-		ChannelLevels:   make(map[logging.Channel]slog.Level),
-		TimestampFormat: time.RFC3339,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	logger := testsupport.QuietLogger(t)
 	manager, err := tenant.NewManager(logger)
 	if err != nil {
 		t.Fatal(err)

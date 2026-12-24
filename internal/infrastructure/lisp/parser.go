@@ -163,8 +163,16 @@ func getParameterString(tokens []Token, index int) string {
 		return ""
 	}
 
-	if param, ok := tokens[index].(string); ok {
+	switch param := tokens[index].(type) {
+	case string:
 		return param
+	case []Token:
+		// A quoted value is lexed as a list holding the one string between the quotes.
+		if len(param) == 1 {
+			if quoted, ok := param[0].(string); ok {
+				return quoted
+			}
+		}
 	}
 
 	return ""

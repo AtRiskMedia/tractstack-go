@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
+	"github.com/AtRiskMedia/tractstack-go/internal/testsupport"
 	_ "github.com/mattn/go-sqlite3"
 )
 
@@ -133,7 +134,7 @@ func TestGenerateLeadsCSV(t *testing.T) {
 // A lead count or list that cannot be read is an error, not zero leads.
 func TestLeadMetricsReturnsErrors(t *testing.T) {
 	db, ctx := newLeadListContext(t, `INSERT INTO leads VALUES ('L1', 'Ada', 'ada@example.com', '2026-12-01 10:00:00')`)
-	svc := NewLeadAnalyticsService(workerTestLogger(t))
+	svc := NewLeadAnalyticsService(testsupport.QuietLogger(t))
 	if metrics, err := svc.ComputeLeadMetrics(ctx); err != nil || metrics.TotalLeads != 1 {
 		t.Fatalf("metrics %+v, %v; want 1 lead", metrics, err)
 	}

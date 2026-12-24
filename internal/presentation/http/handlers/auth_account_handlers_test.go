@@ -9,6 +9,7 @@ import (
 
 	"github.com/AtRiskMedia/tractstack-go/internal/application/services"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
+	"github.com/AtRiskMedia/tractstack-go/internal/testsupport"
 	"github.com/gin-gonic/gin"
 	_ "github.com/mattn/go-sqlite3"
 	"golang.org/x/crypto/bcrypt"
@@ -66,7 +67,7 @@ func newAccountTestSite(t *testing.T) *accountTestSite {
 		t.Fatal(err)
 	}
 
-	logger := quietLogger(t)
+	logger := testsupport.QuietLogger(t)
 	site := &accountTestSite{
 		t:    t,
 		db:   db,

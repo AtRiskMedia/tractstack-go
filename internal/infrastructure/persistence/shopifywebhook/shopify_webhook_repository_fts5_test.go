@@ -3,36 +3,18 @@
 package shopifywebhook
 
 import (
-	"database/sql"
-	"log/slog"
 	"testing"
 	"time"
 
 	entity "github.com/AtRiskMedia/tractstack-go/internal/domain/entities/shopifywebhook"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/database"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
+	"github.com/AtRiskMedia/tractstack-go/internal/testsupport"
 	_ "github.com/mattn/go-sqlite3"
 )
 
 func setupWebhookRepo(t *testing.T) *SQLShopifyWebhookRepository {
 	t.Helper()
-	db, err := sql.Open("sqlite3", ":memory:")
-	if err != nil {
-		t.Fatal(err)
-	}
-	db.SetMaxOpenConns(1)
-	t.Cleanup(func() { _ = db.Close() })
-	if err := database.NewTableCreator().CreateSchema(t.Context(), db); err != nil {
-		t.Fatalf("schema creation failed: %v", err)
-	}
-	logger, err := logging.NewChanneledLogger(&logging.LoggerConfig{
-		DefaultLevel:    slog.LevelError,
-		ChannelLevels:   make(map[logging.Channel]slog.Level),
-		TimestampFormat: time.RFC3339,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	db := testsupport.SchemaDB(t)
+	logger := testsupport.QuietLogger(t)
 	return NewShopifyWebhookRepository(db, logger)
 }
 

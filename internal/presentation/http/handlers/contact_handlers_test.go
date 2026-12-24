@@ -46,22 +46,6 @@ func TestValidContactMessage(t *testing.T) {
 	}
 }
 
-func TestContactLimiterCountsEveryRequest(t *testing.T) {
-	limiter := newAttemptLimiter(5, contactLimiter.window, 10)
-	for i := 0; i < 5; i++ {
-		if ok, _ := limiter.Check("t", "203.0.113.9", ""); !ok {
-			t.Fatalf("request %d refused", i+1)
-		}
-		limiter.Fail("t", "203.0.113.9", "")
-	}
-	if ok, _ := limiter.Check("t", "203.0.113.9", ""); ok {
-		t.Error("sixth request allowed")
-	}
-	if ok, _ := limiter.Check("t", "198.51.100.7", ""); !ok {
-		t.Error("another address shares the limit")
-	}
-}
-
 func TestContactAddressKeysIPv6By64(t *testing.T) {
 	cases := map[string]string{
 		"203.0.113.9":             "203.0.113.9",

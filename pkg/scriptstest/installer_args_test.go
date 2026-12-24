@@ -1,4 +1,4 @@
-package config
+package scriptstest
 
 import (
 	"path/filepath"
@@ -101,10 +101,6 @@ func TestInstallerUsage(t *testing.T) {
 		t.Errorf("found %d usage examples, want at least 4", examples)
 	}
 }
-
-// siteIDRule is the site id rule as every script and Go file writes it: 3 to 12
-// characters, lowercase letters and digits, "-" only between the first and the last.
-const siteIDRule = `^[a-z0-9][a-z0-9-]{1,10}[a-z0-9]$`
 
 // siteIDCases are ids with whether the rule accepts them.
 var siteIDCases = []struct {

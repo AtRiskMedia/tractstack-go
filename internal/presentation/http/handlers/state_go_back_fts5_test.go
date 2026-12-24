@@ -19,6 +19,7 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/messaging"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/AtRiskMedia/tractstack-go/internal/presentation/templates"
+	"github.com/AtRiskMedia/tractstack-go/internal/testsupport"
 	pkgconfig "github.com/AtRiskMedia/tractstack-go/pkg/config"
 	"github.com/gin-gonic/gin"
 )
@@ -47,7 +48,7 @@ func TestGoBackScrollsToThePaneThatOpenedTheSection(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	logger := quietLogger(t)
+	logger := testsupport.QuietLogger(t)
 	manager, err := tenant.NewManager(logger)
 	if err != nil {
 		t.Fatal(err)

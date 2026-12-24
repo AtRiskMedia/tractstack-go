@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/utilities"
+	"github.com/AtRiskMedia/tractstack-go/internal/testsupport"
 	pkgconfig "github.com/AtRiskMedia/tractstack-go/pkg/config"
 )
 
@@ -36,7 +37,7 @@ func newCacheManager(t *testing.T, env string) *Manager {
 	writeTestRegistry(t, map[string]string{"t1": "active"})
 	writeTenantFile(t, "t1", "env.json", env)
 	writeTenantFile(t, "t1", "brand.json", `{"ADMIN_EMAIL":"admin@example.com","SLOGAN":"before"}`)
-	m, err := NewManager(quietLogger(t))
+	m, err := NewManager(testsupport.QuietLogger(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -105,7 +106,7 @@ func TestNewContextFromIDMissingConfigNotCached(t *testing.T) {
 	backend := useTestBackend(t)
 	t.Cleanup(func() { closePoolsUnder(backend) })
 	writeTestRegistry(t, map[string]string{"default": "inactive"})
-	m, err := NewManager(quietLogger(t))
+	m, err := NewManager(testsupport.QuietLogger(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -113,7 +114,7 @@ func TestNewContextFromIDMissingConfigNotCached(t *testing.T) {
 	if _, err := m.NewContextFromID("default"); err == nil {
 		t.Fatal("want an error with no env.json")
 	}
-	if isCachedForTest(m, "default") {
+	if isCached(m, "default") {
 		t.Fatal("a failed build was cached")
 	}
 
@@ -123,7 +124,7 @@ func TestNewContextFromIDMissingConfigNotCached(t *testing.T) {
 	}
 }
 
-func isCachedForTest(m *Manager, tenantID string) bool {
+func isCached(m *Manager, tenantID string) bool {
 	m.globalMutex.RLock()
 	defer m.globalMutex.RUnlock()
 	_, ok := m.contexts[tenantID]
@@ -151,7 +152,7 @@ func TestEvictTenantClosesPool(t *testing.T) {
 	first := mustContext(t, m)
 
 	m.EvictTenant("t1")
-	if isCachedForTest(m, "t1") {
+	if isCached(m, "t1") {
 		t.Fatal("the context is still cached")
 	}
 	if err := first.Database.Conn.Ping(); err == nil {
@@ -391,7 +392,7 @@ func TestUpdateConfigWithoutCachedContextPersistsOnly(t *testing.T) {
 	if updated.JWTSecret != "new" {
 		t.Fatalf("returned %q", updated.JWTSecret)
 	}
-	if isCachedForTest(m, "t1") {
+	if isCached(m, "t1") {
 		t.Fatal("an update with no cached context published one")
 	}
 	if got := mustContext(t, m).Config.JWTSecret; got != "new" {

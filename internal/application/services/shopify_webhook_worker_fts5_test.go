@@ -12,6 +12,7 @@ import (
 
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/entities/shopifywebhook"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
+	"github.com/AtRiskMedia/tractstack-go/internal/testsupport"
 )
 
 // webhookTestSite is a tenant with the full schema, Store on, and a Shopify webhook
@@ -25,7 +26,7 @@ type webhookTestSite struct {
 func newWebhookTestSite(t *testing.T) *webhookTestSite {
 	t.Helper()
 	o := newOutboxTestSite(t)
-	logger := workerTestLogger(t)
+	logger := testsupport.QuietLogger(t)
 	emailWorker := NewEmailWorker(nil, nil, nil, logger)
 	resourceService := NewResourceService(logger, nil)
 	bookingService := NewBookingService(logger, resourceService, emailWorker, NewGoogleCalendarService(logger, nil, nil))

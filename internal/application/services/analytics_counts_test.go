@@ -2,16 +2,15 @@ package services
 
 import (
 	"fmt"
-	"log/slog"
 	"reflect"
 	"testing"
 	"time"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/manager"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/types"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/utilities"
+	"github.com/AtRiskMedia/tractstack-go/internal/testsupport"
 )
 
 const countsTestTenant = "counts-tenant"
@@ -19,16 +18,7 @@ const countsTestEpinet = "epinet-1"
 
 func newCountsTestContext(tb testing.TB) *tenant.Context {
 	tb.Helper()
-	logger, err := logging.NewChanneledLogger(&logging.LoggerConfig{
-		OutputToFile:    false,
-		OutputToConsole: false,
-		DefaultLevel:    slog.LevelError,
-		ChannelLevels:   make(map[logging.Channel]slog.Level),
-		TimestampFormat: time.RFC3339,
-	})
-	if err != nil {
-		tb.Fatal(err)
-	}
+	logger := testsupport.QuietLogger(tb)
 	cm := manager.NewManager(logger)
 	cm.InitializeTenant(countsTestTenant)
 	return &tenant.Context{TenantID: countsTestTenant, CacheManager: cm, Logger: logger}

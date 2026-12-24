@@ -10,6 +10,7 @@ import (
 
 	"github.com/AtRiskMedia/tractstack-go/internal/application/services"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
+	"github.com/AtRiskMedia/tractstack-go/internal/testsupport"
 	"github.com/gin-gonic/gin"
 )
 
@@ -113,7 +114,7 @@ func TestUpdateBrandConfig_EditorForbidden_NothingWritten(t *testing.T) {
 	router.PUT("/config/brand", func(c *gin.Context) {
 		c.Set("tenant", tenantCtx)
 		setPrincipal(c, site.principal)
-	}, NewConfigHandlers(services.NewConfigService(quietLogger(t)), nil, quietLogger(t)).UpdateBrandConfig)
+	}, NewConfigHandlers(services.NewConfigService(testsupport.QuietLogger(t)), nil, testsupport.QuietLogger(t)).UpdateBrandConfig)
 	if recorder := serve(router, http.MethodPut, "/config/brand", body); recorder.Code != http.StatusForbidden {
 		t.Fatalf("second router = %d", recorder.Code)
 	}

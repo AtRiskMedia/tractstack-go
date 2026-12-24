@@ -13,6 +13,7 @@ import (
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/types"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
+	"github.com/AtRiskMedia/tractstack-go/internal/testsupport"
 	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 )
 
@@ -418,7 +419,7 @@ func blockedUntil(t *testing.T, name string, fn func() error, release func()) {
 func TestRestoreSitePoint_WriterWaits(t *testing.T) {
 	site, _ := sealedSite(t)
 	mediaPath := filepath.Join(site.backend, "config", "default", "media")
-	configService := NewConfigService(workerTestLogger(t))
+	configService := NewConfigService(testsupport.QuietLogger(t))
 	mustWrite(t, site.assetPath("pack.zip"), string(zipOf(t, "z/one.css")))
 	if err := site.history.SnapshotBeforeWrite("default", "custom/img/logo.svg", site.assetPath("img/logo.svg")); err != nil {
 		t.Fatal(err)
@@ -545,7 +546,7 @@ func TestRestoreSitePoint_ConcurrentSerialised(t *testing.T) {
 func TestRestoreSitePoint_NoDeadlockWithCustomCSS(t *testing.T) {
 	site, _ := sealedSite(t)
 	mediaPath := filepath.Join(site.backend, "config", "default", "media")
-	configService := NewConfigService(workerTestLogger(t))
+	configService := NewConfigService(testsupport.QuietLogger(t))
 	done := make(chan struct{})
 	go func() {
 		defer close(done)

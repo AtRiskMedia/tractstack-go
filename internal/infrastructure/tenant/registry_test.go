@@ -11,6 +11,8 @@ import (
 	"testing"
 
 	pkgconfig "github.com/AtRiskMedia/tractstack-go/pkg/config"
+
+	"github.com/AtRiskMedia/tractstack-go/internal/testsupport"
 )
 
 // useTestBackend points the backend at a fresh temp dir for one test.
@@ -110,11 +112,11 @@ func TestLoadTenantRegistryNilMapInitialised(t *testing.T) {
 
 func TestNewManagerReturnsErrorOnBadRegistry(t *testing.T) {
 	useTestBackend(t)
-	if _, err := NewManager(quietLogger(t)); err == nil {
+	if _, err := NewManager(testsupport.QuietLogger(t)); err == nil {
 		t.Fatal("missing registry: want an error")
 	}
 	writeRawRegistry(t, `{"tenants": {`)
-	if _, err := NewManager(quietLogger(t)); err == nil {
+	if _, err := NewManager(testsupport.QuietLogger(t)); err == nil {
 		t.Fatal("truncated registry: want an error")
 	}
 }
@@ -194,7 +196,7 @@ func TestEnsureTenantRegistryRefusesWhenTenantConfigExists(t *testing.T) {
 func TestUpdateRegistryConcurrentKeepsAllRows(t *testing.T) {
 	useTestBackend(t)
 	writeTestRegistry(t, map[string]string{"default": "active"})
-	detector, err := NewDetector(quietLogger(t))
+	detector, err := NewDetector(testsupport.QuietLogger(t))
 	if err != nil {
 		t.Fatal(err)
 	}

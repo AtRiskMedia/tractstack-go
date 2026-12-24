@@ -15,6 +15,7 @@ import (
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/types"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
+	"github.com/AtRiskMedia/tractstack-go/internal/testsupport"
 	pkgconfig "github.com/AtRiskMedia/tractstack-go/pkg/config"
 	"golang.org/x/crypto/bcrypt"
 )
@@ -71,7 +72,7 @@ func loadSiteConfig(t *testing.T) *tenant.Config {
 // A main-password change and token writes through a context loaded before it race;
 // env.json ends with both (A06-2's strongest case).
 func TestUpdateAdvancedConcurrentWithTokenRefreshNoLostUpdate(t *testing.T) {
-	logger := workerTestLogger(t)
+	logger := testsupport.QuietLogger(t)
 	site := newWorkerTestSite(t, nil)
 	svc := NewConfigService(logger)
 	stale := siteContext(t, site)
@@ -117,7 +118,7 @@ func TestUpdateAdvancedConcurrentWithTokenRefreshNoLostUpdate(t *testing.T) {
 // next request sees it gone. The caller's proof is the admin session (the route), not
 // the token.
 func TestCompleteSetupClearsLiveHydrationToken(t *testing.T) {
-	logger := workerTestLogger(t)
+	logger := testsupport.QuietLogger(t)
 	site := newWorkerTestSite(t, map[string]any{"HYDRATION_TOKEN": "tok"})
 	svc := NewMultiTenantService(site.manager, nil, NewConfigService(logger), logger)
 
@@ -135,7 +136,7 @@ func TestCompleteSetupClearsLiveHydrationToken(t *testing.T) {
 // A feature switch stored as UpdateFeature stores it, then a YouTube token refresh
 // through a context built before the switch: env.json keeps both.
 func TestYouTubeTokenRefreshKeepsFeatureSwitch(t *testing.T) {
-	logger := workerTestLogger(t)
+	logger := testsupport.QuietLogger(t)
 	site := newWorkerTestSite(t, nil)
 	configService := NewConfigService(logger)
 	youtube := NewYouTubeService(logger, NewGoogleOAuthService(logger), configService, nil)
@@ -168,7 +169,7 @@ func TestYouTubeTokenRefreshKeepsFeatureSwitch(t *testing.T) {
 // The caller's snapshot holds an expired token; the published config holds a valid
 // one. No refresh is attempted.
 func TestYouTubeEnsureAccessTokenReadsPublishedToken(t *testing.T) {
-	logger := workerTestLogger(t)
+	logger := testsupport.QuietLogger(t)
 	expired := time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)
 	site := newWorkerTestSite(t, map[string]any{"YOUTUBE_ACCESS_TOKEN": "old", "YOUTUBE_TOKEN_EXPIRY": expired})
 	configService := NewConfigService(logger)
@@ -192,7 +193,7 @@ func TestYouTubeEnsureAccessTokenReadsPublishedToken(t *testing.T) {
 }
 
 func TestCalendarEnsureAccessTokenReadsPublishedToken(t *testing.T) {
-	logger := workerTestLogger(t)
+	logger := testsupport.QuietLogger(t)
 	expired := time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)
 	site := newWorkerTestSite(t, map[string]any{"GOOGLE_ACCESS_TOKEN": "old", "GOOGLE_TOKEN_EXPIRY": expired})
 	configService := NewConfigService(logger)
@@ -217,7 +218,7 @@ func TestCalendarEnsureAccessTokenReadsPublishedToken(t *testing.T) {
 
 // On a tenant with no hub secret, Subscribe stores one and posts that same secret.
 func TestSubscribePostsStoredHubSecret(t *testing.T) {
-	logger := workerTestLogger(t)
+	logger := testsupport.QuietLogger(t)
 	site := newWorkerTestSite(t, nil)
 	youtube := NewYouTubeService(logger, NewGoogleOAuthService(logger), NewConfigService(logger), nil)
 	snapshot := siteContext(t, site)
@@ -253,7 +254,7 @@ func TestSubscribePostsStoredHubSecret(t *testing.T) {
 // The inactive-tenant fallback context (no env.json, no database) is refused and
 // nothing is written.
 func TestCompleteSetupRefusesInactiveFallback(t *testing.T) {
-	logger := workerTestLogger(t)
+	logger := testsupport.QuietLogger(t)
 	useResilienceBackend(t)
 	writeBackendFile(t, "t8k/tenants.json", `{"tenants":{"default":{"tenantId":"default","domains":["*"],"status":"inactive"}}}`)
 	manager, err := tenant.NewManager(logger)

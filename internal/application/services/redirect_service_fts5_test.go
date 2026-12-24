@@ -3,26 +3,17 @@
 package services
 
 import (
-	"database/sql"
 	"errors"
 	"testing"
 
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/database"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/redirect"
+	"github.com/AtRiskMedia/tractstack-go/internal/testsupport"
 	_ "github.com/mattn/go-sqlite3"
 )
 
 func setupRedirectRepo(t *testing.T) *redirect.SQLRedirectRepository {
 	t.Helper()
-	db, err := sql.Open("sqlite3", ":memory:")
-	if err != nil {
-		t.Fatal(err)
-	}
-	db.SetMaxOpenConns(1)
-	t.Cleanup(func() { _ = db.Close() })
-	if err := database.NewTableCreator().CreateSchema(t.Context(), db); err != nil {
-		t.Fatalf("schema creation failed: %v", err)
-	}
+	db := testsupport.SchemaDB(t)
 	return redirect.NewRedirectRepository(db, nil)
 }
 

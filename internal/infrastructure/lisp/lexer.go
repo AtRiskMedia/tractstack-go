@@ -1,10 +1,6 @@
 // Package lisp provides lexer
 package lisp
 
-import (
-	"strconv"
-)
-
 // Token represents a token in the parsed lisp expression
 type Token any
 
@@ -79,14 +75,9 @@ func Lexer(payload string, inString bool) ([]Token, string, error) {
 	return tokens, "", nil
 }
 
-// parseToken converts string to number if possible, otherwise returns string
+// parseToken returns the token as it was written. A number stays text: a slug such as
+// 2024 or a time such as 30 is a value of the action, not a quantity.
 func parseToken(token string) Token {
-	if num, err := strconv.Atoi(token); err == nil {
-		return num
-	}
-	if num, err := strconv.ParseFloat(token, 64); err == nil {
-		return num
-	}
 	return token
 }
 

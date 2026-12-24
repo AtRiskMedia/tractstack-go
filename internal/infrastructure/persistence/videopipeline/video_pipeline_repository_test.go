@@ -4,13 +4,11 @@ package videopipeline
 
 import (
 	"database/sql"
-	"log/slog"
 	"testing"
 	"time"
 
 	entity "github.com/AtRiskMedia/tractstack-go/internal/domain/entities/videopipeline"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/database"
-	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
+	"github.com/AtRiskMedia/tractstack-go/internal/testsupport"
 	_ "github.com/mattn/go-sqlite3"
 )
 
@@ -19,28 +17,9 @@ const testTenant = "test-tenant"
 func setupVideoPipelineRepo(t *testing.T) (*SQLVideoPipelineRepository, *sql.DB) {
 	t.Helper()
 
-	db, err := sql.Open("sqlite3", ":memory:")
-	if err != nil {
-		t.Fatal(err)
-	}
-	// One connection, so every query sees the same in-memory database.
-	db.SetMaxOpenConns(1)
-	t.Cleanup(func() { _ = db.Close() })
+	db := testsupport.SchemaDB(t)
 
-	if err := database.NewTableCreator().CreateSchema(t.Context(), db); err != nil {
-		t.Fatalf("schema creation failed: %v", err)
-	}
-
-	logger, err := logging.NewChanneledLogger(&logging.LoggerConfig{
-		OutputToFile:    false,
-		OutputToConsole: false,
-		DefaultLevel:    slog.LevelError,
-		ChannelLevels:   make(map[logging.Channel]slog.Level),
-		TimestampFormat: time.RFC3339,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	logger := testsupport.QuietLogger(t)
 	return NewVideoPipelineRepository(db, logger), db
 }
 
@@ -83,7 +62,7 @@ func TestInsertWebhookEventDedupes(t *testing.T) {
 }
 
 func TestDeleteWebhookEventsBefore(t *testing.T) {
-	repo, _ := setupVideoPipelineRepo(t)
+	repo, db := setupVideoPipelineRepo(t)
 	now := time.Now().UTC()
 
 	if _, err := repo.InsertWebhookEvent(testTenant, "old", "guid-1", 3, now.Add(-8*24*time.Hour)); err != nil {
@@ -99,6 +78,15 @@ func TestDeleteWebhookEventsBefore(t *testing.T) {
 	}
 	if deleted != 1 {
 		t.Fatalf("expected 1 old event deleted, got %d", deleted)
+	}
+	for eventID, want := range map[string]int{"new": 1, "old": 0} {
+		var count int
+		if err := db.QueryRow(`SELECT COUNT(*) FROM bunny_webhook_events WHERE event_id = ?`, eventID).Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		if count != want {
+			t.Errorf("event %q is stored %d times after the delete, want %d", eventID, count, want)
+		}
 	}
 }
 

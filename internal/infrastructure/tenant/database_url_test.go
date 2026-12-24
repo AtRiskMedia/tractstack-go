@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/tursoretry/tursotest"
+	"github.com/AtRiskMedia/tractstack-go/internal/testsupport"
 )
 
 // allowLocalTursoURL lets a test open tursotest's http://127.0.0.1 stand-in as a Turso
@@ -133,7 +134,7 @@ func TestReusedSQLiteHandleNotReportedAsTurso(t *testing.T) {
 	t.Cleanup(func() { dropFromPool(t, cfg) })
 
 	for i := range 2 {
-		db, err := NewDatabase(cfg, quietLogger(t))
+		db, err := NewDatabase(cfg, testsupport.QuietLogger(t))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -185,7 +186,7 @@ func TestNewDatabaseRefusesTursoWithoutCredentials(t *testing.T) {
 		"no URL":   {TenantID: "no-url", TursoEnabled: true, TursoToken: "token", SQLitePath: filepath.Join(dir, "b", "tractstack.db")},
 	} {
 		t.Cleanup(func() { dropFromPool(t, cfg) })
-		_, err := NewDatabase(cfg, quietLogger(t))
+		_, err := NewDatabase(cfg, testsupport.QuietLogger(t))
 		if err == nil || !strings.Contains(err.Error(), "marked as Turso but its database URL or token is missing") {
 			t.Fatalf("%s: got %v, want the missing-credentials error", name, err)
 		}
@@ -201,7 +202,7 @@ func TestNewDatabaseRefusesFileURLWhenTursoEnabled(t *testing.T) {
 	cfg := &Config{TenantID: "file-url", TursoEnabled: true, TursoDatabase: "file:" + target, TursoToken: "token", SQLitePath: filepath.Join(dir, "own", "tractstack.db")}
 	t.Cleanup(func() { dropFromPool(t, cfg) })
 
-	_, err := NewDatabase(cfg, quietLogger(t))
+	_, err := NewDatabase(cfg, testsupport.QuietLogger(t))
 	if !errors.Is(err, ErrTursoURL) {
 		t.Fatalf("got %v, want the URL refusal", err)
 	}

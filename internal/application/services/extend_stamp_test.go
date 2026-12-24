@@ -18,55 +18,40 @@ func writeStamp(t *testing.T, root, jobID, builtAt string) {
 	}
 }
 
-func TestReadBuildStamp_OK(t *testing.T) {
-	tmp := t.TempDir()
-	backend := filepath.Join(tmp, "t8k-go-server")
-	src := filepath.Join(tmp, "src", "my-tractstack")
-	if err := os.MkdirAll(backend, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	writeStamp(t, src, "01ABCDEF", "2026-11-07T12:00:00Z")
+func TestReadBuildStamp(t *testing.T) {
+	type stamp struct{ jobID, builtAt string }
+	for _, tc := range []struct {
+		name          string
+		stamp         *stamp // nil: no stamp file is written
+		trailingSlash bool   // on the backend path given to ReadBuildStamp
+		wantJobID     string
+		wantBuiltAt   string
+	}{
+		{"ok", &stamp{"01ABCDEF", "2026-11-07T12:00:00Z"}, true, "01ABCDEF", "2026-11-07T12:00:00Z"},
+		{"missing", nil, false, "dev", ""},
+		{"empty job id", &stamp{"", "x"}, false, "dev", ""},
+		{"dev inject", &stamp{"dev", ""}, false, "dev", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tmp := t.TempDir()
+			backend := filepath.Join(tmp, "t8k-go-server")
+			src := filepath.Join(tmp, "src", "my-tractstack")
+			for _, dir := range []string{backend, src} {
+				if err := os.MkdirAll(dir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.stamp != nil {
+				writeStamp(t, src, tc.stamp.jobID, tc.stamp.builtAt)
+			}
+			if tc.trailingSlash {
+				backend += "/"
+			}
 
-	got := ReadBuildStamp(backend + "/")
-	if got.JobID != "01ABCDEF" || got.BuiltAt != "2026-11-07T12:00:00Z" {
-		t.Fatalf("got %+v", got)
-	}
-}
-
-func TestReadBuildStamp_Missing(t *testing.T) {
-	tmp := t.TempDir()
-	backend := filepath.Join(tmp, "t8k-go-server")
-	_ = os.MkdirAll(filepath.Join(tmp, "src", "my-tractstack"), 0o755)
-	_ = os.MkdirAll(backend, 0o755)
-
-	got := ReadBuildStamp(backend)
-	if got.JobID != "dev" || got.BuiltAt != "" {
-		t.Fatalf("got %+v, want dev/empty", got)
-	}
-}
-
-func TestReadBuildStamp_EmptyJobID(t *testing.T) {
-	tmp := t.TempDir()
-	backend := filepath.Join(tmp, "t8k-go-server")
-	src := filepath.Join(tmp, "src", "my-tractstack")
-	_ = os.MkdirAll(backend, 0o755)
-	writeStamp(t, src, "", "x")
-
-	got := ReadBuildStamp(backend)
-	if got.JobID != "dev" || got.BuiltAt != "" {
-		t.Fatalf("got %+v, want dev/empty", got)
-	}
-}
-
-func TestReadBuildStamp_DevInject(t *testing.T) {
-	tmp := t.TempDir()
-	backend := filepath.Join(tmp, "t8k-go-server")
-	src := filepath.Join(tmp, "src", "my-tractstack")
-	_ = os.MkdirAll(backend, 0o755)
-	writeStamp(t, src, "dev", "")
-
-	got := ReadBuildStamp(backend)
-	if got.JobID != "dev" || got.BuiltAt != "" {
-		t.Fatalf("got %+v", got)
+			got := ReadBuildStamp(backend)
+			if got.JobID != tc.wantJobID || got.BuiltAt != tc.wantBuiltAt {
+				t.Fatalf("got %+v, want %s/%q", got, tc.wantJobID, tc.wantBuiltAt)
+			}
+		})
 	}
 }

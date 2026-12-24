@@ -19,6 +19,7 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/entities/shopifywebhook"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/media"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
+	"github.com/AtRiskMedia/tractstack-go/internal/testsupport"
 )
 
 // syncTestToken is the Storefront token of the test tenant; no error may carry it.
@@ -163,7 +164,7 @@ type syncTestSite struct {
 func newSyncTestSite(t *testing.T) *syncTestSite {
 	t.Helper()
 	o := newOutboxTestSite(t)
-	logger := workerTestLogger(t)
+	logger := testsupport.QuietLogger(t)
 	resources := NewResourceService(logger, NewImageFileService(logger))
 	shopify := NewShopifyService(logger, o.site.manager, resources)
 	store := newStubStorefront(t)

@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
+	"github.com/AtRiskMedia/tractstack-go/internal/testsupport"
 	pkgconfig "github.com/AtRiskMedia/tractstack-go/pkg/config"
 	"golang.org/x/crypto/bcrypt"
 )
@@ -29,7 +30,7 @@ var testPasswordHash = func() string {
 // tenants.json, in the given mode and with the given PROVISIONING_SECRET.
 func newInitTestService(t *testing.T, multiTenant bool, secret, registry string) *MultiTenantService {
 	t.Helper()
-	logger := workerTestLogger(t)
+	logger := testsupport.QuietLogger(t)
 	useResilienceBackend(t)
 	previousMode, previousSecret, previousMax := pkgconfig.EnableMultiTenant, pkgconfig.ProvisioningSecret, pkgconfig.MaxTenants
 	pkgconfig.EnableMultiTenant, pkgconfig.ProvisioningSecret = multiTenant, secret
