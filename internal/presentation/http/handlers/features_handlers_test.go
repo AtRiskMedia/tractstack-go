@@ -19,6 +19,24 @@ import (
 // featuresTestSite is a tenant on disk (env.json and brand.json in a temp backend
 // folder) served by the real config and Google handlers. Every request gets a tenant
 // context loaded from those files, so each answer shows what was stored.
+// claudeKeyServer stands in for the Claude API's model list, which is what a
+// key is checked against. It accepts exactly the key "sk-good".
+func claudeKeyServer(t *testing.T) *httptest.Server {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Header.Get("Authorization") != "Bearer sk-good" {
+			w.Header().Set("x-should-retry", "false")
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"data":[{"type":"model","id":"claude-sonnet-5-5","display_name":"Sonnet 5.5","created_at":"2026-09-01T00:00:00Z"}],"has_more":false,"first_id":"claude-sonnet-5-5","last_id":"claude-sonnet-5-5"}`))
+	}))
+	t.Cleanup(server.Close)
+	return server
+}
+
 type featuresTestSite struct {
 	t      *testing.T
 	router *gin.Engine
@@ -26,6 +44,8 @@ type featuresTestSite struct {
 	// principal is the signed-in caller every request carries: the main admin unless a
 	// test sets another (nil is signed out).
 	principal *services.AdminPrincipal
+	// claude stands in for the Claude API when a key is checked.
+	claude *httptest.Server
 }
 
 func newFeaturesTestSite(t *testing.T, env map[string]any, brand map[string]any) *featuresTestSite {
@@ -49,7 +69,9 @@ func newFeaturesTestSite(t *testing.T, env map[string]any, brand map[string]any)
 
 	logger := testsupport.QuietLogger(t)
 	configService := services.NewConfigService(logger)
-	configHandlers := NewConfigHandlers(configService, nil, logger)
+	site.claude = claudeKeyServer(t)
+	llmService := services.NewLLMServiceWithEndpoints(logger, "", site.claude.URL)
+	configHandlers := NewConfigHandlers(configService, nil, llmService, logger)
 	googleHandlers := NewGoogleHandlers(nil, nil, configService, logger)
 
 	site.router = gin.New()
@@ -171,7 +193,7 @@ func TestGetFeatures(t *testing.T) {
 
 	wantModules := map[tenant.Module]bool{
 		tenant.ModuleShopify: false, tenant.ModuleCalendar: false, tenant.ModuleResend: true,
-		tenant.ModuleBunny: true, tenant.ModuleAAI: true, tenant.ModuleYouTube: true,
+		tenant.ModuleBunny: true, tenant.ModuleAAI: true, tenant.ModuleClaude: false, tenant.ModuleYouTube: true,
 	}
 	if len(response.Modules) != len(wantModules) {
 		t.Fatalf("modules = %v", response.Modules)

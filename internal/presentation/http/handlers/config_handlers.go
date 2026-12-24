@@ -23,9 +23,12 @@ import (
 
 // AdvancedConfigStatusResponse represents the response structure for advanced config status
 type AdvancedConfigStatusResponse struct {
-	TursoConfigured            bool                 `json:"tursoConfigured"`
-	TursoTokenSet              bool                 `json:"tursoTokenSet"`
-	AAIAPIKeySet               bool                 `json:"aaiAPIKeySet"`
+	TursoConfigured bool `json:"tursoConfigured"`
+	TursoTokenSet   bool `json:"tursoTokenSet"`
+	AAIAPIKeySet    bool `json:"aaiAPIKeySet"`
+	ClaudeAPIKeySet bool `json:"claudeAPIKeySet"`
+	// TextVendor is the service that writes designs and copy: "claude", "aai" or "".
+	TextVendor                 string               `json:"textVendor"`
 	TursoEnabled               bool                 `json:"tursoEnabled"`
 	ShopifyStorefrontTokenSet  bool                 `json:"shopifyStorefrontTokenSet"`
 	ShopifyAPISecretSet        bool                 `json:"shopifyApiSecretSet"`
@@ -68,6 +71,7 @@ type YouTubeChannelStatus struct {
 type ConfigHandlers struct {
 	configService *services.ConfigService
 	bunnyService  *services.BunnyService
+	llmService    *services.LLMService
 	logger        *logging.ChanneledLogger
 }
 
@@ -75,11 +79,13 @@ type ConfigHandlers struct {
 func NewConfigHandlers(
 	configService *services.ConfigService,
 	bunnyService *services.BunnyService,
+	llmService *services.LLMService,
 	logger *logging.ChanneledLogger,
 ) *ConfigHandlers {
 	return &ConfigHandlers{
 		configService: configService,
 		bunnyService:  bunnyService,
+		llmService:    llmService,
 		logger:        logger,
 	}
 }
@@ -120,6 +126,7 @@ type PublicBrandConfig struct {
 	DesignLibrary       *types.DesignLibraryConfig `json:"DESIGN_LIBRARY,omitempty"`
 	Scheduling          PublicSchedulingConfig     `json:"SCHEDULING"`
 	HasAAI              bool                       `json:"HAS_AAI"`
+	HasLLM              bool                       `json:"HAS_LLM"`
 	HasBunny            bool                       `json:"HAS_BUNNY"`
 	HasResend           bool                       `json:"HAS_RESEND"`
 	HasYouTubeChannel   bool                       `json:"HAS_YOUTUBE_CHANNEL"`
@@ -130,10 +137,18 @@ type PublicBrandConfig struct {
 	FeatureYouTubeViews bool                       `json:"FEATURE_YOUTUBE_VIEWS"`
 }
 
+// textVendorName is the service that writes designs and copy for a tenant, as the
+// settings screen names it: "claude", "aai" or "".
+func textVendorName(cfg *tenant.Config) string {
+	vendor, _ := tenant.TextVendor(cfg)
+	return string(vendor)
+}
+
 // fullBrandConfig is the stored brand config with the computed module and feature flags.
 func fullBrandConfig(tenantCtx *tenant.Context) types.BrandConfig {
 	brandConfig := *tenantCtx.Config.BrandConfig
 	brandConfig.HasAAI = tenant.ModuleConnected(tenantCtx.Config, tenant.ModuleAAI)
+	_, brandConfig.HasLLM = tenant.TextVendor(tenantCtx.Config)
 	brandConfig.HasShopify = tenant.ModuleConnected(tenantCtx.Config, tenant.ModuleShopify)
 	brandConfig.HasBunny = tenant.ModuleConnected(tenantCtx.Config, tenant.ModuleBunny)
 	brandConfig.HasYouTube = tenant.ModuleConnected(tenantCtx.Config, tenant.ModuleYouTube)
@@ -179,6 +194,7 @@ func publicBrandConfig(full types.BrandConfig) PublicBrandConfig {
 			RemoteOnly:       full.Scheduling.RemoteOnly,
 		},
 		HasAAI:              full.HasAAI,
+		HasLLM:              full.HasLLM,
 		HasBunny:            full.HasBunny,
 		HasResend:           full.HasResend,
 		HasYouTubeChannel:   full.HasYouTubeChannel,
@@ -362,6 +378,8 @@ func (h *ConfigHandlers) GetAdvancedConfig(c *gin.Context) {
 		TursoConfigured:            tenantCtx.Config.TursoDatabase != "",
 		TursoTokenSet:              tenantCtx.Config.TursoToken != "",
 		AAIAPIKeySet:               tenantCtx.Config.AAIAPIKey != "",
+		ClaudeAPIKeySet:            tenant.ModuleConnected(tenantCtx.Config, tenant.ModuleClaude),
+		TextVendor:                 textVendorName(tenantCtx.Config),
 		TursoEnabled:               tenantCtx.Config.TursoEnabled,
 		ShopifyStorefrontTokenSet:  tenantCtx.Config.ShopifyStorefrontToken != "",
 		ShopifyAPISecretSet:        tenantCtx.Config.ShopifyAPISecret != "",
@@ -426,6 +444,26 @@ func (h *ConfigHandlers) UpdateAdvancedConfig(c *gin.Context) {
 		p := getPrincipal(c)
 		if p == nil || !p.IsMain {
 			c.JSON(http.StatusForbidden, gin.H{"error": "Only the main site admin can change keys and credentials"})
+			return
+		}
+	}
+
+	// A Claude key is checked with Claude before it is stored, so a wrong key fails
+	// here and not at the first generation. The check runs before the update: a
+	// refused or uncheckable key returns with nothing applied and nothing saved.
+	request.ClaudeAPIKey = strings.TrimSpace(request.ClaudeAPIKey)
+	if request.ClaudeAPIKey != "" {
+		if request.RemoveClaudeAPIKey != nil && *request.RemoveClaudeAPIKey {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "Send a Claude key or remove it, not both", "field": "CLAUDE_API_KEY"})
+			return
+		}
+		if err := h.llmService.CheckClaudeKey(request.ClaudeAPIKey); err != nil {
+			h.logger.System().Warn("Claude key check failed", "error", err, "tenantId", tenantCtx.TenantID)
+			if llmErr, ok := services.AsLLMError(err); ok && llmErr.Kind == services.LLMKey {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "Claude did not accept this key.", "field": "CLAUDE_API_KEY"})
+				return
+			}
+			c.JSON(http.StatusBadGateway, gin.H{"error": "Could not reach Claude to check the key. Nothing was saved. Try again.", "field": "CLAUDE_API_KEY"})
 			return
 		}
 	}

@@ -25,7 +25,7 @@ type PaneService struct {
 	logger               *logging.ChanneledLogger
 	registryOrchestrator *RegistryRebuildOrchestrator
 	markdownConverter    *markdown.Converter
-	aaiService           *AAIService
+	llmService           *LLMService
 	resourceService      *ResourceService
 }
 
@@ -55,14 +55,14 @@ var slugRegex = regexp.MustCompile(`^[a-z0-9-]+$`)
 func NewPaneService(
 	logger *logging.ChanneledLogger,
 	registryOrchestrator *RegistryRebuildOrchestrator,
-	aaiService *AAIService,
+	llmService *LLMService,
 	resourceService *ResourceService,
 ) *PaneService {
 	return &PaneService{
 		logger:               logger,
 		registryOrchestrator: registryOrchestrator,
 		markdownConverter:    markdown.NewConverter(),
-		aaiService:           aaiService,
+		llmService:           llmService,
 		resourceService:      resourceService,
 	}
 }
@@ -219,77 +219,105 @@ func (s *PaneService) BulkProcessPanes(tenantCtx *tenant.Context, panePayloads [
 	return processedIDs, nil
 }
 
-// batchGetAITitles gets titles and slugs from an LLM and validates the output.
+// titlesSchema is the shape of the titles reply. A schema cannot limit a
+// string's length, so the lengths stay a prompt rule and a check below.
+var titlesSchema = json.RawMessage(`{
+  "type": "object",
+  "properties": {
+    "items": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "title": {"type": "string"},
+          "slug": {"type": "string"}
+        },
+        "required": ["title", "slug"],
+        "additionalProperties": false
+      }
+    }
+  },
+  "required": ["items"],
+  "additionalProperties": false
+}`)
+
+const (
+	aiTitleMaxLength = 60
+	aiSlugMaxLength  = 50
+)
+
+const titlesSystemPrompt = `You write the title and the URL slug of sections of a web page. You are given a JSON array of sections, each with an index and its content as markdown. Reply with one item per section, in the same order.
+
+For each section:
+- title: what the section is about, in plain words, at most 60 characters.
+- slug: lowercase words joined by hyphens, using only a-z, 0-9 and hyphens, at most 50 characters and ideally under 40.`
+
+var (
+	slugDisallowed   = regexp.MustCompile(`[^a-z0-9-]`)
+	slugHyphenRepeat = regexp.MustCompile(`--+`)
+)
+
+// batchGetAITitles gets titles and slugs from the text model and validates the
+// output. The reply's shape is enforced by titlesSchema; what a schema cannot
+// say (count, lengths, slug characters) is checked here.
 func (s *PaneService) batchGetAITitles(tenantCtx *tenant.Context, panes []paneNeedingAI) ([]AITitleSlug, error) {
-	type lemurInput struct {
+	type titleInput struct {
 		Index    int    `json:"index"`
 		Markdown string `json:"markdown"`
 	}
-	batchInput := make([]lemurInput, len(panes))
+	batchInput := make([]titleInput, len(panes))
 	for i, pane := range panes {
-		batchInput[i] = lemurInput{Index: i, Markdown: pane.markdown}
+		batchInput[i] = titleInput{Index: i, Markdown: pane.markdown}
 	}
 
 	batchJSON, err := json.Marshal(batchInput)
 	if err != nil {
-		return nil, fmt.Errorf("failed to marshal batch input for LeMUR: %w", err)
+		return nil, fmt.Errorf("failed to marshal the sections for titles: %w", err)
 	}
 
-	prompt := `You are an expert technical content editor responsible for creating web-friendly metadata. I will provide you with a JSON array of markdown content snippets. For each snippet, you must generate a concise, descriptive title and a URL-safe slug.
-STRICT RULES:
-1. Title must be max 50 characters.
-2. Slug must be lowercase kebab-case (e.g., 'this-is-a-good-slug'), containing only a-z, 0-9, and hyphens. It should be concise, ideally under 40 characters, and MUST NOT exceed 50 characters.
-3. Your response MUST be ONLY a single, valid JSON array of objects, each with "title" and "slug" keys.
-4. The output array order MUST exactly match the input array order.
-5. Do not include any other text, explanations, or markdown formatting in your response.
-`
-
-	serviceRequest := AaiRequest{
-		Prompt:    prompt,
-		InputText: string(batchJSON),
-	}
-
-	lemurResponse, err := s.aaiService.Aai(tenantCtx, serviceRequest)
+	result, err := s.llmService.Complete(tenantCtx, LLMCall{
+		System:     titlesSystemPrompt,
+		User:       string(batchJSON),
+		Schema:     titlesSchema,
+		SchemaName: "pane_titles",
+	})
 	if err != nil {
-		return nil, fmt.Errorf("AAIService Aai call failed: %w", err)
+		return nil, fmt.Errorf("titles call failed: %w", err)
 	}
 
-	lemurResponseStr, ok := lemurResponse.(string)
-	if !ok {
-		if marshaled, err := json.Marshal(lemurResponse); err == nil {
-			lemurResponseStr = string(marshaled)
-		} else {
-			return nil, fmt.Errorf("aai response was not a string or marshallable object, was type %T", lemurResponse)
-		}
+	var reply struct {
+		Items []AITitleSlug `json:"items"`
 	}
-
-	var results []AITitleSlug
-	if err := json.Unmarshal([]byte(lemurResponseStr), &results); err != nil {
-		return nil, fmt.Errorf("failed to unmarshal aai JSON response: %w. Response: %s", err, lemurResponseStr)
+	if err := json.Unmarshal([]byte(result.Content), &reply); err != nil {
+		return nil, fmt.Errorf("the titles reply is not the expected JSON: %w", err)
 	}
+	results := reply.Items
 
 	if len(results) != len(panes) {
-		return nil, fmt.Errorf("aai returned %d results, but expected %d", len(results), len(panes))
+		return nil, fmt.Errorf("the titles reply has %d items, expected %d", len(results), len(panes))
 	}
 
 	for i := range results {
-		if len(results[i].Title) == 0 {
+		title := strings.TrimSpace(results[i].Title)
+		if title == "" {
 			return nil, fmt.Errorf("item %d has an empty title", i)
 		}
-		if len(results[i].Title) > 60 {
-			results[i].Title = results[i].Title[:60]
+		if runes := []rune(title); len(runes) > aiTitleMaxLength {
+			title = strings.TrimSpace(string(runes[:aiTitleMaxLength]))
 		}
+		results[i].Title = title
+
 		if len(results[i].Slug) == 0 {
 			return nil, fmt.Errorf("item %d has an empty slug", i)
 		}
 		sanitizedSlug := strings.ToLower(results[i].Slug)
 		sanitizedSlug = strings.ReplaceAll(sanitizedSlug, " ", "-")
-		sanitizedSlug = regexp.MustCompile(`[^a-z0-9-]`).ReplaceAllString(sanitizedSlug, "")
-		sanitizedSlug = regexp.MustCompile(`--+`).ReplaceAllString(sanitizedSlug, "-")
+		sanitizedSlug = slugDisallowed.ReplaceAllString(sanitizedSlug, "")
+		sanitizedSlug = slugHyphenRepeat.ReplaceAllString(sanitizedSlug, "-")
 		sanitizedSlug = strings.Trim(sanitizedSlug, "-")
 
-		if len(sanitizedSlug) > 50 {
-			sanitizedSlug = sanitizedSlug[:50]
+		if len(sanitizedSlug) > aiSlugMaxLength {
+			sanitizedSlug = sanitizedSlug[:aiSlugMaxLength]
 			sanitizedSlug = strings.Trim(sanitizedSlug, "-")
 		}
 

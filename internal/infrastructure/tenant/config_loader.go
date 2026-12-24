@@ -25,6 +25,7 @@ type Config struct {
 	TursoDatabase           string             `json:"TURSO_DATABASE_URL"`
 	TursoToken              string             `json:"TURSO_AUTH_TOKEN"`
 	AAIAPIKey               string             `json:"AAI_API_KEY"`
+	ClaudeAPIKey            string             `json:"CLAUDE_API_KEY"`
 	AAIWebhookSecret        string             `json:"AAI_WEBHOOK_SECRET"`
 	JWTSecret               string             `json:"JWT_SECRET"`
 	AESKey                  string             `json:"AES_KEY"`

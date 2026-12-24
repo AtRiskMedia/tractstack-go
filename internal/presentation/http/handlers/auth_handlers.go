@@ -221,10 +221,10 @@ func sandboxSecretAllowed(header, secret string, multiTenant bool) bool {
 	return subtle.ConstantTimeCompare([]byte(token), []byte(secret)) == 1
 }
 
-// AaiAuthMiddleware provides specific authentication for the aai endpoint.
+// LLMAuthMiddleware provides specific authentication for the aai endpoint.
 // It allows access for EITHER a standard admin/editor user OR a request
 // from the sandbox proxy authenticated with a shared secret.
-func (h *AuthHandlers) AaiAuthMiddleware() gin.HandlerFunc {
+func (h *AuthHandlers) LLMAuthMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		tenantCtx, exists := middleware.GetTenantContext(c)
 		if !exists {
@@ -254,7 +254,7 @@ func (h *AuthHandlers) AaiAuthMiddleware() gin.HandlerFunc {
 		}
 
 		// If neither authentication path succeeded, deny access.
-		h.logger.Auth().Warn("Unauthorized aai access attempt", "tenantId", tenantCtx.TenantID, "path", c.Request.URL.Path)
+		h.logger.Auth().Warn("Unauthorized editor-tool access attempt", "tenantId", tenantCtx.TenantID, "path", c.Request.URL.Path)
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "Authentication required"})
 		c.Abort()
 	}

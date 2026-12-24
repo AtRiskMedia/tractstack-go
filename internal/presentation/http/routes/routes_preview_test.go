@@ -12,6 +12,7 @@ import (
 var previewRoutes = []string{
 	"POST /api/v1/fragments/preview",
 	"POST /api/v1/fragments/ast-preview",
+	"POST /api/v1/fragments/ast-check",
 }
 
 // sendPreview sends a JSON request to a route with the given cookie or Authorization
@@ -77,7 +78,7 @@ func TestSandboxSecretRefusedMultiTenant(t *testing.T) {
 	t.Cleanup(func() { config.SandboxSecret = previous })
 
 	site := newSysOpTestSite(t, true, "alpha")
-	for _, route := range append([]string{"POST /api/v1/aai/aai"}, previewRoutes...) {
+	for _, route := range append([]string{"POST /api/v1/llm/generate"}, previewRoutes...) {
 		method, path, _ := strings.Cut(route, " ")
 		request := httptest.NewRequest(method, path, strings.NewReader("{}"))
 		request.Header.Set("Content-Type", "application/json")

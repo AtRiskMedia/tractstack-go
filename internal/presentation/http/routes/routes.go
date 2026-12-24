@@ -96,7 +96,7 @@ func registerTenantRoutes(
 	epinetHandlers := handlers.NewEpinetHandlers(container.EpinetService, container.Logger)
 	contentMapHandlers := handlers.NewContentMapHandlers(container.ContentMapService, container.Logger)
 	orphanHandlers := handlers.NewOrphanAnalysisHandlers(container.OrphanAnalysisService, container.Logger)
-	configHandlers := handlers.NewConfigHandlers(container.ConfigService, container.BunnyService, container.Logger)
+	configHandlers := handlers.NewConfigHandlers(container.ConfigService, container.BunnyService, container.LLMService, container.Logger)
 	fragmentHandlers := handlers.NewFragmentHandlers(container.FragmentService, container.Logger)
 	analyticsHandlers := handlers.NewAnalyticsHandlers(
 		container.AnalyticsService,
@@ -114,7 +114,7 @@ func registerTenantRoutes(
 	visitHandlers := handlers.NewVisitHandlers(container.SessionService, container.AuthService, container.Broadcaster, container.Logger)
 	stateHandlers := handlers.NewStateHandlers(container.EventProcessingService, container.Broadcaster, container.Logger)
 	dbHandlers := handlers.NewDBHandlers(container.DBService, container.Logger, container.TenantManager)
-	aaiHandlers := handlers.NewAAIHandlers(container.AAIService, container.Logger)
+	llmHandlers := handlers.NewLLMHandlers(container.LLMService, container.Logger)
 	tailwindHandlers := handlers.NewTailwindHandlers(container.TailwindService, container.Logger)
 	searchHandlers := handlers.NewSearchHandlers(container.SearchService, container.Logger)
 	shopifyHandlers := handlers.NewShopifyHandlers(container.ShopifyService, container.SaleService, container.BookingService, container.ShopifyWebhookWorker, container.Logger)
@@ -471,7 +471,7 @@ func registerTenantRoutes(
 		// Every lead's name and email, as a list and as a file: for admins.
 		admin.GET("/leads", authHandlers.AdminOnlyMiddleware(), analyticsHandlers.HandleLeadsList)
 		admin.GET("/leads/download", authHandlers.AdminOnlyMiddleware(), analyticsHandlers.HandleLeadsDownload)
-		api.POST("/aai/aai", authHandlers.AaiAuthMiddleware(), noWriteDeadline, aaiHandlers.PostAai)
+		api.POST("/llm/generate", authHandlers.LLMAuthMiddleware(), noWriteDeadline, llmHandlers.PostGenerate)
 	}
 
 	// Fragment rendering endpoints
@@ -481,8 +481,9 @@ func registerTenantRoutes(
 		fragments.GET("/panes/:id/static", fragmentHandlers.GetPaneFragmentStatic)
 		fragments.POST("/panes", fragmentHandlers.GetPaneFragmentBatch)
 		// Editor previews: a StoryKeep session, or the /sandbox proxy's shared secret.
-		fragments.POST("/preview", authHandlers.AaiAuthMiddleware(), fragmentHandlers.GeneratePreviewFromPayload)
-		fragments.POST("/ast-preview", authHandlers.AaiAuthMiddleware(), fragmentHandlers.GenerateASTPreview)
+		fragments.POST("/preview", authHandlers.LLMAuthMiddleware(), fragmentHandlers.GeneratePreviewFromPayload)
+		fragments.POST("/ast-preview", authHandlers.LLMAuthMiddleware(), fragmentHandlers.GenerateASTPreview)
+		fragments.POST("/ast-check", authHandlers.LLMAuthMiddleware(), fragmentHandlers.CheckAST)
 	}
 
 	// Search endpoints

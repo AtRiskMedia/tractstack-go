@@ -52,7 +52,7 @@ func TestUpdateBrandConfig_HomeSlugChange_InvalidatesHTMLChunks(t *testing.T) {
 	router.PUT("/config/brand", func(c *gin.Context) {
 		c.Set("tenant", tenantCtx)
 		setPrincipal(c, &services.AdminPrincipal{Role: "editor"})
-	}, NewConfigHandlers(services.NewConfigService(logger), nil, logger).UpdateBrandConfig)
+	}, NewConfigHandlers(services.NewConfigService(logger), nil, nil, logger).UpdateBrandConfig)
 
 	variant := types.PaneVariant{}
 	cached := func() bool {

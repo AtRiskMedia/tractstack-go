@@ -37,11 +37,15 @@ type recipeTestGateway struct {
 	rateLimitOne bool
 	calls        atomic.Int32
 	content      string
+	// finishReason is what the gateway says ended the reply.
+	finishReason string
+	// status, when set, is answered in place of a reply.
+	status int
 }
 
 func newRecipeTestGateway(t *testing.T) *recipeTestGateway {
 	t.Helper()
-	gateway := &recipeTestGateway{content: "```html\n<h2>Hello</h2>\n```"}
+	gateway := &recipeTestGateway{content: "```html\n<h2>Hello</h2>\n```", finishReason: "end_turn"}
 	gateway.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v1/models":
@@ -57,9 +61,18 @@ func newRecipeTestGateway(t *testing.T) *recipeTestGateway {
 				w.WriteHeader(http.StatusTooManyRequests)
 				return
 			}
+			if gateway.status != 0 {
+				w.WriteHeader(gateway.status)
+				return
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"request_id": "req-1",
-				"choices":    []map[string]any{{"message": map[string]any{"content": gateway.content}}},
+				"model":      body["model"],
+				"choices": []map[string]any{{
+					"finish_reason": gateway.finishReason,
+					"message":       map[string]any{"content": gateway.content},
+				}},
+				"usage": map[string]any{"input_tokens": 11, "output_tokens": 7},
 			})
 		default:
 			http.NotFound(w, r)
@@ -69,7 +82,7 @@ func newRecipeTestGateway(t *testing.T) *recipeTestGateway {
 	return gateway
 }
 
-func setupRecipeTest(t *testing.T, gatewayURL string) (*PageRecipeService, *AAIService, *tenant.Context) {
+func setupRecipeTest(t *testing.T, gatewayURL string) (*PageRecipeService, *LLMService, *tenant.Context) {
 	t.Helper()
 
 	previous := pkgconfig.BackendPath
@@ -78,8 +91,8 @@ func setupRecipeTest(t *testing.T, gatewayURL string) (*PageRecipeService, *AAIS
 
 	logger := testsupport.QuietLogger(t)
 
-	aaiService := NewAAIService(logger)
-	aaiService.gatewayBaseURL = gatewayURL
+	llmService := NewLLMService(logger)
+	llmService.gateway.baseURL = gatewayURL
 
 	// The seed design library, as a new tenant receives it.
 	data, err := os.ReadFile(filepath.Join(recipeTestRepoRoot, "pkg", "designs", "designLibrary.json"))
@@ -101,8 +114,8 @@ func setupRecipeTest(t *testing.T, gatewayURL string) (*PageRecipeService, *AAIS
 		Logger: logger,
 	}
 
-	service := NewPageRecipeService(tenant.NewLocalRecipeConfigLoader(), aaiService, NewTranscriptService(logger), logger)
-	return service, aaiService, tenantCtx
+	service := NewPageRecipeService(tenant.NewLocalRecipeConfigLoader(), llmService, NewTranscriptService(logger), logger)
+	return service, llmService, tenantCtx
 }
 
 func loadSeedRecipe(t *testing.T) *PageRecipe {
@@ -351,12 +364,34 @@ func TestRecipeValidationWarnings(t *testing.T) {
 		t.Fatalf("a recipe without striping must validate cleanly, got %+v", result)
 	}
 
-	// An unreachable gateway is a warning, never an error.
+	// The shipped recipe names no model: the answering vendor's default is
+	// used, so there is nothing to check and nothing to warn about.
+	if strings.Contains(string(loadSeedRecipe(t).LLM), "model") || strings.Contains(string(loadSeedRecipe(t).LLM), "temperature") {
+		t.Fatalf("the shipped recipe should name no model and no temperature: %s", loadSeedRecipe(t).LLM)
+	}
+
+	// A model the answering vendor does not offer is an error that names the
+	// vendor; one due to retire is a warning; temperature is a warning.
+	recipe = loadSeedRecipe(t)
+	recipe.LLM = json.RawMessage(`{"model":"no-such-model","maxTokens":2000,"temperature":0.4}`)
+	result = service.Validate(tenantCtx, "bunny-video", "video-moments", recipe)
+	if !hasItem(result.Errors, "llm.model", "not offered by AssemblyAI") || !hasItem(result.Warnings, "llm.temperature", "no longer sent") {
+		t.Fatalf("expected a model error and a temperature warning, got %+v", result)
+	}
+	recipe.LLM = json.RawMessage(`{"model":"old-model"}`)
+	result = service.Validate(tenantCtx, "bunny-video", "video-moments", recipe)
+	if len(result.Errors) != 0 || !hasItem(result.Warnings, "llm.model", "due to be retired on 2027-01-22") {
+		t.Fatalf("expected a retirement warning only, got %+v", result)
+	}
+
+	// An unreachable vendor is a warning, never an error.
 	gateway.server.Close()
 	offlineService, _, offlineCtx := setupRecipeTest(t, gateway.server.URL)
-	result = offlineService.Validate(offlineCtx, "bunny-video", "video-moments", loadSeedRecipe(t))
-	if len(result.Errors) != 0 || !hasItem(result.Warnings, "llm.model", "can't be reached") {
-		t.Fatalf("expected an unreachable-gateway warning only, got %+v", result)
+	recipe = loadSeedRecipe(t)
+	recipe.LLM = json.RawMessage(`{"model":"claude-sonnet-4-6"}`)
+	result = offlineService.Validate(offlineCtx, "bunny-video", "video-moments", recipe)
+	if len(result.Errors) != 0 || !hasItem(result.Warnings, "llm.model", "AssemblyAI can't be reached") {
+		t.Fatalf("expected an unreachable-vendor warning only, got %+v", result)
 	}
 }
 
@@ -439,21 +474,6 @@ func TestFillPrompt(t *testing.T) {
 	}
 }
 
-func TestStripHTMLFence(t *testing.T) {
-	cases := map[string]string{
-		"```html\n<h2>Hi</h2>\n```":   "<h2>Hi</h2>",
-		"  ```html\n<p>a</p>\n```\n ": "<p>a</p>",
-		"<h2>Hi</h2>":                 "<h2>Hi</h2>",
-		"```html\n<p>open only</p>":   "<p>open only</p>",
-		"\n<p>plain</p>\n":            "<p>plain</p>",
-	}
-	for input, want := range cases {
-		if got := StripHTMLFence(input); got != want {
-			t.Errorf("StripHTMLFence(%q) = %q, want %q", input, got, want)
-		}
-	}
-}
-
 func TestMergeRecipeLLM(t *testing.T) {
 	low, high := 0.4, 0.9
 	merged := MergeRecipeLLM(
@@ -470,84 +490,6 @@ func TestMergeRecipeLLM(t *testing.T) {
 	}
 	if call := RecipeLLMCall(merged, "", "x"); call.Timeout != 180*time.Second {
 		t.Fatalf("expected 180s, got %v", call.Timeout)
-	}
-}
-
-func TestCompleteSendsSystemMessageAndDropsTemperature(t *testing.T) {
-	gateway := newRecipeTestGateway(t)
-	_, aaiService, tenantCtx := setupRecipeTest(t, gateway.server.URL)
-	temperature := 0.4
-
-	completion, err := aaiService.Complete(tenantCtx, Call{System: "sys", User: "usr", Model: "claude-sonnet-4-6", MaxTokens: 123, Temperature: &temperature})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if completion.RequestID != "req-1" || !strings.Contains(completion.Content, "<h2>Hello</h2>") {
-		t.Fatalf("unexpected completion: %+v", completion)
-	}
-
-	if _, err := aaiService.Complete(tenantCtx, Call{User: "usr", Model: "claude-sonnet-5-5", Temperature: &temperature}); err != nil {
-		t.Fatal(err)
-	}
-	// A model the gateway doesn't list never gets temperature either.
-	if _, err := aaiService.Complete(tenantCtx, Call{User: "usr", Model: "unlisted", Temperature: &temperature}); err != nil {
-		t.Fatal(err)
-	}
-
-	first, second, third := gateway.bodies[0], gateway.bodies[1], gateway.bodies[2]
-	messages := first["messages"].([]any)
-	if len(messages) != 2 || messages[0].(map[string]any)["role"] != "system" || messages[0].(map[string]any)["content"] != "sys" ||
-		messages[1].(map[string]any)["role"] != "user" || messages[1].(map[string]any)["content"] != "usr" {
-		t.Fatalf("unexpected messages: %v", messages)
-	}
-	if first["temperature"] != 0.4 || first["max_tokens"] != float64(123) {
-		t.Fatalf("temperature and max_tokens should be sent to a model that supports them: %v", first)
-	}
-	if gateway.authHeaders[0] != "test-key" {
-		t.Fatalf("the key is sent raw in Authorization, got %q", gateway.authHeaders[0])
-	}
-
-	if _, sent := second["temperature"]; sent {
-		t.Fatalf("temperature must not be sent to claude-sonnet-5-5: %v", second)
-	}
-	if len(second["messages"].([]any)) != 1 || second["max_tokens"] != float64(aaiDefaultMaxTokens) {
-		t.Fatalf("no system message and the default max_tokens expected: %v", second)
-	}
-	if _, sent := third["temperature"]; sent {
-		t.Fatalf("temperature must not be sent to an unlisted model: %v", third)
-	}
-}
-
-func TestCompleteRetriesOnceOnRateLimit(t *testing.T) {
-	gateway := newRecipeTestGateway(t)
-	gateway.rateLimitOne = true
-	_, aaiService, tenantCtx := setupRecipeTest(t, gateway.server.URL)
-
-	completion, err := aaiService.Complete(tenantCtx, Call{User: "usr"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if gateway.calls.Load() != 2 || completion.RequestID != "req-1" {
-		t.Fatalf("expected one retry, got %d calls", gateway.calls.Load())
-	}
-}
-
-func TestCompleteGivesUpWhenRetryAfterExceedsTimeout(t *testing.T) {
-	calls := 0
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		calls++
-		w.Header().Set("Retry-After", "3600")
-		w.WriteHeader(http.StatusTooManyRequests)
-	}))
-	defer server.Close()
-	_, aaiService, tenantCtx := setupRecipeTest(t, server.URL)
-
-	_, err := aaiService.Complete(tenantCtx, Call{User: "usr", Timeout: 2 * time.Second})
-	if err == nil || !strings.Contains(err.Error(), "429") {
-		t.Fatalf("expected a 429 error, got %v", err)
-	}
-	if calls != 1 {
-		t.Fatalf("expected no retry, got %d calls", calls)
 	}
 }
 
@@ -580,7 +522,8 @@ func TestPreviewSection(t *testing.T) {
 		t.Fatalf("the user prompt still has a placeholder: %s", user)
 	}
 	// The section's llm overrides the recipe's field by field.
-	if body["model"] != "claude-sonnet-4-6" || body["max_tokens"] != float64(2000) || body["temperature"] != 0.4 {
+	_, temperatureSent := body["temperature"]
+	if body["model"] != gatewayDefaultModel || body["max_tokens"] != float64(2000) || temperatureSent {
 		t.Fatalf("unexpected llm settings sent: %v", body)
 	}
 
@@ -594,7 +537,7 @@ func TestPreviewSection(t *testing.T) {
 	// No AssemblyAI key.
 	tenantCtx.Config.AAIAPIKey = ""
 	_, err = service.PreviewSection(tenantCtx, &RecipePreviewRequest{Section: recipe.Sections[0]})
-	if !asRecipeRequestError(err, &requestErr) || requestErr.Status != 400 || requestErr.Message != "AssemblyAI required" {
+	if !asRecipeRequestError(err, &requestErr) || requestErr.Status != 400 || requestErr.Message != "A Claude or AssemblyAI key is required" {
 		t.Fatalf("expected a 400 without a key, got %v", err)
 	}
 }
@@ -696,7 +639,7 @@ func TestRunSectionRefusals(t *testing.T) {
 	tenantCtx.Config.AAIAPIKey = ""
 	_, err := service.RunSection(tenantCtx, &RecipeRunRequest{Recipe: "bunny-video/video-moments", ResourceID: "r", SectionID: "intro"})
 	var requestErr *RecipeRequestError
-	if !errors.As(err, &requestErr) || requestErr.Status != 400 || requestErr.Message != "AssemblyAI required" {
-		t.Errorf("expected AssemblyAI required, got %v", err)
+	if !errors.As(err, &requestErr) || requestErr.Status != 400 || requestErr.Message != "A Claude or AssemblyAI key is required" {
+		t.Errorf("expected a missing-key refusal, got %v", err)
 	}
 }

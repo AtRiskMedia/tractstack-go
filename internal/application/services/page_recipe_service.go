@@ -55,8 +55,12 @@ type RecipeSource struct {
 // RecipeLLM is the typed view of an "llm" block, at recipe or section level.
 // A section's block overrides the recipe's field by field.
 type RecipeLLM struct {
-	Model          string   `json:"model,omitempty"`
-	MaxTokens      int      `json:"maxTokens,omitempty"`
+	// Model is the model to call. Empty uses the default of the vendor that
+	// answers for the tenant.
+	Model     string `json:"model,omitempty"`
+	MaxTokens int    `json:"maxTokens,omitempty"`
+	// Temperature is read so a stored recipe that holds it still loads. It is
+	// never sent: current models refuse it. Validate warns about it.
 	Temperature    *float64 `json:"temperature,omitempty"`
 	TimeoutSeconds int      `json:"timeoutSeconds,omitempty"`
 }
@@ -207,16 +211,16 @@ func (e *RecipeRequestError) Error() string { return e.Message }
 // PageRecipeService manages the storage, retrieval and validation of page recipes.
 type PageRecipeService struct {
 	loader            tenant.RecipeConfigLoader
-	aaiService        *AAIService
+	llmService        *LLMService
 	transcriptService *TranscriptService
 	logger            *logging.ChanneledLogger
 }
 
 // NewPageRecipeService creates a new instance of the page recipe service.
-func NewPageRecipeService(loader tenant.RecipeConfigLoader, aaiService *AAIService, transcriptService *TranscriptService, logger *logging.ChanneledLogger) *PageRecipeService {
+func NewPageRecipeService(loader tenant.RecipeConfigLoader, llmService *LLMService, transcriptService *TranscriptService, logger *logging.ChanneledLogger) *PageRecipeService {
 	return &PageRecipeService{
 		loader:            loader,
-		aaiService:        aaiService,
+		llmService:        llmService,
 		transcriptService: transcriptService,
 		logger:            logger,
 	}
@@ -362,6 +366,9 @@ func (s *PageRecipeService) Validate(tenantCtx *tenant.Context, category, name s
 	modelFields := map[string]string{}
 	if recipeLLM.Model != "" {
 		modelFields["llm.model"] = recipeLLM.Model
+	}
+	if recipeLLM.Temperature != nil {
+		result.addWarning("llm.temperature", "temperature is no longer sent to the model; remove it")
 	}
 
 	// The stripe pair, when the recipe has one: exactly two colours.
@@ -515,9 +522,12 @@ func (s *PageRecipeService) Validate(tenantCtx *tenant.Context, category, name s
 		if section.LLM != nil && section.LLM.Model != "" {
 			modelFields[field+".llm.model"] = section.LLM.Model
 		}
+		if section.LLM != nil && section.LLM.Temperature != nil {
+			result.addWarning(field+".llm.temperature", "temperature is no longer sent to the model; remove it")
+		}
 	}
 
-	s.validateRecipeModels(result, modelFields)
+	s.validateRecipeModels(result, tenantCtx, modelFields)
 
 	return result
 }
@@ -530,8 +540,9 @@ func validateRecipeSpanTypes(result *RecipeValidation, field string, spanTypes [
 	}
 }
 
-// validateRecipeModels checks every llm.model against the gateway's list.
-func (s *PageRecipeService) validateRecipeModels(result *RecipeValidation, modelFields map[string]string) {
+// validateRecipeModels checks every llm.model against the model list of the
+// vendor that answers for the tenant.
+func (s *PageRecipeService) validateRecipeModels(result *RecipeValidation, tenantCtx *tenant.Context, modelFields map[string]string) {
 	if len(modelFields) == 0 {
 		return
 	}
@@ -542,23 +553,27 @@ func (s *PageRecipeService) validateRecipeModels(result *RecipeValidation, model
 	}
 	slices.Sort(fields)
 
-	models, err := s.aaiService.Models()
+	models, vendor, err := s.llmService.Models(tenantCtx)
 	if err != nil {
 		for _, field := range fields {
-			result.addWarning(field, "The AssemblyAI LLM Gateway can't be reached, so the model %q was not checked", modelFields[field])
+			if vendor == "" {
+				result.addWarning(field, "No Claude or AssemblyAI key is set, so the model %q was not checked", modelFields[field])
+			} else {
+				result.addWarning(field, "%s can't be reached, so the model %q was not checked", VendorName(vendor), modelFields[field])
+			}
 		}
 		return
 	}
 
 	for _, field := range fields {
 		modelID := modelFields[field]
-		model, ok := models[modelID]
+		retires, ok := models[modelID]
 		if !ok {
-			result.addError(field, "The model %q is not offered by the AssemblyAI LLM Gateway", modelID)
+			result.addError(field, "The model %q is not offered by %s", modelID, VendorName(vendor))
 			continue
 		}
-		if model.RetirementDate != 0 {
-			result.addWarning(field, "The model %q is due to be retired on %s", modelID, time.Unix(model.RetirementDate, 0).UTC().Format("2006-01-02"))
+		if !retires.IsZero() {
+			result.addWarning(field, "The model %q is due to be retired on %s", modelID, retires.UTC().Format("2006-01-02"))
 		}
 	}
 }
@@ -696,7 +711,7 @@ type RecipePreviewRequest struct {
 }
 
 // RecipePreviewResult is the result of a test-run. HTML has been through
-// StripHTMLFence.
+// the service's fence stripping.
 type RecipePreviewResult struct {
 	HTML      string `json:"html"`
 	RequestID string `json:"requestId"`
@@ -706,8 +721,8 @@ type RecipePreviewResult struct {
 // A refused request comes back as a *RecipeRequestError.
 func (s *PageRecipeService) PreviewSection(tenantCtx *tenant.Context, request *RecipePreviewRequest) (*RecipePreviewResult, error) {
 
-	if !tenant.ModuleConnected(tenantCtx.Config, tenant.ModuleAAI) {
-		return nil, &RecipeRequestError{Status: 400, Message: "AssemblyAI required"}
+	if _, ok := tenant.TextVendor(tenantCtx.Config); !ok {
+		return nil, &RecipeRequestError{Status: 400, Message: "A Claude or AssemblyAI key is required"}
 	}
 
 	if len(request.Section) == 0 {
@@ -743,13 +758,13 @@ func (s *PageRecipeService) PreviewSection(tenantCtx *tenant.Context, request *R
 
 	system, user := NewRecipeRunner().FillPrompt(section, values)
 
-	completion, err := s.aaiService.Complete(tenantCtx, RecipeLLMCall(llm, system, user))
+	completion, err := s.llmService.Complete(tenantCtx, RecipeLLMCall(llm, system, user))
 	if err != nil {
 		return nil, err
 	}
 
 	return &RecipePreviewResult{
-		HTML:      StripHTMLFence(completion.Content),
+		HTML:      completion.Content,
 		RequestID: completion.RequestID,
 	}, nil
 }
@@ -772,7 +787,7 @@ type RecipeRunRequest struct {
 }
 
 // RecipeRunResult is the result of a run. HTML has been through
-// StripHTMLFence. Warnings never block; both fields are always present.
+// the service's fence stripping. Warnings never block; both fields are always present.
 type RecipeRunResult struct {
 	HTML      string                 `json:"html"`
 	Warnings  []RecipeValidationItem `json:"warnings"`
@@ -797,8 +812,8 @@ func recipeRunError(err error) error {
 // A refused request comes back as a *RecipeRequestError.
 func (s *PageRecipeService) RunSection(tenantCtx *tenant.Context, request *RecipeRunRequest) (*RecipeRunResult, error) {
 
-	if !tenant.ModuleConnected(tenantCtx.Config, tenant.ModuleAAI) {
-		return nil, &RecipeRequestError{Status: 400, Message: "AssemblyAI required"}
+	if _, ok := tenant.TextVendor(tenantCtx.Config); !ok {
+		return nil, &RecipeRequestError{Status: 400, Message: "A Claude or AssemblyAI key is required"}
 	}
 	if request.ResourceID == "" || request.SectionID == "" {
 		return nil, &RecipeRequestError{Status: 400, Message: "resourceId and sectionId are required"}
@@ -836,14 +851,14 @@ func (s *PageRecipeService) RunSection(tenantCtx *tenant.Context, request *Recip
 	}
 	system, user := NewRecipeRunner().FillPrompt(section, values)
 
-	completion, err := s.aaiService.Complete(tenantCtx, RecipeLLMCall(MergeRecipeLLM(recipeLLM, section.LLM), system, user))
+	completion, err := s.llmService.Complete(tenantCtx, RecipeLLMCall(MergeRecipeLLM(recipeLLM, section.LLM), system, user))
 	if err != nil {
 		return nil, err
 	}
 
 	result := &RecipeRunResult{
-		HTML:      StripHTMLFence(completion.Content),
-		Warnings:  VerbatimWarnings(StripHTMLFence(completion.Content), verbatim),
+		HTML:      completion.Content,
+		Warnings:  VerbatimWarnings(completion.Content, verbatim),
 		RequestID: completion.RequestID,
 		InputHash: inputHash,
 	}
@@ -1098,16 +1113,15 @@ func VerbatimWarnings(generatedHTML string, spans []ResolvedSpan) []RecipeValida
 
 // RecipeLLMCall builds the Complete call for a filled prompt from merged llm
 // settings. Unset settings fall back to Complete's defaults.
-func RecipeLLMCall(llm RecipeLLM, system, user string) Call {
-	call := Call{
-		System:      system,
-		User:        user,
-		Model:       llm.Model,
-		MaxTokens:   llm.MaxTokens,
-		Temperature: llm.Temperature,
+func RecipeLLMCall(llm RecipeLLM, system, user string) LLMCall {
+	call := LLMCall{
+		System:    system,
+		User:      user,
+		Model:     llm.Model,
+		MaxTokens: llm.MaxTokens,
 	}
 	// timeoutSeconds only raises the default timeout, never lowers it.
-	if timeout := time.Duration(llm.TimeoutSeconds) * time.Second; timeout > aaiDefaultTimeout {
+	if timeout := time.Duration(llm.TimeoutSeconds) * time.Second; timeout > llmDefaultTimeout {
 		call.Timeout = timeout
 	}
 	return call

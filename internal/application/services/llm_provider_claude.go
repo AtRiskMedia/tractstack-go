@@ -1,0 +1,147 @@
+package services
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
+	"time"
+
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
+	"github.com/anthropics/anthropic-sdk-go/v2"
+	"github.com/anthropics/anthropic-sdk-go/v2/option"
+)
+
+// claudeDefaultModel is the model Claude answers with when a call names none.
+const claudeDefaultModel = "claude-sonnet-5-5"
+
+// claudeProvider answers through the Claude API with the tenant's own key.
+type claudeProvider struct {
+	// baseURL is empty for the Claude API itself; tests point it at a server.
+	baseURL string
+}
+
+func (p *claudeProvider) vendor() tenant.Module { return tenant.ModuleClaude }
+func (p *claudeProvider) defaultModel() string  { return claudeDefaultModel }
+
+// client builds a client for one tenant's key. Nothing is read from the
+// server's environment: a tenant's calls use that tenant's key and the Claude
+// API, whatever ANTHROPIC_* variables the host happens to hold.
+func (p *claudeProvider) client(apiKey string) anthropic.Client {
+	opts := []option.RequestOption{option.WithoutEnvironmentDefaults(), option.WithAPIKey(apiKey)}
+	if p.baseURL != "" {
+		opts = append(opts, option.WithBaseURL(p.baseURL))
+	}
+	return anthropic.NewClient(opts...)
+}
+
+func (p *claudeProvider) fail(kind LLMErrorKind, detail string) *LLMError {
+	return &LLMError{Kind: kind, Vendor: tenant.ModuleClaude, Detail: detail}
+}
+
+// complete streams one message and returns it whole. Streaming keeps a long
+// reply from tripping an HTTP timeout; the caller still gets one result.
+//
+// Thinking is off. These calls are single replies of HTML or JSON, and thinking
+// counts against max_tokens, so with it off each cap means the length of the
+// reply. On claude-sonnet-5-5 "between_tools" is the setting that turns it off;
+// "disabled" is refused there.
+func (p *claudeProvider) complete(ctx context.Context, apiKey string, call LLMCall) (*LLMResult, *LLMError) {
+	betweenTools := anthropic.NewThinkingConfigBetweenToolsParam()
+	params := anthropic.MessageNewParams{
+		Model:     anthropic.Model(call.Model),
+		MaxTokens: int64(call.MaxTokens),
+		Thinking:  anthropic.ThinkingConfigParamUnion{OfBetweenTools: &betweenTools},
+		Messages: []anthropic.MessageParam{
+			anthropic.NewUserMessage(anthropic.NewTextBlock(call.User)),
+		},
+	}
+	if call.System != "" {
+		params.System = []anthropic.TextBlockParam{{Text: call.System}}
+	}
+	if len(call.Schema) > 0 {
+		var schema map[string]any
+		if err := json.Unmarshal(call.Schema, &schema); err != nil {
+			return nil, p.fail(LLMFailed, "the schema is not a JSON object: "+err.Error())
+		}
+		params.OutputConfig = anthropic.OutputConfigParam{
+			Format: anthropic.JSONOutputFormatParam{Schema: schema},
+		}
+	}
+
+	client := p.client(apiKey)
+	stream := client.Messages.NewStreaming(ctx, params)
+	message := anthropic.Message{}
+	for stream.Next() {
+		if err := message.Accumulate(stream.Current()); err != nil {
+			return nil, p.fail(LLMFailed, "could not read the stream: "+err.Error())
+		}
+	}
+	if err := stream.Err(); err != nil {
+		return nil, p.classify(ctx, err)
+	}
+
+	switch message.StopReason {
+	case anthropic.StopReasonEndTurn, anthropic.StopReasonStopSequence:
+	case anthropic.StopReasonMaxTokens, anthropic.StopReasonModelContextWindowExceeded:
+		return nil, p.fail(LLMTruncated, "stop_reason "+string(message.StopReason))
+	case anthropic.StopReasonRefusal:
+		return nil, p.fail(LLMRefused, "stop_reason refusal")
+	default:
+		return nil, p.fail(LLMFailed, "stop_reason "+string(message.StopReason))
+	}
+
+	// Text is read by block type, never by position: a reply may hold other blocks.
+	var text strings.Builder
+	for _, block := range message.Content {
+		if textBlock, ok := block.AsAny().(anthropic.TextBlock); ok {
+			text.WriteString(textBlock.Text)
+		}
+	}
+
+	return &LLMResult{
+		Content:      text.String(),
+		Model:        string(message.Model),
+		RequestID:    message.ID,
+		InputTokens:  int(message.Usage.InputTokens),
+		OutputTokens: int(message.Usage.OutputTokens),
+	}, nil
+}
+
+// classify turns an SDK error into a kind by the API's own error type.
+func (p *claudeProvider) classify(ctx context.Context, err error) *LLMError {
+	if ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) {
+		return p.fail(LLMTimeout, err.Error())
+	}
+	var apiErr *anthropic.Error
+	if errors.As(err, &apiErr) {
+		switch apiErr.Type() {
+		case anthropic.ErrorTypeAuthenticationError, anthropic.ErrorTypePermissionError:
+			return p.fail(LLMKey, apiErr.Error())
+		case anthropic.ErrorTypeBillingError:
+			return p.fail(LLMCredit, apiErr.Error())
+		case anthropic.ErrorTypeRateLimitError, anthropic.ErrorTypeOverloadedError:
+			return p.fail(LLMBusy, apiErr.Error())
+		case anthropic.ErrorTypeTimeoutError:
+			return p.fail(LLMTimeout, apiErr.Error())
+		}
+		return p.fail(LLMFailed, apiErr.Error())
+	}
+	return p.fail(LLMFailed, err.Error())
+}
+
+// modelIDs lists the models the key can call, with the day each is scheduled
+// to retire.
+func (p *claudeProvider) modelIDs(ctx context.Context, apiKey string) (map[string]time.Time, error) {
+	client := p.client(apiKey)
+	models := make(map[string]time.Time)
+	pager := client.Models.ListAutoPaging(ctx, anthropic.ModelListParams{})
+	for pager.Next() {
+		model := pager.Current()
+		models[model.ID] = model.RetiresAt
+	}
+	if err := pager.Err(); err != nil {
+		return nil, p.classify(ctx, err)
+	}
+	return models, nil
+}
