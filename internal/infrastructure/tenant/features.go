@@ -16,11 +16,12 @@ const (
 	ModuleResend   Module = "resend"
 	ModuleBunny    Module = "bunny"
 	ModuleAAI      Module = "aai"
+	ModuleClaude   Module = "claude"
 	ModuleYouTube  Module = "youtube"
 )
 
 // Modules lists every module, in the order they are reported.
-var Modules = []Module{ModuleShopify, ModuleCalendar, ModuleResend, ModuleBunny, ModuleAAI, ModuleYouTube}
+var Modules = []Module{ModuleShopify, ModuleCalendar, ModuleResend, ModuleBunny, ModuleAAI, ModuleClaude, ModuleYouTube}
 
 // Feature is something the owner enables. It works only while every module it needs is
 // connected.
@@ -59,6 +60,8 @@ func ModuleConnected(cfg *Config, m Module) bool {
 		return cfg.BunnyLibraryID != "" && cfg.BunnyLibraryAPIKey != "" && cfg.BunnyCDNHostname != ""
 	case ModuleAAI:
 		return cfg.AAIAPIKey != ""
+	case ModuleClaude:
+		return strings.TrimSpace(cfg.ClaudeAPIKey) != ""
 	case ModuleYouTube:
 		// The shared Google OAuth client, the owner's acceptance of the privacy
 		// policy, a YouTube refresh token and a resolved channel.
@@ -67,6 +70,20 @@ func ModuleConnected(cfg *Config, m Module) bool {
 			cfg.YouTubeRefreshToken != "" && cfg.YouTubeChannelID != ""
 	}
 	return false
+}
+
+// TextVendor says which service writes designs and copy for a tenant: Claude when
+// its key is set, else AssemblyAI when its key is set, else none. The keys decide
+// once; a failed call is never retried on the other vendor. Transcription does not
+// ask this: it needs AssemblyAI (ModuleAAI) whatever writes the text.
+func TextVendor(cfg *Config) (Module, bool) {
+	if ModuleConnected(cfg, ModuleClaude) {
+		return ModuleClaude, true
+	}
+	if ModuleConnected(cfg, ModuleAAI) {
+		return ModuleAAI, true
+	}
+	return "", false
 }
 
 // FeaturePrerequisites returns the modules a feature needs, or nil for a name that is

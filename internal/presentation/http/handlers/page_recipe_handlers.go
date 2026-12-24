@@ -179,6 +179,9 @@ func (h *PageRecipeHandlers) HandlePreviewSection(c *gin.Context) {
 			c.JSON(requestErr.Status, gin.H{"error": requestErr.Message})
 			return
 		}
+		if respondLLMError(c, err) {
+			return
+		}
 		h.logger.System().Error("Recipe preview failed", "error", err, "tenantId", tenantCtx.TenantID)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
@@ -208,6 +211,9 @@ func (h *PageRecipeHandlers) HandleRunSection(c *gin.Context) {
 		var requestErr *services.RecipeRequestError
 		if errors.As(err, &requestErr) {
 			c.JSON(requestErr.Status, gin.H{"error": requestErr.Message})
+			return
+		}
+		if respondLLMError(c, err) {
 			return
 		}
 		h.logger.System().Error("Recipe run failed", "error", err, "tenantId", tenantCtx.TenantID, "recipe", req.Recipe, "sectionId", req.SectionID)

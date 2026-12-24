@@ -9,6 +9,7 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/entities/rendering"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
 	"github.com/AtRiskMedia/tractstack-go/internal/presentation/http/middleware"
+	"github.com/AtRiskMedia/tractstack-go/internal/presentation/templates"
 	"github.com/gin-gonic/gin"
 )
 
@@ -301,4 +302,47 @@ func (h *FragmentHandlers) GenerateASTPreview(c *gin.Context) {
 		"duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "paneId", req.ID)
 
 	c.Data(http.StatusOK, "text/html; charset=utf-8", []byte(html))
+}
+
+// CreativeCheckResponse is the answer of POST /api/v1/fragments/ast-check: the
+// pane as it will be served, and what in it will be lost or out of the editor's
+// reach.
+type CreativeCheckResponse struct {
+	HTML   string                  `json:"html"`
+	Report templates.CreativeCheck `json:"report"`
+}
+
+// CheckAST handles POST /api/v1/fragments/ast-check. It takes the body of
+// ast-preview and answers with the same HTML and the report of
+// templates.CheckCreativeTree, so an editor step can show both before a creative
+// pane is used.
+func (h *FragmentHandlers) CheckAST(c *gin.Context) {
+	tenantCtx, exists := middleware.GetTenantContext(c)
+	if !exists {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
+		return
+	}
+
+	start := time.Now()
+
+	if !requireJSON(c) {
+		return
+	}
+
+	var req PreviewCreativePaneData
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body", "details": err.Error()})
+		return
+	}
+
+	html, err := h.fragmentService.GenerateHTMLFromAST(tenantCtx, req.ID, &rendering.HTMLAST{Tree: req.Tree}, !req.SimulateFrontend)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+
+	h.logger.Perf().Info("Performance for CheckAST request",
+		"duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "paneId", req.ID)
+
+	c.JSON(http.StatusOK, CreativeCheckResponse{HTML: html, Report: templates.CheckCreativeTree(req.Tree)})
 }

@@ -89,7 +89,7 @@ type NormalizedTranscript struct {
 }
 
 // AssemblyAITranscriptService talks to AssemblyAI's speech-to-text API. It is separate
-// from AAIService, which calls the LLM gateway.
+// from LLMService, which writes text.
 type AssemblyAITranscriptService struct {
 	logger *logging.ChanneledLogger
 }

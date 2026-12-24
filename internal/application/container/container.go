@@ -69,7 +69,7 @@ type Container struct {
 	YouTubeWorker               *services.YouTubeWorker
 	TailwindService             *services.TailwindService
 	MultiTenantService          *services.MultiTenantService
-	AAIService                  *services.AAIService
+	LLMService                  *services.LLMService
 	LogBroadcaster              *logging.LogBroadcaster
 	Broadcaster                 messaging.Broadcaster
 	SysOpBroadcaster            *messaging.SysOpBroadcaster
@@ -138,7 +138,7 @@ func NewContainer(tenantManager *tenant.Manager, cacheManager *manager.Manager) 
 	})
 	logger.Startup().Info("Email service ready; tenant email readiness checked at send time")
 
-	aaiService := services.NewAAIService(logger)
+	llmService := services.NewLLMService(logger)
 	ftsService := fts.NewService(logger)
 	beliefEvaluationService := services.NewBeliefEvaluationService()
 	beliefRegistryService := services.NewBeliefRegistryService(logger)
@@ -176,7 +176,7 @@ func NewContainer(tenantManager *tenant.Manager, cacheManager *manager.Manager) 
 	emailWorker := services.NewEmailWorker(emailService, emailTemplateService, tenantManager, logger)
 
 	recipeConfigLoader := tenant.NewLocalRecipeConfigLoader()
-	pageRecipeService := services.NewPageRecipeService(recipeConfigLoader, aaiService, transcriptService, logger)
+	pageRecipeService := services.NewPageRecipeService(recipeConfigLoader, llmService, transcriptService, logger)
 
 	beliefBroadcastService := services.NewBeliefBroadcastService(cacheManager, beliefRegistryService, tenantManager)
 	sessionService := services.NewSessionService(beliefBroadcastService, logger)
@@ -200,7 +200,7 @@ func NewContainer(tenantManager *tenant.Manager, cacheManager *manager.Manager) 
 	paneService := services.NewPaneService(
 		logger,
 		registryRebuildOrchestrator,
-		aaiService,
+		llmService,
 		resourceService,
 	)
 
@@ -311,7 +311,7 @@ func NewContainer(tenantManager *tenant.Manager, cacheManager *manager.Manager) 
 		YouTubeWorker:               youtubeWorker,
 		TailwindService:             tailwindService,
 		MultiTenantService:          multiTenantService,
-		AAIService:                  aaiService,
+		LLMService:                  llmService,
 		LogBroadcaster:              logBroadcaster,
 		Broadcaster:                 broadcaster,
 		SysOpService:                sysOpService,

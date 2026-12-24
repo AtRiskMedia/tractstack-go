@@ -2,6 +2,7 @@
 package templates
 
 import (
+	"regexp"
 	"strings"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/entities/rendering"
@@ -28,6 +29,17 @@ func (cp *CSSProcessorImpl) GetNodeClasses(nodeID string, defaultClasses string)
 	return defaultClasses
 }
 
+// paneColour is what a pane's background colour may be: a hex colour, an rgb() or
+// hsl() call, a CSS variable, or a named colour. The editor's parser applies the
+// same rule when a model writes one (aiPaneParser.ts, isPaneColour); the cases in
+// css_colour_test.go are the cases of its test.
+var paneColour = regexp.MustCompile(`^(?:#(?:[0-9a-fA-F]{3,4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})|(?:rgb|rgba|hsl|hsla)\([0-9.,%/ ]+\)|var\(--[a-zA-Z0-9-]+\)|[a-zA-Z]{1,30})$`)
+
+// IsPaneColour reports whether a value is a colour and nothing more.
+func IsPaneColour(value string) bool {
+	return paneColour.MatchString(value)
+}
+
 // GetNodeStringStyles extracts inline styles for a node, matching getCtx().getNodeStringStyles() behavior
 // Currently focuses on background color styles from pane nodes
 func (cp *CSSProcessorImpl) GetNodeStringStyles(nodeID string) string {
@@ -38,7 +50,11 @@ func (cp *CSSProcessorImpl) GetNodeStringStyles(nodeID string) string {
 
 	// Handle Pane background color styles
 	if nodeData.NodeType == "Pane" && nodeData.PaneData != nil && nodeData.PaneData.BgColour != nil {
-		return "background-color: " + *nodeData.PaneData.BgColour
+		// The value is written into a style attribute as trusted CSS, so it is
+		// served only when it is a colour and nothing else.
+		if colour := strings.TrimSpace(*nodeData.PaneData.BgColour); IsPaneColour(colour) {
+			return "background-color: " + colour
+		}
 	}
 
 	return ""

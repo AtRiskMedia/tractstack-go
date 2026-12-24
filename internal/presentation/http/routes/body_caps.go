@@ -59,6 +59,7 @@ var bodyCaps = map[string]middleware.BodyCap{
 	"PUT /api/v1/config/advanced":                       {Max: editorJSONBodyCap, ReadDeadline: raisedBodyReadWindow},
 	"POST /api/v1/fragments/preview":                    {Max: editorJSONBodyCap, ReadDeadline: raisedBodyReadWindow},
 	"POST /api/v1/fragments/ast-preview":                {Max: editorJSONBodyCap, ReadDeadline: raisedBodyReadWindow},
+	"POST /api/v1/fragments/ast-check":                  {Max: editorJSONBodyCap, ReadDeadline: raisedBodyReadWindow},
 
 	// Text files with a 2 MiB service limit.
 	"PUT /api/v1/extend/custom-css":  {Max: textFileBodyCap},

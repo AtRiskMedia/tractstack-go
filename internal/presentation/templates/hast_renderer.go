@@ -49,11 +49,22 @@ func (hr *HastRenderer) Render(ast *rendering.HTMLAST) string {
 		sb.WriteString("</style>")
 	}
 
+	sb.WriteString(hr.policy().Sanitize(hr.renderBody(ast.Tree)))
+
+	return sb.String()
+}
+
+// renderBody writes the tree as HTML, before the policy has read it.
+func (hr *HastRenderer) renderBody(tree []rendering.HTMLASTNode) string {
 	var bodySb strings.Builder
-	for _, node := range ast.Tree {
+	for _, node := range tree {
 		hr.renderNode(&bodySb, node)
 	}
+	return bodySb.String()
+}
 
+// policy is the sanitizer every creative pane is served through.
+func (hr *HastRenderer) policy() *bluemonday.Policy {
 	p := bluemonday.UGCPolicy()
 	p.AllowDataURIImages()
 	p.AllowRelativeURLs(true)
@@ -76,11 +87,7 @@ func (hr *HastRenderer) Render(ast *rendering.HTMLAST) string {
 	if hr.ctx != nil && hr.ctx.IsEditorPreview {
 		p.AllowAttrs("data-ast-id", "contenteditable", "data-file-id", "data-collection", "data-image").Globally()
 	}
-
-	sanitizedBody := p.Sanitize(bodySb.String())
-	sb.WriteString(sanitizedBody)
-
-	return sb.String()
+	return p
 }
 
 func isEditableTag(tag string) bool {

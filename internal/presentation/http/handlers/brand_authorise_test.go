@@ -114,7 +114,7 @@ func TestUpdateBrandConfig_EditorForbidden_NothingWritten(t *testing.T) {
 	router.PUT("/config/brand", func(c *gin.Context) {
 		c.Set("tenant", tenantCtx)
 		setPrincipal(c, site.principal)
-	}, NewConfigHandlers(services.NewConfigService(testsupport.QuietLogger(t)), nil, testsupport.QuietLogger(t)).UpdateBrandConfig)
+	}, NewConfigHandlers(services.NewConfigService(testsupport.QuietLogger(t)), nil, nil, testsupport.QuietLogger(t)).UpdateBrandConfig)
 	if recorder := serve(router, http.MethodPut, "/config/brand", body); recorder.Code != http.StatusForbidden {
 		t.Fatalf("second router = %d", recorder.Code)
 	}
@@ -213,7 +213,7 @@ func TestGetBrandConfig_PublicSubsetOnly(t *testing.T) {
 	}
 	for _, key := range []string{"SITE_INIT", "HOME_SLUG", "SITE_URL", "SITE_LANG", "STYLES_VER", "FAVICON", "OG", "OGLOGO", "OGTITLE",
 		"OGAUTHOR", "OGDESC", "GTAG", "LOGO", "WORDMARK", "WORDMARK_MODE", "FOOTER", "SOCIALS", "SLOGAN", "THEME", "OPEN_DEMO",
-		"BRAND_COLOURS", "DESIGN_LIBRARY", "HAS_AAI", "HAS_BUNNY", "HAS_RESEND", "HAS_YOUTUBE_CHANNEL", "HAS_YOUTUBE_LIVE",
+		"BRAND_COLOURS", "DESIGN_LIBRARY", "HAS_AAI", "HAS_LLM", "HAS_BUNNY", "HAS_RESEND", "HAS_YOUTUBE_CHANNEL", "HAS_YOUTUBE_LIVE",
 		"FEATURE_STORE", "FEATURE_BOOKINGS", "FEATURE_YOUTUBE", "FEATURE_YOUTUBE_VIEWS", "SCHEDULING"} {
 		if _, ok := public[key]; !ok {
 			t.Errorf("public response lacks %s", key)

@@ -98,7 +98,11 @@ type BrandConfigUpdateRequest struct {
 // Google OAuth tokens are not part of it: they are set by setup, the account page and
 // the OAuth flow.
 type AdvancedConfigUpdateRequest struct {
-	AAIAPIKey               string `json:"aai_api_key,omitempty"`
+	AAIAPIKey    string `json:"aai_api_key,omitempty"`
+	ClaudeAPIKey string `json:"CLAUDE_API_KEY,omitempty"`
+	// RemoveClaudeAPIKey clears the stored Claude key. An empty CLAUDE_API_KEY
+	// keeps what is stored, so removal has a field of its own.
+	RemoveClaudeAPIKey      *bool  `json:"REMOVE_CLAUDE_API_KEY,omitempty"`
 	ShopifyStorefrontToken  string `json:"SHOPIFY_STOREFRONT_TOKEN,omitempty"`
 	ShopifyAPISecret        string `json:"SHOPIFY_API_SECRET,omitempty"`
 	ShopifyStoreDomain      string `json:"SHOPIFY_STORE_DOMAIN,omitempty"`
@@ -118,6 +122,8 @@ type AdvancedConfigUpdateRequest struct {
 // that decides where one is sent. Only the main admin may change those.
 func (r *AdvancedConfigUpdateRequest) MainOnlyFieldSet() bool {
 	return r.AAIAPIKey != "" ||
+		r.ClaudeAPIKey != "" ||
+		(r.RemoveClaudeAPIKey != nil && *r.RemoveClaudeAPIKey) ||
 		r.ShopifyStorefrontToken != "" ||
 		r.ShopifyAPISecret != "" ||
 		r.ShopifyStoreDomain != "" ||
@@ -215,6 +221,12 @@ func (c *ConfigService) ProcessAdvancedConfigUpdate(
 ) error {
 	if request.AAIAPIKey != "" {
 		cfg.AAIAPIKey = request.AAIAPIKey
+	}
+	if request.RemoveClaudeAPIKey != nil && *request.RemoveClaudeAPIKey {
+		cfg.ClaudeAPIKey = ""
+	}
+	if request.ClaudeAPIKey != "" {
+		cfg.ClaudeAPIKey = request.ClaudeAPIKey
 	}
 	if request.ShopifyStorefrontToken != "" {
 		cfg.ShopifyStorefrontToken = request.ShopifyStorefrontToken
@@ -358,6 +370,7 @@ func (c *ConfigService) saveAdvancedConfig(cfg *tenant.Config) error {
 		"TURSO_AUTH_TOKEN":                    cfg.TursoToken,
 		"ADMIN_PASSWORD_HASH":                 cfg.AdminPasswordHash,
 		"AAI_API_KEY":                         cfg.AAIAPIKey,
+		"CLAUDE_API_KEY":                      cfg.ClaudeAPIKey,
 		"AAI_WEBHOOK_SECRET":                  cfg.AAIWebhookSecret,
 		"JWT_SECRET":                          cfg.JWTSecret,
 		"AES_KEY":                             cfg.AESKey,
