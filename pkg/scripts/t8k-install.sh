@@ -1057,7 +1057,8 @@ server {
 }
 
 server {
-    listen 443 ssl http2;
+    listen 443 ssl;
+    http2 on;
     server_name www.${DOMAIN};
     ssl_certificate /home/t8k/sites/${SITE_ID}/certs/fullchain.pem;
     ssl_certificate_key /home/t8k/sites/${SITE_ID}/certs/privkey.pem;
@@ -1071,7 +1072,8 @@ server {
 }
 
 server {
-    listen 443 ssl http2;
+    listen 443 ssl;
+    http2 on;
     server_name ${server_names};
     ssl_certificate /home/t8k/sites/${SITE_ID}/certs/fullchain.pem;
     ssl_certificate_key /home/t8k/sites/${SITE_ID}/certs/privkey.pem;
@@ -1097,7 +1099,6 @@ ${media_location}
 ${custom_location}
         etag on;
         include mime.types;
-        types { application/wasm wasm; }
         add_header Cache-Control "no-cache";
         add_header X-Content-Type-Options nosniff always;
         add_header Content-Security-Policy \$${csp_var} always;

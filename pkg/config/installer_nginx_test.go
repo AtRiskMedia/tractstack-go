@@ -76,13 +76,18 @@ func TestInstallerNginxMediaCustomHeaders(t *testing.T) {
 		}
 
 		custom := locationBlock(t, config, "/custom/")
-		for _, want := range []string{nosniff, csp, `add_header Cache-Control "no-cache";`, "include mime.types;\n        types { application/wasm wasm; }"} {
+		for _, want := range []string{nosniff, csp, `add_header Cache-Control "no-cache";`, "include mime.types;\n"} {
 			if !strings.Contains(custom, want) {
 				t.Errorf("%s /custom/: lacks %s", v.installType, want)
 			}
 		}
-		if strings.Count(custom, "types {") != 1 || strings.Index(custom, "include mime.types;") > strings.Index(custom, "types {") {
-			t.Errorf("%s /custom/: types block without the standard map before it", v.installType)
+		// nginx's own map already has .wasm; naming it again is a warning at every reload.
+		if strings.Contains(custom, "types {") || strings.Contains(config, "wasm") {
+			t.Errorf("%s /custom/: a type is declared beside the standard map", v.installType)
+		}
+		// The form nginx asks for since 1.25.1; "listen ... http2" is a warning at every reload.
+		if strings.Contains(config, "ssl http2") || strings.Count(config, "    listen 443 ssl;\n    http2 on;\n") != strings.Count(config, "listen 443") {
+			t.Errorf("%s: an HTTPS block does not turn HTTP/2 on with its own line:\n%s", v.installType, config)
 		}
 	}
 }
