@@ -204,6 +204,53 @@ func (r *StoryFragmentRepository) UpdateComplete(tenantID string, page *content.
 	return err
 }
 
+// UpdateSEO changes a page's description, topics and social image, whichever
+// the update sends, and the page's changed date, in one transaction. It writes
+// nothing else: the page's title, slug, menu, colour, meta and list of panes
+// are as they were. The whole-page save replaces a page's panes with what it
+// is sent, so a screen that edits only these fields must not use it.
+func (r *StoryFragmentRepository) UpdateSEO(tenantID, id string, update content.SEOUpdate, changed time.Time) (bool, error) {
+	found := false
+	err := r.savePage(tenantID, id, func(ctx context.Context, tx *sql.Tx) error {
+		var title string
+		if err := tx.QueryRowContext(ctx, `SELECT title FROM storyfragments WHERE id = ?`, id).Scan(&title); err != nil {
+			if err == sql.ErrNoRows {
+				return nil
+			}
+			return fmt.Errorf("failed to read storyfragment %s: %w", id, err)
+		}
+		found = true
+
+		if update.SocialImagePath != nil {
+			var path any
+			if *update.SocialImagePath != "" {
+				path = *update.SocialImagePath
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE storyfragments SET social_image_path = ?, changed = ? WHERE id = ?`, path, changed, id); err != nil {
+				return fmt.Errorf("failed to update the social image: %w", err)
+			}
+		} else if _, err := tx.ExecContext(ctx, `UPDATE storyfragments SET changed = ? WHERE id = ?`, changed, id); err != nil {
+			return fmt.Errorf("failed to update the changed date: %w", err)
+		}
+
+		if update.Topics != nil {
+			if err := replaceTopics(ctx, tx, id, *update.Topics); err != nil {
+				return err
+			}
+		}
+
+		if update.Description != nil {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO storyfragment_details (storyfragment_id, description) VALUES (?, ?) ON CONFLICT(storyfragment_id) DO UPDATE SET description = excluded.description`, id, *update.Description); err != nil {
+				return fmt.Errorf("failed to upsert description: %w", err)
+			}
+			// The page's search row is its title and its description.
+			r.indexPage(ctx, tx, &content.StoryFragmentNode{ID: id, Title: title}, *update.Description)
+		}
+		return nil
+	})
+	return found, err
+}
+
 // storyVideoCategory is the resource category a story record's video must have.
 const storyVideoCategory = "bunny-video"
 
@@ -758,6 +805,12 @@ func (r *StoryFragmentRepository) loadMeta(storyFragmentIDs []string) (map[strin
 // key, any other value replaces it, and keys that were not sent stay as they
 // are. It makes at most two requests, and none when no meta was sent.
 func writeMeta(ctx context.Context, tx *sql.Tx, storyFragmentID string, meta map[string]json.RawMessage) error {
+	return writeMetaRows(ctx, tx, "storyfragment_meta", "storyfragment_id", storyFragmentID, meta)
+}
+
+// writeMetaRows is writeMeta for either meta table: storyfragment_meta or
+// pane_meta. table and ownerColumn are written by the caller, never by a request.
+func writeMetaRows(ctx context.Context, tx *sql.Tx, table, ownerColumn, ownerID string, meta map[string]json.RawMessage) error {
 	if len(meta) == 0 {
 		return nil
 	}
@@ -777,25 +830,25 @@ func writeMeta(ctx context.Context, tx *sql.Tx, storyFragmentID string, meta map
 	}
 
 	if len(removed) > 0 {
-		args := []any{storyFragmentID}
+		args := []any{ownerID}
 		for _, key := range removed {
 			args = append(args, key)
 		}
-		query := `DELETE FROM storyfragment_meta WHERE storyfragment_id = ? AND key IN (?` + strings.Repeat(", ?", len(removed)-1) + `)`
+		query := `DELETE FROM ` + table + ` WHERE ` + ownerColumn + ` = ? AND key IN (?` + strings.Repeat(", ?", len(removed)-1) + `)`
 		if _, err := tx.ExecContext(ctx, query, args...); err != nil {
-			return fmt.Errorf("failed to delete page meta: %w", err)
+			return fmt.Errorf("failed to delete %s rows: %w", table, err)
 		}
 	}
 
 	if len(stored) > 0 {
 		args := make([]any, 0, len(stored)*3)
 		for _, key := range stored {
-			args = append(args, storyFragmentID, key, string(meta[key]))
+			args = append(args, ownerID, key, string(meta[key]))
 		}
-		query := `INSERT INTO storyfragment_meta (storyfragment_id, key, value) VALUES (?, ?, ?)` + strings.Repeat(", (?, ?, ?)", len(stored)-1) +
-			` ON CONFLICT (storyfragment_id, key) DO UPDATE SET value = excluded.value`
+		query := `INSERT INTO ` + table + ` (` + ownerColumn + `, key, value) VALUES (?, ?, ?)` + strings.Repeat(", (?, ?, ?)", len(stored)-1) +
+			` ON CONFLICT (` + ownerColumn + `, key) DO UPDATE SET value = excluded.value`
 		if _, err := tx.ExecContext(ctx, query, args...); err != nil {
-			return fmt.Errorf("failed to store page meta: %w", err)
+			return fmt.Errorf("failed to store %s rows: %w", table, err)
 		}
 	}
 	return nil

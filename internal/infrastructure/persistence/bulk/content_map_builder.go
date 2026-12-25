@@ -59,24 +59,25 @@ func (cmb *ContentMapBuilder) BuildContentMap(tenantID string) ([]*content.MapIt
 		UNION ALL
 		
 		SELECT 
-			id, 
-			slug, 
-			title, 
+			p.id, 
+			p.slug, 
+			p.title, 
 			'Pane' as type, 
 			NULL as extra,
 			NULL as parent_id, 
 			NULL as parent_title, 
 			NULL as parent_slug,
-			NULL as changed,
+			p.changed as changed,
 			NULL as pane_ids, 
-			NULL as description,
+			pd.description as description,
 			NULL as topics,
-			is_context_pane as is_context,
+			p.is_context_pane as is_context,
 			NULL as category_slug,
 			NULL as scale,
 			NULL as promoted,
-			NULL as social_image_path
-		FROM panes
+			pd.social_image_path as social_image_path
+		FROM panes p
+		LEFT JOIN pane_details pd ON pd.pane_id = p.id
 		
 		UNION ALL
 		
@@ -306,6 +307,18 @@ func (cmb *ContentMapBuilder) scanContentMapRow(rows *sql.Rows) (*content.MapIte
 	case "Pane":
 		if isContext.Valid {
 			item.IsContext = &isContext.Bool
+		}
+		// A context page's own description and social image (pane_details), and
+		// its date, as a page's row carries them.
+		if description.Valid && description.String != "" {
+			item.Description = &description.String
+		}
+		if socialImagePath.Valid && socialImagePath.String != "" {
+			item.SocialImagePath = &socialImagePath.String
+			cmb.addThumbnailPaths(&item, socialImagePath.String)
+		}
+		if changed.Valid && isContext.Valid && isContext.Bool {
+			item.Changed = &changed.String
 		}
 	case "Resource":
 		if categorySlug.Valid {

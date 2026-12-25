@@ -4,6 +4,9 @@
 package repositories
 
 import (
+	"encoding/json"
+	"time"
+
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/entities/content"
 )
 
@@ -27,6 +30,10 @@ type StoryFragmentRepository interface {
 	FindByIDs(tenantID string, ids []string) ([]*content.StoryFragmentNode, error)
 	StoreWithPanes(tenantID string, storyFragment *content.StoryFragmentNode) error
 	UpdateComplete(tenantID string, storyFragment *content.StoryFragmentNode, topics []string, description *string) error
+	// UpdateSEO changes a page's description, topics and social image, whichever
+	// are sent, and its changed date, and nothing else. found is false when
+	// there is no such page.
+	UpdateSEO(tenantID, id string, update content.SEOUpdate, changed time.Time) (found bool, err error)
 	Delete(tenantID, id string) error
 	FindIDsByPaneIDs(paneIDs []string) ([]string, error)
 	SearchMetadata(tenantID, term string) ([]FTSResult, error)
@@ -36,6 +43,9 @@ type StoryFragmentRepository interface {
 type PaneWrite struct {
 	Pane         *content.PaneNode
 	MarkdownBody string
+	// Meta is the pane meta sent with the save: a JSON null deletes its key, any
+	// other value replaces it, and keys that were not sent stay as they are.
+	Meta map[string]json.RawMessage
 }
 
 // PaneRepository defines the persistence interface for Pane nodes, including content search and markdown handling.
@@ -45,6 +55,16 @@ type PaneRepository interface {
 	FindByIDs(tenantID string, ids []string) ([]*content.PaneNode, error)
 	FindAll(tenantID string) ([]*content.PaneNode, error)
 	FindContext(tenantID string) ([]*content.PaneNode, error)
+	// FindMeta returns the rows of pane_meta for the given panes, by pane id and
+	// key. It is the only read of pane meta: the pane reads above never carry it.
+	FindMeta(tenantID string, ids []string) (map[string]map[string]json.RawMessage, error)
+	// UpdateSEO changes a context page's description and social image, whichever
+	// are sent, and the pane's changed date, and nothing else. found is false
+	// when there is no such pane or it is not a context pane.
+	UpdateSEO(tenantID, id string, update content.SEOUpdate, changed time.Time) (found bool, err error)
+	// FindDetails returns a pane's description and social image path; both are
+	// "" for a pane that has none.
+	FindDetails(tenantID, id string) (description, socialImagePath string, err error)
 	SaveMany(tenantID string, writes []PaneWrite) error
 	DeleteMany(tenantID string, ids []string) error
 	UpdateFilePaneRelationships(tenantID string, relationships map[string][]string) error

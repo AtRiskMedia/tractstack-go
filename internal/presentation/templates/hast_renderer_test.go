@@ -67,13 +67,77 @@ func TestHastRendererEscapesDataAstID(t *testing.T) {
 
 func TestHastRendererEscapesStyleClose(t *testing.T) {
 	html := renderLive("p{color:red}</style><script>alert(5)</script>", rendering.HTMLASTNode{Tag: "p"})
-	// The only end tag is the renderer's own, right before the body; the script text
-	// stays inside the style element.
-	if strings.Count(html, "</style>") != 1 || !strings.Contains(html, "</style><p>") {
+	// The only end tag is the renderer's own, right before the pane's wrapper; the
+	// script text stays inside the style element.
+	wrapper := `<div class="` + ScopeClass(ScopeToken("pane1")) + `">`
+	if strings.Count(html, "</style>") != 1 || !strings.Contains(html, "</style>"+wrapper+"<p>") {
 		t.Fatalf("pane CSS closed its style element: %s", html)
 	}
 	if !strings.Contains(html, "p{color:red}") {
 		t.Fatalf("CSS lost: %s", html)
+	}
+}
+
+// A pane's CSS is served for that pane alone: rewritten for a wrapper only it has.
+func TestHastRendererScopesPaneCSS(t *testing.T) {
+	render := func(paneID, css string) string {
+		hr := &HastRenderer{ctx: &rendering.RenderContext{ContainingPaneID: paneID}}
+		return hr.Render(&rendering.HTMLAST{CSS: css, Tree: []rendering.HTMLASTNode{
+			{Tag: "h2", Attrs: map[string]string{"class": "t8k-a t8k-b"}},
+		}})
+	}
+	css := ".t8k-a{font-size:2.25rem}@media (min-width: 1367px){.t8k-b{font-size:3.75rem}}h2{color:red}@keyframes glow{to{opacity:1}}.t8k-a{animation:glow 1s}"
+	first, second := render("01KWJR57YTPCTDR03HYBB73A5K", css), render("01KWJT4FR01R68MT1XNNB4BY5C", css)
+
+	one, two := ScopeClass(ScopeToken("01KWJR57YTPCTDR03HYBB73A5K")), ScopeClass(ScopeToken("01KWJT4FR01R68MT1XNNB4BY5C"))
+	if one == two {
+		t.Fatal("two panes share a wrapper class")
+	}
+	for _, want := range []string{
+		"." + one + " .t8k-a{font-size:2.25rem}",
+		"@media (min-width: 1367px){." + one + " .t8k-b{font-size:3.75rem}}",
+		"." + one + " h2{color:red}",
+		"@keyframes glow-" + ScopeToken("01KWJR57YTPCTDR03HYBB73A5K") + "{",
+		"animation:glow-" + ScopeToken("01KWJR57YTPCTDR03HYBB73A5K") + " 1s",
+		`</style><div class="` + one + `"><h2 class="t8k-a t8k-b"></h2></div>`,
+	} {
+		if !strings.Contains(first, want) {
+			t.Errorf("first pane lacks %q in %s", want, first)
+		}
+	}
+	// Nothing of one pane's CSS can match inside the other.
+	if strings.Contains(first, two) || strings.Contains(second, one) {
+		t.Errorf("a pane's output names the other pane's wrapper")
+	}
+	// No rule is left that reaches outside the wrapper.
+	for _, leak := range []string{"}h2{", "<style>.t8k-a{", "@keyframes glow{", "animation:glow 1s"} {
+		if strings.Contains(first, leak) {
+			t.Errorf("unscoped CSS left in the output: %q", leak)
+		}
+	}
+}
+
+func TestHastRendererServesUnreadableCSSAsStored(t *testing.T) {
+	css := ".t8k-a{color:red" // never closed
+	html := renderLive(css, rendering.HTMLASTNode{Tag: "p"})
+	if html != "<style>"+css+"</style><p></p>" {
+		t.Fatalf("a pane whose CSS cannot be read is served as before, with no wrapper: %s", html)
+	}
+}
+
+func TestHastRendererWrapsOnlyWhenItWritesCSS(t *testing.T) {
+	if html := renderLive("", rendering.HTMLASTNode{Tag: "p"}); html != "<p></p>" {
+		t.Errorf("a pane with no CSS gets no wrapper: %s", html)
+	}
+	// The editor mounts and scopes the CSS itself; its preview carries neither.
+	hr := &HastRenderer{ctx: &rendering.RenderContext{ContainingPaneID: "pane1", IsEditorPreview: true}}
+	html := hr.Render(&rendering.HTMLAST{CSS: ".a{top:0}", Tree: []rendering.HTMLASTNode{{Tag: "p"}}})
+	if strings.Contains(html, "<style>") || strings.Contains(html, "t8ks-") {
+		t.Errorf("the editor preview carries no style and no wrapper: %s", html)
+	}
+	// The check reads the tree through the policy alone and is not wrapped.
+	if check := CheckCreativeTree([]rendering.HTMLASTNode{{Tag: "form"}}); len(check.Items) != 1 || check.Items[0].Count != 1 {
+		t.Errorf("the check counts what it counted before: %+v", check.Items)
 	}
 }
 
@@ -203,7 +267,7 @@ func TestHastRendererNofollowOnlyOnExternalLinks(t *testing.T) {
 		return renderLive("", rendering.HTMLASTNode{Tag: "a", Attrs: attrs,
 			Children: []rendering.HTMLASTNode{{Tag: "text", Text: "link"}}})
 	}
-	for _, href := range []string{"/about", "about", "#top", "?page=2", "mailto:hello@example.org"} {
+	for _, href := range []string{"/about", "about", "#top", "?page=2", "mailto:hello@example.org", "tel:+14165550100"} {
 		if html := link(map[string]string{"href": href}); strings.Contains(html, "rel=") || !strings.Contains(html, "href=") {
 			t.Fatalf("link to %q: want its href and no rel: %s", href, html)
 		}
@@ -244,5 +308,41 @@ func TestHastRendererStillStripsScript(t *testing.T) {
 		if !strings.Contains(html, want) {
 			t.Fatalf("%s lost: %s", want, html)
 		}
+	}
+}
+
+// In the editor every link carries a click guard. A link with a style of its own
+// used to get a second style attribute, which the browser dropped, so that link
+// was live in the editor. The guard is the last declaration of the one style.
+func TestHastRendererGuardsEveryLinkInTheEditor(t *testing.T) {
+	editor := &HastRenderer{ctx: &rendering.RenderContext{IsEditorPreview: true}}
+	link := func(attrs map[string]string) string {
+		return editor.Render(&rendering.HTMLAST{Tree: []rendering.HTMLASTNode{{Tag: "a", ID: "ast-a", Attrs: attrs,
+			Children: []rendering.HTMLASTNode{{Tag: "text", Text: "link"}}}}})
+	}
+	guard := creative.EditorLinkGuard
+	for _, c := range []struct{ own, want string }{
+		{"", guard.Style},
+		{"color: red;", "color: red; " + guard.Style},
+		{"color: red", "color: red; " + guard.Style},
+		{"  ", guard.Style},
+	} {
+		attrs := map[string]string{"href": "/about"}
+		if c.own != "" {
+			attrs["style"] = c.own
+		}
+		html := link(attrs)
+		if strings.Count(html, "style=") != 1 || !strings.Contains(html, `style="`+c.want+`"`) {
+			t.Errorf("own style %q: want one style attribute %q, got %s", c.own, c.want, html)
+		}
+		if !strings.Contains(html, `onclick="`+guard.Onclick+`"`) {
+			t.Errorf("own style %q: the link has no onclick guard: %s", c.own, html)
+		}
+	}
+	// A visitor's page has no guard.
+	live := renderLive("", rendering.HTMLASTNode{Tag: "a", ID: "ast-a", Attrs: map[string]string{"href": "/about", "style": "color: red;"},
+		Children: []rendering.HTMLASTNode{{Tag: "text", Text: "link"}}})
+	if strings.Contains(live, "pointer-events") || strings.Contains(live, "onclick") {
+		t.Errorf("the live page carries the editor's guard: %s", live)
 	}
 }

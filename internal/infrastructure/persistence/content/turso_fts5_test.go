@@ -183,11 +183,12 @@ func TestTransactionsTakeAFewRequests(t *testing.T) {
 	count("files of no panes", 2, func() error { return f.panes().UpdateFilePaneRelationships(fkTenant, nil) })
 
 	// BEGIN, read, page links, file links, search rows, panes, COMMIT
-	count("30 panes deleted", 7, func() error { return f.panes().DeleteMany(fkTenant, panes[:30]) })
+	// Two of the requests delete the panes' rows of pane_meta and pane_details (since 2.17.0).
+	count("30 panes deleted", 9, func() error { return f.panes().DeleteMany(fkTenant, panes[:30]) })
 	if got := f.strings(t, `SELECT id FROM panes WHERE id LIKE 'pane-%'`); len(got) != 570 {
 		t.Errorf("%d panes left, want 570", len(got))
 	}
-	count("2 panes with text deleted", 8, func() error { return f.panes().DeleteMany(fkTenant, []string{"p", "p2"}) })
+	count("2 panes with text deleted", 10, func() error { return f.panes().DeleteMany(fkTenant, []string{"p", "p2"}) })
 	if got := f.strings(t, `SELECT pane_id FROM pane_content_fts`); len(got) != 0 {
 		t.Errorf("search rows of deleted panes: %v", got)
 	}

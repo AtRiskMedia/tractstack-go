@@ -113,6 +113,9 @@ type PublicBrandConfig struct {
 	OGTitle             string                     `json:"OGTITLE"`
 	OGAuthor            string                     `json:"OGAUTHOR"`
 	OGDesc              string                     `json:"OGDESC"`
+	OGCardBg            string                     `json:"OGCARD_BG"`
+	OGCardText          string                     `json:"OGCARD_TEXT"`
+	OGCardLogo          string                     `json:"OGCARD_LOGO"`
 	Gtag                string                     `json:"GTAG"`
 	Logo                string                     `json:"LOGO"`
 	Wordmark            string                     `json:"WORDMARK"`
@@ -177,6 +180,9 @@ func publicBrandConfig(full types.BrandConfig) PublicBrandConfig {
 		OGTitle:       full.OGTitle,
 		OGAuthor:      full.OGAuthor,
 		OGDesc:        full.OGDesc,
+		OGCardBg:      full.OGCardBg,
+		OGCardText:    full.OGCardText,
+		OGCardLogo:    full.OGCardLogo,
 		Gtag:          full.Gtag,
 		Logo:          full.Logo,
 		Wordmark:      full.Wordmark,

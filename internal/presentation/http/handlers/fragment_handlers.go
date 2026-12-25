@@ -305,17 +305,19 @@ func (h *FragmentHandlers) GenerateASTPreview(c *gin.Context) {
 }
 
 // CreativeCheckResponse is the answer of POST /api/v1/fragments/ast-check: the
-// pane as it will be served, and what in it will be lost or out of the editor's
-// reach.
+// pane as it will be served, what in it will be lost or out of the editor's
+// reach, and the tree with everything the live page removes taken out, which is
+// the tree the editor stores (templates.ServedTree).
 type CreativeCheckResponse struct {
 	HTML   string                  `json:"html"`
 	Report templates.CreativeCheck `json:"report"`
+	Tree   []rendering.HTMLASTNode `json:"tree"`
 }
 
 // CheckAST handles POST /api/v1/fragments/ast-check. It takes the body of
-// ast-preview and answers with the same HTML and the report of
-// templates.CheckCreativeTree, so an editor step can show both before a creative
-// pane is used.
+// ast-preview and answers with the same HTML, the report of
+// templates.CheckCreativeTree and the tree of templates.ServedTree, so an editor
+// step can show the first two before a creative pane is used and store the third.
 func (h *FragmentHandlers) CheckAST(c *gin.Context) {
 	tenantCtx, exists := middleware.GetTenantContext(c)
 	if !exists {
@@ -344,5 +346,5 @@ func (h *FragmentHandlers) CheckAST(c *gin.Context) {
 	h.logger.Perf().Info("Performance for CheckAST request",
 		"duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "paneId", req.ID)
 
-	c.JSON(http.StatusOK, CreativeCheckResponse{HTML: html, Report: templates.CheckCreativeTree(req.Tree)})
+	c.JSON(http.StatusOK, CreativeCheckResponse{HTML: html, Report: templates.CheckCreativeTree(req.Tree), Tree: templates.ServedTree(req.Tree)})
 }

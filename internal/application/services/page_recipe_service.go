@@ -794,6 +794,10 @@ type RecipeRunResult struct {
 	RequestID string                 `json:"requestId"`
 	// InputHash is the hash of what the transcript gave this instance.
 	InputHash string `json:"inputHash"`
+	// Vendor and Model name what wrote the copy, as /llm/generate names them.
+	// The editor keeps them in the pane's record of what made it.
+	Vendor string `json:"vendor"`
+	Model  string `json:"model"`
 }
 
 // recipeRunError turns a refused transcript request into a refused recipe
@@ -861,6 +865,8 @@ func (s *PageRecipeService) RunSection(tenantCtx *tenant.Context, request *Recip
 		Warnings:  VerbatimWarnings(completion.Content, verbatim),
 		RequestID: completion.RequestID,
 		InputHash: inputHash,
+		Vendor:    string(completion.Vendor),
+		Model:     completion.Model,
 	}
 	return result, nil
 }

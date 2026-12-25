@@ -248,6 +248,11 @@ func (r *PaneRepository) savePane(ctx context.Context, tx *sql.Tx, write reposit
 		}
 	}
 
+	// After the pane's own row: a new pane's meta points at it.
+	if err := writeMetaRows(ctx, tx, "pane_meta", "pane_id", pane.ID, write.Meta); err != nil {
+		return err
+	}
+
 	// The pane no longer points at its old markdown, so the row can go.
 	if write.MarkdownBody == "" && storedMarkdownID != "" {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM markdowns WHERE id = ?`, storedMarkdownID); err != nil {
@@ -577,6 +582,116 @@ func (r *PaneRepository) extractPaneDataFromOptions(pane *content.PaneNode) {
 }
 
 // FindContext retrieves all panes marked as context panes for a specific tenant.
+// UpdateSEO changes a context page's description and social image, whichever
+// the update sends, and the pane's changed date, in one transaction. It writes
+// nothing else of the pane. found is false when there is no such pane or it is
+// not a context pane: only a context page has an address of its own to describe.
+func (r *PaneRepository) UpdateSEO(tenantID, id string, update content.SEOUpdate, changed time.Time) (bool, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, fmt.Errorf("failed to begin transaction: %w", err)
+	}
+	defer func() { // after the transaction, however it ended: a commit may land unanswered
+		r.cache.InvalidatePane(tenantID, id)
+		if err := tx.Rollback(); err != nil && err != sql.ErrTxDone {
+			r.logger.Database().Error("failed to rollback transaction", "error", err, "paneId", id)
+		}
+	}()
+
+	var isContext bool
+	if err := tx.QueryRowContext(ctx, `SELECT is_context_pane FROM panes WHERE id = ?`, id).Scan(&isContext); err != nil {
+		if err == sql.ErrNoRows {
+			return false, nil
+		}
+		return false, fmt.Errorf("failed to read pane %s: %w", id, err)
+	}
+	if !isContext {
+		return false, nil
+	}
+
+	if _, err := tx.ExecContext(ctx, `INSERT INTO pane_details (pane_id) VALUES (?) ON CONFLICT(pane_id) DO NOTHING`, id); err != nil {
+		return false, fmt.Errorf("failed to make the pane's details row: %w", err)
+	}
+	if update.Description != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE pane_details SET description = ? WHERE pane_id = ?`, *update.Description, id); err != nil {
+			return false, fmt.Errorf("failed to store the description: %w", err)
+		}
+	}
+	if update.SocialImagePath != nil {
+		var path any
+		if *update.SocialImagePath != "" {
+			path = *update.SocialImagePath
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE pane_details SET social_image_path = ? WHERE pane_id = ?`, path, id); err != nil {
+			return false, fmt.Errorf("failed to store the social image: %w", err)
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE panes SET changed = ? WHERE id = ?`, changed, id); err != nil {
+		return false, fmt.Errorf("failed to update the changed date: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("failed to commit: %w", err)
+	}
+	return true, nil
+}
+
+// FindDetails returns a pane's description and social image path, "" for each
+// it does not have. It reads the database: a pane's details are not cached
+// with the pane.
+func (r *PaneRepository) FindDetails(_, id string) (string, string, error) {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+	var description string
+	var path sql.NullString
+	err := r.db.QueryRowContext(ctx, `SELECT description, social_image_path FROM pane_details WHERE pane_id = ?`, id).Scan(&description, &path)
+	if err == sql.ErrNoRows {
+		return "", "", nil
+	}
+	if err != nil {
+		return "", "", fmt.Errorf("failed to read pane details: %w", err)
+	}
+	return description, path.String, nil
+}
+
+// FindMeta returns the rows of pane_meta for the given panes, by pane id and
+// key. It reads the database every time: pane meta is never cached, and never
+// put on the panes the other reads return.
+func (r *PaneRepository) FindMeta(_ string, ids []string) (map[string]map[string]json.RawMessage, error) {
+	result := make(map[string]map[string]json.RawMessage)
+	if len(ids) == 0 {
+		return result, nil
+	}
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+
+	placeholders := make([]string, len(ids))
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		placeholders[i] = "?"
+		args[i] = id
+	}
+	rows, err := r.db.QueryContext(ctx, `SELECT pane_id, key, value FROM pane_meta WHERE pane_id IN (`+strings.Join(placeholders, ",")+`)`, args...)
+	if err != nil {
+		return nil, fmt.Errorf("failed to query pane meta: %w", err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var id, key, value string
+		if err := rows.Scan(&id, &key, &value); err != nil {
+			return nil, fmt.Errorf("failed to scan pane meta: %w", err)
+		}
+		if result[id] == nil {
+			result[id] = make(map[string]json.RawMessage)
+		}
+		result[id][key] = json.RawMessage(value)
+	}
+	return result, rows.Err()
+}
+
 func (r *PaneRepository) FindContext(tenantID string) ([]*content.PaneNode, error) {
 	allPanes, err := r.FindAll(tenantID)
 	if err != nil {
@@ -851,6 +966,16 @@ func (r *PaneRepository) DeleteMany(tenantID string, ids []string) error {
 	query = fmt.Sprintf("DELETE FROM file_panes WHERE pane_id IN (%s)", inClause)
 	if _, err := tx.ExecContext(ctx, query, args...); err != nil {
 		return fmt.Errorf("failed to delete file relationships: %w", err)
+	}
+
+	query = fmt.Sprintf("DELETE FROM pane_meta WHERE pane_id IN (%s)", inClause)
+	if _, err := tx.ExecContext(ctx, query, args...); err != nil {
+		return fmt.Errorf("failed to delete pane meta: %w", err)
+	}
+
+	query = fmt.Sprintf("DELETE FROM pane_details WHERE pane_id IN (%s)", inClause)
+	if _, err := tx.ExecContext(ctx, query, args...); err != nil {
+		return fmt.Errorf("failed to delete pane details: %w", err)
 	}
 
 	if err := r.ftsService.DeletePaneContents(ctx, tx, ids); err != nil {

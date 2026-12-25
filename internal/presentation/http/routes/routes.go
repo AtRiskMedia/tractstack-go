@@ -522,7 +522,10 @@ func registerTenantRoutes(
 		nodes.GET("/panes/:id/template", paneHandlers.GetPaneTemplate)
 		nodes.GET("/panes/slug/:slug", paneHandlers.GetPaneBySlug)
 		nodes.GET("/panes/context", paneHandlers.GetContextPanes)
-		nodes.GET("/panes/slug/:slug/full-payload", paneHandlers.GetContextPaneFullPayload)
+		// A pane's private meta (what made it) goes only to a signed-in admin or
+		// editor, and only in the two payloads the editor loads: this one and the
+		// page's below. The route is public, so it notes who is asking.
+		nodes.GET("/panes/slug/:slug/full-payload", authHandlers.OptionalPrincipalMiddleware(), paneHandlers.GetContextPaneFullPayload)
 
 		// Resource endpoints - Read
 		nodes.GET("/resources", resourceHandlers.GetAllResourceIDs)
@@ -588,6 +591,10 @@ func registerTenantRoutes(
 			protectedNodes.POST("/storyfragments/create", storyFragmentHandlers.CreateStoryFragment)
 			protectedNodes.DELETE("/storyfragments/:id", storyFragmentHandlers.DeleteStoryFragment)
 			protectedNodes.PUT("/storyfragments/:id/complete", storyFragmentHandlers.UpdateStoryFragmentComplete)
+			// The narrow saves of search and share details: a page's description, topics
+			// and social image, and a context page's description and social image.
+			protectedNodes.PUT("/storyfragments/:id/seo", storyFragmentHandlers.UpdateStoryFragmentSEO)
+			protectedNodes.PUT("/panes/:id/seo", paneHandlers.UpdatePaneSEO)
 
 			// TractStack - Write
 			protectedNodes.POST("/tractstacks/create", tractStackHandlers.CreateTractStack)

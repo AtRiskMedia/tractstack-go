@@ -2,6 +2,7 @@
 package handlers
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"time"
@@ -35,6 +36,33 @@ func pageFor(c *gin.Context, page *content.StoryFragmentNode) *content.StoryFrag
 		return page
 	}
 	return page.ForPublic()
+}
+
+// withPaneMeta puts each pane's private meta (the record of what made it) on
+// the panes of a payload the editor loads, for a signed-in admin or editor
+// only; the routes that call it run OptionalPrincipalMiddleware. The panes
+// given must be the payload's own copies, never the cached nodes. Anyone else
+// gets the panes as they are, and no meta is read for them. A failed read
+// leaves the panes without meta: the page still loads.
+func withPaneMeta(c *gin.Context, panes []*content.PaneNode, find func(ids []string) (map[string]map[string]json.RawMessage, error)) {
+	if getPrincipal(c) == nil {
+		return
+	}
+	ids := make([]string, 0, len(panes))
+	for _, pane := range panes {
+		if pane != nil {
+			ids = append(ids, pane.ID)
+		}
+	}
+	metas, err := find(ids)
+	if err != nil {
+		return
+	}
+	for _, pane := range panes {
+		if pane != nil && len(metas[pane.ID]) > 0 {
+			pane.Meta = metas[pane.ID]
+		}
+	}
 }
 
 // NewStoryFragmentHandlers creates storyfragment handlers with injected dependencies
@@ -235,6 +263,10 @@ func (h *StoryFragmentHandlers) GetStoryFragmentFullPayloadBySlug(c *gin.Context
 		cleanedPane.OptionsPayload = nil
 		cleanedPanes[i] = &cleanedPane
 	}
+
+	withPaneMeta(c, cleanedPanes, func(ids []string) (map[string]map[string]json.RawMessage, error) {
+		return tenantCtx.PaneRepo().FindMeta(tenantCtx.TenantID, ids)
+	})
 
 	var tractStackNodes []*content.TractStackNode
 	if fullPayload.TractStack != nil {
@@ -548,6 +580,69 @@ func (h *StoryFragmentHandlers) UpdateStoryFragmentComplete(c *gin.Context) {
 		"message":         "storyfragment updated successfully",
 		"storyFragmentId": payload.ID,
 	})
+}
+
+// UpdateStoryFragmentSEO handles PUT /api/v1/nodes/storyfragments/:id/seo: the
+// narrow save of a page's description, topics and social image. It changes
+// those, whichever are sent, and the page's changed date, and nothing else.
+// The whole-page save (.../complete) replaces a page's panes with what it is
+// sent; a screen that lists many pages must never use it for this.
+func (h *StoryFragmentHandlers) UpdateStoryFragmentSEO(c *gin.Context) {
+	tenantCtx, exists := middleware.GetTenantContext(c)
+	if !exists {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
+		return
+	}
+	id := c.Param("id")
+	if id == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "storyfragment ID is required"})
+		return
+	}
+	var update content.SEOUpdate
+	if err := c.ShouldBindJSON(&update); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body", "details": err.Error()})
+		return
+	}
+	if err := update.Valid(); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	existing, err := h.storyFragmentService.GetByID(tenantCtx, id)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to get existing storyfragment", "details": err.Error()})
+		return
+	}
+	if existing == nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "storyfragment not found"})
+		return
+	}
+	// A copy of the stored value: the fragment may be the cached node.
+	var stored *string
+	if existing.SocialImagePath != nil {
+		value := *existing.SocialImagePath
+		stored = &value
+	}
+	if err := checkSocialImagePath(tenantCtx.TenantID, update.SocialImagePath, stored); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	found, err := tenantCtx.StoryFragmentRepo().UpdateSEO(tenantCtx.TenantID, id, update, time.Now().UTC())
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	if !found {
+		c.JSON(http.StatusNotFound, gin.H{"error": "storyfragment not found"})
+		return
+	}
+	// Only once the page no longer points at it: remove the replaced image.
+	if cleaned, err := cleanupReplacedSocialImage(tenantCtx.TenantID, stored, update.SocialImagePath); cleaned && err != nil {
+		h.logger.Content().Warn("Failed to cleanup old OG image", "error", err, "storyFragmentId", id)
+	}
+	h.logger.Content().Info("Updated a page's search and share details", "storyFragmentId", id, "tenantId", tenantCtx.TenantID)
+	c.JSON(http.StatusOK, gin.H{"message": "search and share details updated", "storyFragmentId": id})
 }
 
 func (h *StoryFragmentHandlers) calculateInitialCodeHookVisibility(tenantCtx *tenant.Context, sessionID string, storyFragment *content.StoryFragmentNode) map[string]any {
