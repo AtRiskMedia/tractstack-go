@@ -475,14 +475,16 @@ func TestUpgradeReportsScriptsFolder(t *testing.T) {
 	if !strings.Contains(out, "Scripts in "+filepath.Join(home, "lib")+": the same as "+beta+"/pkg/scripts") {
 		t.Errorf("scripts equal to the newest checkout:\n%s", out)
 	}
-	wantNone(t, "report", out, "sudo cp", alpha)
+	wantNone(t, "report", out, "sudo sh -c 'cp", alpha)
 
 	// The installed concierge is the older one, and a new script is not installed at all.
 	write("lib/t8k-concierge.sh", "old concierge\n")
 	write("sites/beta/src/tractstack-go/pkg/scripts/t8k-new.sh", "new script\n")
 	out = upgradeScriptReport(t, home)
 	wantAll(t, "report", out, "differ from "+beta+"/pkg/scripts: t8k-concierge.sh t8k-new.sh\n", "If it is the newer of the two",
-		"    sudo cp "+beta+"/pkg/scripts/* "+filepath.Join(home, "lib")+"/\n")
+		// The copy runs in root's own shell, which expands the *: the user with sudo
+		// usually cannot read inside the t8k user's folder.
+		"    sudo sh -c 'cp "+beta+"/pkg/scripts/* "+filepath.Join(home, "lib")+"/'\n")
 	if got, _ := os.ReadFile(filepath.Join(home, "lib/t8k-concierge.sh")); string(got) != "old concierge\n" {
 		t.Errorf("the upgrade script changed the scripts folder itself")
 	}

@@ -86,7 +86,9 @@ report_scripts_folder() {
     echo "Scripts in $T8K_SCRIPTS_DIR differ from $newest_dir: ${differing[*]}"
     echo "  That checkout is as of the site's last build. If it is the newer of the two, refresh"
     echo "  the scripts, as a user with sudo (if the scripts are the newer, build the site instead):"
-    echo "    sudo cp $newest_dir/* $T8K_SCRIPTS_DIR/"
+    # In root's own shell: the * has to be expanded by a user who can read the checkout,
+    # and the user with sudo usually cannot read inside $T8K_HOME.
+    echo "    sudo sh -c 'cp $newest_dir/* $T8K_SCRIPTS_DIR/'"
   fi
   echo
 }
