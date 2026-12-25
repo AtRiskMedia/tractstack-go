@@ -216,11 +216,12 @@ func TestSiteUnitsAreBoxed(t *testing.T) {
 				"WorkingDirectory=" + site + "/src/my-tractstack\n"},
 			[]string{"BindPaths=", "t8k-go-server", "Restart=on-failure", "pm2"}},
 		{buildUnit, "build", []string{site + "/src/my-tractstack", site + "/src/pnpm-store"},
-			[]string{site + "/src/tractstack-go/internal/presentation/templates"},
+			// And the one packed package a site may be built from, when it is there.
+			[]string{site + "/src/tractstack-go/internal/presentation/templates", "-" + site + "/src/astro-tractstack.tgz"},
 			[]string{"Type=oneshot\n", "ExecStart=/usr/local/lib/t8k/t8k-site-build.sh\n", "Environment=HOME=/tmp\n", "Environment=CI=true\n", "TimeoutStartSec=3600\n",
 				"MemoryMax=4G\n", "MemorySwapMax=0\n", "TasksMax=256\n", "CPUQuota=200%\n", "EnvironmentFile=/home/t8k/etc/t8k-build.env\n",
 				"EnvironmentFile=" + site + "/build-request.env\n", "WorkingDirectory=" + site + "/src/my-tractstack\n"},
-			[]string{"t8k-go-server", "Restart=", "astro-tractstack.tgz"}},
+			[]string{"t8k-go-server", "Restart="}},
 	} {
 		service := unitSection(w.unit, "Service")
 		wantAll(t, w.name+" unit box", service, boxLines...)
@@ -256,12 +257,13 @@ func TestSiteUnitsAreBoxed(t *testing.T) {
 		"sudo systemctl enable tractstack-astro@mysite\n", "sudo systemctl restart tractstack-astro@mysite\n")
 	wantNone(t, "calls", calls, "pm2", "enable tractstack-build")
 
-	// Testing phase: the build also sees the packed package the site installs from.
+	// An installer set to install from a packed package writes the same unit: the build
+	// sees that one file on every server, so nothing about the unit is special to testing.
+	releaseUnit := h.read("systemd/tractstack-build@.service")
 	h.env["FRONTEND_PACKAGE_FILE"] = "/opt/t8k-test/astro-tractstack.tgz"
 	h.run("configure_systemd_services")
-	if got := unitBinds(h.read("systemd/tractstack-build@.service"), "BindReadOnlyPaths"); strings.Join(got, " ") !=
-		site+"/src/tractstack-go/internal/presentation/templates -"+site+"/src/astro-tractstack.tgz" {
-		t.Errorf("testing build unit sees read-only %v", got)
+	if got := h.read("systemd/tractstack-build@.service"); got != releaseUnit {
+		t.Errorf("the build unit of a testing installer differs from a release's:\n%s", got)
 	}
 
 	// Where the host has it, systemd reads the units without a complaint about a key or

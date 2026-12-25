@@ -1885,6 +1885,11 @@ EOF
 # The build unit: one run of t8k-site-build.sh for one site. It sees the site's frontend
 # folder and package store, read and write, and the Go templates, read-only. What to
 # build comes from the request file the concierge writes in the site's folder.
+# It also sees, read-only, one file beside the frontend folder when it is there:
+# astro-tractstack.tgz, a packed package. A site whose package.json points at it
+# ("file:../astro-tractstack.tgz") is built from it, which is how unreleased frontend
+# work is tried on any server, a site that is already installed included. The "-" makes
+# the line nothing where there is no such file, which is every site on a release.
 # CI=true: there is no terminal, and without it pnpm stops with a question it cannot ask
 # when it has to make node_modules again (after the package store moved, for one).
 build_unit() {
@@ -1905,12 +1910,7 @@ TimeoutStartSec=3600
 $(site_box)
 BindPaths=/home/t8k/sites/%i/src/my-tractstack /home/t8k/sites/%i/src/pnpm-store
 BindReadOnlyPaths=/home/t8k/sites/%i/src/tractstack-go/internal/presentation/templates
-EOF
-  # Testing phase: the packed package the site's package.json points at.
-  if [[ -n "$FRONTEND_PACKAGE_FILE" ]]; then
-    echo "BindReadOnlyPaths=-/home/t8k/sites/%i/src/astro-tractstack.tgz"
-  fi
-  cat <<EOF
+BindReadOnlyPaths=-/home/t8k/sites/%i/src/astro-tractstack.tgz
 MemoryMax=4G
 MemorySwapMax=0
 TasksMax=256
