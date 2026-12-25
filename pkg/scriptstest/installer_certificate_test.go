@@ -14,7 +14,9 @@ const certStubs = `set -euo pipefail
 RED='' GREEN='' BLUE='' YELLOW='' WHITE='' RESET=''
 DOMAIN="${DOMAIN:-example.com}"
 SITE_ID="${SITE_ID:-mysite}"
-CHALLENGE_ALIAS="${CHALLENGE_ALIAS:-}"
+CHALLENGE_DOMAIN="${CHALLENGE_DOMAIN:-}"
+SERVER_ENV_FILE="$ROOT/etc-t8k/server.env"
+read -ra REDIRECT_DOMAINS <<<"${REDIRECTS:-}"
 CLOUDFLARE_SECRETS_FILE="$ROOT/cloudflare.ini"
 ACME_HOME="$ROOT/acme-home"
 CERT_STORE="$ROOT/etc-t8k/certs"
@@ -30,7 +32,7 @@ sudo() {
       test "${@:2}"
     fi
     ;;
-  grep | mkdir | chmod | tee)
+  grep | mkdir | chmod | tee | mv)
     "$@"
     ;;
   chown | systemctl)
@@ -116,7 +118,19 @@ func (h *certHost) run(function string) (string, int, string) {
 	h.t.Helper()
 	script := certStubs + installerAssignment(h.t, "ACME_SH_VERSION") + "\n" +
 		installerFunctions(h.t, "cloudflare_secrets_usable", "install_acme_sh", "write_cert_hook",
+			"certificate_order", "certificate_name", "certificate_is_held", "certificate_holds",
+			"server_challenge_domain", "set_server_challenge_domain",
 			"issue_certificate", "install_certificate", "setup_ssl_certificates") +
+		// How each name's challenge is answered: in its own zone, unless the test says the
+		// name has its record ($ALIAS_NAMES) or has nothing ($MISSING_NAMES).
+		`name_challenge() {
+  if [[ " ${ALIAS_NAMES:-} " == *" $1 "* ]]; then echo alias
+  elif [[ " ${MISSING_NAMES:-} " == *" $1 "* ]]; then echo "missing $1 needs one DNS record"
+  else echo zone; fi
+}
+` +
+		// The names of a held certificate: the pretend host's "sans" file, one per line.
+		"certificate_sans() { if [[ -f \"$ROOT/sans\" ]]; then cat \"$ROOT/sans\"; fi; }\n" +
 		function + "\necho RETURNED\n"
 	h.write("calls", "", 0o644)
 	var env []string
@@ -170,18 +184,72 @@ func TestCertificateIssueAndInstallCommands(t *testing.T) {
 	}
 }
 
-// The account id and the challenge alias are passed on when given.
+// The account id is passed on when given. A name whose DNS is elsewhere is answered at
+// the server's challenge domain: one alias for each -d, by position, and "no" for a name
+// in a zone of ours. --challenge is written down as the server's before the order.
 func TestCertificateAccountIDAndChallenge(t *testing.T) {
 	h := newCertHost(t)
 	h.write("cloudflare.ini", "# comment\ndns_cloudflare_account_id = acct-9\n  dns_cloudflare_api_token=tok-123  \n", 0o600)
-	h.env["CHALLENGE_ALIAS"] = "alias.example.net"
+	h.env["CHALLENGE_DOMAIN"] = "alias.example.net"
+	h.env["ALIAS_NAMES"] = "example.com"
 	out, code, calls := h.run("setup_ssl_certificates")
 	if code != 0 {
 		t.Fatalf("exit %d\n%s", code, out)
 	}
 	wantAll(t, "calls", calls,
-		"--issue -d example.com -d *.example.com --dns dns_cf --server letsencrypt --dnssleep 30 --challenge-alias alias.example.net\n",
+		"--issue -d example.com -d *.example.com --dns dns_cf --server letsencrypt --dnssleep 30 --challenge-alias alias.example.net --challenge-alias alias.example.net\n",
 		"  env CF_Token=tok-123 CF_Account_ID=acct-9 SUDO_COMMAND=unset")
+	if got, _ := os.ReadFile(filepath.Join(h.dir, "etc-t8k", "server.env")); string(got) != "# Written by TractStack (t8k-install.sh and t8k-domains.sh).\nT8K_CHALLENGE_DOMAIN=alias.example.net\n" {
+		t.Errorf("the server's settings file:\n%s", got)
+	}
+	if info, err := os.Stat(filepath.Join(h.dir, "etc-t8k", "server.env")); err != nil || info.Mode().Perm() != 0o644 {
+		t.Errorf("the server's settings file is not readable by all: %v", err)
+	}
+	wantAll(t, "output", out, "This server's challenge domain is alias.example.net")
+
+	// A challenge domain, and every name in a zone of ours: no alias is passed at all.
+	h = newCertHost(t)
+	h.env["CHALLENGE_DOMAIN"] = "alias.example.net"
+	if _, _, calls = h.run("setup_ssl_certificates"); !strings.Contains(calls, "--dnssleep 30\n") || strings.Contains(calls, "--challenge-alias") {
+		t.Errorf("every name in our zone: an alias is passed\n%s", calls)
+	}
+
+	// The domain in our zone and a redirect domain elsewhere, and the other way round:
+	// each -d has its own word, the wildcard its name's.
+	for _, c := range []struct{ alias, want string }{
+		{"a.com", "--issue -d example.com -d a.com -d *.example.com -d *.a.com --dns dns_cf --server letsencrypt --dnssleep 30" +
+			" --challenge-alias no --challenge-alias tractstack.com --challenge-alias no --challenge-alias tractstack.com\n"},
+		{"example.com", "--dnssleep 30 --challenge-alias tractstack.com --challenge-alias no --challenge-alias tractstack.com --challenge-alias no\n"},
+		{"example.com a.com", "--dnssleep 30 --challenge-alias tractstack.com --challenge-alias tractstack.com --challenge-alias tractstack.com --challenge-alias tractstack.com\n"},
+	} {
+		h = newCertHost(t)
+		h.write("etc-t8k/server.env", "T8K_CHALLENGE_DOMAIN=tractstack.com\n", 0o644)
+		h.env["REDIRECTS"] = "a.com"
+		h.env["ALIAS_NAMES"] = c.alias
+		if out, code, calls = h.run("setup_ssl_certificates"); code != 0 || !strings.Contains(calls, c.want) {
+			t.Errorf("names elsewhere %q: exit %d\n%s\n%s", c.alias, code, out, calls)
+		}
+	}
+
+	// A plain name left out of the order: its wildcard is still answered at its own record.
+	h = newCertHost(t)
+	h.write("etc-t8k/server.env", "T8K_CHALLENGE_DOMAIN=tractstack.com\n", 0o644)
+	h.env["DOMAIN"] = "app.example.com"
+	h.env["REDIRECTS"] = "example.com"
+	h.env["ALIAS_NAMES"] = "app.example.com"
+	if _, _, calls = h.run("setup_ssl_certificates"); !strings.Contains(calls, "--issue -d example.com -d *.app.example.com -d *.example.com --dns dns_cf --server letsencrypt --dnssleep 30"+
+		" --challenge-alias no --challenge-alias tractstack.com --challenge-alias no\n") {
+		t.Errorf("a wildcard whose plain name was left out:\n%s", calls)
+	}
+
+	// A name that has neither a zone of ours nor its record never reaches acme.sh.
+	h = newCertHost(t)
+	h.env["REDIRECTS"] = "a.com"
+	h.env["MISSING_NAMES"] = "a.com"
+	out, code, calls = h.run("setup_ssl_certificates")
+	if code != 1 || strings.Contains(calls, "acme.sh") || !strings.Contains(out, "No certificate can be ordered: a.com needs one DNS record") {
+		t.Errorf("a name with nothing: exit %d\n%s\n%s", code, out, calls)
+	}
 }
 
 // acme.sh already holds a valid certificate for the names (status 2): no new order, the
@@ -234,6 +302,7 @@ func TestCertificateAlreadyInstalledOrNoToken(t *testing.T) {
 	h := newCertHost(t)
 	h.write("etc-t8k/certs/example.com/fullchain.pem", "x", 0o644)
 	h.write("etc-t8k/certs/example.com/privkey.pem", "x", 0o600)
+	h.write("sans", "example.com\n*.example.com\n", 0o644)
 	os.Remove(filepath.Join(h.dir, "cloudflare.ini"))
 	out, code, calls := h.run("setup_ssl_certificates")
 	if code != 0 || strings.Contains(calls, "--issue") || strings.Count(calls, "--install-cert") != 1 || !strings.Contains(out, "is already in") {

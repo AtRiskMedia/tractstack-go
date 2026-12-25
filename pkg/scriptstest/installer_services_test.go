@@ -96,7 +96,9 @@ func (h *serviceHost) run(function string) (string, int, string) {
 	script := serviceStubs +
 		installerAssignment(h.t, "SCRIPTS_DIR") + "\n" + installerAssignment(h.t, "BUILD_ENV_FILE") + "\n" +
 		"FRONTEND_PACKAGE_FILE=\"${FRONTEND_PACKAGE_FILE:-}\"\n" +
+		"read -ra REDIRECT_DOMAINS <<<\"${REDIRECTS:-}\"\n" +
 		installerFunctions(h.t, "setup_t8k_environment", "site_box", "go_unit", "astro_unit", "build_unit",
+			"certificate_order", "certificate_name", "redirect_answers",
 			"configure_systemd_services", "setup_build_watcher", "wait_for_answer", "check_site_answers") +
 		function + "\necho RETURNED\n"
 	if err := os.WriteFile(filepath.Join(h.dir, "calls"), nil, 0o644); err != nil {
@@ -214,11 +216,12 @@ func TestSiteUnitsAreBoxed(t *testing.T) {
 				"WorkingDirectory=" + site + "/src/my-tractstack\n"},
 			[]string{"BindPaths=", "t8k-go-server", "Restart=on-failure", "pm2"}},
 		{buildUnit, "build", []string{site + "/src/my-tractstack", site + "/src/pnpm-store"},
-			[]string{site + "/src/tractstack-go/internal/presentation/templates"},
+			// And the one packed package a site may be built from, when it is there.
+			[]string{site + "/src/tractstack-go/internal/presentation/templates", "-" + site + "/src/astro-tractstack.tgz"},
 			[]string{"Type=oneshot\n", "ExecStart=/usr/local/lib/t8k/t8k-site-build.sh\n", "Environment=HOME=/tmp\n", "Environment=CI=true\n", "TimeoutStartSec=3600\n",
 				"MemoryMax=4G\n", "MemorySwapMax=0\n", "TasksMax=256\n", "CPUQuota=200%\n", "EnvironmentFile=/home/t8k/etc/t8k-build.env\n",
 				"EnvironmentFile=" + site + "/build-request.env\n", "WorkingDirectory=" + site + "/src/my-tractstack\n"},
-			[]string{"t8k-go-server", "Restart=", "astro-tractstack.tgz"}},
+			[]string{"t8k-go-server", "Restart="}},
 	} {
 		service := unitSection(w.unit, "Service")
 		wantAll(t, w.name+" unit box", service, boxLines...)
@@ -238,7 +241,8 @@ func TestSiteUnitsAreBoxed(t *testing.T) {
 	}
 
 	// What differs between sites is in the site's folder: the Astro port and the domain.
-	if got := h.read("home/sites/mysite/site.env"); !strings.HasSuffix(got, "PORT=20001\nT8K_DOMAIN=example.com\n") {
+	// And the site's names: no redirect domains here, and a certificate named for the domain.
+	if got := h.read("home/sites/mysite/site.env"); !strings.HasSuffix(got, "PORT=20001\nT8K_DOMAIN=example.com\nT8K_REDIRECT_DOMAINS=\nT8K_CERT_NAME=example.com\n") {
 		t.Errorf("site.env:\n%s", got)
 	}
 
@@ -253,12 +257,13 @@ func TestSiteUnitsAreBoxed(t *testing.T) {
 		"sudo systemctl enable tractstack-astro@mysite\n", "sudo systemctl restart tractstack-astro@mysite\n")
 	wantNone(t, "calls", calls, "pm2", "enable tractstack-build")
 
-	// Testing phase: the build also sees the packed package the site installs from.
+	// An installer set to install from a packed package writes the same unit: the build
+	// sees that one file on every server, so nothing about the unit is special to testing.
+	releaseUnit := h.read("systemd/tractstack-build@.service")
 	h.env["FRONTEND_PACKAGE_FILE"] = "/opt/t8k-test/astro-tractstack.tgz"
 	h.run("configure_systemd_services")
-	if got := unitBinds(h.read("systemd/tractstack-build@.service"), "BindReadOnlyPaths"); strings.Join(got, " ") !=
-		site+"/src/tractstack-go/internal/presentation/templates -"+site+"/src/astro-tractstack.tgz" {
-		t.Errorf("testing build unit sees read-only %v", got)
+	if got := h.read("systemd/tractstack-build@.service"); got != releaseUnit {
+		t.Errorf("the build unit of a testing installer differs from a release's:\n%s", got)
 	}
 
 	// Where the host has it, systemd reads the units without a complaint about a key or
@@ -689,8 +694,9 @@ func TestServiceUserSudoRightsNameOneUnit(t *testing.T) {
 	script := `BLUE= GREEN= YELLOW= RESET= NON_INTERACTIVE=true PACKAGE_MANAGER=apt
 which() { echo /usr/bin/systemctl; }
 id() { if [[ "$1" == -nG ]]; then echo "www-data t8k"; fi; }
-sudo() { if [[ "$1" == bash ]]; then bash -c "${3//\/etc\/sudoers.d\/t8k-services/$SUDOERS_OUT}"; fi; }
-` + installerFunctions(t, "create_t8k_user") + "create_t8k_user\n"
+sudo() { if [[ "$1" == tee && "$2" == /etc/sudoers.d/t8k-services ]]; then cat >"$SUDOERS_OUT"; fi; }
+SCRIPTS_DIR=/usr/local/lib/t8k
+` + installerFunctions(t, "sudoers_line", "create_t8k_user") + "create_t8k_user\n"
 	if out, code := runBashScript(t, dir, "user.sh", script, []string{"SUDOERS_OUT=" + file}); code != 0 {
 		t.Fatalf("create_t8k_user exited %d:\n%s", code, out)
 	}
@@ -711,11 +717,19 @@ sudo() { if [[ "$1" == bash ]]; then bash -c "${3//\/etc\/sudoers.d\/t8k-service
 		exact   string
 		pattern *regexp.Regexp
 	}
-	var rules []rule
+	var rules, domainsRules []rule
 	for _, command := range strings.Split(strings.TrimPrefix(line, head), ", ") {
+		// The one right that is not systemctl's: a domains job, for the build concierge.
+		if args, ok := strings.CutPrefix(command, "/usr/local/lib/t8k/t8k-domains.sh "); ok {
+			if !strings.HasPrefix(args, "^") || !strings.HasSuffix(args, "$") {
+				t.Fatalf("the domains right is not a pattern anchored at both ends: %q", args)
+			}
+			domainsRules = append(domainsRules, rule{pattern: regexp.MustCompile(args)})
+			continue
+		}
 		args, ok := strings.CutPrefix(command, "/usr/bin/systemctl ")
 		if !ok {
-			t.Fatalf("a right for something other than systemctl: %q", command)
+			t.Fatalf("a right for something other than systemctl or the domains script: %q", command)
 		}
 		switch {
 		case strings.HasPrefix(args, "^"):
@@ -754,6 +768,37 @@ sudo() { if [[ "$1" == bash ]]; then bash -c "${3//\/etc\/sudoers.d\/t8k-service
 	} {
 		if allowed(args) {
 			t.Errorf("systemctl %s is allowed", args)
+		}
+	}
+
+	// The domains right: that script, for one site and one job, with --non-interactive,
+	// and nothing before, between or after those words. What the job wants is not on
+	// the command line at all.
+	if len(domainsRules) != 1 {
+		t.Fatalf("%d rights for the domains script, want 1", len(domainsRules))
+	}
+	for _, args := range []string{
+		"site mysite --job 01JFA8ZK3Q9XW2R5T7V6B4N1M0 --non-interactive", "site default --job cli-20261224120000-abcdef --non-interactive",
+		"site a-site-2 --job a_b-c --non-interactive",
+	} {
+		if !domainsRules[0].pattern.MatchString(args) {
+			t.Errorf("t8k-domains.sh %s is not allowed", args)
+		}
+	}
+	for _, args := range []string{
+		"site mysite --job x --non-interactive --verify", "site mysite --job x --non-interactive --redirect-domain a.com",
+		"site mysite --job x", "site mysite --redirect-domain a.com", "site mysite --redirect-domain a.com --non-interactive",
+		"site mysite", "site mysite --verify", "server --sudo-rights", "server --challenge-domain x.com", "main --job x --non-interactive",
+		"site My_Site --job x --non-interactive", "site -ab --job x --non-interactive", "site mysite other --job x --non-interactive",
+		"site mysite --job ../x --non-interactive", "site mysite --job x y --non-interactive", "site mysite --job --non-interactive",
+		"site mysite --job x --non-interactive ", " site mysite --job x --non-interactive", "site mysite  --job x --non-interactive",
+		"site mysite --job x\t--non-interactive", "site mysite --job x --non-interactive\nsite other --job y --non-interactive",
+		"site mysite --job x --non-interactive --built --not-built", "site mysite --job x --non-interactive --builtx",
+		"site mysite --job x --non-interactive  --built", "site mysite --job x --built", "site mysite --job x --built --non-interactive",
+		"site mysite --job x --non-interactive --promote a.com", "site mysite --promote a.com",
+	} {
+		if domainsRules[0].pattern.MatchString(args) {
+			t.Errorf("t8k-domains.sh %q is allowed", args)
 		}
 	}
 

@@ -15,8 +15,9 @@ func renderNginx(t *testing.T, installType, siteID string) string {
 	out := t.TempDir()
 	script := standardStubs + `
 DOMAIN=example.com ALLOCATED_ASTRO_PORT=20000
+read -ra REDIRECT_DOMAINS <<<"${REDIRECTS:-}"
 sudo() { if [[ "$1" == tee ]]; then cat >"$OUT/$(basename "$2")"; fi; }
-` + installerFunctions(t, "configure_nginx") + `
+` + installerFunctions(t, "nginx_site_file", "nginx_redirects_file", "configure_nginx") + `
 configure_nginx >/dev/null
 `
 	if b, code := runBashScript(t, t.TempDir(), "nginx.sh", script,
@@ -62,8 +63,10 @@ func TestInstallerNginxMediaCustomHeaders(t *testing.T) {
 			"    default \"\";\n" +
 			"    ~*^/media/.+\\.svg$ \"sandbox\";\n" +
 			"    ~*^/custom/.+\\.(svg|html?)$ \"sandbox\";\n}\n"
-		if !strings.HasPrefix(config, cspMap) {
-			t.Errorf("%s: the upload CSP map is not at the top:\n%s", v.installType, config)
+		// The file says first that it is written whole, then the map, before any server.
+		header := "# Written by TractStack (t8k-install.sh and t8k-domains.sh). It is written again whole: do not edit it.\n"
+		if !strings.HasPrefix(config, header+cspMap) {
+			t.Errorf("%s: the file does not start with its header and the upload CSP map:\n%s", v.installType, config)
 		}
 		csp := "add_header Content-Security-Policy $" + v.cspVar + " always;"
 		nosniff := "add_header X-Content-Type-Options nosniff always;"

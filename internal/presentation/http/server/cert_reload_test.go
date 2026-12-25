@@ -21,6 +21,12 @@ type keyPair struct{ cert, key []byte }
 
 func newKeyPair(t *testing.T, serial int64) keyPair {
 	t.Helper()
+	return newKeyPairFor(t, serial, "example.com")
+}
+
+// newKeyPairFor makes a pair whose certificate holds the names given.
+func newKeyPairFor(t *testing.T, serial int64, names ...string) keyPair {
+	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -30,7 +36,7 @@ func newKeyPair(t *testing.T, serial int64) keyPair {
 		Subject:      pkix.Name{CommonName: "example.com"},
 		NotBefore:    time.Now().Add(-time.Hour),
 		NotAfter:     time.Now().Add(time.Hour),
-		DNSNames:     []string{"example.com"},
+		DNSNames:     names,
 	}
 	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
 	if err != nil {
@@ -82,12 +88,19 @@ func (f *certFiles) write(path string, content []byte) {
 // returns the serial number of the certificate the server presented.
 func servedSerial(t *testing.T, config *tls.Config) int64 {
 	t.Helper()
+	return servedSerialFor(t, config, "example.com")
+}
+
+// servedSerialFor is the serial of the certificate served to a client that asks for
+// name; "" is a client that sends no name.
+func servedSerialFor(t *testing.T, config *tls.Config, name string) int64 {
+	t.Helper()
 	clientConn, serverConn := net.Pipe()
 	defer clientConn.Close()
 	defer serverConn.Close()
 	done := make(chan error, 1)
 	go func() { done <- tls.Server(serverConn, config).Handshake() }()
-	client := tls.Client(clientConn, &tls.Config{InsecureSkipVerify: true, ServerName: "example.com"})
+	client := tls.Client(clientConn, &tls.Config{InsecureSkipVerify: true, ServerName: name})
 	if err := client.Handshake(); err != nil {
 		t.Fatalf("client handshake: %v", err)
 	}
@@ -224,5 +237,73 @@ func TestListenFollowsTheCertificateFiles(t *testing.T) {
 	files.write(files.keyPath, other.key) // a key that does not match the certificate
 	if _, err := newCertReloader(files.certPath, files.keyPath); err == nil {
 		t.Fatal("a pair that does not match was loaded at start")
+	}
+}
+
+// A tenant of a multi-tenant install that has a domain of its own has a certificate
+// pair of its own beside the install's. It is served for the tenant's own name only.
+func TestCertificateIsPickedByName(t *testing.T) {
+	checkEveryHandshake(t)
+	install := newCertFiles(t, newKeyPairFor(t, 1, "install.com", "*.install.com"))
+	reloader, err := newCertReloader(install.certPath, install.keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tenantsDir := filepath.Join(filepath.Dir(install.certPath), "tenants")
+	writeTenantPair := func(tenantID string, pair keyPair) {
+		dir := filepath.Join(tenantsDir, tenantID)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		install.write(filepath.Join(dir, filepath.Base(install.keyPath)), pair.key)
+		install.write(filepath.Join(dir, filepath.Base(install.certPath)), pair.cert)
+	}
+	// t1 has its own domain. t2 is at its subdomain and has a pair for a redirect domain
+	// only. t3 is registered under a name of its own and has no pair.
+	registered := map[string]string{
+		"customer.com": "t1", "t2.install.com": "t2", "third.org": "t3", "install.com": "default", "evil.com": "../../etc",
+	}
+	writeTenantPair("t1", newKeyPairFor(t, 11, "customer.com", "*.customer.com"))
+	writeTenantPair("t2", newKeyPairFor(t, 12, "old-name.net", "*.old-name.net"))
+
+	picker := &certPicker{install: reloader, tenantsDir: tenantsDir}
+	config := &tls.Config{GetCertificate: picker.GetCertificate}
+
+	// Before the tenant registry is read, every name gets the install's pair.
+	if got := servedSerialFor(t, config, "customer.com"); got != 1 {
+		t.Errorf("before the registry is read, customer.com got certificate %d, want 1", got)
+	}
+	picker.tenantFor = func(host string) string { return registered[host] }
+
+	for name, want := range map[string]int64{
+		"install.com":    1,  // the install's own name
+		"t9.install.com": 1,  // a subdomain nobody is registered under
+		"customer.com":   11, // a tenant's own name
+		"CUSTOMER.com":   11,
+		"t2.install.com": 1, // a tenant whose pair does not hold the name asked for
+		"third.org":      1, // a tenant with no pair
+		"unknown.net":    1, // nobody's name
+		"evil.com":       1, // a tenant id that is no folder name
+		"":               1, // no name sent
+	} {
+		if got := servedSerialFor(t, config, name); got != want {
+			t.Errorf("%q got certificate %d, want %d", name, got, want)
+		}
+	}
+
+	// A renewal replaces the tenant's files: the next handshake serves the new pair.
+	writeTenantPair("t1", newKeyPairFor(t, 21, "customer.com", "*.customer.com"))
+	if got := servedSerialFor(t, config, "customer.com"); got != 21 {
+		t.Errorf("after the tenant's renewal customer.com got %d, want 21", got)
+	}
+	// A pair that does not load leaves the one in use.
+	install.write(filepath.Join(tenantsDir, "t1", filepath.Base(install.certPath)), []byte("not a certificate"))
+	if got := servedSerialFor(t, config, "customer.com"); got != 21 {
+		t.Errorf("with a pair that does not load customer.com got %d, want 21", got)
+	}
+	// A pair that arrives later is picked up without a restart.
+	writeTenantPair("t3", newKeyPairFor(t, 13, "third.org"))
+	if got := servedSerialFor(t, config, "third.org"); got != 13 {
+		t.Errorf("a pair that arrived later: third.org got %d, want 13", got)
 	}
 }

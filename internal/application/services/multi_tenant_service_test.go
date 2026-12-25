@@ -301,3 +301,42 @@ func TestFailedActivationRestoresInactiveDefault(t *testing.T) {
 		t.Fatalf("registry row after retry %+v", info)
 	}
 }
+
+// An initialize that carries the domain the customer named sets the tenant up exactly as
+// one without it, at <tenant>.<node domain>, and notes the name in the tenant's folder:
+// nothing is registered for it. A name that is no hostname is not noted, and the tenant
+// is set up all the same.
+func TestInitializeNotesTheWantedDomain(t *testing.T) {
+	registry := `{"tenants":{"default":{"tenantId":"default","domains":[],"status":"inactive"}}}`
+	svc := newInitTestService(t, true, testProvisioningSecret, registry)
+	useRepoRoot(t)
+
+	request := newTenantRequest("beta")
+	request.WantedDomain = "Customer.com"
+	if err := svc.InitializeTenant(request, testProvisioningSecret); err != nil {
+		t.Fatal(err)
+	}
+	note, err := os.ReadFile(WantedDomainPath(pkgconfig.BackendPath, "beta"))
+	if err != nil || string(note) != "customer.com\n" {
+		t.Fatalf("the note: %q, %v", note, err)
+	}
+	info, _ := registryRow(t, "beta")
+	if info.Status != "active" || len(info.Domains) != 2 || info.Domains[0] != "beta.node.example" || info.Domains[1] != "node.example" {
+		t.Fatalf("registry row %+v: the wanted domain must change nothing of it", info)
+	}
+	if got := readBackendJSON(t, "beta/brand.json")["SITE_URL"]; got != "https://beta.node.example" {
+		t.Fatalf("SITE_URL %q", got)
+	}
+
+	request = newTenantRequest("gamma")
+	request.WantedDomain = "not a domain"
+	if err := svc.InitializeTenant(request, testProvisioningSecret); err != nil {
+		t.Fatalf("a wanted domain that is no hostname stopped the set-up: %v", err)
+	}
+	if _, err := os.Stat(WantedDomainPath(pkgconfig.BackendPath, "gamma")); !os.IsNotExist(err) {
+		t.Error("a name that is no hostname was noted")
+	}
+	if info, _ := registryRow(t, "gamma"); info.Status != "active" {
+		t.Errorf("gamma: %+v", info)
+	}
+}

@@ -26,7 +26,12 @@ PACKAGE_MANAGER=""
 ALLOCATED_GO_PORT=""
 ALLOCATED_ASTRO_PORT=""
 PORTS_CONFIG_FILE="/home/t8k/etc/t8k-ports.conf"
-CHALLENGE_ALIAS=""
+# --challenge <domain>: this server's challenge domain, where the certificate challenges
+# of names whose DNS is elsewhere are answered. It is kept in SERVER_ENV_FILE.
+CHALLENGE_DOMAIN=""
+# The site's redirect domains (--redirect-domain): names that only send the visitor to
+# the domain.
+REDIRECT_DOMAINS=()
 STANDBY=false
 INCLUDE_EXAMPLES=false
 SETUP_CODE=""
@@ -67,6 +72,8 @@ ACME_HOME="/root/.acme.sh"
 # folder t8k owns.
 CERT_STORE="/etc/t8k/certs"
 CERT_HOOK="/etc/t8k/cert-hook.sh"
+# The settings of this server that are not a site's: readable by all, changed by root.
+SERVER_ENV_FILE="/etc/t8k/server.env"
 
 # The operational scripts (concierge, uninstaller, upgrade script, this installer). Every
 # part of this path is root's, so the t8k user cannot put a script of its own in their
@@ -106,7 +113,7 @@ remove_empty_site_folder() {
   if [[ -n "$(cd / && sudo -n -u t8k find "$base" -mindepth 2 -print -quit 2>/dev/null || echo unknown)" ]]; then
     return 0
   fi
-  sudo -n -u t8k rmdir "$base/src" "$base/t8k-go-server" "$base/bin" "$base/jobs" "$base/certs" "$base" 2>/dev/null || true
+  sudo -n -u t8k rmdir "$base/src" "$base/t8k-go-server" "$base/bin" "$base/jobs" "$base/domain-jobs" "$base/certs" "$base" 2>/dev/null || true
 }
 
 cleanup_on_exit() {
@@ -273,7 +280,7 @@ parse_cli_args() {
   while [[ $# -gt 0 ]]; do
     # --domain=value, --challenge=value and --dedicated=value are the two-word form.
     case $1 in
-    --domain=* | --challenge=* | --dedicated=*)
+    --domain=* | --challenge=* | --dedicated=* | --redirect-domain=*)
       set -- "${1%%=*}" "${1#*=}" "${@:2}"
       ;;
     esac
@@ -292,7 +299,15 @@ parse_cli_args() {
         echo -e "${RED}--challenge requires a domain name${RESET}"
         exit 1
       fi
-      CHALLENGE_ALIAS="$2"
+      CHALLENGE_DOMAIN="$2"
+      shift 2
+      ;;
+    --redirect-domain)
+      if [[ -z "${2:-}" ]] || [[ "$2" =~ ^-- ]]; then
+        echo -e "${RED}--redirect-domain requires a domain name${RESET}"
+        exit 1
+      fi
+      REDIRECT_DOMAINS+=("$2")
       shift 2
       ;;
     --standby)
@@ -355,6 +370,11 @@ parse_cli_args() {
     echo -e "${RED}Domain is required for production installations${RESET}"
     exit 1
   fi
+
+  if [[ "${INSTALL_TYPE}" == "quick" ]] && [[ ${#REDIRECT_DOMAINS[@]} -gt 0 ]]; then
+    echo -e "${RED}--redirect-domain is for production installs: a quick install has no domain${RESET}"
+    exit 1
+  fi
 }
 
 # Show usage for CLI mode
@@ -369,14 +389,17 @@ show_usage() {
   echo "  --multi                    Production multi-tenant (site 'default')"
   echo "  --dedicated <site-id>      Dedicated site"
   echo "  --domain <domain>          Base domain (required for production)"
-  echo "  --challenge <domain>       Custom domain for DNS challenge"
+  echo "  --challenge <domain>       This server's challenge domain: where the certificate"
+  echo "                             challenges of names with DNS elsewhere are answered"
+  echo "  --redirect-domain <domain> A domain that only redirects to the site's domain;"
+  echo "                             may be given more than once"
   echo "  --standby                  Standby copy of a live site: skips the check that"
   echo "                             the domain reaches this host"
   echo "  --examples                 Include the example components (CodeHooks) in the site"
   echo "  --non-interactive          Fail if manual verification needed"
   echo "  --help, -h                 Show this help message"
   echo
-  echo "--dedicated, --domain and --challenge take their value as the next word or as"
+  echo "--dedicated, --domain, --challenge and --redirect-domain take their value as the next word or as"
   echo "--flag=value. Site ID: ${SITE_ID_RULE}."
   echo
   echo "Examples:"
@@ -509,7 +532,7 @@ allocate_ports() {
 setup_directories() {
   echo -e "${BLUE}Setting up directories...${RESET}"
 
-  sudo -u t8k mkdir -p "/home/t8k/sites/${SITE_ID}"/{src,t8k-go-server,bin,jobs,certs}
+  sudo -u t8k mkdir -p "/home/t8k/sites/${SITE_ID}"/{src,t8k-go-server,bin,jobs,domain-jobs,certs}
   SITE_FOLDER_CREATED=true
   # The site's certificate is its own: only the t8k user reads it.
   sudo -u t8k chmod 700 "/home/t8k/sites/${SITE_ID}/certs"
@@ -725,7 +748,7 @@ show_install_instructions() {
     *) echo -e "  ${YELLOW}Please install python3-beautifulsoup4 using your system's package manager.${RESET}" ;;
     esac
     ;;
-  build-essential | cron | curl | git | openssl | tar)
+  bind9-dnsutils | build-essential | cron | curl | git | openssl | tar)
     case $PACKAGE_MANAGER in
     apt) echo -e "  ${BLUE}sudo apt update && sudo apt install ${dep}${RESET}" ;;
     *) echo -e "  ${YELLOW}Please install ${dep} using your system's package manager.${RESET}" ;;
@@ -786,17 +809,27 @@ create_t8k_user() {
 
   sudo chmod 750 /home/t8k
 
-  local sysctl_path=$(which systemctl)
-
-  # Each right names one unit of one site. The arguments are regular expressions (sudo
-  # 1.9.10 and later), because a sudoers wildcard also matches spaces and would let more
-  # unit names follow the first.
-  sudo bash -c "cat > /etc/sudoers.d/t8k-services << EOF
-t8k ALL=(root) NOPASSWD: ${sysctl_path} ^restart tractstack-go@[A-Za-z0-9_-]+(\.service)?\$, ${sysctl_path} ^reload tractstack-go@[A-Za-z0-9_-]+(\.service)?\$, ${sysctl_path} reload nginx, ${sysctl_path} ^restart tractstack-astro@[A-Za-z0-9_-]+(\.service)?\$, ${sysctl_path} ^start tractstack-build@[A-Za-z0-9_-]+(\.service)?\$
-EOF"
+  sudoers_line | sudo tee /etc/sudoers.d/t8k-services >/dev/null
   sudo chmod 440 /etc/sudoers.d/t8k-services
 
   echo -e "${GREEN}✅ User 't8k' configured successfully${RESET}"
+}
+
+# The one line of /etc/sudoers.d/t8k-services: everything the t8k user may do as root.
+# Each right names one unit of one site, or one script with its exact words. The
+# arguments are regular expressions (sudo 1.9.10 and later), because a sudoers wildcard
+# also matches spaces and would let more words follow the first.
+#
+# The last right is for the build concierge: a domains job that a site's Go server
+# queued (t8k-domains.sh). That script, for one site and one job, and nothing after
+# those words but the one word of a promote's second call (--built or --not-built);
+# what the job wants is in a file the script reads and checks itself.
+# t8k-domains.sh takes this function by name, to give the right to a server installed
+# before it existed (server --sudo-rights).
+sudoers_line() {
+  local sysctl_path
+  sysctl_path=$(which systemctl)
+  echo "t8k ALL=(root) NOPASSWD: ${sysctl_path} ^restart tractstack-go@[A-Za-z0-9_-]+(\.service)?\$, ${sysctl_path} ^reload tractstack-go@[A-Za-z0-9_-]+(\.service)?\$, ${sysctl_path} reload nginx, ${sysctl_path} ^restart tractstack-astro@[A-Za-z0-9_-]+(\.service)?\$, ${sysctl_path} ^start tractstack-build@[A-Za-z0-9_-]+(\.service)?\$, ${SCRIPTS_DIR}/t8k-domains.sh ^site [a-z0-9][a-z0-9-]{1,10}[a-z0-9] --job [A-Za-z0-9_-]+ --non-interactive( --built| --not-built)?\$"
 }
 
 setup_t8k_environment() {
@@ -858,7 +891,7 @@ ACME_INSTALL_SH
   echo -e "${GREEN}✅ acme.sh ${ACME_SH_VERSION} installed.${RESET}"
 }
 
-# Writes CERT_HOOK. acme.sh runs "CERT_HOOK <domain> <site>" as root after it has put a new key
+# Writes CERT_HOOK. acme.sh runs "CERT_HOOK <domain> <site> [<tenant>]" as root after it has put a new key
 # and certificate into CERT_STORE/<domain>/. The copies in /home/t8k are written by the
 # t8k user itself, so nothing t8k puts in its own folder can point root at another file.
 write_cert_hook() {
@@ -868,12 +901,16 @@ write_cert_hook() {
   sudo tee "$CERT_HOOK" >/dev/null <<'CERT_HOOK_SH'
 #!/bin/bash
 # Written by the TractStack installer; a later install overwrites it.
-# acme.sh (root) runs this after every issue and renewal: cert-hook.sh <domain> <site>
+# acme.sh (root) runs this after every issue and renewal:
+#   cert-hook.sh <domain> <site>            the site's own certificate
+#   cert-hook.sh <domain> <site> <tenant>   the certificate of one tenant of a
+#                                           multi-tenant site, for its own names
 set -euo pipefail
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 
 domain="${1:-}"
 site="${2:-}"
+tenant="${3:-}"
 if [[ ! "$domain" =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$ ]]; then
   echo "cert-hook: not a domain: ${domain}" >&2
   exit 1
@@ -882,9 +919,19 @@ if [[ ! "$site" =~ ^[a-z0-9][a-z0-9-]{1,10}[a-z0-9]$ ]]; then
   echo "cert-hook: not a site id: ${site}" >&2
   exit 1
 fi
+if [[ -n "$tenant" && ! "$tenant" =~ ^[a-z0-9][a-z0-9-]{1,10}[a-z0-9]$ ]]; then
+  echo "cert-hook: not a tenant id: ${tenant}" >&2
+  exit 1
+fi
 store="/etc/t8k/certs/${domain}"
 # The site's own folder: its Go server sees no other site's key.
 live="/home/t8k/sites/${site}/certs"
+if [[ -n "$tenant" ]]; then
+  # A tenant's pair lies beside the site's own, where the site's Go server picks it by
+  # the name a browser asks for.
+  live+="/tenants/${tenant}"
+  runuser -u t8k -- mkdir -p -m 700 "${live%/*}" "$live"
+fi
 
 # Root reads its own copy; the t8k user writes its copy. Both new files are written
 # before either replaces the old one.
@@ -901,17 +948,424 @@ CERT_HOOK_SH
   sudo chmod 755 "$CERT_HOOK"
 }
 
+# One line for each site on this server: "<site> <single|multi> <domain> <redirect
+# domains, comma-separated>", with "-" where a site has none. After a multi-tenant
+# site's line, one line for each of its tenants that has names of its own:
+# "<site>/<tenant> tenant <domain> <redirect domains>". Read as root: /home/t8k is
+# closed to the installing user.
+sites_names() {
+  sudo bash -s -- /home/t8k/sites <<'SITES_NAMES_SH'
+set -euo pipefail
+shopt -s nullglob
+for dir in "$1"/*/; do
+  env_file="${dir}site.env"
+  [[ -f "$env_file" ]] || continue
+  site=$(basename "$dir")
+  domain=$(sed -n 's/^T8K_DOMAIN=//p' "$env_file" | head -1)
+  redirects=$(sed -n 's/^T8K_REDIRECT_DOMAINS=//p' "$env_file" | head -1)
+  kind=single
+  if grep -q '^ENABLE_MULTI_TENANT=true$' "${dir}src/tractstack-go/.env" 2>/dev/null; then
+    kind=multi
+  fi
+  echo "$site $kind ${domain:--} ${redirects:--}"
+  # A tenant of a multi-tenant site that has names of its own (t8k-domains.sh).
+  for tenant_file in "${dir}"tenant-domains/*.env; do
+    [[ -f "$tenant_file" ]] || continue
+    domain=$(sed -n 's/^T8K_DOMAIN=//p' "$tenant_file" | head -1)
+    redirects=$(sed -n 's/^T8K_REDIRECT_DOMAINS=//p' "$tenant_file" | head -1)
+    echo "${site}/$(basename "$tenant_file" .env) tenant ${domain:--} ${redirects:--}"
+  done
+done
+SITES_NAMES_SH
+}
+
+# Why a list of redirect domains cannot be this site's, as one line, or nothing when it
+# can. A name is refused only when it is not a hostname or already belongs to
+# something: to this site (which serves it), or to another site of this server. A
+# redirect domain may be the parent or the child of the domain: certificate_order sees
+# to the one certificate order Let's Encrypt would refuse.
+# Usage: redirect_names_fault <site id> <domain> <single|multi> [<name>...]
+redirect_names_fault() {
+  local site="$1" domain="$2" kind="$3"
+  shift 3
+  local name seen=" "
+  if [[ $# -eq 0 ]]; then
+    return 0
+  fi
+  for name in "$@"; do
+    if ! valid_hostname "$name"; then
+      echo "'${name}' is not a hostname: lowercase letters, digits, '-' and '.' only."
+      return 0
+    fi
+    if [[ "$seen" == *" ${name} "* ]]; then
+      echo "'${name}' is named twice."
+      return 0
+    fi
+    seen+="${name} "
+    if [[ "$name" == "$domain" ]]; then
+      echo "'${name}' is the site's own domain: there is nothing to redirect."
+      return 0
+    fi
+    if [[ "$name" == "www.${domain}" ]]; then
+      echo "'${name}' already redirects to ${domain}: every site answers www of its domain."
+      return 0
+    fi
+    if [[ "$kind" == "multi" && "$name" == *".${domain}" ]]; then
+      echo "'${name}' is under ${domain}, where this multi-tenant site's tenants live."
+      return 0
+    fi
+  done
+
+  local other other_kind other_domain other_redirects other_name others owner
+  while read -r other other_kind other_domain other_redirects; do
+    if [[ -z "$other" || "$other" == "$site" ]]; then
+      continue
+    fi
+    owner="site '${other}'"
+    if [[ "$other_kind" == "tenant" ]]; then
+      owner="tenant '${other#*/}' of site '${other%%/*}'"
+    fi
+    for name in "$@"; do
+      if [[ "$other_domain" != "-" ]]; then
+        if [[ "$name" == "$other_domain" || "$name" == "www.${other_domain}" ]] ||
+          [[ "$other_kind" == "multi" && "$name" == *".${other_domain}" ]]; then
+          echo "'${name}' belongs to ${owner} of this server (its domain is ${other_domain})."
+          return 0
+        fi
+      fi
+      if [[ "$other_redirects" != "-" ]]; then
+        IFS=, read -ra others <<<"$other_redirects"
+        for other_name in "${others[@]}"; do
+          if [[ "$name" == "$other_name" || "$name" == *".${other_name}" ]]; then
+            echo "'${name}' belongs to ${owner} of this server (${other_name} is one of its redirect domains)."
+            return 0
+          fi
+        done
+      fi
+    done
+  done < <(sites_names)
+}
+
+# This server's challenge domain, or nothing. A name whose DNS is not in a zone the
+# Cloudflare token sees is validated there: its owner creates, once, the record
+#   _acme-challenge.<name>  CNAME  _acme-challenge.<challenge domain>
+# and from then on acme.sh answers every issue and renewal in the challenge domain's
+# zone, which the token does see. An install that was given --challenge carries the name
+# in CHALLENGE_DOMAIN until the certificate step writes it down.
+server_challenge_domain() {
+  if [[ -n "${CHALLENGE_DOMAIN:-}" ]]; then
+    echo "$CHALLENGE_DOMAIN"
+    return 0
+  fi
+  if [[ -f "$SERVER_ENV_FILE" ]]; then
+    sed -n 's/^T8K_CHALLENGE_DOMAIN=//p' "$SERVER_ENV_FILE" | head -1
+  fi
+}
+
+# Why a name cannot be this server's challenge domain, as one line, or nothing.
+challenge_domain_fault() {
+  if ! valid_hostname "$1"; then
+    echo "'$1' is not a hostname: lowercase letters, digits, '-' and '.' only."
+    return 0
+  fi
+  if [[ -z "$(cloudflare_zone_of "$1")" ]]; then
+    echo "The Cloudflare token in ${CLOUDFLARE_SECRETS_FILE} sees no zone that holds $1, so it could not answer a certificate challenge there."
+  fi
+}
+
+# Writes this server's challenge domain to SERVER_ENV_FILE, keeping any other line of
+# it. The folder and the file are readable by all: a site's Go server reads the file.
+set_server_challenge_domain() {
+  local dir
+  dir=$(dirname "$SERVER_ENV_FILE")
+  sudo mkdir -p "$dir"
+  sudo chmod 755 "$dir"
+  {
+    echo "# Written by TractStack (t8k-install.sh and t8k-domains.sh)."
+    if [[ -f "$SERVER_ENV_FILE" ]]; then
+      grep -v -e '^# Written by TractStack' -e '^T8K_CHALLENGE_DOMAIN=' "$SERVER_ENV_FILE" || true
+    fi
+    echo "T8K_CHALLENGE_DOMAIN=$1"
+  } | sudo tee "${SERVER_ENV_FILE}.tmp" >/dev/null
+  sudo chmod 644 "${SERVER_ENV_FILE}.tmp"
+  sudo mv -f "${SERVER_ENV_FILE}.tmp" "$SERVER_ENV_FILE"
+}
+
+# What _acme-challenge.<name> is a CNAME to, lower-case and without its final dot, or
+# nothing when it is none. A public resolver is asked, so that the answer is what Let's
+# Encrypt will see and not this server's cache. Status 3 when no resolver could be
+# reached, which is not the same as "no record".
+challenge_record_of() {
+  local resolver answer status
+  for resolver in 1.1.1.1 8.8.8.8; do
+    status=0
+    answer=$(dig +short +time=3 +tries=1 CNAME "_acme-challenge.$1" "@${resolver}" 2>/dev/null) || status=$?
+    if [[ $status -eq 0 && "$answer" != ";;"* ]]; then
+      answer=$(head -1 <<<"$answer")
+      answer="${answer%.}"
+      echo "${answer,,}"
+      return 0
+    fi
+  done
+  return 3
+}
+
+# How the certificate challenge of a name is answered, as one line:
+#   zone       the Cloudflare token sees the name's zone, and answers in it;
+#   alias      the name has its record, and the challenge domain answers for it;
+#   missing <why>   neither: no certificate can be had for the name as things are.
+name_challenge() {
+  local name="$1" challenge record status=0
+  if [[ -n "$(cloudflare_zone_of "$name")" ]]; then
+    echo "zone"
+    return 0
+  fi
+  challenge=$(server_challenge_domain)
+  if [[ -z "$challenge" ]]; then
+    echo "missing ${name} is in no zone the Cloudflare token of this server sees, and this server has no challenge domain to answer for it (t8k-domains.sh server --challenge-domain <domain>)."
+    return 0
+  fi
+  record=$(challenge_record_of "$name") || status=$?
+  if [[ $status -ne 0 ]]; then
+    echo "missing No public DNS resolver could be reached to read _acme-challenge.${name}."
+    return 0
+  fi
+  if [[ "$record" == "_acme-challenge.${challenge}" ]]; then
+    echo "alias"
+  elif [[ -z "$record" ]]; then
+    echo "missing ${name} needs one DNS record, created once and left in place:  _acme-challenge.${name}  CNAME  _acme-challenge.${challenge}  (at Cloudflare: \"DNS only\")"
+  else
+    echo "missing _acme-challenge.${name} is a CNAME to ${record}; it has to be a CNAME to _acme-challenge.${challenge}"
+  fi
+}
+
+# The names to ask Let's Encrypt for, one per line, for a site's domain and its redirect
+# domains: each name and its wildcard. Let's Encrypt refuses an order that holds both a
+# wildcard and a name that wildcard covers ("redundant with a wildcard domain in the
+# same request"), so a name whose parent is also in the list is left out: the parent's
+# wildcard answers for it, and nothing is lost. The first line is the certificate's
+# name: the domain, or, when the domain was left out, the nearest name above it.
+# Usage: certificate_order <domain> [<redirect domain>...]
+certificate_order() {
+  local name parent cert_name="$1"
+  local -A listed=()
+  for name in "$@"; do
+    listed[$name]=1
+  done
+  while true; do
+    parent="${cert_name#*.}"
+    if [[ "$parent" == "$cert_name" || -z "${listed[$parent]:-}" ]]; then
+      break
+    fi
+    cert_name="$parent"
+  done
+  echo "$cert_name"
+  for name in "$@"; do
+    parent="${name#*.}"
+    if [[ "$name" == "$cert_name" ]] || [[ "$parent" != "$name" && -n "${listed[$parent]:-}" ]]; then
+      continue
+    fi
+    echo "$name"
+  done
+  for name in "$@"; do
+    echo "*.${name}"
+  done
+}
+
+# The certificate's name for this install: what acme.sh and root's store call it.
+certificate_name() {
+  certificate_order "$DOMAIN" "${REDIRECT_DOMAINS[@]}" | sed -n 1p
+}
+
+# True when root's store already holds a certificate with every name this install asks
+# for.
+certificate_is_held() {
+  local cert_name names
+  cert_name=$(certificate_name)
+  mapfile -t names < <(certificate_order "$DOMAIN" "${REDIRECT_DOMAINS[@]}")
+  sudo test -f "${CERT_STORE}/${cert_name}/fullchain.pem" && sudo test -f "${CERT_STORE}/${cert_name}/privkey.pem" &&
+    certificate_holds "${CERT_STORE}/${cert_name}/fullchain.pem" "${names[@]}"
+}
+
+# The names a certificate file holds, one per line. Root's store is closed to others.
+certificate_sans() {
+  sudo openssl x509 -in "$1" -noout -ext subjectAltName 2>/dev/null | tr ',' '\n' |
+    sed -n 's/^[[:space:]]*DNS:\([^[:space:]]*\)[[:space:]]*$/\1/p'
+}
+
+# True when the certificate file holds every name given: a plain name as itself or
+# through the wildcard one label above it, a wildcard as itself.
+# Usage: certificate_holds <file> <name>...
+certificate_holds() {
+  local file="$1" sans name
+  shift
+  sans=$(certificate_sans "$file") || return 1
+  for name in "$@"; do
+    if grep -qxF -- "$name" <<<"$sans"; then
+      continue
+    fi
+    if [[ "$name" != "*."* && "${name#*.}" != "$name" ]] && grep -qxF -- "*.${name#*.}" <<<"$sans"; then
+      continue
+    fi
+    return 1
+  done
+}
+
+# The Cloudflare zone that holds a name, or nothing: the zone the token in root's
+# Cloudflare file can see. It asks as acme.sh's dns_cf does when it orders (the name,
+# then the name without its first label, and so on), so this check and the order cannot
+# disagree. The token goes to curl in a configuration on standard input, never as an
+# argument, so it is in no process list.
+cloudflare_zone_of() {
+  sudo -H bash -s -- "$CLOUDFLARE_SECRETS_FILE" "$1" <<'CLOUDFLARE_ZONE_SH'
+set -euo pipefail
+secrets="$1"
+candidate="$2"
+token=$(grep -E "^[[:space:]]*dns_cloudflare_api_token[[:space:]]*=" "$secrets" | head -1 | cut -d= -f2- | xargs || true)
+account=$(grep -E "^[[:space:]]*dns_cloudflare_account_id[[:space:]]*=" "$secrets" | head -1 | cut -d= -f2- | xargs || true)
+if [[ -z "$token" ]]; then
+  exit 0
+fi
+while [[ "$candidate" == *.* ]]; do
+  query="name=${candidate}"
+  if [[ -n "$account" ]]; then
+    query+="&account.id=${account}"
+  fi
+  answer=$(printf 'header = "Authorization: Bearer %s"\n' "$token" |
+    curl -s -K - --connect-timeout 5 --max-time 15 "https://api.cloudflare.com/client/v4/zones?${query}" || true)
+  if printf '%s' "$answer" | python3 -c '
+import json, sys
+try:
+    data = json.load(sys.stdin)
+except ValueError:
+    sys.exit(1)
+if not isinstance(data, dict) or not data.get("success"):
+    sys.exit(1)
+zones = data.get("result") or []
+named = any(isinstance(z, dict) and z.get("name") == sys.argv[1] for z in zones)
+one = (data.get("result_info") or {}).get("total_count") == 1
+sys.exit(0 if named or (one and zones) else 1)
+' "$candidate"; then
+    echo "$candidate"
+    exit 0
+  fi
+  candidate="${candidate#*.}"
+done
+CLOUDFLARE_ZONE_SH
+}
+
+# True when a name points at this server: it resolves, and every address it resolves to
+# is one the site's domain resolves to. When it does not, one line says what was found
+# and what was wanted. It asks for the name itself and nothing more: whether www or any
+# other subdomain of a redirect domain also points here is its owner's choice
+# (name_extras reports it). A name behind Cloudflare's proxy fails this, and that is the
+# rule while a name is added and before it is promoted.
+# Usage: name_points_here <name> <domain>
+name_points_here() {
+  local name="$1" domain="$2" wanted found line
+  if ! wanted=$(resolve_name "$domain") || [[ -z "$wanted" ]]; then
+    echo "${domain} does not resolve to an address, so there is nothing to compare ${name} with."
+    return 1
+  fi
+  wanted=$(awk '{print $2}' <<<"$wanted" | sort -u)
+  if ! found=$(resolve_name "$name") || [[ -z "$found" ]]; then
+    echo "${name} does not resolve to an address. It must point where ${domain} does: $(paste -sd' ' <<<"$wanted")."
+    return 1
+  fi
+  found=$(awk '{print $2}' <<<"$found" | sort -u)
+  while read -r line; do
+    if ! grep -qxF -- "$line" <<<"$wanted"; then
+      echo "${name} points at $(paste -sd' ' <<<"$found"), not where ${domain} does ($(paste -sd' ' <<<"$wanted")). If it is at Cloudflare, set it to \"DNS only\"."
+      return 1
+    fi
+  done <<<"$found"
+}
+
+# What else of a name points at this server, reported and not judged: two lines, "www
+# yes|no" and "wildcard yes|no" (the wildcard is asked through one made-up subdomain).
+# Usage: name_extras <name> <domain>
+name_extras() {
+  local name="$1" domain="$2" answer
+  answer=no
+  if name_points_here "www.${name}" "$domain" >/dev/null; then
+    answer=yes
+  fi
+  echo "www ${answer}"
+  answer=no
+  if name_points_here "t8k-probe-${RANDOM}${RANDOM}.${name}" "$domain" >/dev/null; then
+    answer=yes
+  fi
+  echo "wildcard ${answer}"
+}
+
+# Whether a redirect domain answers: asked for /t8k-check over https, it gives 301 to the
+# same path of the domain. Status 0 when it does; 1, with one line, when it answers
+# anything else; 2, with one line, when there was no connection at all (a server cannot
+# always reach its own public address, so the caller decides what that means). Further
+# arguments go to curl: --resolve asks this machine itself.
+# Usage: redirect_answers <name> <domain> [<curl argument>...]
+redirect_answers() {
+  local name="$1" domain="$2" answer status redirect=""
+  shift 2
+  answer=$(curl -s -o /dev/null -w '%{http_code} %{redirect_url}' --connect-timeout 5 --max-time 10 "$@" "https://${name}/t8k-check" || true)
+  status="${answer%% *}"
+  if [[ "$answer" == *" "* ]]; then
+    redirect="${answer#* }"
+  fi
+  if [[ -z "$status" || "$status" == "000" ]]; then
+    echo "${name} could not be reached over https."
+    return 2
+  fi
+  if [[ "$status" == "301" && "$redirect" == "https://${domain}/t8k-check" ]]; then
+    return 0
+  fi
+  echo "${name} answers HTTP ${status}${redirect:+ to ${redirect}}, not 301 to https://${domain}/t8k-check."
+  return 1
+}
+
 # Asks Let's Encrypt for the certificate through the Cloudflare DNS API, as root. The
 # token is read from the Cloudflare file inside the root shell; the account id is used
-# when the file has one. No --force: when acme.sh already holds a valid certificate for
-# these names it says so (status 2) and no new one is ordered.
+# when the file has one. The names are certificate_order's. No --force: when acme.sh
+# already holds a valid certificate for these names it says so (status 2) and no new one
+# is ordered; when the names have changed it orders.
+#
+# A name whose DNS is elsewhere is answered at the server's challenge domain
+# (name_challenge). acme.sh takes one alias for each -d, by position, and "no" for a
+# name that needs none; a wildcard is validated at its own name's record. When no name
+# needs an alias, none is passed, as for every site before there were aliases per name.
 issue_certificate() {
-  sudo -H bash -s -- "$ACME_HOME" "$CLOUDFLARE_SECRETS_FILE" "$DOMAIN" "$CHALLENGE_ALIAS" <<'ACME_ISSUE_SH'
+  local names aliases=() name base challenge any_alias=false
+  local -A words=()
+  mapfile -t names < <(certificate_order "$DOMAIN" "${REDIRECT_DOMAINS[@]}")
+  challenge=$(server_challenge_domain)
+  for name in "${names[@]}"; do
+    base="${name#\*.}"
+    if [[ -z "${words[$base]:-}" ]]; then
+      words[$base]=$(name_challenge "$base")
+    fi
+    case "${words[$base]%% *}" in
+    zone)
+      aliases+=(no)
+      ;;
+    alias)
+      aliases+=("$challenge")
+      any_alias=true
+      ;;
+    *)
+      echo "No certificate can be ordered: ${words[$base]#missing }" >&2
+      return 1
+      ;;
+    esac
+  done
+  if [[ "$any_alias" != true ]]; then
+    aliases=()
+  fi
+  sudo -H bash -s -- "$ACME_HOME" "$CLOUDFLARE_SECRETS_FILE" "${#names[@]}" "${names[@]}" "${aliases[@]}" <<'ACME_ISSUE_SH'
 set -euo pipefail
 acme_home="$1"
 secrets="$2"
-domain="$3"
-challenge="$4"
+count="$3"
+shift 3
 CF_Token=$(grep -E "^[[:space:]]*dns_cloudflare_api_token[[:space:]]*=" "$secrets" | head -1 | cut -d= -f2- | xargs || true)
 CF_Account_ID=$(grep -E "^[[:space:]]*dns_cloudflare_account_id[[:space:]]*=" "$secrets" | head -1 | cut -d= -f2- | xargs || true)
 export CF_Token
@@ -922,10 +1376,14 @@ else
 fi
 # acme.sh stops when it sees it was started through sudo from a terminal.
 unset SUDO_COMMAND SUDO_USER SUDO_UID SUDO_GID
-args=(--issue -d "$domain" -d "*.$domain" --dns dns_cf --server letsencrypt --dnssleep 30)
-if [[ -n "$challenge" ]]; then
-  args+=(--challenge-alias "$challenge")
-fi
+args=(--issue)
+for name in "${@:1:count}"; do
+  args+=(-d "$name")
+done
+args+=(--dns dns_cf --server letsencrypt --dnssleep 30)
+for alias in "${@:count+1}"; do
+  args+=(--challenge-alias "$alias")
+done
 exec "$acme_home/acme.sh" --home "$acme_home" "${args[@]}"
 ACME_ISSUE_SH
 }
@@ -933,13 +1391,17 @@ ACME_ISSUE_SH
 # Has acme.sh copy the key and certificate to CERT_STORE/<domain>/ and run CERT_HOOK, now
 # and after every renewal. --force here only copies the files again.
 install_certificate() {
-  sudo -H bash -s -- "$ACME_HOME" "$DOMAIN" "${CERT_STORE}/${DOMAIN}" "$CERT_HOOK" "$SITE_ID" <<'ACME_INSTALL_CERT_SH'
+  local cert_name
+  cert_name=$(certificate_name)
+  # TENANT_ID is set when the certificate is one tenant's (t8k-domains.sh): the hook
+  # then hands it to that tenant's folder in the site.
+  sudo -H bash -s -- "$ACME_HOME" "$cert_name" "${CERT_STORE}/${cert_name}" "$CERT_HOOK" "$SITE_ID" "${TENANT_ID:-}" <<'ACME_INSTALL_CERT_SH'
 set -euo pipefail
 unset SUDO_COMMAND SUDO_USER SUDO_UID SUDO_GID
 exec "$1/acme.sh" --home "$1" --install-cert --force -d "$2" -d "*.$2" \
   --key-file "$3/privkey.pem" \
   --fullchain-file "$3/fullchain.pem" \
-  --reloadcmd "$4 $2 $5"
+  --reloadcmd "$4 $2 $5${6:+ $6}"
 ACME_INSTALL_CERT_SH
 }
 
@@ -947,25 +1409,37 @@ ACME_INSTALL_CERT_SH
 # preflight has already made sure of a usable Cloudflare file or an installed certificate.
 setup_ssl_certificates() {
   local live_dir="/home/t8k/sites/${SITE_ID}/certs"
-  local store_dir="${CERT_STORE}/${DOMAIN}"
+  local cert_name names
+  cert_name=$(certificate_name)
+  mapfile -t names < <(certificate_order "$DOMAIN" "${REDIRECT_DOMAINS[@]}")
+  # Root's store names the certificate's folder by the certificate's name: the domain,
+  # unless a redirect domain is the domain's parent (certificate_order).
+  local store_dir="${CERT_STORE}/${cert_name}"
 
   install_acme_sh
   write_cert_hook
+
+  # --challenge names this server's challenge domain. The preflight has checked it and
+  # written nothing; it is written down here, before the order that may rely on it.
+  if [[ -n "$CHALLENGE_DOMAIN" && "$(CHALLENGE_DOMAIN="" server_challenge_domain)" != "$CHALLENGE_DOMAIN" ]]; then
+    set_server_challenge_domain "$CHALLENGE_DOMAIN"
+    echo -e "${GREEN}✅ This server's challenge domain is ${CHALLENGE_DOMAIN} (${SERVER_ENV_FILE}).${RESET}"
+  fi
 
   if command -v systemctl &>/dev/null; then
     sudo systemctl start nginx 2>/dev/null || true
   fi
 
-  # A certificate root already holds for the domain is not ordered again.
-  if sudo test -f "${store_dir}/fullchain.pem" && sudo test -f "${store_dir}/privkey.pem"; then
-    echo -e "${GREEN}✅ A certificate for ${DOMAIN} is already in ${store_dir}.${RESET}"
+  # A certificate root already holds is not ordered again, when it has every name wanted.
+  if certificate_is_held; then
+    echo -e "${GREEN}✅ A certificate for ${names[*]} is already in ${store_dir}.${RESET}"
   else
     if ! cloudflare_secrets_usable; then
       echo -e "${RED}❌ ${CLOUDFLARE_SECRETS_FILE} holds no Cloudflare API token, so no certificate can be issued for ${DOMAIN}.${RESET}"
       exit 1
     fi
 
-    echo -e "${BLUE}Issuing the certificate for ${DOMAIN} and *.${DOMAIN}...${RESET}"
+    echo -e "${BLUE}Issuing the certificate for ${names[*]}...${RESET}"
     local acme_log status=0
     acme_log=$(mktemp)
     issue_certificate 2>&1 | tee "$acme_log" || status=${PIPESTATUS[0]}
@@ -994,19 +1468,11 @@ setup_ssl_certificates() {
   echo -e "${GREEN}✅ Certificate for ${DOMAIN} installed; acme.sh renews it.${RESET}"
 }
 
-configure_nginx() {
-  echo -e "${BLUE}Configuring nginx...${RESET}"
-
-  if ! systemctl is-active --quiet nginx &>/dev/null; then
-    sudo systemctl start nginx
-    sudo systemctl enable nginx
-  fi
-
-  local config_name="t8k-${SITE_ID}"
-
-  sudo mkdir -p /etc/nginx/sites-available /etc/nginx/sites-enabled
-  local config_file="/etc/nginx/sites-available/${config_name}.conf"
-
+# Prints the nginx file of one site, from SITE_ID, DOMAIN, ALLOCATED_ASTRO_PORT and
+# INSTALL_TYPE, and does nothing else: no sudo, no file, no nginx. The installer writes
+# it at install; t8k-domains.sh takes this function by name and writes the file again
+# whole whenever it has to, so no site's file is ever edited by hand.
+nginx_site_file() {
   # Uploaded SVG (and HTML in /custom/) is served with CSP sandbox, so it cannot run
   # script on the site origin. nginx refuses a variable defined by two map blocks, and
   # one host carries several sites, so the name is per site; nginx variable names
@@ -1045,9 +1511,8 @@ EOF
     custom_location="${tenant_select}"$'\n'"        alias ${data_dir}/config/\$tenant_dir/custom/;"
   fi
 
-  local nginx_config
-  nginx_config=$(
-    cat <<EOF
+  cat <<EOF
+# Written by TractStack (t8k-install.sh and t8k-domains.sh). It is written again whole: do not edit it.
 ${csp_map}
 
 server {
@@ -1105,14 +1570,232 @@ ${custom_location}
     }
 }
 EOF
-  )
+}
+
+# Prints the nginx file of a site's redirect domains, t8k-<site>-redirects.conf, from
+# SITE_ID, DOMAIN, INSTALL_TYPE and REDIRECT_DOMAINS, and does nothing else. It prints
+# nothing when the site has no redirect domain. A redirect domain and everything under it
+# only send the visitor to the domain, with the path kept. On a multi-tenant site a
+# tenant lives at <tenant>.<domain>, so there a subdomain of a redirect domain goes to
+# the same subdomain of the domain; only the bare name and www go to the domain itself.
+nginx_redirects_file() {
+  if [[ ${#REDIRECT_DOMAINS[@]} -eq 0 ]]; then
+    return 0
+  fi
+  local certs="/home/t8k/sites/${SITE_ID}/certs" name names=""
+  echo "# Written by TractStack (t8k-install.sh and t8k-domains.sh). It is written again whole: do not edit it."
+  for name in "${REDIRECT_DOMAINS[@]}"; do
+    if [[ "${INSTALL_TYPE}" == "multi" ]]; then
+      names+="${name} www.${name} "
+    else
+      names+="${name} *.${name} "
+    fi
+  done
+  names="${names% }"
+  cat <<EOF
+server {
+    listen 80;
+    server_name ${names};
+    return 301 https://${DOMAIN}\$request_uri;
+}
+
+server {
+    listen 443 ssl;
+    http2 on;
+    server_name ${names};
+    ssl_certificate ${certs}/fullchain.pem;
+    ssl_certificate_key ${certs}/privkey.pem;
+    return 301 https://${DOMAIN}\$request_uri;
+}
+EOF
+  if [[ "${INSTALL_TYPE}" != "multi" ]]; then
+    return 0
+  fi
+  for name in "${REDIRECT_DOMAINS[@]}"; do
+    cat <<EOF
+
+server {
+    listen 80;
+    server_name ~^([^.]+)\\.${name//./\\.}\$;
+    return 301 https://\$1.${DOMAIN}\$request_uri;
+}
+
+server {
+    listen 443 ssl;
+    http2 on;
+    server_name ~^([^.]+)\\.${name//./\\.}\$;
+    ssl_certificate ${certs}/fullchain.pem;
+    ssl_certificate_key ${certs}/privkey.pem;
+    return 301 https://\$1.${DOMAIN}\$request_uri;
+}
+EOF
+  done
+}
+
+# Prints the nginx file of one tenant of a multi-tenant site, t8k-<site>-tenant-<tenant>.conf,
+# from SITE_ID, DOMAIN (the install's), ALLOCATED_ASTRO_PORT, TENANT_ID, TENANT_DOMAIN and
+# TENANT_REDIRECT_DOMAINS, and does nothing else. It prints nothing for a tenant with no
+# names of its own: one at <tenant>.<DOMAIN> with no redirect domains, which the site's
+# own file answers.
+#
+#   - The tenant's domain, when it is its own: the site's main block with this tenant's
+#     folders and this tenant's certificate, and a redirect of www.
+#   - Each redirect domain and everything under it: a redirect to the tenant's domain.
+#   - <tenant>.<DOMAIN> as a redirect domain (the tenant has moved to a domain of its
+#     own): a block for that exact name, which nginx prefers to the site's wildcard,
+#     with the site's certificate.
+nginx_tenant_file() {
+  local first="${TENANT_ID}.${DOMAIN}"
+  local certs="/home/t8k/sites/${SITE_ID}/certs"
+  local tenant_certs="${certs}/tenants/${TENANT_ID}"
+  local data_dir="/home/t8k/sites/${SITE_ID}/t8k-go-server"
+  local csp_var="t8k_${SITE_ID//-/_}_upload_csp"
+  local name names="" first_redirects=false
+  for name in "${TENANT_REDIRECT_DOMAINS[@]}"; do
+    if [[ "$name" == "$first" ]]; then
+      first_redirects=true
+    else
+      names+="${name} *.${name} "
+    fi
+  done
+  names="${names% }"
+  if [[ "$TENANT_DOMAIN" == "$first" && -z "$names" ]]; then
+    return 0
+  fi
+
+  echo "# Written by TractStack (t8k-domains.sh). It is written again whole: do not edit it."
+  if [[ "$TENANT_DOMAIN" != "$first" ]]; then
+    cat <<EOF
+
+server {
+    listen 80;
+    server_name www.${TENANT_DOMAIN};
+    return 301 https://${TENANT_DOMAIN}\$request_uri;
+}
+
+server {
+    listen 443 ssl;
+    http2 on;
+    server_name www.${TENANT_DOMAIN};
+    ssl_certificate ${tenant_certs}/fullchain.pem;
+    ssl_certificate_key ${tenant_certs}/privkey.pem;
+    return 301 https://${TENANT_DOMAIN}\$request_uri;
+}
+
+server {
+    listen 80;
+    server_name ${TENANT_DOMAIN};
+    return 301 https://\$host\$request_uri;
+}
+
+server {
+    listen 443 ssl;
+    http2 on;
+    server_name ${TENANT_DOMAIN};
+    ssl_certificate ${tenant_certs}/fullchain.pem;
+    ssl_certificate_key ${tenant_certs}/privkey.pem;
+
+    location / {
+        proxy_pass http://127.0.0.1:${ALLOCATED_ASTRO_PORT};
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+        client_max_body_size 10m;
+    }
+
+    location /media/ {
+        alias ${data_dir}/config/${TENANT_ID}/media/;
+        expires 30d;
+        add_header Cache-Control "public, immutable";
+        add_header X-Content-Type-Options nosniff always;
+        add_header Content-Security-Policy \$${csp_var} always;
+    }
+
+    location /custom/ {
+        alias ${data_dir}/config/${TENANT_ID}/custom/;
+        etag on;
+        include mime.types;
+        add_header Cache-Control "no-cache";
+        add_header X-Content-Type-Options nosniff always;
+        add_header Content-Security-Policy \$${csp_var} always;
+    }
+}
+EOF
+  fi
+  if [[ -n "$names" ]]; then
+    cat <<EOF
+
+server {
+    listen 80;
+    server_name ${names};
+    return 301 https://${TENANT_DOMAIN}\$request_uri;
+}
+
+server {
+    listen 443 ssl;
+    http2 on;
+    server_name ${names};
+    ssl_certificate ${tenant_certs}/fullchain.pem;
+    ssl_certificate_key ${tenant_certs}/privkey.pem;
+    return 301 https://${TENANT_DOMAIN}\$request_uri;
+}
+EOF
+  fi
+  if [[ "$first_redirects" == true ]]; then
+    cat <<EOF
+
+server {
+    listen 80;
+    server_name ${first};
+    return 301 https://${TENANT_DOMAIN}\$request_uri;
+}
+
+server {
+    listen 443 ssl;
+    http2 on;
+    server_name ${first};
+    ssl_certificate ${certs}/fullchain.pem;
+    ssl_certificate_key ${certs}/privkey.pem;
+    return 301 https://${TENANT_DOMAIN}\$request_uri;
+}
+EOF
+  fi
+}
+
+configure_nginx() {
+  echo -e "${BLUE}Configuring nginx...${RESET}"
+
+  if ! systemctl is-active --quiet nginx &>/dev/null; then
+    sudo systemctl start nginx
+    sudo systemctl enable nginx
+  fi
+
+  local config_name="t8k-${SITE_ID}"
+
+  sudo mkdir -p /etc/nginx/sites-available /etc/nginx/sites-enabled
+  local config_file="/etc/nginx/sites-available/${config_name}.conf"
+
+  local nginx_config
+  nginx_config=$(nginx_site_file)
 
   echo "$nginx_config" | sudo tee "$config_file" >/dev/null
   echo -e "${BLUE}Creating nginx site configuration: ${config_name}.conf${RESET}"
   sudo ln -sf "$config_file" "/etc/nginx/sites-enabled/${config_name}.conf"
+
+  # The redirect domains have a file of their own, so that a change of them never
+  # touches the site's.
+  local redirects_name="${config_name}-redirects"
+  local redirects_file="/etc/nginx/sites-available/${redirects_name}.conf"
+  if [[ ${#REDIRECT_DOMAINS[@]} -gt 0 ]]; then
+    nginx_redirects_file | sudo tee "$redirects_file" >/dev/null
+    echo -e "${BLUE}Creating nginx redirects configuration: ${redirects_name}.conf${RESET}"
+    sudo ln -sf "$redirects_file" "/etc/nginx/sites-enabled/${redirects_name}.conf"
+  fi
+
   if ! sudo nginx -t; then
     echo -e "${RED}⛌ nginx configuration test failed${RESET}"
-    sudo rm -f "/etc/nginx/sites-enabled/${config_name}.conf"
+    sudo rm -f "/etc/nginx/sites-enabled/${config_name}.conf" "/etc/nginx/sites-enabled/${redirects_name}.conf"
     exit 1
   fi
   sudo systemctl reload nginx
@@ -1202,6 +1885,11 @@ EOF
 # The build unit: one run of t8k-site-build.sh for one site. It sees the site's frontend
 # folder and package store, read and write, and the Go templates, read-only. What to
 # build comes from the request file the concierge writes in the site's folder.
+# It also sees, read-only, one file beside the frontend folder when it is there:
+# astro-tractstack.tgz, a packed package. A site whose package.json points at it
+# ("file:../astro-tractstack.tgz") is built from it, which is how unreleased frontend
+# work is tried on any server, a site that is already installed included. The "-" makes
+# the line nothing where there is no such file, which is every site on a release.
 # CI=true: there is no terminal, and without it pnpm stops with a question it cannot ask
 # when it has to make node_modules again (after the package store moved, for one).
 build_unit() {
@@ -1222,12 +1910,7 @@ TimeoutStartSec=3600
 $(site_box)
 BindPaths=/home/t8k/sites/%i/src/my-tractstack /home/t8k/sites/%i/src/pnpm-store
 BindReadOnlyPaths=/home/t8k/sites/%i/src/tractstack-go/internal/presentation/templates
-EOF
-  # Testing phase: the packed package the site's package.json points at.
-  if [[ -n "$FRONTEND_PACKAGE_FILE" ]]; then
-    echo "BindReadOnlyPaths=-/home/t8k/sites/%i/src/astro-tractstack.tgz"
-  fi
-  cat <<EOF
+BindReadOnlyPaths=-/home/t8k/sites/%i/src/astro-tractstack.tgz
 MemoryMax=4G
 MemorySwapMax=0
 TasksMax=256
@@ -1251,10 +1934,20 @@ configure_systemd_services() {
   astro_unit | sudo tee /etc/systemd/system/tractstack-astro@.service >/dev/null
   build_unit | sudo tee /etc/systemd/system/tractstack-build@.service >/dev/null
 
+  # The redirect domains, comma-separated (the line is there, empty, when there are
+  # none), and the certificate's name, which is the domain unless certificate_order left
+  # the domain out. t8k-domains.sh and the uninstaller read both.
+  local redirect_list
+  redirect_list=$(
+    IFS=,
+    echo "${REDIRECT_DOMAINS[*]}"
+  )
   sudo -u t8k tee "/home/t8k/sites/${SITE_ID}/site.env" >/dev/null <<EOF
 # Written by the TractStack installer. tractstack-astro@${SITE_ID}.service loads it.
 PORT=${ALLOCATED_ASTRO_PORT}
 T8K_DOMAIN=${DOMAIN}
+T8K_REDIRECT_DOMAINS=${redirect_list}
+T8K_CERT_NAME=$(certificate_name)
 EOF
 
   setup_build_watcher
@@ -1431,6 +2124,10 @@ production_install() {
   echo -e "\n${GREEN}🎉 TractStack production installation complete!${RESET}\n"
   echo -e "${WHITE}Your site is available at:${RESET}"
   echo -e "   ${BLUE}https://${DOMAIN}${RESET} (Production domain)"
+  local redirect_name
+  for redirect_name in "${REDIRECT_DOMAINS[@]}"; do
+    echo -e "   ${BLUE}https://${redirect_name}${RESET} (redirects to the production domain)"
+  done
   echo -e "   ${BLUE}https://${DOMAIN}:${ALLOCATED_GO_PORT}${RESET} (Go backend API)"
   echo -e "   ${BLUE}http://localhost:${ALLOCATED_ASTRO_PORT}${RESET} (Direct Astro access, on this host only)"
   echo -e "${WHITE}Ports that must stay open to visitors:${RESET} 80, 443 and ${ALLOCATED_GO_PORT} (browsers call the Go backend on it)."
@@ -1524,6 +2221,25 @@ check_site_answers() {
     failed=true
     echo "If the site sends visitors to /maint, its frontend cannot reach the Go backend: see PUBLIC_GO_BACKEND in /home/t8k/sites/${SITE_ID}/src/my-tractstack/.env."
   fi
+
+  # Each redirect domain, asked on this machine, sends the visitor to the domain.
+  local name fault try
+  for name in "${REDIRECT_DOMAINS[@]}"; do
+    fault=""
+    for ((try = 1; try <= 3; try++)); do
+      if fault=$(redirect_answers "$name" "$DOMAIN" --resolve "${name}:443:127.0.0.1"); then
+        fault=""
+        break
+      fi
+      sleep 2
+    done
+    if [[ -z "$fault" ]]; then
+      echo -e "${GREEN}✅ ${name} redirects to https://${DOMAIN}.${RESET}"
+    else
+      echo -e "${RED}❌ ${fault}${RESET}"
+      failed=true
+    fi
+  done
 
   if [[ "$failed" == true ]]; then
     echo -e "${RED}❌ The install finished its steps, but the site does not answer.${RESET}"
@@ -1656,6 +2372,9 @@ preflight_tools() {
   if ! command -v crontab &>/dev/null; then
     preflight_fail "crontab is not installed: acme.sh, which gets and renews the certificate, needs cron" "cron"
   fi
+  if ! command -v dig &>/dev/null; then
+    preflight_fail "dig is not installed: it reads the DNS record of a name whose certificate is answered at this server's challenge domain" "bind9-dnsutils"
+  fi
   if ! command -v python3 &>/dev/null; then
     preflight_fail "python3 is not installed" "python3"
   elif ! python3 -c "import bs4" &>/dev/null; then
@@ -1715,13 +2434,48 @@ cloudflare_secrets_usable() {
 # The install can get a certificate: root's store already holds one for the domain, or
 # the Cloudflare file is usable.
 preflight_certificate() {
-  if sudo test -f "${CERT_STORE}/${DOMAIN}/fullchain.pem" && sudo test -f "${CERT_STORE}/${DOMAIN}/privkey.pem"; then
+  if certificate_is_held; then
     return 0
   fi
   if cloudflare_secrets_usable; then
     return 0
   fi
   preflight_fail "No certificate is held for ${DOMAIN} and ${CLOUDFLARE_SECRETS_FILE} holds no Cloudflare API token. Create that file with this line:"$'\n'"      dns_cloudflare_api_token = <your Cloudflare API token>"
+}
+
+# The names of the install can be had: the redirect domains break no rule, and when a
+# certificate has to be ordered, the challenge of each name can be answered and each
+# redirect domain points at this server. A standby's names point at the live server, so
+# there the last is not asked.
+preflight_names() {
+  local kind=single fault name
+  if [[ "${INSTALL_TYPE}" == "multi" ]]; then
+    kind=multi
+  fi
+  fault=$(redirect_names_fault "$SITE_ID" "$DOMAIN" "$kind" "${REDIRECT_DOMAINS[@]}")
+  if [[ -n "$fault" ]]; then
+    preflight_fail "--redirect-domain: ${fault}"
+    return 0
+  fi
+  if certificate_is_held || ! cloudflare_secrets_usable; then
+    return 0
+  fi
+  # The challenge of each name can be answered: in the name's own zone, or, for a name
+  # whose DNS is elsewhere, at this server's challenge domain through the name's record.
+  local word
+  for name in "$DOMAIN" "${REDIRECT_DOMAINS[@]}"; do
+    word=$(name_challenge "$name")
+    if [[ "$word" == missing* ]]; then
+      preflight_fail "No certificate can be issued for ${name}: ${word#missing }"
+    fi
+  done
+  if [[ "$STANDBY" != true ]]; then
+    for name in "${REDIRECT_DOMAINS[@]}"; do
+      if ! fault=$(name_points_here "$name" "$DOMAIN"); then
+        preflight_fail "--redirect-domain ${name}: ${fault}"
+      fi
+    done
+  fi
 }
 
 # The addresses a name resolves to, one per line as "v4 <address>", "v6 <address>" or
@@ -1910,7 +2664,7 @@ prepare_failed() {
 # --non-interactive it installs nothing. The preflight that follows is still the judge
 # of whether the server is ready. On any other system this does
 # nothing, and the preflight reports what is missing. A quick install is prepared the
-# same way, without openssl, cron and nginx; its own check of the tools follows.
+# same way, without openssl, cron, dig and nginx; its own check of the tools follows.
 prepare_debian_server() {
   local os_id="" os_version=""
   if [[ -f "$OS_RELEASE_FILE" ]]; then
@@ -1922,7 +2676,7 @@ prepare_debian_server() {
   fi
 
   # A quick install serves nothing to the outside and gets no certificate: it needs no
-  # openssl, cron or nginx.
+  # openssl, cron, dig or nginx.
   local quick=false
   if [[ "${INSTALL_TYPE:-}" == "quick" ]]; then
     quick=true
@@ -1957,6 +2711,7 @@ prepare_debian_server() {
   if [[ "$quick" == false ]]; then
     command -v openssl &>/dev/null || packages+=(openssl)
     command -v crontab &>/dev/null || packages+=(cron)
+    command -v dig &>/dev/null || packages+=(bind9-dnsutils)
   fi
   if ! command -v cc &>/dev/null && ! command -v gcc &>/dev/null; then
     packages+=(build-essential)
@@ -2067,15 +2822,32 @@ preflight_production() {
     preflight_fail "This is a testing build of the installer: it installs the frontend from ${FRONTEND_PACKAGE_FILE}, which is not there."
   fi
 
-  # The challenge domain is written unquoted into the acme.sh command line.
-  if [[ -n "$CHALLENGE_ALIAS" ]] && ! valid_hostname "$CHALLENGE_ALIAS"; then
-    preflight_fail "'${CHALLENGE_ALIAS}' (--challenge) is not a hostname: lowercase letters, digits, '-' and '.' only."
+  # --challenge names this server's challenge domain. It is checked here and written by
+  # the certificate step: the preflight changes nothing. A server has one; certificates
+  # rely on it for as long as they renew, so a second name is refused.
+  if [[ -n "$CHALLENGE_DOMAIN" ]]; then
+    local challenge_set challenge_fault=""
+    challenge_set=$(CHALLENGE_DOMAIN="" server_challenge_domain)
+    if [[ -n "$challenge_set" && "$challenge_set" != "$CHALLENGE_DOMAIN" ]]; then
+      preflight_fail "This server's challenge domain is ${challenge_set} (${SERVER_ENV_FILE}), and --challenge names ${CHALLENGE_DOMAIN}. Leave --challenge out; to change the server's, see: sudo ${SCRIPTS_DIR}/t8k-domains.sh server"
+      CHALLENGE_DOMAIN=""
+    elif ! valid_hostname "$CHALLENGE_DOMAIN"; then
+      preflight_fail "'${CHALLENGE_DOMAIN}' (--challenge) is not a hostname: lowercase letters, digits, '-' and '.' only."
+      CHALLENGE_DOMAIN=""
+    elif [[ -z "$challenge_set" ]] && cloudflare_secrets_usable; then
+      challenge_fault=$(challenge_domain_fault "$CHALLENGE_DOMAIN")
+      if [[ -n "$challenge_fault" ]]; then
+        preflight_fail "--challenge: ${challenge_fault}"
+        CHALLENGE_DOMAIN=""
+      fi
+    fi
   fi
 
   if ! valid_hostname "$DOMAIN"; then
     preflight_fail "'${DOMAIN}' is not a hostname: lowercase letters, digits, '-' and '.' only."
   else
     preflight_certificate
+    preflight_names
     if [[ "$STANDBY" == true ]]; then
       echo "Standby install: the check that ${DOMAIN} reaches this host is skipped."
     elif [[ "$PREFLIGHT_SITE_EXISTS" == true ]] || ! command -v python3 &>/dev/null || ! command -v curl &>/dev/null; then

@@ -322,6 +322,21 @@ remove_nginx_config() {
   log "Removing nginx configuration for site: $site"
   move_aside "$NGINX_DIR/sites-enabled/t8k-${site}.conf" "$run_dir/nginx/sites-enabled"
   move_aside "$NGINX_DIR/sites-available/t8k-${site}.conf" "$run_dir/nginx/sites-available"
+  # The file of the site's redirect domains, when it has any (t8k-domains.sh).
+  move_aside "$NGINX_DIR/sites-enabled/t8k-${site}-redirects.conf" "$run_dir/nginx/sites-enabled"
+  move_aside "$NGINX_DIR/sites-available/t8k-${site}-redirects.conf" "$run_dir/nginx/sites-available"
+  # The file of each tenant of the site that has names of its own (t8k-domains.sh).
+  local tenant_conf
+  for tenant_conf in "$NGINX_DIR"/sites-enabled/t8k-"${site}"-tenant-*.conf; do
+    [[ -e "$tenant_conf" || -L "$tenant_conf" ]] || continue
+    move_aside "$tenant_conf" "$run_dir/nginx/sites-enabled"
+  done
+  for tenant_conf in "$NGINX_DIR"/sites-available/t8k-"${site}"-tenant-*.conf; do
+    [[ -e "$tenant_conf" || -L "$tenant_conf" ]] || continue
+    move_aside "$tenant_conf" "$run_dir/nginx/sites-available"
+  done
+  # What a promote that stopped half-way kept for the site (t8k-domains.sh), when there is any.
+  move_aside "${T8K_DOMAINS_STATE:-/etc/t8k/domains}/${site}" "$run_dir/domains-state"
 
   if nginx -t 2>/dev/null; then
     systemctl reload nginx
@@ -347,22 +362,49 @@ site_domain() {
   echo "$domain"
 }
 
+# The name of a site's certificate in acme.sh and in root's store: T8K_CERT_NAME in its
+# site.env. It is the site's domain, unless a redirect domain is the domain's parent
+# (the installer's certificate_order). A site.env without the line is of a site installed
+# before the line existed: its certificate is named for its domain.
+site_cert_name() {
+  local site_env="$T8K_HOME/sites/$1/site.env"
+  local name=""
+  if [[ -f "$site_env" ]]; then
+    name=$(sed -n 's/^T8K_CERT_NAME=//p' "$site_env" | head -1)
+  fi
+  if [[ -z "$name" ]]; then
+    name=$(site_domain "$1")
+  fi
+  echo "$name"
+}
+
+# acme.sh, as root runs it. acme.sh stops, with "It seems that you are using sudo", when
+# it is started through sudo from a terminal by a user who is not root, and this script
+# is started through sudo: so sudo's variables are cleared, as the installer clears them.
+acme() {
+  env -u SUDO_COMMAND -u SUDO_USER -u SUDO_UID -u SUDO_GID "$ACME_HOME/acme.sh" --home "$ACME_HOME" "$@"
+}
+
 # End a removed site's certificate: take its domain off acme.sh's renewal list, so it
 # is not renewed for a site that is gone, and move root's copy aside. The site's own copy
 # is in its folder and moves with it. Called before the site's folder is moved. Restoring the site means issuing a certificate again.
 remove_site_certificate() {
   local site="$1"
   local run_dir="$2"
-  local domain
+  local domain cert_name
   domain=$(site_domain "$site")
+  # The certificate is ended by its own name, which is the domain for most sites.
+  cert_name=$(site_cert_name "$site")
 
-  if [[ ! "$domain" =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$ ]]; then
+  if [[ ! "$domain" =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$ ]] || [[ ! "$cert_name" =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$ ]]; then
     log "No domain found for site $site; its certificate, if any, is left as it is"
     return 0
   fi
+  move_aside "$T8K_HOME/etc/letsencrypt/live/$domain" "$run_dir/certificate/live"
+  domain="$cert_name"
 
   if [[ -x "$ACME_HOME/acme.sh" ]]; then
-    if "$ACME_HOME/acme.sh" --home "$ACME_HOME" --remove -d "$domain"; then
+    if acme --remove -d "$domain"; then
       log "Took $domain off acme.sh's renewal list"
     else
       log_error "acme.sh could not take $domain off its renewal list"
@@ -370,13 +412,33 @@ remove_site_certificate() {
   else
     log "No acme.sh at $ACME_HOME; $domain is on no renewal list of root's"
   fi
-  move_aside "$T8K_HOME/etc/letsencrypt/live/$domain" "$run_dir/certificate/live"
   move_aside "$CERT_STORE/$domain" "$run_dir/certificate/store"
   # acme.sh keeps the domain's key in its own folder after --remove, and refuses to order
   # a certificate for the domain again while the key is there: a later install of the
   # same domain would stop at its certificate.
   move_aside "$ACME_HOME/${domain}_ecc" "$run_dir/certificate/acme"
   move_aside "$ACME_HOME/$domain" "$run_dir/certificate/acme"
+
+  # A tenant of a multi-tenant site that has names of its own has a certificate of its
+  # own (t8k-domains.sh), named in the tenant's record. Each is ended as the site's is.
+  local record tenant_cert
+  for record in "$T8K_HOME/sites/$site/tenant-domains"/*.env; do
+    [[ -f "$record" ]] || continue
+    tenant_cert=$(sed -n 's/^T8K_CERT_NAME=//p' "$record" | head -1)
+    if [[ ! "$tenant_cert" =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$ ]]; then
+      continue
+    fi
+    if [[ -x "$ACME_HOME/acme.sh" ]]; then
+      if acme --remove -d "$tenant_cert"; then
+        log "Took $tenant_cert (tenant $(basename "$record" .env)) off acme.sh's renewal list"
+      else
+        log_error "acme.sh could not take $tenant_cert off its renewal list"
+      fi
+    fi
+    move_aside "$CERT_STORE/$tenant_cert" "$run_dir/certificate/store"
+    move_aside "$ACME_HOME/${tenant_cert}_ecc" "$run_dir/certificate/acme"
+    move_aside "$ACME_HOME/$tenant_cert" "$run_dir/certificate/acme"
+  done
 }
 
 # Take one site out of service and move its files to REMOVED_DIR/<site>-<time>/.
@@ -466,7 +528,7 @@ offer_root_cleanup() {
   if [[ -d "$ACME_HOME" ]]; then
     if ask_yes "Remove root's acme.sh (${ACME_HOME}: its cron job, its certificates and its saved Cloudflare token)?"; then
       if [[ -x "$ACME_HOME/acme.sh" ]]; then
-        "$ACME_HOME/acme.sh" --home "$ACME_HOME" --uninstall || log_error "acme.sh --uninstall failed"
+        acme --uninstall || log_error "acme.sh --uninstall failed"
       fi
       # Deleted, not moved aside: the folder holds the Cloudflare token.
       rm -rf -- "$ACME_HOME"

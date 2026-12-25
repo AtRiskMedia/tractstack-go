@@ -18,7 +18,9 @@ INSTALL_TYPE="${INSTALL_TYPE:-prod}"
 DOMAIN="${DOMAIN-example.com}"
 SITE_ID="${SITE_ID:-default}"
 STANDBY="${STANDBY:-false}"
-CHALLENGE_ALIAS="${CHALLENGE_ALIAS:-}"
+CHALLENGE_DOMAIN="${CHALLENGE_DOMAIN:-}"
+SERVER_ENV_FILE="${SERVER_ENV:-/no/such/server.env}"
+read -ra REDIRECT_DOMAINS <<<"${REDIRECTS:-}"
 PACKAGE_MANAGER=apt
 OS=debian
 ALLOCATED_GO_PORT=""
@@ -130,7 +132,32 @@ var preflightFunctions = []string{
 	"preflight_tools", "preflight_existing_site", "cloudflare_secrets_usable",
 	"preflight_certificate", "resolve_name", "probe_listener", "probe_name",
 	"preflight_probe", "preflight_production", "check_service_user_tools",
+	"certificate_order", "certificate_name", "certificate_is_held", "certificate_holds",
+	"redirect_names_fault", "name_points_here", "preflight_names",
+	"server_challenge_domain", "challenge_domain_fault", "name_challenge",
 }
+
+// preflightOverrides stand in for the three things of the names check that ask root or
+// Cloudflare: the names a held certificate has ($SANS, one per line), the other sites of
+// the server ($SITES_NAMES, in sites_names' lines), and the zone the token sees for a
+// name (every name has one, but those in $NO_ZONE).
+const preflightOverrides = `certificate_sans() { if [[ -n "${SANS:-}" ]]; then cat "$SANS"; fi; }
+sites_names() { if [[ -n "${SITES_NAMES:-}" ]]; then cat "$SITES_NAMES"; fi; }
+cloudflare_zone_of() {
+  echo "zone $1" >>"$CALLS"
+  if [[ " ${NO_ZONE:-} " != *" $1 "* ]]; then echo "$1"; fi
+}
+# What _acme-challenge.<name> is a CNAME to: $RECORDS holds "<name>=<target>" words; with
+# $NO_RESOLVER no public resolver answers.
+challenge_record_of() {
+  echo "record $1" >>"$CALLS"
+  if [[ -n "${NO_RESOLVER:-}" ]]; then return 3; fi
+  local word
+  for word in ${RECORDS:-}; do
+    if [[ "${word%%=*}" == "$1" ]]; then echo "${word#*=}"; fi
+  done
+}
+`
 
 // probeToken is the string the stand-in listener serves.
 const probeToken = "0123456789abcdef0123456789abcdef"
@@ -196,7 +223,7 @@ func (h *preflightHost) run(function string) (string, int, string) {
 		installerAssignment(h.t, "REQUIRED_GO_VERSION") + "\n" +
 		installerAssignment(h.t, "REQUIRED_NODE_VERSION") + "\n" +
 		installerAssignment(h.t, "REQUIRED_SYSTEMD_VERSION") + "\n" +
-		installerFunctions(h.t, preflightFunctions...) +
+		installerFunctions(h.t, preflightFunctions...) + preflightOverrides +
 		function + "\necho \"RETURNED go=${ALLOCATED_GO_PORT} astro=${ALLOCATED_ASTRO_PORT}\"\n"
 	h.write("calls", "", 0o644)
 	var env []string
@@ -345,6 +372,7 @@ func TestPreflightMissingToolsOneByOne(t *testing.T) {
 		"openssl": "openssl is not installed",
 		"python3": "python3 is not installed",
 		"crontab": "crontab is not installed",
+		"dig":     "dig is not installed",
 		"git":     "Git is not installed",
 	} {
 		h := newPreflightHost(t)
@@ -462,6 +490,8 @@ func TestPreflightCertificate(t *testing.T) {
 		}
 		if c.installed {
 			h.env["EXISTING"] += " /etc/t8k/certs/example.com/fullchain.pem /etc/t8k/certs/example.com/privkey.pem"
+			h.write("sans", "example.com\n*.example.com\n", 0o644)
+			h.env["SANS"] = filepath.Join(h.dir, "sans")
 		}
 		out, code, _ := h.run("preflight_production")
 		if code != c.code {
@@ -882,12 +912,12 @@ func TestInstallerTempCopyDeletesItself(t *testing.T) {
 	}
 }
 
-// --challenge names a domain that is written into the acme.sh command line: it is a
-// hostname too, or the run stops in the preflight.
+// --challenge names this server's challenge domain, which is written into the acme.sh
+// command line: it is a hostname too, or the run stops in the preflight.
 func TestPreflightChallengeIsAHostname(t *testing.T) {
 	for _, alias := range []string{"x.com; id", "$(id)", "Alias.example.net", "a b", "x.com --force"} {
 		h := newPreflightHost(t)
-		h.env["CHALLENGE_ALIAS"] = alias
+		h.env["CHALLENGE_DOMAIN"] = alias
 		out, code, _ := h.run("preflight_production")
 		if code != 1 || !strings.Contains(out, "(--challenge) is not a hostname") || !strings.Contains(out, "(1 found)") {
 			t.Errorf("challenge %q: exit %d\n%s", alias, code, out)
@@ -895,10 +925,102 @@ func TestPreflightChallengeIsAHostname(t *testing.T) {
 	}
 	for _, alias := range []string{"", "alias.example.net"} {
 		h := newPreflightHost(t)
-		h.env["CHALLENGE_ALIAS"] = alias
+		h.env["CHALLENGE_DOMAIN"] = alias
 		if out, code, _ := h.run("preflight_production"); code != 0 {
 			t.Errorf("challenge %q: exit %d\n%s", alias, code, out)
 		}
+	}
+}
+
+// --challenge is checked in the preflight and written by nothing there: the token must
+// see its zone, and a server that already has another challenge domain keeps it.
+func TestPreflightChallengeDomain(t *testing.T) {
+	h := newPreflightHost(t)
+	h.env["CHALLENGE_DOMAIN"] = "alias.example.net"
+	h.env["NO_ZONE"] = "alias.example.net"
+	out, code, calls := h.run("preflight_production")
+	if code != 1 || !strings.Contains(out, "--challenge: The Cloudflare token in") || !strings.Contains(out, "sees no zone that holds alias.example.net") || !strings.Contains(out, "(1 found)") {
+		t.Errorf("a challenge domain in no zone of ours: exit %d\n%s", code, out)
+	}
+	wantNone(t, "calls", calls, "sudo tee", "sudo mv", "sudo mkdir")
+
+	// The same one already set: nothing to say. Another one: refused, naming both.
+	h = newPreflightHost(t)
+	h.write("server.env", "T8K_CHALLENGE_DOMAIN=tractstack.com\n", 0o644)
+	h.env["SERVER_ENV"] = filepath.Join(h.dir, "server.env")
+	h.env["CHALLENGE_DOMAIN"] = "tractstack.com"
+	if out, code, _ = h.run("preflight_production"); code != 0 {
+		t.Errorf("the challenge domain the server already has: exit %d\n%s", code, out)
+	}
+	h.env["CHALLENGE_DOMAIN"] = "other.example.net"
+	out, code, _ = h.run("preflight_production")
+	if code != 1 || !strings.Contains(out, "This server's challenge domain is tractstack.com") || !strings.Contains(out, "--challenge names other.example.net") || !strings.Contains(out, "(1 found)") {
+		t.Errorf("a second challenge domain: exit %d\n%s", code, out)
+	}
+}
+
+// A name whose DNS is not in a zone the token sees needs its one record, and is refused
+// in the preflight, with the record, until it has it.
+func TestPreflightNamesElsewhere(t *testing.T) {
+	elsewhere := func() *preflightHost {
+		h := newPreflightHost(t)
+		h.write("server.env", "T8K_CHALLENGE_DOMAIN=tractstack.com\n", 0o644)
+		h.env["SERVER_ENV"] = filepath.Join(h.dir, "server.env")
+		h.env["REDIRECTS"] = "customer.org"
+		h.env["NO_ZONE"] = "customer.org"
+		h.resolve("customer.org", "v4 203.0.113.10\n")
+		return h
+	}
+
+	h := elsewhere()
+	out, code, calls := h.run("preflight_production")
+	if code != 1 || !strings.Contains(out, "(1 found)") {
+		t.Errorf("no record yet: exit %d\n%s", code, out)
+	}
+	wantAll(t, "output", out, "No certificate can be issued for customer.org: customer.org needs one DNS record, created once and left in place:  _acme-challenge.customer.org  CNAME  _acme-challenge.tractstack.com")
+	// A name in a zone of ours is not looked up.
+	wantAll(t, "calls", calls, "record customer.org\n")
+	wantNone(t, "calls", calls, "record example.com")
+
+	h = elsewhere()
+	h.env["RECORDS"] = "customer.org=_acme-challenge.tractstack.com"
+	if out, code, _ = h.run("preflight_production"); code != 0 {
+		t.Errorf("the record in place: exit %d\n%s", code, out)
+	}
+
+	h = elsewhere()
+	h.env["RECORDS"] = "customer.org=_acme-challenge.somewhere-else.net"
+	if out, code, _ = h.run("preflight_production"); code != 1 || !strings.Contains(out, "_acme-challenge.customer.org is a CNAME to _acme-challenge.somewhere-else.net; it has to be a CNAME to _acme-challenge.tractstack.com") {
+		t.Errorf("a record that points elsewhere: exit %d\n%s", code, out)
+	}
+
+	h = elsewhere()
+	h.env["NO_RESOLVER"] = "yes"
+	if out, code, _ = h.run("preflight_production"); code != 1 || !strings.Contains(out, "No public DNS resolver could be reached to read _acme-challenge.customer.org.") {
+		t.Errorf("no resolver: exit %d\n%s", code, out)
+	}
+
+	// A server with no challenge domain says so, and offers no record.
+	h = elsewhere()
+	h.env["SERVER_ENV"] = filepath.Join(h.dir, "no-such-file")
+	out, code, calls = h.run("preflight_production")
+	if code != 1 || !strings.Contains(out, "customer.org is in no zone the Cloudflare token of this server sees, and this server has no challenge domain to answer for it") || strings.Contains(calls, "record ") {
+		t.Errorf("no challenge domain: exit %d\n%s", code, out)
+	}
+	// --challenge on the same command line is enough: the name's record is then asked for.
+	h.env["CHALLENGE_DOMAIN"] = "tractstack.com"
+	h.env["RECORDS"] = "customer.org=_acme-challenge.tractstack.com"
+	if out, code, _ = h.run("preflight_production"); code != 0 {
+		t.Errorf("--challenge given with the install: exit %d\n%s", code, out)
+	}
+
+	// The domain itself may be the name elsewhere.
+	h = newPreflightHost(t)
+	h.write("server.env", "T8K_CHALLENGE_DOMAIN=tractstack.com\n", 0o644)
+	h.env["SERVER_ENV"] = filepath.Join(h.dir, "server.env")
+	h.env["NO_ZONE"] = "example.com"
+	if out, code, _ = h.run("preflight_production"); code != 1 || !strings.Contains(out, "_acme-challenge.example.com  CNAME  _acme-challenge.tractstack.com") {
+		t.Errorf("the domain elsewhere, no record: exit %d\n%s", code, out)
 	}
 }
 
@@ -932,7 +1054,7 @@ exit 0
 // folders, so the next run is not stopped by "already exists". A folder that holds
 // anything is left whole, and so is a folder this run did not create.
 func TestInstallerRemovesItsEmptySiteFolder(t *testing.T) {
-	makeFolders := `  mkdir -p "$ROOT/sites/mysite"/{src,t8k-go-server,bin,jobs,certs}` + "\n"
+	makeFolders := `  mkdir -p "$ROOT/sites/mysite"/{src,t8k-go-server,bin,jobs,domain-jobs,certs}` + "\n"
 	cases := []struct {
 		name, main string
 		code       int
@@ -976,12 +1098,12 @@ func TestInstallerRemovesItsEmptySiteFolder(t *testing.T) {
 	}
 	// setup_directories is where the folder is created and the run takes note of it.
 	wantAll(t, "setup_directories", installerFunctions(t, "setup_directories"),
-		`sudo -u t8k mkdir -p "/home/t8k/sites/${SITE_ID}"/{src,t8k-go-server,bin,jobs,certs}`+"\n  SITE_FOLDER_CREATED=true\n")
+		`sudo -u t8k mkdir -p "/home/t8k/sites/${SITE_ID}"/{src,t8k-go-server,bin,jobs,domain-jobs,certs}`+"\n  SITE_FOLDER_CREATED=true\n")
 	// The site's certificate folder is the t8k user's alone.
 	wantAll(t, "setup_directories", installerFunctions(t, "setup_directories"), `sudo -u t8k chmod 700 "/home/t8k/sites/${SITE_ID}/certs"`+"\n")
 	// Every folder setup_directories makes in the site is one the exit handler removes.
 	wantAll(t, "remove_empty_site_folder", installerFunctions(t, "remove_empty_site_folder"),
-		`rmdir "$base/src" "$base/t8k-go-server" "$base/bin" "$base/jobs" "$base/certs" "$base"`,
+		`rmdir "$base/src" "$base/t8k-go-server" "$base/bin" "$base/jobs" "$base/domain-jobs" "$base/certs" "$base"`,
 		// From /: find fails when started in a folder the t8k user cannot enter.
 		`$(cd / && sudo -n -u t8k find "$base" -mindepth 2 -print -quit`)
 }

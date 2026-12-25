@@ -41,7 +41,7 @@ func (h *preflightHost) prepare(answer, after string) (string, int, string) {
 }
 
 // everyTool is every command the preparation looks for.
-const everyTool = "git curl tar openssl crontab cc gcc python3 go node pnpm"
+const everyTool = "git curl tar openssl crontab dig cc gcc python3 go node pnpm"
 
 // On a clean Debian 13 the installer installs every missing tool, in an order in which
 // each step has what it needs, and the preflight that follows then judges the server.
@@ -56,7 +56,7 @@ func TestPrepareCleanDebian13(t *testing.T) {
 		t.Fatalf("exit %d\n%s", code, out)
 	}
 	want := "sudo apt-get update\n" +
-		"sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y git curl ca-certificates tar openssl cron build-essential python3 python3-bs4 nginx\n" +
+		"sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y git curl ca-certificates tar openssl cron bind9-dnsutils build-essential python3 python3-bs4 nginx\n" +
 		"curl -fsSL -o " + work + "/go.tar.gz https://go.dev/dl/go" + goVersion + ".linux-amd64.tar.gz\n" +
 		"sudo rm -rf /usr/local/go\n" +
 		"sudo tar -C /usr/local -xzf " + work + "/go.tar.gz\n" +
@@ -68,7 +68,7 @@ func TestPrepareCleanDebian13(t *testing.T) {
 	if calls != want {
 		t.Errorf("calls:\n%s\nwant:\n%s", calls, want)
 	}
-	wantAll(t, "output", out, "Debian packages: git curl ca-certificates tar openssl cron build-essential python3 python3-bs4 nginx\n",
+	wantAll(t, "output", out, "Debian packages: git curl ca-certificates tar openssl cron bind9-dnsutils build-essential python3 python3-bs4 nginx\n",
 		"Go "+goVersion+", from https://go.dev/dl/", "Node.js 26, from NodeSource", "pnpm, the latest release", "prepared=true\n")
 	if exists(work) {
 		t.Errorf("the downloads were left in %s", work)
@@ -214,7 +214,7 @@ func TestPrepareQuickInstall(t *testing.T) {
 		t.Errorf("calls:\n%s\nwant:\n%s", calls, want)
 	}
 	wantAll(t, "output", out, "prepared=true\n")
-	wantNone(t, "output", out, "nginx", "openssl", "cron", "production")
+	wantNone(t, "output", out, "nginx", "openssl", "cron", "bind9-dnsutils", "production")
 
 	// It installs nothing a quick install does not rely on: with Go and Node.js there,
 	// no curl and no tar, which only fetch and unpack those two.
