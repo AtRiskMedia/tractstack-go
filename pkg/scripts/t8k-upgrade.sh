@@ -14,7 +14,7 @@
 #   sudo -i -u t8k /usr/local/lib/t8k/t8k-upgrade.sh
 #
 # It also says whether the scripts in /usr/local/lib/t8k (this one, the concierge, the
-# installer, the uninstaller) differ from the newest site checkout, and prints the one
+# installer, the uninstaller, the domains script) differ from the newest site checkout, and prints the one
 # command that refreshes them. That folder is root's and no build changes it.
 
 set -euo pipefail

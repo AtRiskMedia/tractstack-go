@@ -534,3 +534,248 @@ func TestConciergePruneReleasesOutsideSites(t *testing.T) {
 		t.Fatalf("no refusal logged:\n%s", out)
 	}
 }
+
+// The concierge's third command: a domains job. It runs the domains script as root, for
+// that site and that job and with nothing else on the line, deletes the trigger whatever
+// the outcome, and writes the job's end itself only when the script left none.
+func TestConciergeDomainsJob(t *testing.T) {
+	record := `echo "sudo $*" >>"$T8K_HOME/calls"`
+
+	h := newConciergeHost(t)
+	h.write("sites/abc/domain-jobs/JOB1.json", `{"action":"check","names":["a.com"]}`)
+	h.write("state/build-JOB1.csv", "site=abc,command=domains,job=JOB1\n")
+	h.standIn("sudo", record)
+	out, code := h.run(`main`)
+	if code != 0 {
+		t.Fatalf("exit %d\n%s", code, out)
+	}
+	calls, _ := os.ReadFile(filepath.Join(h.home, "calls"))
+	if want := "sudo " + filepath.Join(h.home, "scripts", "t8k-domains.sh") + " site abc --job JOB1 --non-interactive\n"; string(calls) != want {
+		t.Errorf("the concierge ran %q, want %q", calls, want)
+	}
+	if h.exists("state/build-JOB1.csv") {
+		t.Error("the trigger was left behind after the job")
+	}
+	// The script is the one that says how the job ended: nothing is written for it.
+	if h.exists("sites/abc/domain-jobs/JOB1.state.json") {
+		t.Error("the concierge wrote a state for a job that ran")
+	}
+
+	// The script fails after writing its own end: the concierge leaves it alone.
+	h = newConciergeHost(t)
+	h.write("sites/abc/domain-jobs/JOB2.json", `{"action":"set","names":["a.com"]}`)
+	h.write("state/build-JOB2.csv", "site=abc,command=domains,job=JOB2\n")
+	h.standIn("sudo", record+"\n"+`echo '{"status": "failed", "jobId": "JOB2", "message": "nginx refused"}' >"$T8K_HOME/sites/abc/domain-jobs/JOB2.state.json"`+"\nexit 1")
+	out, code = h.run(`main`)
+	if code != 1 || h.exists("state/build-JOB2.csv") {
+		t.Errorf("a failed job: exit %d, trigger left: %v\n%s", code, h.exists("state/build-JOB2.csv"), out)
+	}
+	if job := h.job("sites/abc/domain-jobs/JOB2.state.json"); job["message"] != "nginx refused" {
+		t.Errorf("the script's own end was overwritten: %v", job)
+	}
+
+	// The script could not be run at all (a server whose scripts or sudo rights are older
+	// than the site): the concierge writes the end, so the browser does not wait for ever.
+	h = newConciergeHost(t)
+	h.write("sites/abc/domain-jobs/JOB3.json", `{"action":"check","names":["a.com"]}`)
+	h.write("state/build-JOB3.csv", "site=abc,command=domains,job=JOB3\n")
+	h.standIn("sudo", "echo 'sudo: a password is required' >&2\nexit 1")
+	out, code = h.run(`main`)
+	if code != 1 {
+		t.Errorf("a script that cannot be run: exit %d\n%s", code, out)
+	}
+	job := h.job("sites/abc/domain-jobs/JOB3.state.json")
+	if job["status"] != "failed" || job["jobId"] != "JOB3" || !strings.Contains(job["message"].(string), "t8k-domains.sh server --sudo-rights") {
+		t.Errorf("the state the concierge wrote: %v", job)
+	}
+	if h.exists("state/build-JOB3.csv") {
+		t.Error("the trigger was left behind")
+	}
+
+	// A job id that is a path, no job id, and a site id that is none: refused before
+	// anything is run, and the trigger is gone.
+	for _, trigger := range []string{"site=abc,command=domains,job=../../planted", "site=abc,command=domains", "site=../abc,command=domains,job=JOB4"} {
+		h = newConciergeHost(t)
+		h.write("state/build-X.csv", trigger+"\n")
+		h.standIn("sudo", record)
+		out, code = h.run(`main`)
+		if code != 1 || h.exists("calls") || h.exists("state/build-X.csv") {
+			t.Errorf("%q: exit %d, ran something: %v, trigger left: %v\n%s", trigger, code, h.exists("calls"), h.exists("state/build-X.csv"), out)
+		}
+		for _, planted := range []string{"planted.state.json", "sites/planted.state.json", "sites/abc/planted.state.json"} {
+			if h.exists(planted) {
+				t.Errorf("%q: %s was written", trigger, planted)
+			}
+		}
+	}
+
+	// A command the concierge does not know is still refused, and says what it knows.
+	h = newConciergeHost(t)
+	h.write("state/build-X.csv", "site=abc,command=set-domains,job=JOB5\n")
+	if out, code = h.run(`main`); code != 1 || !strings.Contains(out, "only 'build', 'rebuild-frontend' and 'domains' are supported") {
+		t.Errorf("an unknown command: exit %d\n%s", code, out)
+	}
+}
+
+// promoteSudo stands in for sudo in a promote: the domains script's first call ends
+// with status 10, its second with $SECOND_STATUS; the build unit is the real boxed
+// build script.
+const promoteSudo = `
+if [[ "$1" == */t8k-domains.sh ]]; then
+  echo "sudo $*" >>"$T8K_HOME/sudo.log"
+  echo "  dist=$(readlink "$T8K_HOME/sites/abc/src/my-tractstack/dist")" >>"$T8K_HOME/sudo.log"
+  if [[ " $* " == *" --built "* || " $* " == *" --not-built "* ]]; then
+    exit "$(cat "$T8K_HOME/second-status" 2>/dev/null || echo 0)"
+  fi
+  exit 10
+fi
+` + systemdStandIn
+
+func promoteConcierge(t *testing.T, secondStatus string) *conciergeHost {
+	t.Helper()
+	h := newConciergeHost(t)
+	h.rebuildInstall("sites/abc")
+	h.releases("sites/abc")
+	h.write("sites/abc/src/my-tractstack/src/generated/buildStamp.ts", "export const buildStamp = { jobId: 'r1', builtAt: '2026-12-01T10:00:00Z' };\n")
+	h.write("sites/abc/domain-jobs/JOBP.json", `{"action":"promote","names":["a.com"]}`)
+	h.write("state/build-JOBP.csv", "site=abc,command=domains,job=JOBP\n")
+	h.write("second-status", secondStatus)
+	h.standIn("sudo", promoteSudo)
+	return h
+}
+
+func (h *conciergeHost) text(rel string) string {
+	b, _ := os.ReadFile(filepath.Join(h.home, rel))
+	return string(b)
+}
+
+// A promote: the script asks for a build (status 10), the concierge has the frontend
+// built and calls the script again with --built.
+func TestConciergePromote(t *testing.T) {
+	h := promoteConcierge(t, "0")
+	out, code := h.run(`main`)
+	if code != 0 {
+		t.Fatalf("exit %d\n%s", code, out)
+	}
+	script := filepath.Join(h.home, "scripts", "t8k-domains.sh")
+	log := h.text("sudo.log")
+	want := "sudo " + script + " site abc --job JOBP --non-interactive\n  dist=releases/r1\n" +
+		"sudo systemctl start tractstack-build@abc\n" +
+		"sudo " + script + " site abc --job JOBP --non-interactive --built\n  dist=releases/JOBP\n"
+	if log != want {
+		t.Errorf("the concierge ran:\n%s\nwant:\n%s", log, want)
+	}
+	if got := h.text("sites/abc/src/my-tractstack/src/generated/buildStamp.ts"); !strings.Contains(got, "jobId: 'JOBP'") {
+		t.Errorf("the stamp after the promote: %s", got)
+	}
+	// The build's output is in the job's log, for the browser.
+	if got := h.text("sites/abc/domain-jobs/JOBP.log"); !strings.Contains(got, "stand-in build into") {
+		t.Errorf("the job's log: %q", got)
+	}
+	// The release the site was on is still there to go back to.
+	if !h.exists("sites/abc/src/my-tractstack/releases/r1/server/entry.mjs") {
+		t.Error("the release the site was on was pruned")
+	}
+	if h.exists("state/build-JOBP.csv") || h.exists("sites/abc/build-request.env") {
+		t.Error("the trigger or the build request was left behind")
+	}
+}
+
+// The switch failed (status 11, or any other failure of the second call): the frontend
+// goes back to the release it was on, with that release's stamp, and Astro is restarted.
+func TestConciergePromotePutsTheFrontendBack(t *testing.T) {
+	for _, status := range []string{"11", "1"} {
+		h := promoteConcierge(t, status)
+		out, code := h.run(`main`)
+		if code != 1 {
+			t.Fatalf("status %s: exit %d\n%s", status, code, out)
+		}
+		if got, _ := os.Readlink(filepath.Join(h.home, "sites/abc/src/my-tractstack/dist")); got != "releases/r1" {
+			t.Errorf("status %s: dist is %q, want releases/r1\n%s", status, got, out)
+		}
+		if got := h.text("sites/abc/src/my-tractstack/src/generated/buildStamp.ts"); got != "export const buildStamp = { jobId: 'r1', builtAt: '2026-12-01T10:00:00Z' };\n" {
+			t.Errorf("status %s: the stamp after going back: %q", status, got)
+		}
+		log := h.text("sudo.log")
+		for _, step := range []string{"--non-interactive --built\n  dist=releases/JOBP\n", "sudo systemctl start tractstack-build@abc\nsudo systemctl restart tractstack-astro@abc\n"} {
+			if !strings.Contains(log, step) {
+				t.Errorf("status %s: the concierge's calls lack %q:\n%s", status, step, log)
+			}
+		}
+		if h.exists("sites/abc/build-request.env") {
+			t.Errorf("status %s: the build request was left behind", status)
+		}
+	}
+}
+
+// The frontend cannot be built: the script is told so, and the site stays on its release.
+func TestConciergePromoteNotBuilt(t *testing.T) {
+	h := promoteConcierge(t, "1")
+	h.standIn("pnpm", `exit 1`)
+	out, code := h.run(`main`)
+	if code != 1 {
+		t.Fatalf("exit %d\n%s", code, out)
+	}
+	log := h.text("sudo.log")
+	if !strings.Contains(log, "--job JOBP --non-interactive --not-built\n  dist=releases/r1\n") || strings.Contains(log, "restart") {
+		t.Errorf("the concierge ran:\n%s", log)
+	}
+
+	// The live release or its stamp cannot be read as what a build leaves: nothing is
+	// built, because it could not be put back.
+	for name, spoil := range map[string]func(h *conciergeHost){
+		"no stamp": func(h *conciergeHost) {
+			os.Remove(filepath.Join(h.home, "sites/abc/src/my-tractstack/src/generated/buildStamp.ts"))
+		},
+		"a stamp of words": func(h *conciergeHost) {
+			h.write("sites/abc/src/my-tractstack/src/generated/buildStamp.ts", "export const buildStamp = { jobId: 'x'; echo planted; ', builtAt: '' };\n")
+		},
+		"dist is a folder": func(h *conciergeHost) {
+			os.Remove(filepath.Join(h.home, "sites/abc/src/my-tractstack/dist"))
+			os.MkdirAll(filepath.Join(h.home, "sites/abc/src/my-tractstack/dist"), 0o755)
+		},
+		"dist points outside": func(h *conciergeHost) {
+			os.Remove(filepath.Join(h.home, "sites/abc/src/my-tractstack/dist"))
+			os.Symlink("../../../other", filepath.Join(h.home, "sites/abc/src/my-tractstack/dist"))
+		},
+	} {
+		h := promoteConcierge(t, "1")
+		spoil(h)
+		out, code := h.run(`main`)
+		log := h.text("sudo.log")
+		if code != 1 || !strings.Contains(log, "--non-interactive --not-built\n") || strings.Contains(log, "systemctl") || !strings.Contains(out, "could not be read, so nothing is built") {
+			t.Errorf("%s: exit %d\n%s\n%s", name, code, log, out)
+		}
+	}
+}
+
+// The boxed build script's third mode points dist at a release that is there, writes
+// its stamp back, and builds nothing; a release that is not there leaves dist alone.
+func TestSiteBuildBack(t *testing.T) {
+	h := newConciergeHost(t)
+	h.rebuildInstall("sites/abc")
+	h.releases("sites/abc")
+	src := filepath.Join(h.home, "sites/abc/src/my-tractstack")
+	os.Remove(filepath.Join(src, "dist"))
+	os.Symlink("releases/r5", filepath.Join(src, "dist"))
+	script, _ := filepath.Abs("../scripts/t8k-site-build.sh")
+	run := func(release string) (string, int) {
+		return runBashScript(t, src, "back.sh", "cd "+src+" && exec bash "+script, []string{"BUILD_MODE=back", "RELEASE_NAME=" + release, "STAMP_ID=r2", "BUILT_AT=2026-12-01T10:00:00Z", "PATH=" + h.bin + ":" + os.Getenv("PATH")})
+	}
+	out, code := run("r2")
+	if got, _ := os.Readlink(filepath.Join(src, "dist")); code != 0 || got != "releases/r2" {
+		t.Fatalf("back to r2: exit %d, dist %q\n%s", code, got, out)
+	}
+	if got := h.text("sites/abc/src/my-tractstack/src/generated/buildStamp.ts"); got != "export const buildStamp = { jobId: 'r2', builtAt: '2026-12-01T10:00:00Z' };\n" {
+		t.Errorf("the stamp: %q", got)
+	}
+	if strings.Contains(out, "stand-in build") {
+		t.Errorf("going back built something:\n%s", out)
+	}
+	for _, release := range []string{"gone", "../r1", ""} {
+		out, code = run(release)
+		if got, _ := os.Readlink(filepath.Join(src, "dist")); code == 0 || got != "releases/r2" {
+			t.Errorf("back to %q: exit %d, dist %q\n%s", release, code, got, out)
+		}
+	}
+}

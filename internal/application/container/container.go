@@ -88,6 +88,7 @@ type Container struct {
 	ExtendRegistryService       *services.ExtendRegistryService
 	ExtendUsageService          *services.ExtendUsageService
 	ExtendRebuildService        *services.ExtendRebuildService
+	DomainsService              *services.DomainsService
 	ExtendCustomCSSService      *services.ExtendCustomCSSService
 	ExtendHistoryService        *services.ExtendHistoryService
 
@@ -250,6 +251,7 @@ func NewContainer(tenantManager *tenant.Manager, cacheManager *manager.Manager) 
 	extendUsageService := services.NewExtendUsageService(tenantManager, logger)
 	extendRegistryService.SetUsageService(extendUsageService)
 	extendRebuildService := services.NewExtendRebuildService(logger)
+	domainsService := services.NewDomainsService(logger)
 	extendCustomCSSService := services.NewExtendCustomCSSService(configService, logger)
 	extendHistoryService := services.NewExtendHistoryService(logger)
 	extendHistoryService.SetCustomCSSService(extendCustomCSSService)
@@ -330,6 +332,7 @@ func NewContainer(tenantManager *tenant.Manager, cacheManager *manager.Manager) 
 		ExtendRegistryService:       extendRegistryService,
 		ExtendUsageService:          extendUsageService,
 		ExtendRebuildService:        extendRebuildService,
+		DomainsService:              domainsService,
 		ExtendCustomCSSService:      extendCustomCSSService,
 		ExtendHistoryService:        extendHistoryService,
 

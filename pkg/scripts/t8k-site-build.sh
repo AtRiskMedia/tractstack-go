@@ -9,9 +9,11 @@
 #
 # The concierge writes what to build to sites/<site>/build-request.env, which the unit
 # loads into this script's environment:
-#   BUILD_MODE      build (update the package, install, build) or
-#                   rebuild (install only when the package files changed, build)
-#   RELEASE_NAME    the folder under releases/ to build into
+#   BUILD_MODE      build (update the package, install, build),
+#                   rebuild (install only when the package files changed, build), or
+#                   back (build nothing: point dist at a release that is already there,
+#                   named by the concierge, and write that release's stamp back)
+#   RELEASE_NAME    the folder under releases/ to build into; for back, to go back to
 #   STAMP_ID        the id compiled into the release
 #   BUILT_AT        the time compiled into the release
 #
@@ -61,9 +63,29 @@ restore_stamp() {
   STAMP_FILE=""
 }
 
+# Goes back to a release that is already there: dist points at it again and its stamp is
+# written back. Nothing is installed or built. The release and the stamp are named by the
+# concierge in the build request, which lies outside this folder; nothing this folder
+# says about itself is asked.
+site_back() {
+  mkdir -p "$OUT_DIR"
+  exec > >(tee "$OUT_DIR/build.log") 2>&1
+  echo "Site build: mode back, to release ${RELEASE_NAME}, stamp ${STAMP_ID}"
+  if [[ -L releases ]] || [[ ! -d "releases/${RELEASE_NAME}" ]] || [[ -L "releases/${RELEASE_NAME}" ]] ||
+    [[ ! -f "releases/${RELEASE_NAME}/server/entry.mjs" ]]; then
+    echo "ERROR: releases/${RELEASE_NAME} is not a release of this site (dist left unchanged)" >&2
+    return 1
+  fi
+  mkdir -p src/generated
+  write_stamp "src/generated/buildStamp.ts" "export const buildStamp = { jobId: '${STAMP_ID}', builtAt: '${BUILT_AT}' };"
+  ln -sfn "releases/${RELEASE_NAME}" dist.tmp && mv -Tf dist.tmp dist
+  echo "Swapped dist → releases/${RELEASE_NAME}"
+  return 0
+}
+
 site_build() {
-  if [[ "$BUILD_MODE" != "build" && "$BUILD_MODE" != "rebuild" ]]; then
-    echo "ERROR: BUILD_MODE is '${BUILD_MODE}', not build or rebuild" >&2
+  if [[ "$BUILD_MODE" != "build" && "$BUILD_MODE" != "rebuild" && "$BUILD_MODE" != "back" ]]; then
+    echo "ERROR: BUILD_MODE is '${BUILD_MODE}', not build, rebuild or back" >&2
     return 1
   fi
   if [[ ! "$RELEASE_NAME" =~ ^[A-Za-z0-9_-]+$ ]] || [[ ! "$STAMP_ID" =~ ^[A-Za-z0-9_-]+$ ]]; then
@@ -77,6 +99,10 @@ site_build() {
   if [[ ! -f package.json ]]; then
     echo "ERROR: $(pwd) holds no package.json: not a site's frontend folder" >&2
     return 1
+  fi
+  if [[ "$BUILD_MODE" == "back" ]]; then
+    site_back
+    return
   fi
 
   # The log of this build, for the concierge to hand to the job that asked for it.

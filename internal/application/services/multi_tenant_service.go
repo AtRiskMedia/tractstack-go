@@ -68,6 +68,10 @@ type ProvisionRequest struct {
 	// SetupCode is the one-time code the installer printed, presented by the browser
 	// first-run form.
 	SetupCode string
+	// WantedDomain is the domain the customer named when they ordered, if any. It is not
+	// registered and nothing is ordered for it: it is written as a note in the tenant's
+	// configuration folder, and the Domains section offers it to the main admin.
+	WantedDomain string
 }
 
 // CapacityResult defines the output for the capacity check.
@@ -363,6 +367,11 @@ func (s *MultiTenantService) ProvisionTenant(req ProvisionRequest) error {
 
 	if err := s.saveInitialBrandConfig(req.TenantID, req.Domain, req.AdminEmail); err != nil {
 		return err
+	}
+	// The note of the domain the customer asked for. A site is set up whether or not
+	// the note can be kept, so a failure here is logged and nothing more.
+	if err := SaveWantedDomain(req.TenantID, req.WantedDomain, req.Domain); err != nil {
+		s.logger.System().Warn("The wanted domain was not noted", "tenantId", req.TenantID, "error", err.Error())
 	}
 
 	if err := s.copyDefaultStyles(req.TenantID); err != nil {

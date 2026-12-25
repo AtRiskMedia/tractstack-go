@@ -25,6 +25,9 @@ type SetupRequest struct {
 	TursoAuthToken    string `json:"tursoAuthToken,omitempty"`
 	Domain            string `json:"domain"`
 	AAIAPIKey         string `json:"aaiApiKey"`
+	// WantedDomain is the domain the customer named when they ordered, if any. The site
+	// is not set up under it: it is kept as a note and offered to the admin afterwards.
+	WantedDomain string `json:"wantedDomain"`
 	// SetupCode is the one-time code the installer printed, for the browser first run.
 	SetupCode string `json:"setupCode"`
 }
@@ -88,6 +91,7 @@ func (h *MultiTenantHandlers) HandleSetupInitialize(c *gin.Context) {
 		HydrationToken:    req.HydrationToken,
 		AAIAPIKey:         req.AAIAPIKey,
 		SetupCode:         req.SetupCode,
+		WantedDomain:      req.WantedDomain,
 	}, c.GetHeader("X-Provisioning-Secret"))
 
 	var refusal *services.SetupRefusal

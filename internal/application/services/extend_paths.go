@@ -35,6 +35,41 @@ func JobsDir(backendPath string) string {
 	return filepath.Join(InstallBase(backendPath), "jobs")
 }
 
+// DomainJobsDir is this install's own folder of domains jobs: what the site's main admin
+// asked for (a request the Go server writes), and how it went (a state and a log that
+// t8k-domains.sh writes): <T8KHome>/sites/<site>/domain-jobs.
+func DomainJobsDir(backendPath string) string {
+	return filepath.Join(InstallBase(backendPath), "domain-jobs")
+}
+
+// SiteEnvPath is the install's site.env, where the installer and t8k-domains.sh record
+// the site's domain and its redirect domains: <T8KHome>/sites/<site>/site.env.
+func SiteEnvPath(backendPath string) string {
+	return filepath.Join(InstallBase(backendPath), "site.env")
+}
+
+// SiteCertificatePath is the certificate the site's Go server and nginx serve.
+func SiteCertificatePath(backendPath string) string {
+	return filepath.Join(InstallBase(backendPath), "certs", "fullchain.pem")
+}
+
+// TenantDomainsPath is the record of one tenant's own names on a multi-tenant install
+// (t8k-domains.sh writes it); a tenant with no names of its own has none.
+func TenantDomainsPath(backendPath, tenantID string) string {
+	return filepath.Join(InstallBase(backendPath), "tenant-domains", tenantID+".env")
+}
+
+// TenantCertificatePath is the certificate of one tenant's own names.
+func TenantCertificatePath(backendPath, tenantID string) string {
+	return filepath.Join(InstallBase(backendPath), "certs", "tenants", tenantID, "fullchain.pem")
+}
+
+// WantedDomainPath is the note of the domain a customer named when they ordered, in the
+// tenant's own configuration folder, beside its brand.json. One line, the name.
+func WantedDomainPath(backendPath, tenantID string) string {
+	return filepath.Join(backendPath, "config", tenantID, "wanted-domain")
+}
+
 // siteID is the site id rule, as tenantIDPattern in multi_tenant_service.go.
 var siteID = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{1,10}[a-z0-9]$`)
 

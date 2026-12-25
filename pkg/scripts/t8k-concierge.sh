@@ -48,7 +48,7 @@ HEARTBEAT_FILE="$T8K_HOME/log/concierge.heartbeat"
 HEARTBEAT_SECONDS=10
 
 # Parse a trigger line: comma-separated key=value pairs, site=<site>,command=<command>
-# and, for rebuild-frontend, job=<job>.
+# and, for rebuild-frontend and domains, job=<job>.
 parse_csv() {
   local csv_line="$1"
   local site="" command="" job=""
@@ -351,6 +351,64 @@ run_site_build() {
   return 0
 }
 
+# Notes which release of the site is live and that release's stamp, before a job that
+# may have to go back to it. Sets NOTED_RELEASE, NOTED_STAMP_ID and NOTED_BUILT_AT, or
+# leaves them empty when either cannot be read as exactly what a build leaves: dist a link
+# to releases/<plain name>, and the stamp file the one line a build writes. It reads and
+# changes nothing else.
+note_live_release() {
+  local astro_src_dir="$BUILD_SRC_DIR/my-tractstack"
+  local target name stamp
+  NOTED_RELEASE="" NOTED_STAMP_ID="" NOTED_BUILT_AT=""
+  if [[ ! -L "$astro_src_dir/dist" ]]; then
+    return 0
+  fi
+  target=$(readlink "$astro_src_dir/dist")
+  name="${target#releases/}"
+  if [[ "$target" != "releases/$name" ]] || [[ ! "$name" =~ ^[A-Za-z0-9_-]+$ ]] || ! release_is_live "$astro_src_dir" "$name"; then
+    return 0
+  fi
+  local stamp_file="$astro_src_dir/src/generated/buildStamp.ts"
+  if [[ -L "$astro_src_dir/src" || -L "$astro_src_dir/src/generated" || -L "$stamp_file" || ! -f "$stamp_file" ]]; then
+    return 0
+  fi
+  stamp=$(head -c 400 "$stamp_file")
+  if [[ ! "$stamp" =~ ^export\ const\ buildStamp\ =\ \{\ jobId:\ \'([A-Za-z0-9_-]+)\',\ builtAt:\ \'([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z)\'\ \}\;$ ]]; then
+    return 0
+  fi
+  NOTED_RELEASE="$name"
+  NOTED_STAMP_ID="${BASH_REMATCH[1]}"
+  NOTED_BUILT_AT="${BASH_REMATCH[2]}"
+}
+
+# Puts the site back on a release it had: the boxed build unit points dist at it and
+# writes its stamp back, and nothing is built. The release and its stamp are the ones
+# this script noted itself (note_live_release); the outcome is judged by the link, for
+# that release, as a build's is.
+# Usage: run_site_back <release-name> <stamp-id> <built-at>
+run_site_back() {
+  local release_name="$1" stamp_id="$2" built_at="$3"
+  local astro_src_dir="$BUILD_SRC_DIR/my-tractstack"
+  local unit="tractstack-build@${BUILD_SITE_ID}"
+  local request="$BUILD_BASE_DIR/build-request.env"
+
+  log "Going back to release $release_name (stamp $stamp_id) for site $BUILD_SITE_ID"
+  if ! printf 'BUILD_MODE=back\nRELEASE_NAME=%s\nSTAMP_ID=%s\nBUILT_AT=%s\n' "$release_name" "$stamp_id" "$built_at" >"$request.tmp.$$" ||
+    ! mv -f "$request.tmp.$$" "$request"; then
+    log_error "Could not write the build request: $request"
+    return 1
+  fi
+  local unit_status=0
+  sudo systemctl start "$unit" || unit_status=$?
+  rm -f "$request"
+  if ! release_is_live "$astro_src_dir" "$release_name"; then
+    log_error "The site did not go back to $release_name ($unit ended with status $unit_status)"
+    return 1
+  fi
+  log "Live again: dist → releases/${release_name}"
+  return 0
+}
+
 # Restarts the site's Astro server on its new release.
 restart_astro() {
   local astro_service_name="tractstack-astro@${BUILD_SITE_ID}"
@@ -440,6 +498,89 @@ process_rebuild_frontend() {
   return 0
 }
 
+# A domains job queued by a site's Go server: its redirect domains are to be checked or
+# changed. That needs root (certificates, nginx), which the concierge does not have: it
+# has one sudo right, for exactly this line, and the script reads what is wanted from
+# the job's own file in the site's folder and checks every word of it.
+process_domains() {
+  local csv_file="$1"
+  local job_id="$CSV_JOB"
+  local status=0
+
+  # The trigger is done with whatever follows: left behind, it would run again.
+  rm -f "$csv_file"
+
+  if [[ -z "$job_id" ]]; then
+    log_error "domains requires job parameter"
+    return 1
+  fi
+  # The id becomes a file name in the site's folder and a word of a root command line.
+  if [[ ! "$job_id" =~ ^[A-Za-z0-9_-]+$ ]]; then
+    log_error "domains: job id is not a plain name"
+    return 1
+  fi
+  if ! determine_build_paths "$CSV_SITE"; then
+    return 1
+  fi
+
+  # A job that changes the site's own domain builds the frontend in its middle and may
+  # have to put the present release back: which one that is, and its stamp, are noted
+  # now, before anything is changed.
+  note_live_release
+
+  log "domains job=$job_id site=$CSV_SITE"
+  sudo "$T8K_SCRIPTS_DIR/t8k-domains.sh" site "$CSV_SITE" --job "$job_id" --non-interactive || status=$?
+
+  # Status 10: the script has prepared a change of the site's domain and asks for the
+  # frontend to be built, which only the concierge can have done (in the site's box).
+  # It is then called again and told how the build went. When that second call fails
+  # (status 11: the script has put everything of its own back), the frontend is put back
+  # here.
+  if [[ $status -eq 10 ]]; then
+    local built="--not-built"
+    JOB_LOG="$BUILD_BASE_DIR/domain-jobs/$job_id.log"
+    JOB_JSON=""
+    if [[ -z "$NOTED_RELEASE" ]]; then
+      log_error "The site's live release could not be read, so nothing is built: it could not be put back"
+      echo "The site's live release could not be read, so nothing is built: it could not be put back." >>"$JOB_LOG" || true
+    else
+      # A build prunes old releases by their age: the one to go back to is made the
+      # youngest of them first.
+      touch "$BUILD_SRC_DIR/my-tractstack/releases/$NOTED_RELEASE" || true
+      if run_site_build rebuild "$job_id" "$job_id"; then
+        built="--built"
+      fi
+    fi
+    status=0
+    sudo "$T8K_SCRIPTS_DIR/t8k-domains.sh" site "$CSV_SITE" --job "$job_id" --non-interactive "$built" || status=$?
+    # Whatever way the change did not happen, the site's domain is the one it had, and
+    # so the frontend goes back to the release it had.
+    if [[ $status -ne 0 && -n "$NOTED_RELEASE" ]] && ! release_is_live "$BUILD_SRC_DIR/my-tractstack" "$NOTED_RELEASE"; then
+      run_site_back "$NOTED_RELEASE" "$NOTED_STAMP_ID" "$NOTED_BUILT_AT" || true
+      restart_astro
+    fi
+    JOB_LOG=""
+  fi
+
+  if [[ $status -eq 0 ]]; then
+    log "domains job $job_id done"
+    return 0
+  fi
+
+  # The script writes the job's end itself. When it could not even be started (no such
+  # script, no sudo right: a server whose scripts or rights are older than this site),
+  # nothing was written, and the browser would wait for a state that never comes.
+  local state_file="$BUILD_BASE_DIR/domain-jobs/$job_id.state.json"
+  if [[ -d "$BUILD_BASE_DIR/domain-jobs" && ! -L "$BUILD_BASE_DIR/domain-jobs" ]] &&
+    ! grep -qs '"status": *"\(succeeded\|failed\)"' "$state_file"; then
+    printf '{"status":"failed","jobId":"%s","message":"%s"}\n' "$job_id" \
+      "The job could not be run: this server's scripts or the t8k user's rights are older than this site. As root: /usr/local/lib/t8k/t8k-domains.sh server --sudo-rights" \
+      >"$state_file.tmp.$$" && mv -f "$state_file.tmp.$$" "$state_file"
+  fi
+  log_error "domains job $job_id failed (status $status)"
+  return 1
+}
+
 # Function to process a single build command
 process_build_command() {
   local csv_file="$1"
@@ -463,9 +604,14 @@ process_build_command() {
     return $?
   fi
 
+  if [[ "$CSV_COMMAND" == "domains" ]]; then
+    process_domains "$csv_file"
+    return $?
+  fi
+
   # Validate command
   if [[ "$CSV_COMMAND" != "build" ]]; then
-    log_error "Unknown command: $CSV_COMMAND (only 'build' and 'rebuild-frontend' are supported)"
+    log_error "Unknown command: $CSV_COMMAND (only 'build', 'rebuild-frontend' and 'domains' are supported)"
     return 1
   fi
 

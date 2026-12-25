@@ -10,6 +10,9 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
 	"sync"
 	"time"
 
@@ -105,10 +108,88 @@ func (r *certReloader) GetCertificate(*tls.ClientHelloInfo) (*tls.Certificate, e
 	return r.cert, nil
 }
 
+// certPicker chooses the certificate pair by the name the client asked for. The
+// install has one pair. A tenant of a multi-tenant install that has a domain of its own
+// has a pair of its own, in tenants/<tenant>/ beside the install's (t8k-domains.sh and
+// the certificate hook put it there).
+type certPicker struct {
+	install *certReloader
+	// tenantsDir holds one folder per tenant with a pair of its own.
+	tenantsDir string
+
+	mu sync.Mutex
+	// tenantFor names the tenant a host is registered to, or "". Nil until the server
+	// is built: the port is bound before the tenant registry is read.
+	tenantFor func(host string) string
+	tenants   map[string]*certReloader
+}
+
+var tenantFolderName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
+
+// GetCertificate is tls.Config.GetCertificate. A tenant's pair is served only for a
+// name that tenant is registered under and that the pair's certificate holds; every
+// other name, and no name, gets the install's pair, as before there were tenant pairs.
+func (p *certPicker) GetCertificate(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+	name := ""
+	if hello != nil {
+		name = strings.ToLower(hello.ServerName)
+	}
+	if name != "" {
+		if reloader := p.tenantReloader(name); reloader != nil {
+			cert, err := reloader.GetCertificate(hello)
+			if err == nil && cert != nil && cert.Leaf != nil && cert.Leaf.VerifyHostname(name) == nil {
+				return cert, nil
+			}
+		}
+	}
+	return p.install.GetCertificate(hello)
+}
+
+// tenantReloader returns the reloader of the pair of the tenant that name is registered
+// to, made on first use, or nil when there is no such tenant or it has no pair that loads.
+func (p *certPicker) tenantReloader(name string) *certReloader {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.tenantFor == nil {
+		return nil
+	}
+	tenantID := p.tenantFor(name)
+	if !tenantFolderName.MatchString(tenantID) {
+		return nil
+	}
+	if reloader, ok := p.tenants[tenantID]; ok {
+		return reloader
+	}
+	dir := filepath.Join(p.tenantsDir, tenantID)
+	reloader, err := newCertReloader(filepath.Join(dir, filepath.Base(p.install.certPath)), filepath.Join(dir, filepath.Base(p.install.keyPath)))
+	if err != nil {
+		// No pair yet, or one that does not load: asked again at the next handshake.
+		return nil
+	}
+	if p.tenants == nil {
+		p.tenants = map[string]*certReloader{}
+	}
+	p.tenants[tenantID] = reloader
+	return reloader
+}
+
 // Listener is a bound socket, with the TLS certificate already loaded when SSL is on.
 type Listener struct {
 	net.Listener
 	tlsConfig *tls.Config
+	picker    *certPicker
+}
+
+// SetTenantResolver tells the listener how to find the tenant a host is registered to,
+// once the tenant registry is read. Until then, and without SSL, every name gets the
+// install's certificate.
+func (l *Listener) SetTenantResolver(tenantFor func(host string) string) {
+	if l.picker == nil {
+		return
+	}
+	l.picker.mu.Lock()
+	l.picker.tenantFor = tenantFor
+	l.picker.mu.Unlock()
 }
 
 // Listen binds the server address and, when SSL is on, loads the certificate pair, so a
@@ -116,6 +197,7 @@ type Listener struct {
 // work starts. SSL on with either path empty is an error, not plain HTTP.
 func Listen(addr string) (*Listener, error) {
 	var tlsConfig *tls.Config
+	var picker *certPicker
 	if config.SSLEnabled {
 		if config.SSLCertPath == "" || config.SSLKeyPath == "" {
 			return nil, errors.New("SSL_ENABLED is true but SSL_CERT_PATH or SSL_KEY_PATH is empty")
@@ -124,14 +206,15 @@ func Listen(addr string) (*Listener, error) {
 		if err != nil {
 			return nil, fmt.Errorf("failed to load SSL certificate %s: %w", config.SSLCertPath, err)
 		}
-		tlsConfig = &tls.Config{GetCertificate: reloader.GetCertificate}
+		picker = &certPicker{install: reloader, tenantsDir: filepath.Join(filepath.Dir(config.SSLCertPath), "tenants")}
+		tlsConfig = &tls.Config{GetCertificate: picker.GetCertificate}
 	}
 
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return nil, fmt.Errorf("failed to listen on %s: %w", addr, err)
 	}
-	return &Listener{Listener: ln, tlsConfig: tlsConfig}, nil
+	return &Listener{Listener: ln, tlsConfig: tlsConfig, picker: picker}, nil
 }
 
 // newHTTPServer builds the http.Server with the configured timeouts. ReadHeaderTimeout
@@ -153,6 +236,16 @@ func New(ln *Listener, container *container.Container) *Server {
 		return routes.SetupRoutes(container, streamCtx)
 	})
 	s.container = container
+	if container != nil && container.TenantManager != nil {
+		detector := container.TenantManager.GetDetector()
+		ln.SetTenantResolver(func(host string) string {
+			tenantID, err := detector.ResolveTenantByDomain(host)
+			if err != nil {
+				return ""
+			}
+			return tenantID
+		})
+	}
 	return s
 }
 

@@ -137,6 +137,7 @@ func registerTenantRoutes(
 		container.ExtendRebuildService,
 		container.Logger,
 	)
+	domainsHandlers := handlers.NewDomainsHandlers(container.DomainsService, container.Logger)
 	extendCustomCSSHandlers := handlers.NewExtendCustomCSSHandlers(
 		container.ExtendCustomCSSService,
 		container.Logger,
@@ -289,6 +290,19 @@ func registerTenantRoutes(
 		configGroup.GET("/export", authHandlers.AdminOnlyMiddleware(), configHandlers.ExportContent)
 		configGroup.GET("/features", configHandlers.GetFeatures)
 		configGroup.PUT("/features", authHandlers.AdminOnlyMiddleware(), configHandlers.UpdateFeature)
+	}
+
+	// The site's domain and its redirect domains, for the wizard on StoryKeep's Advanced
+	// page. Only the main admin of the default tenant passes; on an install where no
+	// job could run (a developer copy) every route answers "not found".
+	domainsGroup := api.Group("/domains")
+	domainsGroup.Use(authHandlers.AuthMiddleware(), authHandlers.AdminOnlyMiddleware(), domainsHandlers.DomainsAccess())
+	{
+		domainsGroup.GET("", domainsHandlers.GetState)
+		domainsGroup.POST("/lookup", domainsHandlers.PostLookup)
+		domainsGroup.POST("/jobs", domainsHandlers.PostJob)
+		domainsGroup.GET("/jobs/:jobId", domainsHandlers.GetJob)
+		domainsGroup.DELETE("/wanted", domainsHandlers.DeleteWanted)
 	}
 
 	// Extend is for single-tenant installs, where the site owns its server: admins and
