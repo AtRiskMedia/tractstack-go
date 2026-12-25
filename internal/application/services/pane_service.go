@@ -131,7 +131,7 @@ var paneBatchSize = 5
 
 // savePanes stores new panes and updates known ones, paneBatchSize to a transaction, and
 // stops at the first batch that fails: the batches before it stay. It returns the ids saved.
-func (s *PaneService) savePanes(tenantCtx *tenant.Context, panes []*content.PaneNode) ([]string, error) {
+func (s *PaneService) savePanes(tenantCtx *tenant.Context, panes []*content.PaneNode, metas map[string]map[string]json.RawMessage) ([]string, error) {
 	for _, pane := range panes {
 		if pane.ID == "" || pane.Title == "" || pane.Slug == "" {
 			return nil, fmt.Errorf("pane %q needs an id, a title and a slug", pane.ID)
@@ -143,7 +143,7 @@ func (s *PaneService) savePanes(tenantCtx *tenant.Context, panes []*content.Pane
 		if err != nil {
 			return nil, fmt.Errorf("markdown generation failed for pane %s: %w", pane.ID, err)
 		}
-		writes[i] = repositories.PaneWrite{Pane: pane, MarkdownBody: body}
+		writes[i] = repositories.PaneWrite{Pane: pane, MarkdownBody: body, Meta: metas[pane.ID]}
 	}
 
 	var saved, tried []string
@@ -163,6 +163,31 @@ func (s *PaneService) savePanes(tenantCtx *tenant.Context, panes []*content.Pane
 		return saved, fmt.Errorf("saved %d of %d panes: %w", len(saved), len(panes), err)
 	}
 	return saved, nil
+}
+
+// paneMetaOf reads the "meta" of a pane as a save sends it: an object of keys,
+// each any JSON value (null deletes the key). A save that sends none changes none.
+func paneMetaOf(payload map[string]any) (map[string]json.RawMessage, error) {
+	raw, ok := payload["meta"]
+	if !ok || raw == nil {
+		return nil, nil
+	}
+	object, ok := raw.(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("pane %v: meta must be an object", payload["id"])
+	}
+	meta := make(map[string]json.RawMessage, len(object))
+	for key, value := range object {
+		encoded, err := json.Marshal(value)
+		if err != nil {
+			return nil, fmt.Errorf("pane %v: meta %q: %w", payload["id"], key, err)
+		}
+		meta[key] = encoded
+	}
+	if err := content.ValidPaneMeta(meta); err != nil {
+		return nil, fmt.Errorf("pane %v: %w", payload["id"], err)
+	}
+	return meta, nil
 }
 
 // BulkProcessPanes handles the efficient processing of multiple panes,
@@ -200,16 +225,31 @@ func (s *PaneService) BulkProcessPanes(tenantCtx *tenant.Context, panePayloads [
 		}
 	}
 
+	// A pane's meta is sent beside its fields and stored beside the pane. It is
+	// never put on the pane itself, which is cached and served by public reads.
+	metas := make(map[string]map[string]json.RawMessage)
 	panes := make([]*content.PaneNode, len(panePayloads))
 	for i, payload := range panePayloads {
+		meta, err := paneMetaOf(payload)
+		if err != nil {
+			return nil, err
+		}
+		if id, _ := payload["id"].(string); id != "" && len(meta) > 0 {
+			metas[id] = meta
+		}
+		// Taken off the payload before it becomes the pane that is cached.
+		delete(payload, "meta")
 		pane, err := convertPayloadToPaneNode(payload)
+		if err == nil {
+			pane.Meta = nil
+		}
 		if err != nil {
 			s.logger.Content().Error("Failed to convert payload to PaneNode, failing the save.", "error", err, "payloadId", payload["id"], "tenantId", tenantCtx.TenantID)
 			return nil, err
 		}
 		panes[i] = pane
 	}
-	processedIDs, err := s.savePanes(tenantCtx, panes)
+	processedIDs, err := s.savePanes(tenantCtx, panes, metas)
 	if err != nil {
 		return nil, err
 	}

@@ -63,12 +63,19 @@ func (cms *ContentMapService) GetContentMap(tenantCtx *tenant.Context, clientLas
 				Theme: item.Theme,
 			}
 		case "Pane":
+			// A context page carries a description, a social image and a date of
+			// its own (pane_details), as a page does.
 			convertedItems[i] = &content.MapItem{
-				ID:        item.ID,
-				Title:     item.Title,
-				Slug:      item.Slug,
-				Type:      item.Type,
-				IsContext: item.IsContext,
+				ID:              item.ID,
+				Title:           item.Title,
+				Slug:            item.Slug,
+				Type:            item.Type,
+				IsContext:       item.IsContext,
+				Description:     item.Description,
+				Changed:         item.Changed,
+				SocialImagePath: item.SocialImagePath,
+				ThumbSrc:        item.ThumbSrc,
+				ThumbSrcSet:     item.ThumbSrcSet,
 			}
 		case "StoryFragment":
 			convertedItems[i] = &content.MapItem{

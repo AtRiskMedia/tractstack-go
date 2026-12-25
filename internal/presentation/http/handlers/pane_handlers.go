@@ -2,6 +2,7 @@
 package handlers
 
 import (
+	"encoding/json"
 	"net/http"
 	"time"
 
@@ -362,6 +363,10 @@ func (h *PaneHandlers) GetContextPaneFullPayload(c *gin.Context) {
 		}
 	}
 
+	withPaneMeta(c, []*content.PaneNode{&cleanedPane}, func(ids []string) (map[string]map[string]json.RawMessage, error) {
+		return tenantCtx.PaneRepo().FindMeta(tenantCtx.TenantID, ids)
+	})
+
 	response := gin.H{
 		"storyfragmentNodes": []*content.StoryFragmentNode{},
 		"paneNodes":          []*content.PaneNode{&cleanedPane},
@@ -408,4 +413,63 @@ func (h *PaneHandlers) BulkDeletePanes(c *gin.Context) {
 		"message":      "panes deleted successfully",
 		"deletedCount": len(req.PaneIDs),
 	})
+}
+
+// UpdatePaneSEO handles PUT /api/v1/nodes/panes/:id/seo: the narrow save of a
+// context page's description and social image. It changes those, whichever are
+// sent, and the pane's changed date, and nothing else of the pane. A pane that
+// is not a context pane has no address of its own, and is refused.
+func (h *PaneHandlers) UpdatePaneSEO(c *gin.Context) {
+	tenantCtx, exists := middleware.GetTenantContext(c)
+	if !exists {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
+		return
+	}
+	id := c.Param("id")
+	if id == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "pane ID is required"})
+		return
+	}
+	var update content.SEOUpdate
+	if err := c.ShouldBindJSON(&update); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body", "details": err.Error()})
+		return
+	}
+	if err := update.Valid(); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	if update.Topics != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "a context page has no topics"})
+		return
+	}
+
+	_, storedPath, err := tenantCtx.PaneRepo().FindDetails(tenantCtx.TenantID, id)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	var stored *string
+	if storedPath != "" {
+		stored = &storedPath
+	}
+	if err := checkSocialImagePath(tenantCtx.TenantID, update.SocialImagePath, stored); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	found, err := tenantCtx.PaneRepo().UpdateSEO(tenantCtx.TenantID, id, update, time.Now().UTC())
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	if !found {
+		c.JSON(http.StatusNotFound, gin.H{"error": "context pane not found"})
+		return
+	}
+	if cleaned, err := cleanupReplacedSocialImage(tenantCtx.TenantID, stored, update.SocialImagePath); cleaned && err != nil {
+		h.logger.Content().Warn("Failed to cleanup old OG image", "error", err, "paneId", id)
+	}
+	h.logger.Content().Info("Updated a context page's search and share details", "paneId", id, "tenantId", tenantCtx.TenantID)
+	c.JSON(http.StatusOK, gin.H{"message": "search and share details updated", "paneId": id})
 }

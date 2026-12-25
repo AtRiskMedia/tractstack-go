@@ -199,6 +199,9 @@ type BrandConfig struct {
 	OGTitle            string                `json:"OGTITLE"`
 	OGAuthor           string                `json:"OGAUTHOR"`
 	OGDesc             string                `json:"OGDESC"`
+	OGCardBg           string                `json:"OGCARD_BG"`
+	OGCardText         string                `json:"OGCARD_TEXT"`
+	OGCardLogo         string                `json:"OGCARD_LOGO"`
 	Gtag               string                `json:"GTAG"`
 	StylesVer          int64                 `json:"STYLES_VER"`
 	Logo               string                `json:"LOGO"`

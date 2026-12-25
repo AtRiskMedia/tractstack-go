@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"html/template"
+	"log"
 	"net/url"
 	"regexp"
 	"strings"
@@ -16,23 +17,6 @@ import (
 
 var playIconSVG = `<svg viewBox="0 0 459 459" xmlns="http://www.w3.org/2000/svg" preserveAspectRatio="xMidYMid meet" class="inline-block" style="height:1em; margin-left: 0.25em;"><path d="M229.5,0C102.751,0,0,102.751,0,229.5S102.751,459,229.5,459S459,356.249,459,229.5S356.249,0,229.5,0z M310.292,239.651 l-111.764,76.084c-3.761,2.56-8.63,2.831-12.652,0.704c-4.022-2.128-6.538-6.305-6.538-10.855V153.416 c0-4.55,2.516-8.727,6.538-10.855c4.022-2.127,8.891-1.857,12.652,0.704l111.764,76.084c3.359,2.287,5.37,6.087,5.37,10.151 C315.662,233.564,313.652,237.364,310.292,239.651z" fill="currentColor"></path></svg>`
 
-// ariaAttrs are the WAI-ARIA states and properties. The policy matches attribute
-// names exactly, so each one is listed.
-var ariaAttrs = []string{
-	"aria-activedescendant", "aria-atomic", "aria-autocomplete", "aria-braillelabel",
-	"aria-brailleroledescription", "aria-busy", "aria-checked", "aria-colcount",
-	"aria-colindex", "aria-colindextext", "aria-colspan", "aria-controls", "aria-current",
-	"aria-describedby", "aria-description", "aria-details", "aria-disabled",
-	"aria-dropeffect", "aria-errormessage", "aria-expanded", "aria-flowto", "aria-grabbed",
-	"aria-haspopup", "aria-hidden", "aria-invalid", "aria-keyshortcuts", "aria-label",
-	"aria-labelledby", "aria-level", "aria-live", "aria-modal", "aria-multiline",
-	"aria-multiselectable", "aria-orientation", "aria-owns", "aria-placeholder",
-	"aria-posinset", "aria-pressed", "aria-readonly", "aria-relevant", "aria-required",
-	"aria-roledescription", "aria-rowcount", "aria-rowindex", "aria-rowindextext",
-	"aria-rowspan", "aria-selected", "aria-setsize", "aria-sort", "aria-valuemax",
-	"aria-valuemin", "aria-valuenow", "aria-valuetext",
-}
-
 // HastRenderer handles the rendering of an HTML Abstract Syntax Tree (HAST) into a string.
 type HastRenderer struct {
 	ctx *rendering.RenderContext
@@ -42,14 +26,39 @@ type HastRenderer struct {
 func (hr *HastRenderer) Render(ast *rendering.HTMLAST) string {
 	var sb strings.Builder
 
+	// A pane's CSS is served for that pane alone: it is rewritten for a wrapper that
+	// only this pane has (see css_scope.go). The wrapper is written here, outside the
+	// policy, which would strip it. A pane whose CSS cannot be read to its end is
+	// served as it always was, unscoped.
+	scopeClass := ""
 	if ast.CSS != "" && (hr.ctx == nil || !hr.ctx.IsEditorPreview) {
+		css := ast.CSS
+		if hr.ctx != nil {
+			if token := ScopeToken(hr.ctx.ContainingPaneID); token != "" {
+				if scoped, ok := ScopeCSS(css, token); ok {
+					css = scoped
+					scopeClass = ScopeClass(token)
+				} else {
+					log.Printf("WARN: creative pane %q: its CSS could not be scoped and is served as stored", hr.ctx.ContainingPaneID)
+				}
+			}
+		}
 		sb.WriteString("<style>")
 		// "</" cannot close the style element once written as "<\/", which CSS reads the same.
-		sb.WriteString(strings.ReplaceAll(ast.CSS, "</", `<\/`))
+		sb.WriteString(strings.ReplaceAll(css, "</", `<\/`))
 		sb.WriteString("</style>")
 	}
 
-	sb.WriteString(hr.policy().Sanitize(hr.renderBody(ast.Tree)))
+	body := hr.policy().Sanitize(hr.renderBody(ast.Tree))
+	if scopeClass != "" {
+		sb.WriteString(`<div class="`)
+		sb.WriteString(scopeClass)
+		sb.WriteString(`">`)
+		sb.WriteString(body)
+		sb.WriteString("</div>")
+	} else {
+		sb.WriteString(body)
+	}
 
 	return sb.String()
 }
@@ -72,7 +81,7 @@ func (hr *HastRenderer) policy() *bluemonday.Policy {
 	p.RequireNoFollowOnLinks(false)
 	p.RequireNoFollowOnFullyQualifiedLinks(true)
 	p.AllowAttrs("class", "style", "id", "data-callback", "data-bunny-payload", "data-external").Globally()
-	p.AllowAttrs(ariaAttrs...).Globally()
+	p.AllowAttrs(creative.AriaAttributes...).Globally()
 	p.AllowAttrs("role").Matching(bluemonday.SpaceSeparatedTokens).Globally()
 	// The UGC policy keeps alt only when it is letters, digits and a few marks; alt is free text.
 	p.AllowAttrs("alt").OnElements("img")
@@ -81,22 +90,22 @@ func (hr *HastRenderer) policy() *bluemonday.Policy {
 
 	// Feature Parity: Allow HTMX and interactive attributes
 	p.AllowAttrs("hx-post", "hx-trigger", "hx-swap", "hx-vals", "onclick", "target", "rel").Globally()
-	p.AllowElements("button", "svg", "path") // Allow SVG for icons
-	p.AllowAttrs("viewBox", "xmlns", "preserveAspectRatio", "d", "fill").OnElements("svg", "path")
+	p.AllowElements("button")
+	// An inline icon.
+	p.AllowElements(creative.IconTags...)
+	p.AllowAttrs(creative.IconAttributes...).OnElements(creative.IconTags...)
+	// The UGC policy serves http, https and mailto; the contract adds tel.
+	p.AllowURLSchemes(creative.LinkSchemes...)
 
 	if hr.ctx != nil && hr.ctx.IsEditorPreview {
-		p.AllowAttrs("data-ast-id", "contenteditable", "data-file-id", "data-collection", "data-image").Globally()
+		p.AllowAttrs("data-ast-id", "contenteditable").Globally()
+		p.AllowAttrs(creative.EditorAttributes...).Globally()
 	}
 	return p
 }
 
 func isEditableTag(tag string) bool {
-	switch tag {
-	case "h1", "h2", "h3", "h4", "h5", "h6", "p", "li":
-		return true
-	default:
-		return false
-	}
+	return creative.editable[tag]
 }
 
 var (
@@ -173,12 +182,25 @@ func (hr *HastRenderer) renderNode(sb *strings.Builder, node rendering.HTMLASTNo
 		noFollow = needsNoFollow(href)
 	}
 
+	// In the editor a link is not to be followed. Its guard goes into the link's
+	// one style attribute: a second style attribute would be dropped, and a link
+	// with a style of its own would be live in the editor.
+	guardLink := !shouldApplyInteractions && node.ID != "" && node.Tag == "a"
+	guardWritten := false
+
 	for k, v := range node.Attrs {
 		if !plainAttrName.MatchString(k) || isAuthorScriptAttr(k) {
 			continue
 		}
 		if strings.EqualFold(k, "srcset") && !isSafeSrcset(v) {
 			continue
+		}
+		if guardLink && strings.EqualFold(k, "style") {
+			if guardWritten {
+				continue
+			}
+			v = joinStyle(v, creative.EditorLinkGuard.Style)
+			guardWritten = true
 		}
 		if noFollow && strings.EqualFold(k, "rel") {
 			if !strings.Contains(v, "nofollow") {
@@ -258,8 +280,10 @@ func (hr *HastRenderer) renderNode(sb *strings.Builder, node rendering.HTMLASTNo
 			sb.WriteString(" disabled=\"true\"")
 		}
 		if node.Tag == "a" {
-			sb.WriteString(" onclick=\"return false;\"")
-			sb.WriteString(" style=\"pointer-events: none;\"")
+			fmt.Fprintf(sb, ` onclick="%s"`, template.HTMLEscapeString(creative.EditorLinkGuard.Onclick))
+			if !guardWritten {
+				fmt.Fprintf(sb, ` style="%s"`, template.HTMLEscapeString(creative.EditorLinkGuard.Style))
+			}
 		}
 	}
 
@@ -288,11 +312,15 @@ func (hr *HastRenderer) renderNode(sb *strings.Builder, node rendering.HTMLASTNo
 	}
 }
 
-func isVoidTag(tag string) bool {
-	switch tag {
-	case "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr":
-		return true
-	default:
-		return false
+// joinStyle puts a declaration after the declarations a style attribute holds.
+func joinStyle(style, declaration string) string {
+	style = strings.TrimRight(strings.TrimSpace(style), "; ")
+	if style == "" {
+		return declaration
 	}
+	return style + "; " + declaration
+}
+
+func isVoidTag(tag string) bool {
+	return creative.void[tag]
 }

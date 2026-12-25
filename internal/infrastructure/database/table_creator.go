@@ -255,6 +255,26 @@ var tables = []string{
 		value TEXT NOT NULL,
 		PRIMARY KEY (storyfragment_id, key)
 	)`,
+	// Pane-level values that are not the pane's content, one row per pane and key; value
+	// is JSON text. They are kept beside the pane and never inside its options, because
+	// the pane reads are public and send the options whole. Key "made" is the record of
+	// what made the pane (content.PaneMetaKeyMade).
+	// What a context page says about itself to search engines and when shared: one row
+	// per pane, as storyfragment_details is one row per page. A pane with no row has
+	// neither. It is a table of its own, not columns on panes, because every table here
+	// is made with CREATE TABLE IF NOT EXISTS at start-up and nothing alters a table
+	// that exists.
+	`CREATE TABLE IF NOT EXISTS pane_details (
+		pane_id TEXT PRIMARY KEY REFERENCES panes(id),
+		description TEXT NOT NULL DEFAULT '',
+		social_image_path TEXT
+	)`,
+	`CREATE TABLE IF NOT EXISTS pane_meta (
+		pane_id TEXT NOT NULL REFERENCES panes(id),
+		key TEXT NOT NULL,
+		value TEXT NOT NULL,
+		PRIMARY KEY (pane_id, key)
+	)`,
 }
 
 var indexes = []string{

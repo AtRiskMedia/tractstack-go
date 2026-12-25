@@ -92,14 +92,15 @@ func TestCreativeCheckEditorRules(t *testing.T) {
 		t.Errorf("two loose texts expected, got %+v", loose.Items)
 	}
 
-	// A link, button or image inside an editable element.
-	buried := CheckCreativeTree([]rendering.HTMLASTNode{
+	// A link, button or image inside an editable element is nothing to report:
+	// since 2.17.0 the editor gives it a handle there too.
+	inside := CheckCreativeTree([]rendering.HTMLASTNode{
 		astEl("p", nil, astText("See "), astEl("a", map[string]string{"href": "/x"}, astText("this"))),
 		astEl("li", nil, astEl("button", map[string]string{"data-callback": "(goto (home))"}, astText("Go"))),
 		astEl("h2", nil, astEl("span", nil, astEl("img", map[string]string{"src": "/static.jpg"}))),
 	})
-	if item := checkItem(buried, CheckLinkNotConfigurable); item == nil || item.Count != 3 {
-		t.Errorf("three buried links expected, got %+v", buried.Items)
+	if len(inside.Items) != 0 {
+		t.Errorf("nothing to report for links inside text, got %+v", inside.Items)
 	}
 
 	// A link with no destination: reported as unset, not as a removed element.
@@ -129,14 +130,33 @@ func TestCreativeCheckEditorRules(t *testing.T) {
 			astEl("a", map[string]string{"href": "#pricing"}, astText("Jump")),
 		),
 	})
-	if item := checkItem(stripped, CheckLinkUnset); item == nil || item.Count != 2 {
-		t.Errorf("two links lose their destination, got %+v", stripped.Items)
+	// A phone link is served since 2.17.0.
+	if item := checkItem(stripped, CheckLinkUnset); item == nil || item.Count != 1 {
+		t.Errorf("one link loses its destination, got %+v", stripped.Items)
 	}
 
 	// Text inside svg, script and style is not page text.
 	hidden := CheckCreativeTree([]rendering.HTMLASTNode{astEl("div", nil, astEl("svg", nil, astEl("title", nil, astText("Icon"))))})
 	if item := checkItem(hidden, CheckTextNotEditable); item != nil {
 		t.Errorf("text inside an svg is not loose text, got %+v", item)
+	}
+}
+
+// Since 2.17.0 the browser's text repair puts a paragraph inside a loose strong,
+// em or small, around its words, so that the element keeps its place. That
+// paragraph is served, and its text is editable.
+func TestCreativeCheckParagraphInsideMarkup(t *testing.T) {
+	tree := []rendering.HTMLASTNode{astEl("div", map[string]string{"class": "grid"},
+		astEl("strong", map[string]string{"class": "x"}, astEl("p", map[string]string{"class": "inline"}, astText("Name"))),
+		astEl("small", nil, astEl("p", map[string]string{"class": "inline"}, astText("Role"))),
+	)}
+	if check := CheckCreativeTree(tree); len(check.Items) != 0 {
+		t.Fatalf("nothing to report, got %+v", check.Items)
+	}
+	renderer := &HastRenderer{}
+	served := renderer.policy().Sanitize(renderer.renderBody(tree))
+	if want := `<div class="grid"><strong class="x"><p class="inline">Name</p></strong><small><p class="inline">Role</p></small></div>`; served != want {
+		t.Fatalf("served %s, want %s", served, want)
 	}
 }
 

@@ -148,6 +148,49 @@ type StoryFragmentCompletePayload struct {
 	Description *string  `json:"description,omitempty"`
 }
 
+// SEOUpdate is what the narrow save of a page's or a context page's search and
+// share details may change, and nothing else: a field that is not sent is left
+// as it is. It never touches a page's panes, menu, colour, title or slug.
+type SEOUpdate struct {
+	// Description replaces the description; "" clears it.
+	Description *string `json:"description,omitempty"`
+	// Topics replaces the page's topics; an empty list clears them. A context
+	// page has no topics: sending them for one is refused.
+	Topics *[]string `json:"topics,omitempty"`
+	// SocialImagePath replaces the social image; "" clears it.
+	SocialImagePath *string `json:"socialImagePath,omitempty"`
+}
+
+// Empty reports an update that changes nothing.
+func (u SEOUpdate) Empty() bool {
+	return u.Description == nil && u.Topics == nil && u.SocialImagePath == nil
+}
+
+// descriptionMaxLength is the longest description stored. The editor's own
+// field stops far short of it.
+const descriptionMaxLength = 1000
+
+// Valid reports whether the update may be stored.
+func (u SEOUpdate) Valid() error {
+	if u.Empty() {
+		return fmt.Errorf("nothing to save: send description, topics or socialImagePath")
+	}
+	if u.Description != nil && len(*u.Description) > descriptionMaxLength {
+		return fmt.Errorf("the description is longer than %d characters", descriptionMaxLength)
+	}
+	if u.Topics != nil {
+		if len(*u.Topics) > 50 {
+			return fmt.Errorf("more than 50 topics")
+		}
+		for _, topic := range *u.Topics {
+			if len(topic) == 0 || len(topic) > 100 {
+				return fmt.Errorf("a topic is empty or longer than 100 characters")
+			}
+		}
+	}
+	return nil
+}
+
 // PaneNode represents a reusable content pane, containing HTML AST, styles, and belief logic.
 type PaneNode struct {
 	ID              string              `json:"id"`
@@ -167,6 +210,38 @@ type PaneNode struct {
 	MarkdownID      *string             `json:"markdownId,omitempty"`
 	Created         time.Time           `json:"created"`
 	Changed         *time.Time          `json:"changed,omitempty"`
+	// Meta is the pane's rows of pane_meta, by key; each value is JSON. It is
+	// private: no repository read fills it, so no cached pane and none of the
+	// public pane reads can carry it. Only the two payloads the editor loads
+	// set it, on their own copy of the pane, for a signed-in admin or editor
+	// (handlers.panesFor).
+	Meta map[string]json.RawMessage `json:"meta,omitempty"`
+}
+
+// PaneMetaKeyMade is the pane meta key that holds the record of what made a
+// pane: a short history, newest first, of the editor steps that wrote it, with
+// the model each used. The editor writes it; the backend stores it as it comes.
+const PaneMetaKeyMade = "made"
+
+// paneMetaMaxBytes is the most one pane meta value may hold. The record of what
+// made a pane is at most ten short entries.
+const paneMetaMaxBytes = 16 * 1024
+
+// ValidPaneMeta reports whether the meta sent with a pane save may be stored:
+// only known keys, each a JSON value of a sane size (null deletes the key).
+func ValidPaneMeta(meta map[string]json.RawMessage) error {
+	for key, value := range meta {
+		if key != PaneMetaKeyMade {
+			return fmt.Errorf("unknown pane meta key %q", key)
+		}
+		if len(value) > paneMetaMaxBytes {
+			return fmt.Errorf("pane meta %q is %d bytes, more than %d", key, len(value), paneMetaMaxBytes)
+		}
+		if !json.Valid(value) {
+			return fmt.Errorf("pane meta %q is not JSON", key)
+		}
+	}
+	return nil
 }
 
 // MenuNode represents a navigation menu structure.

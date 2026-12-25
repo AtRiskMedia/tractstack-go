@@ -59,8 +59,14 @@ type BrandConfigUpdateRequest struct {
 	OGTitle  string `json:"OGTITLE,omitempty"`
 	OGAuthor string `json:"OGAUTHOR,omitempty"`
 	OGDesc   string `json:"OGDESC,omitempty"`
-	GTag     string `json:"GTAG,omitempty"`
-	Socials  string `json:"SOCIALS,omitempty"`
+	// The site's social card: the title card drawn for a page with no share image
+	// of its own. Two colours as #rrggbb, and "true" or "false" for whether the
+	// Open Graph logo is drawn on it.
+	OGCardBg   string `json:"OGCARD_BG,omitempty"`
+	OGCardText string `json:"OGCARD_TEXT,omitempty"`
+	OGCardLogo string `json:"OGCARD_LOGO,omitempty"`
+	GTag       string `json:"GTAG,omitempty"`
+	Socials    string `json:"SOCIALS,omitempty"`
 
 	// Existing Asset URL Fields (when not uploading new). Omitted (nil) keeps the
 	// asset, "" removes it, and any other value must equal the stored one.
@@ -585,6 +591,15 @@ func (c *ConfigService) updateBrandConfigFields(config *types.BrandConfig, reque
 	}
 	if request.OGDesc != "" {
 		config.OGDesc = request.OGDesc
+	}
+	if request.OGCardBg != "" {
+		config.OGCardBg = request.OGCardBg
+	}
+	if request.OGCardText != "" {
+		config.OGCardText = request.OGCardText
+	}
+	if request.OGCardLogo != "" {
+		config.OGCardLogo = request.OGCardLogo
 	}
 	if request.GTag != "" {
 		config.Gtag = request.GTag

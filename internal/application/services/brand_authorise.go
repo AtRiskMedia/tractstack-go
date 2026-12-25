@@ -111,6 +111,9 @@ func normalizeScheduling(s types.Scheduling) types.Scheduling {
 	return s
 }
 
+// cardColourPattern is a social card colour: #rrggbb, as a colour picker gives it.
+var cardColourPattern = regexp.MustCompile("^#[a-fA-F0-9]{6}$")
+
 func invalid(field, format string, args ...any) error {
 	return &BrandUpdateError{Field: field, Message: fmt.Sprintf(format, args...)}
 }
@@ -266,6 +269,36 @@ var brandFields = []brandField{
 		}},
 	{key: "OGDESC", role: brandRoleEditor,
 		changed: func(c *types.BrandConfig, r *BrandConfigUpdateRequest) bool { return stringChanged(r.OGDesc, c.OGDesc) }},
+	{key: "OGCARD_BG", role: brandRoleEditor,
+		changed: func(c *types.BrandConfig, r *BrandConfigUpdateRequest) bool {
+			return stringChanged(r.OGCardBg, c.OGCardBg)
+		},
+		validate: func(r *BrandConfigUpdateRequest, _ []string, _ BrandLookups) error {
+			if !(cardColourPattern.MatchString(r.OGCardBg)) {
+				return invalid("OGCARD_BG", "OGCARD_BG must be a colour like #1f2937")
+			}
+			return nil
+		}},
+	{key: "OGCARD_TEXT", role: brandRoleEditor,
+		changed: func(c *types.BrandConfig, r *BrandConfigUpdateRequest) bool {
+			return stringChanged(r.OGCardText, c.OGCardText)
+		},
+		validate: func(r *BrandConfigUpdateRequest, _ []string, _ BrandLookups) error {
+			if !(cardColourPattern.MatchString(r.OGCardText)) {
+				return invalid("OGCARD_TEXT", "OGCARD_TEXT must be a colour like #ffffff")
+			}
+			return nil
+		}},
+	{key: "OGCARD_LOGO", role: brandRoleEditor,
+		changed: func(c *types.BrandConfig, r *BrandConfigUpdateRequest) bool {
+			return stringChanged(r.OGCardLogo, c.OGCardLogo)
+		},
+		validate: func(r *BrandConfigUpdateRequest, _ []string, _ BrandLookups) error {
+			if !(r.OGCardLogo == "true" || r.OGCardLogo == "false") {
+				return invalid("OGCARD_LOGO", "OGCARD_LOGO must be true or false")
+			}
+			return nil
+		}},
 	{key: "SOCIALS", role: brandRoleEditor,
 		changed: func(c *types.BrandConfig, r *BrandConfigUpdateRequest) bool {
 			return stringChanged(r.Socials, c.Socials)
