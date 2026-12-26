@@ -3,6 +3,7 @@
 package services
 
 import (
+	"errors"
 	"fmt"
 	"time"
 
@@ -209,7 +210,7 @@ func (s *StoryFragmentService) GetHome(tenantCtx *tenant.Context, sessionID stri
 	return storyFragment, nil
 }
 
-// Create creates a new storyfragment
+// Create creates a new storyfragment, as a draft whatever the request says.
 func (s *StoryFragmentService) Create(tenantCtx *tenant.Context, sf *content.StoryFragmentNode) error {
 	start := time.Now()
 	if sf.ID == "" {
@@ -228,6 +229,7 @@ func (s *StoryFragmentService) Create(tenantCtx *tenant.Context, sf *content.Sto
 		return fmt.Errorf("tractstack ID cannot be empty")
 	}
 
+	sf.IsPublished = false
 	if err := tenantCtx.StoryFragmentRepo().StoreWithPanes(tenantCtx.TenantID, sf); err != nil {
 		return fmt.Errorf("failed to create storyfragment %s: %w", sf.ID, err)
 	}
@@ -237,6 +239,33 @@ func (s *StoryFragmentService) Create(tenantCtx *tenant.Context, sf *content.Sto
 	s.logger.Perf().Info("Performance for CreateStoryFragment", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "storyFragmentId", sf.ID)
 
 	return nil
+}
+
+// ErrHomePageIsPublic refuses to make a published home page a draft again.
+var ErrHomePageIsPublic = errors.New("The home page stays published. Make another page the home page first.")
+
+// homeSlugOf is the slug of the site's home page.
+func homeSlugOf(tenantCtx *tenant.Context) string {
+	if cfg := tenantCtx.CurrentConfig(); cfg != nil && cfg.BrandConfig != nil && cfg.BrandConfig.HomeSlug != "" {
+		return cfg.BrandConfig.HomeSlug
+	}
+	return "hello"
+}
+
+// SetPublished publishes a page, or makes it a draft again. found is false when there is
+// no such page.
+func (s *StoryFragmentService) SetPublished(tenantCtx *tenant.Context, id string, published bool) (bool, error) {
+	page, err := s.GetByID(tenantCtx, id)
+	if err != nil || page == nil {
+		return false, err
+	}
+	if !published && page.Slug == homeSlugOf(tenantCtx) {
+		return true, ErrHomePageIsPublic
+	}
+	if page.IsPublished == published {
+		return true, nil
+	}
+	return tenantCtx.StoryFragmentRepo().SetPublished(tenantCtx.TenantID, id, published, time.Now().UTC())
 }
 
 // Delete deletes a storyfragment

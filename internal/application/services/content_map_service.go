@@ -33,13 +33,17 @@ type ContentMapResponse struct {
 	LastUpdated int64              `json:"lastUpdated"`
 }
 
-// GetContentMap returns content map with timestamp-based caching
-func (cms *ContentMapService) GetContentMap(tenantCtx *tenant.Context, clientLastUpdated string, cache interfaces.ContentCache) (*ContentMapResponse, bool, error) {
+// GetContentMap returns content map with timestamp-based caching: whole for a signed-in
+// admin or editor (staff), and as a visitor may see it for anyone else.
+func (cms *ContentMapService) GetContentMap(tenantCtx *tenant.Context, clientLastUpdated string, cache interfaces.ContentCache, staff bool) (*ContentMapResponse, bool, error) {
 	start := time.Now()
 
 	cachedItems, err := cms.current(tenantCtx, cache)
 	if err != nil {
 		return nil, false, err
+	}
+	if !staff {
+		cachedItems = publicItems(cachedItems)
 	}
 	convertedItems := make([]*content.MapItem, len(cachedItems))
 
@@ -71,6 +75,7 @@ func (cms *ContentMapService) GetContentMap(tenantCtx *tenant.Context, clientLas
 				Slug:            item.Slug,
 				Type:            item.Type,
 				IsContext:       item.IsContext,
+				CodeHook:        item.CodeHook,
 				Description:     item.Description,
 				Changed:         item.Changed,
 				SocialImagePath: item.SocialImagePath,
@@ -93,6 +98,9 @@ func (cms *ContentMapService) GetContentMap(tenantCtx *tenant.Context, clientLas
 				SocialImagePath: item.SocialImagePath,
 				ThumbSrc:        item.ThumbSrc,
 				ThumbSrcSet:     item.ThumbSrcSet,
+			}
+			if staff {
+				convertedItems[i].IsPublished = item.IsPublished
 			}
 		case "TractStack":
 			convertedItems[i] = &content.MapItem{
@@ -184,6 +192,8 @@ func (cms *ContentMapService) convertToFullContentMapItems(contentMap []*content
 			ThumbSrcSet:     item.ThumbSrcSet,
 			Scale:           item.Scale,
 			Promoted:        item.Promoted,
+			CodeHook:        item.CodeHook,
+			IsPublished:     item.IsPublished,
 		}
 
 		cacheItems[i] = cacheItem
@@ -217,7 +227,8 @@ func (cms *ContentMapService) current(tenantCtx *tenant.Context, cache interface
 	return built.([]types.FullContentMapItem), nil
 }
 
-// GetCachedContentMap gives internal services the content map.
+// GetCachedContentMap gives internal services the content map, drafts included. What it
+// gives must not reach a visitor: PublicContentMap is for that.
 func (cms *ContentMapService) GetCachedContentMap(tenantCtx *tenant.Context) ([]types.FullContentMapItem, error) {
 	return cms.current(tenantCtx, tenantCtx.GetCacheManager())
 }

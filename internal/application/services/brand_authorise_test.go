@@ -48,7 +48,7 @@ func echo(b *types.BrandConfig) *BrandConfigUpdateRequest {
 	return &BrandConfigUpdateRequest{
 		BrandColours: b.BrandColours, Theme: b.Theme, SiteInit: boolPtr(true), WordmarkMode: b.WordmarkMode,
 		HomeSlug: b.HomeSlug, TractStackHomeSlug: b.TractStackHomeSlug, OpenDemo: boolPtr(b.OpenDemo),
-		SiteURL: b.SiteURL, SiteLang: b.SiteLang, Slogan: b.Slogan, Footer: b.Footer, AdminEmail: b.AdminEmail, AdminEmailName: b.AdminEmailName,
+		SiteURL: b.SiteURL, SiteLang: b.SiteLang, Slogan: &b.Slogan, Footer: &b.Footer, AdminEmail: b.AdminEmail, AdminEmailName: b.AdminEmailName,
 		OGTitle: b.OGTitle, OGAuthor: b.OGAuthor, OGDesc: b.OGDesc, GTag: b.Gtag, Socials: b.Socials,
 		Logo: strPtr(b.Logo), Wordmark: strPtr(b.Wordmark), OG: strPtr(b.OG), OGLogo: strPtr(b.OGLogo), Favicon: strPtr(b.Favicon),
 		StylesVer: b.StylesVer, Scheduling: &s, ShowShopifyHelper: boolPtr(b.ShowShopifyHelper),
@@ -123,7 +123,7 @@ func TestAuthoriseBrandUpdate_NonMainAdminChangesAdminEmail_Forbidden(t *testing
 
 func TestAuthoriseBrandUpdate_EditorEchoUnchangedAdminFields_Allowed(t *testing.T) {
 	req := echo(storedBrand())
-	req.Slogan = "Build Smart Tracts smoke"
+	req.Slogan = text("Build Smart Tracts smoke")
 	changed, err := AuthoriseBrandUpdate(brandEditor, storedBrand(), req, []string{"*"}, noLookups())
 	if err != nil {
 		t.Fatalf("editor slogan save: %v", err)
@@ -143,7 +143,7 @@ func TestAuthoriseBrandUpdate_EditorEchoUnchangedAdminFields_Allowed(t *testing.
 		t.Errorf("unchanged echo with no principal: %v", err)
 	}
 	req = echo(storedBrand())
-	req.Slogan = "x"
+	req.Slogan = text("x")
 	_, err = AuthoriseBrandUpdate(nil, storedBrand(), req, []string{"*"}, noLookups())
 	wantRefused(t, err, "SLOGAN", true)
 }
@@ -270,7 +270,7 @@ func TestProcessBrandConfigUpdate_SiteLang(t *testing.T) {
 	if updated.SiteLang != "fr-CA" {
 		t.Errorf("SITE_LANG = %q, want fr-CA", updated.SiteLang)
 	}
-	updated, _, err = c.ProcessBrandConfigUpdate(t.TempDir(), &BrandConfigUpdateRequest{Slogan: "x"}, updated)
+	updated, _, err = c.ProcessBrandConfigUpdate(t.TempDir(), &BrandConfigUpdateRequest{Slogan: text("x")}, updated)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -321,7 +321,7 @@ func TestAuthoriseBrandUpdate_LegacyThemeEcho_Allowed(t *testing.T) {
 	stored.Theme = "Default"
 	stored.Socials = "x|javascript:void(0)"
 	req := echo(stored)
-	req.Slogan = "New slogan"
+	req.Slogan = text("New slogan")
 	if _, err := AuthoriseBrandUpdate(brandEditor, stored, req, []string{"*"}, noLookups()); err != nil {
 		t.Errorf("legacy values echoed with a slogan change: %v", err)
 	}
@@ -410,3 +410,5 @@ func TestTenantSiteBase_EmptyWhenNothing(t *testing.T) {
 		t.Errorf("no brand config: base = %q, want empty", got)
 	}
 }
+
+func text(value string) *string { return &value }

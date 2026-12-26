@@ -141,14 +141,15 @@ func (r *StoryFragmentRepository) FindByIDs(tenantID string, ids []string) ([]*c
 	return result, nil
 }
 
-// StoreWithPanes creates a page with its panes in one transaction.
+// StoreWithPanes creates a page with its panes in one transaction. page.IsPublished says
+// whether it is public at once; the service decides that, never the request.
 func (r *StoryFragmentRepository) StoreWithPanes(tenantID string, page *content.StoryFragmentNode) error {
 	return r.savePage(tenantID, page.ID, func(ctx context.Context, tx *sql.Tx) error {
 		if err := requirePageParents(ctx, tx, page); err != nil {
 			return err
 		}
-		query := `INSERT INTO storyfragments (id, title, slug, tractstack_id, menu_id, tailwind_background_colour, social_image_path, created, changed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-		if _, err := tx.ExecContext(ctx, query, page.ID, page.Title, page.Slug, page.TractStackID, page.MenuID, page.TailwindBgColour, page.SocialImagePath, page.Created, page.Changed); err != nil {
+		query := `INSERT INTO storyfragments (id, title, slug, tractstack_id, menu_id, tailwind_background_colour, social_image_path, created, changed, is_published) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+		if _, err := tx.ExecContext(ctx, query, page.ID, page.Title, page.Slug, page.TractStackID, page.MenuID, page.TailwindBgColour, page.SocialImagePath, page.Created, page.Changed, page.IsPublished); err != nil {
 			return fmt.Errorf("failed to insert storyfragment: %w", err)
 		}
 		r.indexPage(ctx, tx, page, "")
@@ -247,6 +248,23 @@ func (r *StoryFragmentRepository) UpdateSEO(tenantID, id string, update content.
 			r.indexPage(ctx, tx, &content.StoryFragmentNode{ID: id, Title: title}, *update.Description)
 		}
 		return nil
+	})
+	return found, err
+}
+
+// SetPublished publishes a page or makes it a draft again, and writes nothing else but
+// its changed date, so that a page enters the feed when it is published. found is false
+// when there is no such page.
+func (r *StoryFragmentRepository) SetPublished(tenantID, id string, published bool, changed time.Time) (bool, error) {
+	found := false
+	err := r.savePage(tenantID, id, func(ctx context.Context, tx *sql.Tx) error {
+		result, err := tx.ExecContext(ctx, `UPDATE storyfragments SET is_published = ?, changed = ? WHERE id = ?`, published, changed, id)
+		if err != nil {
+			return fmt.Errorf("failed to set whether storyfragment %s is published: %w", id, err)
+		}
+		rows, err := result.RowsAffected()
+		found = rows > 0
+		return err
 	})
 	return found, err
 }
@@ -437,7 +455,7 @@ func (r *StoryFragmentRepository) loadFromDB(id string) (*content.StoryFragmentN
 	defer cancel()
 
 	query := `SELECT id, title, slug, tractstack_id, menu_id, tailwind_background_colour, 
-              social_image_path, created, changed 
+              social_image_path, created, changed, is_published 
               FROM storyfragments WHERE id = ?`
 
 	start := time.Now()
@@ -450,7 +468,7 @@ func (r *StoryFragmentRepository) loadFromDB(id string) (*content.StoryFragmentN
 	var createdStr string
 
 	err := row.Scan(&sf.ID, &sf.Title, &sf.Slug, &sf.TractStackID, &menuID,
-		&tailwindBg, &socialImage, &createdStr, &changed)
+		&tailwindBg, &socialImage, &createdStr, &changed, &sf.IsPublished)
 
 	if err == sql.ErrNoRows {
 		return nil, nil
@@ -521,7 +539,7 @@ func (r *StoryFragmentRepository) loadMultipleFromDB(ids []string) ([]*content.S
 	}
 
 	query := `SELECT id, title, slug, tractstack_id, menu_id, tailwind_background_colour, 
-              social_image_path, created, changed 
+              social_image_path, created, changed, is_published 
               FROM storyfragments WHERE id IN (` + strings.Join(placeholders, ",") + `)`
 
 	start := time.Now()
@@ -547,7 +565,7 @@ func (r *StoryFragmentRepository) loadMultipleFromDB(ids []string) ([]*content.S
 		var createdStr string
 
 		err := rows.Scan(&sf.ID, &sf.Title, &sf.Slug, &sf.TractStackID, &menuID,
-			&tailwindBg, &socialImage, &createdStr, &changed)
+			&tailwindBg, &socialImage, &createdStr, &changed, &sf.IsPublished)
 		if err != nil {
 			return nil, fmt.Errorf("failed to scan storyfragment: %w", err)
 		}
@@ -1004,7 +1022,7 @@ func (r *StoryFragmentRepository) SearchMetadata(_, term string) ([]repositories
 	if match == "" {
 		return nil, nil
 	}
-	query := `SELECT storyfragment_id, rank, snippet(storyfragment_metadata_fts, 1, '>>>', '<<<', '...', 1) FROM storyfragment_metadata_fts WHERE content MATCH ? ORDER BY rank LIMIT 10`
+	query := `SELECT storyfragment_id, rank, snippet(storyfragment_metadata_fts, 1, '>>>', '<<<', '...', 1) FROM storyfragment_metadata_fts WHERE content MATCH ? AND storyfragment_id IN (SELECT id FROM storyfragments WHERE is_published = 1) ORDER BY rank LIMIT 10`
 	rows, err := r.db.QueryContext(ctx, query, match)
 	if err != nil {
 		return nil, fmt.Errorf("failed to search storyfragment metadata: %w", err)

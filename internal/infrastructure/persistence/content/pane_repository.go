@@ -859,11 +859,12 @@ func (r *PaneRepository) SearchContent(_, term string) ([]repositories.FTSResult
 	ctx, cancel := database.QueryContext()
 	defer cancel()
 
+	// Drafts are left out here and not from the answer: they would use up its ten places.
 	match := fts.BuildMatchQuery(term)
 	if match == "" {
 		return nil, nil
 	}
-	query := `SELECT pane_id, rank, snippet(pane_content_fts, 1, '>>>', '<<<', '...', 1) FROM pane_content_fts WHERE content MATCH ? AND pane_id IN (SELECT id FROM panes WHERE is_context_pane = 1 UNION SELECT pane_id FROM storyfragment_panes) ORDER BY rank LIMIT 10`
+	query := `SELECT pane_id, rank, snippet(pane_content_fts, 1, '>>>', '<<<', '...', 1) FROM pane_content_fts WHERE content MATCH ? AND pane_id IN (SELECT id FROM panes WHERE is_context_pane = 1 UNION SELECT sp.pane_id FROM storyfragment_panes sp JOIN storyfragments sf ON sf.id = sp.storyfragment_id WHERE sf.is_published = 1) ORDER BY rank LIMIT 10`
 	rows, err := r.db.QueryContext(ctx, query, match)
 	if err != nil {
 		return nil, fmt.Errorf("failed to search pane content: %w", err)

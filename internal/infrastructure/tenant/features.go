@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/types"
 )
 
 // Module is something the owner connects: an outside service whose keys or grant are
@@ -133,6 +135,45 @@ func ScheduleTimezoneSet(cfg *Config) bool {
 	}
 	_, err := time.LoadLocation(tz)
 	return err == nil
+}
+
+// SettingOpeningHours is the weekly opening hours (SCHEDULING.businessHours). Bookings
+// stays on without them, so a site that was switched on before they were asked for is
+// not switched off; but nobody can book, and StoryKeep says so.
+const SettingOpeningHours Setting = "openingHours"
+
+// Weekdays are the keys of SCHEDULING.businessHours.
+var Weekdays = []string{"monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"}
+
+// OpenDay reports whether a day's hours leave any time to book: both are clock times
+// and the day closes after it opens.
+func OpenDay(hours types.TimeBlock) bool {
+	open, errOpen := time.Parse("15:04", strings.TrimSpace(hours.Start))
+	closing, errClose := time.Parse("15:04", strings.TrimSpace(hours.End))
+	return errOpen == nil && errClose == nil && closing.After(open)
+}
+
+// ScheduleHoursSet reports whether the brand config stores at least one open day.
+func ScheduleHoursSet(cfg *Config) bool {
+	if cfg == nil || cfg.BrandConfig == nil {
+		return false
+	}
+	for _, day := range Weekdays {
+		if hours, ok := cfg.BrandConfig.Scheduling.BusinessHours[day]; ok && OpenDay(hours) {
+			return true
+		}
+	}
+	return false
+}
+
+// UnusableWithout returns the settings a feature is not switched off for lacking, but
+// is of no use without. It is never nil.
+func UnusableWithout(cfg *Config, f Feature) []Setting {
+	missing := make([]Setting, 0)
+	if f == FeatureBookings && !ScheduleHoursSet(cfg) {
+		missing = append(missing, SettingOpeningHours)
+	}
+	return missing
 }
 
 // MissingSettings returns the settings a feature needs that are not set. It is never nil.

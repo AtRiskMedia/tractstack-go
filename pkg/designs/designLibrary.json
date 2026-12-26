@@ -592,60 +592,6 @@
   },
   {
     "category": "default",
-    "title": "Sign up form",
-    "markdownCount": 1,
-    "retain": true,
-    "locked": true,
-    "template": {
-      "nodeType": "Pane",
-      "title": "Sign up form",
-      "isDecorative": false,
-      "markdowns": [
-        {
-          "nodeType": "Markdown",
-          "type": "markdown",
-          "defaultClasses": {
-            "ul": {
-              "desktop": {},
-              "mobile": {
-                "m": "6"
-              },
-              "tablet": {
-                "m": "10"
-              }
-            }
-          },
-          "parentClasses": [],
-          "nodes": [
-            {
-              "nodeType": "TagElement",
-              "tagName": "ul",
-              "nodes": [
-                {
-                  "nodeType": "TagElement",
-                  "tagName": "li",
-                  "nodes": [
-                    {
-                      "nodeType": "TagElement",
-                      "tagName": "code",
-                      "copy": "signup(major|Keep in touch!|false)",
-                      "codeHookParams": [
-                        "major",
-                        "Keep in touch!",
-                        "false"
-                      ]
-                    }
-                  ]
-                }
-              ]
-            }
-          ]
-        }
-      ]
-    }
-  },
-  {
-    "category": "default",
     "title": "YouTube Video",
     "markdownCount": 1,
     "retain": true,

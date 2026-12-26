@@ -46,6 +46,8 @@ type featuresTestSite struct {
 	principal *services.AdminPrincipal
 	// claude stands in for the Claude API when a key is checked.
 	claude *httptest.Server
+	// vendors stands in for Resend and AssemblyAI when a key is checked.
+	vendors *httptest.Server
 }
 
 func newFeaturesTestSite(t *testing.T, env map[string]any, brand map[string]any) *featuresTestSite {
@@ -72,6 +74,8 @@ func newFeaturesTestSite(t *testing.T, env map[string]any, brand map[string]any)
 	site.claude = claudeKeyServer(t)
 	llmService := services.NewLLMServiceWithEndpoints(logger, "", site.claude.URL)
 	configHandlers := NewConfigHandlers(configService, nil, llmService, logger)
+	site.vendors = vendorKeyServer(t)
+	configHandlers.keys = &services.VendorKeyChecker{ResendBase: site.vendors.URL, AssemblyAIBase: site.vendors.URL, Client: site.vendors.Client()}
 	googleHandlers := NewGoogleHandlers(nil, nil, configService, logger)
 
 	site.router = gin.New()

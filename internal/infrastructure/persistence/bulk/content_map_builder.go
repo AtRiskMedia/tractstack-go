@@ -53,7 +53,9 @@ func (cmb *ContentMapBuilder) BuildContentMap(tenantID string) ([]*content.MapIt
 			NULL as category_slug,
 			NULL as scale,
 			NULL as promoted,
-			NULL as social_image_path
+			NULL as social_image_path,
+			NULL as code_hook,
+			NULL as is_published
 		FROM menus
 		
 		UNION ALL
@@ -75,7 +77,9 @@ func (cmb *ContentMapBuilder) BuildContentMap(tenantID string) ([]*content.MapIt
 			NULL as category_slug,
 			NULL as scale,
 			NULL as promoted,
-			pd.social_image_path as social_image_path
+			pd.social_image_path as social_image_path,
+			json_extract(p.options_payload, '$.codeHookTarget') as code_hook,
+			NULL as is_published
 		FROM panes p
 		LEFT JOIN pane_details pd ON pd.pane_id = p.id
 		
@@ -98,7 +102,9 @@ func (cmb *ContentMapBuilder) BuildContentMap(tenantID string) ([]*content.MapIt
 			category_slug,
 			NULL as scale,
 			NULL as promoted,
-			NULL as social_image_path
+			NULL as social_image_path,
+			NULL as code_hook,
+			NULL as is_published
 		FROM resources
 		
 		UNION ALL
@@ -120,7 +126,9 @@ func (cmb *ContentMapBuilder) BuildContentMap(tenantID string) ([]*content.MapIt
 			NULL as category_slug,
 			NULL as scale,
 			json_extract(options_payload, '$.promoted') as promoted,
-			NULL as social_image_path
+			NULL as social_image_path,
+			NULL as code_hook,
+			NULL as is_published
 		FROM epinets
 		
 		UNION ALL
@@ -151,7 +159,9 @@ func (cmb *ContentMapBuilder) BuildContentMap(tenantID string) ([]*content.MapIt
 			NULL as category_slug,
 			NULL as scale,
 			NULL as promoted,
-			sf.social_image_path
+			sf.social_image_path,
+			NULL as code_hook,
+			sf.is_published
 		FROM storyfragments sf
 		JOIN tractstacks ts ON sf.tractstack_id = ts.id
 		LEFT JOIN storyfragment_details sfd ON sfd.storyfragment_id = sf.id
@@ -175,7 +185,9 @@ func (cmb *ContentMapBuilder) BuildContentMap(tenantID string) ([]*content.MapIt
 			NULL as category_slug,
 			NULL as scale,
 			NULL as promoted,
-			social_image_path
+			social_image_path,
+			NULL as code_hook,
+			NULL as is_published
 		FROM tractstacks
 		
 		UNION ALL
@@ -197,7 +209,9 @@ func (cmb *ContentMapBuilder) BuildContentMap(tenantID string) ([]*content.MapIt
 			NULL as category_slug,
 			scale,
 			NULL as promoted,
-			NULL as social_image_path
+			NULL as social_image_path,
+			NULL as code_hook,
+			NULL as is_published
 		FROM beliefs
 		
 		ORDER BY title`
@@ -273,7 +287,8 @@ func (cmb *ContentMapBuilder) scanContentMapRow(rows *sql.Rows) (*content.MapIte
 	var isContext sql.NullBool
 	var categorySlug, scale sql.NullString
 	var promoted sql.NullBool
-	var socialImagePath sql.NullString
+	var socialImagePath, codeHook sql.NullString
+	var isPublished sql.NullBool
 
 	err := rows.Scan(
 		&item.ID,
@@ -293,6 +308,8 @@ func (cmb *ContentMapBuilder) scanContentMapRow(rows *sql.Rows) (*content.MapIte
 		&scale,
 		&promoted,
 		&socialImagePath,
+		&codeHook,
+		&isPublished,
 	)
 	if err != nil {
 		return nil, err
@@ -307,6 +324,9 @@ func (cmb *ContentMapBuilder) scanContentMapRow(rows *sql.Rows) (*content.MapIte
 	case "Pane":
 		if isContext.Valid {
 			item.IsContext = &isContext.Bool
+		}
+		if codeHook.Valid && codeHook.String != "" {
+			item.CodeHook = &codeHook.String
 		}
 		// A context page's own description and social image (pane_details), and
 		// its date, as a page's row carries them.
@@ -333,6 +353,9 @@ func (cmb *ContentMapBuilder) scanContentMapRow(rows *sql.Rows) (*content.MapIte
 			item.Promoted = &promoted.Bool
 		}
 	case "StoryFragment":
+		// A page whose state is not known is taken for a draft: it is not shown.
+		published := isPublished.Valid && isPublished.Bool
+		item.IsPublished = &published
 		if parentID.Valid {
 			item.ParentID = &parentID.String
 		}

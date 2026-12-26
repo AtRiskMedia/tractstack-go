@@ -189,10 +189,10 @@ func setupCodeHash(code string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// setupCodeNeeded reports whether this install asks for the one-time setup code: it has
+// SetupCodeNeeded reports whether this install asks for the one-time setup code: it has
 // one, and no provisioning secret (with a secret, the SaaS node is the caller and
 // AuthorizeInitialize has already checked it).
-func setupCodeNeeded() bool {
+func SetupCodeNeeded() bool {
 	return pkgconfig.SetupCode != "" && pkgconfig.ProvisioningSecret == ""
 }
 
@@ -200,7 +200,7 @@ func setupCodeNeeded() bool {
 // one-time setup code, or presents it after it was used. Without it, whoever opens a
 // fresh site first becomes its admin.
 func authorizeSetupCode(presented string) error {
-	if !setupCodeNeeded() {
+	if !SetupCodeNeeded() {
 		return nil
 	}
 	if !hmac.Equal([]byte(strings.TrimSpace(presented)), []byte(pkgconfig.SetupCode)) {
@@ -218,7 +218,7 @@ func authorizeSetupCode(presented string) error {
 
 // consumeSetupCode records that the install's setup code has been used.
 func consumeSetupCode() error {
-	if !setupCodeNeeded() {
+	if !SetupCodeNeeded() {
 		return nil
 	}
 	if err := os.MkdirAll(filepath.Dir(setupCodeMarker()), 0o755); err != nil {

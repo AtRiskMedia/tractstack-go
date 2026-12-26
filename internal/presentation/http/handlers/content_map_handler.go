@@ -38,7 +38,7 @@ func (h *ContentMapHandlers) GetContentMap(c *gin.Context) {
 
 	// Get client's lastUpdated parameter for timestamp comparison
 	clientLastUpdated := c.Query("lastUpdated")
-	response, notModified, err := h.contentMapService.GetContentMap(tenantCtx, clientLastUpdated, tenantCtx.CacheManager)
+	response, notModified, err := h.contentMapService.GetContentMap(tenantCtx, clientLastUpdated, tenantCtx.CacheManager, getPrincipal(c) != nil)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return

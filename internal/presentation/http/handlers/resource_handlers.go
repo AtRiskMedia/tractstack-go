@@ -84,7 +84,11 @@ func (h *ResourceHandlers) GetResourcesByIDs(c *gin.Context) {
 		return
 	}
 
-	etag := resourcesETag(tenantCtx)
+	view, ok := visitorView(c)
+	if !ok {
+		return
+	}
+	etag := resourcesETag(tenantCtx, view != nil)
 	if etag != "" {
 		c.Header("ETag", etag)
 		c.Header("Cache-Control", "no-cache")
@@ -114,8 +118,12 @@ func (h *ResourceHandlers) GetResourcesByIDs(c *gin.Context) {
 	h.logger.Content().Info("Get resources by IDs request completed", "requestedCount", len(req.ResourceIDs), "foundCount", len(resources), "duration", time.Since(start))
 	h.logger.Perf().Info("Performance for GetResourcesByIDs request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "requestedCount", len(req.ResourceIDs))
 
+	visible := make([]*content.ResourceNode, len(resources))
+	for i, resource := range resources {
+		visible[i] = resourceFor(view, resource)
+	}
 	c.JSON(http.StatusOK, gin.H{
-		"resources": resources,
+		"resources": visible,
 		"count":     len(resources),
 	})
 }
@@ -150,7 +158,11 @@ func (h *ResourceHandlers) GetResourceByID(c *gin.Context) {
 	h.logger.Content().Info("Get resource by ID request completed", "resourceId", resourceID, "found", resourceNode != nil, "duration", time.Since(start))
 	h.logger.Perf().Info("Performance for GetResourceByID request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "resourceId", resourceID)
 
-	c.JSON(http.StatusOK, resourceNode)
+	view, ok := visitorView(c)
+	if !ok {
+		return
+	}
+	c.JSON(http.StatusOK, resourceFor(view, resourceNode))
 }
 
 // GetResourceBySlug returns a specific resource by slug using cache-first pattern
@@ -183,7 +195,11 @@ func (h *ResourceHandlers) GetResourceBySlug(c *gin.Context) {
 	h.logger.Content().Info("Get resource by slug request completed", "slug", slug, "found", resourceNode != nil, "duration", time.Since(start))
 	h.logger.Perf().Info("Performance for GetResourceBySlug request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "slug", slug)
 
-	c.JSON(http.StatusOK, resourceNode)
+	view, ok := visitorView(c)
+	if !ok {
+		return
+	}
+	c.JSON(http.StatusOK, resourceFor(view, resourceNode))
 }
 
 // CreateResource creates a new resource, handling image uploads within the payload.
@@ -513,13 +529,19 @@ func (h *ResourceHandlers) processResourceImages(tenantCtx *tenant.Context, reso
 }
 
 // resourcesETag builds a weak ETag from the tenant's ResourcesVersion.
-func resourcesETag(tenantCtx *tenant.Context) string {
+//
+// A visitor's answer leaves out the links to drafts, so it is not the answer staff are
+// given, and it changes when a page is published: both are part of its tag.
+func resourcesETag(tenantCtx *tenant.Context, visitor bool) string {
 	if tenantCtx == nil || tenantCtx.CacheManager == nil {
 		return ""
 	}
 	version, ok := tenantCtx.CacheManager.GetResourcesVersion(tenantCtx.TenantID)
 	if !ok {
 		return ""
+	}
+	if visitor {
+		return fmt.Sprintf(`W/"%d-%d"`, version.UnixNano(), tenantCtx.CacheManager.ContentVersion(tenantCtx.TenantID).Listed)
 	}
 	return fmt.Sprintf(`W/"%d"`, version.UnixNano())
 }

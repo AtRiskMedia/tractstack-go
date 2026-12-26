@@ -46,7 +46,8 @@ func (tc *TableCreator) SeedInitialContent(ctx context.Context, db *sql.DB) erro
 		return fmt.Errorf("failed to check for default tractstack: %w", err)
 	}
 
-	// Idempotently create the default "hello" StoryFragment.
+	// Idempotently create the default "hello" StoryFragment: empty, and a draft until its
+	// author publishes it.
 	var storyFragmentExists bool
 	err = db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM storyfragments WHERE slug = 'hello')").Scan(&storyFragmentExists)
 	if err != nil {
@@ -56,7 +57,7 @@ func (tc *TableCreator) SeedInitialContent(ctx context.Context, db *sql.DB) erro
 	if !storyFragmentExists {
 		storyFragmentID := security.GenerateULID()
 		now := time.Now().UTC()
-		_, err = db.ExecContext(ctx, `INSERT INTO storyfragments (id, title, slug, tractstack_id, created, changed) VALUES (?, ?, ?, ?, ?, ?)`,
+		_, err = db.ExecContext(ctx, `INSERT INTO storyfragments (id, title, slug, tractstack_id, created, changed, is_published) VALUES (?, ?, ?, ?, ?, ?, 0)`,
 			storyFragmentID, "", "hello", tractStackID, now, now)
 		if err != nil {
 			return fmt.Errorf("failed to insert default storyfragment: %w", err)
@@ -91,7 +92,7 @@ var tables = []string{
 	`CREATE TABLE IF NOT EXISTS epinets (id TEXT PRIMARY KEY, title TEXT NOT NULL, options_payload TEXT NOT NULL)`,
 	`CREATE TABLE IF NOT EXISTS files (id TEXT PRIMARY KEY, filename TEXT NOT NULL, alt_description TEXT NOT NULL, url TEXT NOT NULL, src_set TEXT)`,
 	`CREATE TABLE IF NOT EXISTS markdowns (id TEXT PRIMARY KEY, body TEXT NOT NULL)`,
-	`CREATE TABLE IF NOT EXISTS storyfragments (id TEXT PRIMARY KEY, title TEXT NOT NULL, slug TEXT NOT NULL UNIQUE, social_image_path TEXT, tailwind_background_colour TEXT, created TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, changed TIMESTAMP, menu_id TEXT REFERENCES menus(id), tractstack_id TEXT NOT NULL REFERENCES tractstacks(id))`,
+	`CREATE TABLE IF NOT EXISTS storyfragments (id TEXT PRIMARY KEY, title TEXT NOT NULL, slug TEXT NOT NULL UNIQUE, social_image_path TEXT, tailwind_background_colour TEXT, created TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, changed TIMESTAMP, menu_id TEXT REFERENCES menus(id), tractstack_id TEXT NOT NULL REFERENCES tractstacks(id), is_published BOOLEAN NOT NULL DEFAULT 1)`,
 	`CREATE TABLE IF NOT EXISTS panes (id TEXT PRIMARY KEY, title TEXT NOT NULL, slug TEXT NOT NULL UNIQUE, created TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, changed TIMESTAMP, markdown_id TEXT REFERENCES markdowns(id), options_payload TEXT NOT NULL, is_context_pane BOOLEAN DEFAULT 0, pane_type TEXT NOT NULL)`,
 	`CREATE TABLE IF NOT EXISTS storyfragment_panes (id TEXT PRIMARY KEY, storyfragment_id TEXT NOT NULL REFERENCES storyfragments(id), pane_id TEXT NOT NULL REFERENCES panes(id), weight INTEGER NOT NULL, UNIQUE(storyfragment_id, pane_id))`,
 	`CREATE TABLE IF NOT EXISTS file_panes (id TEXT PRIMARY KEY, file_id TEXT NOT NULL REFERENCES files(id), pane_id TEXT NOT NULL REFERENCES panes(id), UNIQUE(file_id, pane_id))`,

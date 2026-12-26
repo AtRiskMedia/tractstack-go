@@ -3,8 +3,10 @@ package handlers
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/application/services"
@@ -95,6 +97,13 @@ func (h *StoryFragmentHandlers) GetAllStoryFragmentIDs(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
+	view, ok := visitorView(c)
+	if !ok {
+		return
+	}
+	if view != nil {
+		storyFragmentIDs = slices.DeleteFunc(slices.Clone(storyFragmentIDs), func(id string) bool { return !view.Page(id) })
+	}
 
 	h.logger.Content().Info("Get all story fragment IDs request completed", "count", len(storyFragmentIDs), "duration", time.Since(start))
 	h.logger.Perf().Info("Performance for GetAllStoryFragmentIDs request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
@@ -135,9 +144,11 @@ func (h *StoryFragmentHandlers) GetStoryFragmentsByIDs(c *gin.Context) {
 	h.logger.Content().Info("Get story fragments by IDs request completed", "requestedCount", len(req.StoryFragmentIDs), "foundCount", len(storyFragments), "duration", time.Since(start))
 	h.logger.Perf().Info("Performance for GetStoryFragmentsByIDs request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "requestedCount", len(req.StoryFragmentIDs))
 
-	visible := make([]*content.StoryFragmentNode, len(storyFragments))
-	for i, storyFragment := range storyFragments {
-		visible[i] = pageFor(c, storyFragment)
+	visible := make([]*content.StoryFragmentNode, 0, len(storyFragments))
+	for _, storyFragment := range storyFragments {
+		if seesPage(c, storyFragment) {
+			visible = append(visible, pageFor(c, storyFragment))
+		}
 	}
 	c.JSON(http.StatusOK, gin.H{
 		"storyFragments": visible,
@@ -167,7 +178,7 @@ func (h *StoryFragmentHandlers) GetStoryFragmentByID(c *gin.Context) {
 		return
 	}
 
-	if storyFragmentNode == nil {
+	if !seesPage(c, storyFragmentNode) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "storyfragment not found"})
 		return
 	}
@@ -200,7 +211,7 @@ func (h *StoryFragmentHandlers) GetStoryFragmentBySlug(c *gin.Context) {
 		return
 	}
 
-	if storyFragmentNode == nil {
+	if !seesPage(c, storyFragmentNode) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "storyfragment not found"})
 		return
 	}
@@ -236,7 +247,7 @@ func (h *StoryFragmentHandlers) GetStoryFragmentFullPayloadBySlug(c *gin.Context
 		return
 	}
 
-	if fullPayload == nil {
+	if fullPayload == nil || !seesPage(c, fullPayload.StoryFragment) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "storyfragment not found"})
 		return
 	}
@@ -308,7 +319,7 @@ func (h *StoryFragmentHandlers) GetHomeStoryFragment(c *gin.Context) {
 		return
 	}
 
-	if storyFragmentNode == nil {
+	if !seesPage(c, storyFragmentNode) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "home storyfragment not found"})
 		return
 	}
@@ -411,7 +422,7 @@ func (h *StoryFragmentHandlers) GetStoryFragmentPersonalizedPayloadBySlug(c *gin
 		storyFragment, err = h.storyFragmentService.GetHome(tenantCtx, sessionID)
 	} else {
 		storyFragment, err = h.storyFragmentService.GetBySlug(tenantCtx, slug)
-		if err == nil && storyFragment != nil {
+		if err == nil && seesPage(c, storyFragment) {
 			storyFragment = h.storyFragmentService.EnrichWithMetadata(tenantCtx, storyFragment, sessionID)
 		}
 	}
@@ -421,7 +432,7 @@ func (h *StoryFragmentHandlers) GetStoryFragmentPersonalizedPayloadBySlug(c *gin
 		return
 	}
 
-	if storyFragment == nil {
+	if !seesPage(c, storyFragment) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "storyfragment not found"})
 		return
 	}
@@ -478,6 +489,7 @@ func (h *StoryFragmentHandlers) GetStoryFragmentPersonalizedPayloadBySlug(c *gin
 		"codeHookVisibility": codeHookVisibility,
 		"menu":               storyFragment.Menu,
 		"isHome":             storyFragment.IsHome,
+		"isPublished":        storyFragment.IsPublished,
 		"created":            storyFragment.Created,
 		"fragments":          fragmentsData,
 		"impressions":        impressions,
@@ -643,6 +655,40 @@ func (h *StoryFragmentHandlers) UpdateStoryFragmentSEO(c *gin.Context) {
 	}
 	h.logger.Content().Info("Updated a page's search and share details", "storyFragmentId", id, "tenantId", tenantCtx.TenantID)
 	c.JSON(http.StatusOK, gin.H{"message": "search and share details updated", "storyFragmentId": id})
+}
+
+// SetStoryFragmentPublished handles PUT /api/v1/nodes/storyfragments/:id/published:
+// {"published": true} publishes a page, and false makes it a draft again. It writes
+// nothing else. The home page cannot be made a draft.
+func (h *StoryFragmentHandlers) SetStoryFragmentPublished(c *gin.Context) {
+	tenantCtx, exists := middleware.GetTenantContext(c)
+	if !exists {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
+		return
+	}
+	var request struct {
+		Published *bool `json:"published"`
+	}
+	if err := c.ShouldBindJSON(&request); err != nil || request.Published == nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "published must be true or false"})
+		return
+	}
+	id := c.Param("id")
+	found, err := h.storyFragmentService.SetPublished(tenantCtx, id, *request.Published)
+	if errors.Is(err, services.ErrHomePageIsPublic) {
+		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+		return
+	}
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	if !found {
+		c.JSON(http.StatusNotFound, gin.H{"error": "storyfragment not found"})
+		return
+	}
+	h.logger.Content().Info("Set whether a page is published", "storyFragmentId", id, "published", *request.Published, "tenantId", tenantCtx.TenantID)
+	c.JSON(http.StatusOK, gin.H{"storyFragmentId": id, "isPublished": *request.Published})
 }
 
 func (h *StoryFragmentHandlers) calculateInitialCodeHookVisibility(tenantCtx *tenant.Context, sessionID string, storyFragment *content.StoryFragmentNode) map[string]any {

@@ -22,19 +22,13 @@ var liteYouTubeTmpl = template.Must(template.New("liteYouTube").Parse(
 
 // widgetTmpl contains templates for other placeholder widgets.
 var widgetTmpl = template.Must(template.New("mainWidget").Parse(
-	`{{define "unknown"}}<div class="{{.ClassNames}}">unknown widget: {{.Hook}}</div>{{end}}` +
-		`{{define "signup"}}<div class="{{.ClassNames}}"><div>SignUp Widget: {{.Persona}} - {{.Prompt}} (consent: {{.ClarifyConsent}})</div></div>{{end}}` +
-		`{{define "resource"}}<div class="{{.ClassNames}}"><div><strong>Resource Template (not yet implemented):</strong> {{.Value1}}, {{.Value2}}</div></div>{{end}}`,
+	`{{define "resource"}}<div class="{{.ClassNames}}"><div><strong>Resource Template (not yet implemented):</strong> {{.Value1}}, {{.Value2}}</div></div>{{end}}`,
 ))
 
 type widgetData struct {
-	ClassNames     string
-	Hook           string
-	Value1         string
-	Value2         string
-	Persona        string
-	Prompt         string
-	ClarifyConsent bool
+	ClassNames string
+	Value1     string
+	Value2     string
 }
 
 // WidgetRenderer handles rendering for all widget types.
@@ -60,8 +54,6 @@ func (wr *WidgetRenderer) Render(nodeID string, hook *rendering.CodeHook) string
 		return wr.renderLiteYouTube(classNames, hook)
 	case "bunny":
 		return templates.RenderBunny(classNames, hook)
-	case "signup":
-		return wr.renderSignUp(classNames, hook)
 	case "belief":
 		return templates.RenderBelief(wr.ctx, classNames, *hook.Value1, *hook.Value2, hook.Value3)
 	case "identifyAs":
@@ -80,14 +72,9 @@ func (wr *WidgetRenderer) Render(nodeID string, hook *rendering.CodeHook) string
 		}
 		return ""
 	default:
-		data := widgetData{ClassNames: classNames, Hook: hook.Hook}
-		var buf bytes.Buffer
-		err := widgetTmpl.ExecuteTemplate(&buf, "unknown", data)
-		if err != nil {
-			log.Printf("ERROR: Failed to execute unknown widget template: %v", err)
-			return ""
-		}
-		return buf.String()
+		// A widget this version does not know (one that was removed, say) draws nothing:
+		// a visitor is never shown its name. The editor marks it for the author.
+		return ""
 	}
 }
 
@@ -103,33 +90,6 @@ func (wr *WidgetRenderer) renderLiteYouTube(classNames string, hook *rendering.C
 		err := liteYouTubeTmpl.Execute(&buf, data)
 		if err != nil {
 			log.Printf("ERROR: Failed to execute lite youtube template: %v", err)
-			return ""
-		}
-		return buf.String()
-	}
-	return ""
-}
-
-// renderSignUp renders a placeholder for a signup widget.
-func (wr *WidgetRenderer) renderSignUp(classNames string, hook *rendering.CodeHook) string {
-	if hook.Value1 != nil && *hook.Value1 != "" {
-		persona := *hook.Value1
-		prompt := "Keep in touch!"
-		if hook.Value2 != nil && *hook.Value2 != "" {
-			prompt = *hook.Value2
-		}
-		clarifyConsent := hook.Value3 == "true"
-
-		data := widgetData{
-			ClassNames:     classNames,
-			Persona:        persona,
-			Prompt:         prompt,
-			ClarifyConsent: clarifyConsent,
-		}
-		var buf bytes.Buffer
-		err := widgetTmpl.ExecuteTemplate(&buf, "signup", data)
-		if err != nil {
-			log.Printf("ERROR: Failed to execute signup widget template: %v", err)
 			return ""
 		}
 		return buf.String()

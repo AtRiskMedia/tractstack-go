@@ -72,7 +72,9 @@ type ConfigHandlers struct {
 	configService *services.ConfigService
 	bunnyService  *services.BunnyService
 	llmService    *services.LLMService
-	logger        *logging.ChanneledLogger
+	// keys asks Resend and AssemblyAI whether they accept a key, before it is stored.
+	keys   *services.VendorKeyChecker
+	logger *logging.ChanneledLogger
 }
 
 // NewConfigHandlers creates config handlers with injected dependencies
@@ -86,6 +88,7 @@ func NewConfigHandlers(
 		configService: configService,
 		bunnyService:  bunnyService,
 		llmService:    llmService,
+		keys:          services.NewVendorKeyChecker(),
 		logger:        logger,
 	}
 }
@@ -280,7 +283,7 @@ func (h *ConfigHandlers) UpdateBrandConfig(c *gin.Context) {
 	lookups := services.BrandLookups{
 		StoryFragmentSlugExists: func(slug string) (bool, error) {
 			node, err := tenantCtx.StoryFragmentRepo().FindBySlug(tenantCtx.TenantID, slug)
-			return node != nil, err
+			return node != nil && node.IsPublished, err
 		},
 		TractStackSlugExists: func(slug string) (bool, error) {
 			node, err := tenantCtx.TractStackRepo().FindBySlug(tenantCtx.TenantID, slug)
@@ -478,6 +481,31 @@ func (h *ConfigHandlers) UpdateAdvancedConfig(c *gin.Context) {
 	request.ResendAPIKey = strings.TrimSpace(request.ResendAPIKey)
 	if strings.ContainsAny(request.ResendAPIKey, " \t\r\n") {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Resend API Key must not contain spaces or line breaks"})
+		return
+	}
+	request.AAIAPIKey = strings.TrimSpace(request.AAIAPIKey)
+
+	// Both are checked with their vendor before anything is stored, as Claude's is.
+	for _, check := range []struct {
+		key, vendor, field string
+		ask                func(string) error
+	}{
+		{request.ResendAPIKey, "Resend", "RESEND_API_KEY", h.keys.CheckResendKey},
+		{request.AAIAPIKey, "AssemblyAI", "AAI_API_KEY", h.keys.CheckAssemblyAIKey},
+	} {
+		if check.key == "" {
+			continue
+		}
+		err := check.ask(check.key)
+		if err == nil {
+			continue
+		}
+		h.logger.System().Warn("Key check failed", "vendor", check.vendor, "error", err, "tenantId", tenantCtx.TenantID)
+		if errors.Is(err, services.ErrKeyRejected) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": check.vendor + " did not accept this key. Nothing was saved.", "field": check.field})
+			return
+		}
+		c.JSON(http.StatusBadGateway, gin.H{"error": "Could not reach " + check.vendor + " to check the key. Nothing was saved. Try again.", "field": check.field})
 		return
 	}
 

@@ -33,8 +33,12 @@ type StoryFragmentNode struct {
 	SocialImagePath  *string           `json:"socialImagePath,omitempty"`
 	CodeHookTargets  map[string]string `json:"codeHookTargets,omitempty"`
 	IsHome           bool              `json:"isHome"`
-	Created          time.Time         `json:"created"`
-	Changed          *time.Time        `json:"changed,omitempty"`
+	// IsPublished is false for a draft, which only a signed-in admin or editor may
+	// see. It is read-only here: a page is made a draft, and only SetPublished
+	// changes that. What a save sends is ignored.
+	IsPublished bool       `json:"isPublished"`
+	Created     time.Time  `json:"created"`
+	Changed     *time.Time `json:"changed,omitempty"`
 	// Meta is the page's rows of storyfragment_meta, by key; each value is JSON.
 	// A page with no rows has no Meta. On a save it holds only the keys to
 	// change: a JSON null deletes the key, and a key that is not there is left

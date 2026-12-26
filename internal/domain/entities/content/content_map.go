@@ -22,4 +22,8 @@ type MapItem struct {
 	ThumbSrcSet     *string  `json:"thumbSrcSet,omitempty"`
 	Scale           *string  `json:"scale,omitempty"`
 	Promoted        *bool    `json:"promoted,omitempty"`
+	// CodeHook is the ready-made block a pane shows, if it shows one.
+	CodeHook *string `json:"codeHook,omitempty"`
+	// IsPublished is false for a draft page. Only a signed-in admin or editor is sent it.
+	IsPublished *bool `json:"isPublished,omitempty"`
 }
