@@ -54,6 +54,9 @@ func TestStorykeeperKindsAreKept(t *testing.T) {
 		t.Fatalf("skipped = %v", skipped)
 	}
 
+	put(`{"STORYKEEPER_KINDS":["website"]}`, http.StatusOK)
+	put(`{"STORYKEEPER_KINDS":["website","video","store"]}`, http.StatusOK)
+	put(`{"STORYKEEPER_KINDS":["website","website"]}`, http.StatusBadRequest)
 	put(`{"STORYKEEPER_KINDS":["podcast"]}`, http.StatusBadRequest)
 	put(`{"STORYKEEPER_KINDS":["video","video"]}`, http.StatusBadRequest)
 	put(`{"SETUP_SKIPPED":["<b>"]}`, http.StatusBadRequest)

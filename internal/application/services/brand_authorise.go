@@ -229,6 +229,9 @@ var setupStepPattern = regexp.MustCompile(`^[a-z][a-zA-Z0-9.-]{0,40}$`)
 
 const maxSetupSkipped = 60
 
+// kindWebsite is the one kind of story that is no feature: a website and nothing more.
+const kindWebsite = "website"
+
 var brandFields = []brandField{
 	{key: "THEME", role: brandRoleEditor,
 		changed: func(c *types.BrandConfig, r *BrandConfigUpdateRequest) bool { return stringChanged(r.Theme, c.Theme) },
@@ -358,8 +361,8 @@ var brandFields = []brandField{
 		validate: func(r *BrandConfigUpdateRequest, _ []string, _ BrandLookups) error {
 			seen := map[string]bool{}
 			for _, kind := range *r.StorykeeperKinds {
-				if seen[kind] || !slices.Contains(tenant.Features, tenant.Feature(kind)) {
-					return invalid("STORYKEEPER_KINDS", "STORYKEEPER_KINDS must name features, each once")
+				if seen[kind] || kind != kindWebsite && !slices.Contains(tenant.Features, tenant.Feature(kind)) {
+					return invalid("STORYKEEPER_KINDS", "STORYKEEPER_KINDS must name features or \"website\", each once")
 				}
 				seen[kind] = true
 			}

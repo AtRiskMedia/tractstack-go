@@ -236,7 +236,7 @@ type BrandConfig struct {
 	AdminEmail          string               `json:"ADMIN_EMAIL"`
 	AdminEmailName      string               `json:"ADMIN_EMAIL_NAME"`
 	// StorykeeperKinds is the owner's answer to "What kind of story are you keeping?":
-	// the features they mean to use, on or not. Nil says the question was never asked;
+	// the features they mean to use, on or not, and "website" for a site and nothing more. Nil says the question was never asked;
 	// an empty list says it was, and none was chosen.
 	StorykeeperKinds *[]string `json:"STORYKEEPER_KINDS,omitempty"`
 	// SetupSkipped names the setup steps marked "Not for me".
