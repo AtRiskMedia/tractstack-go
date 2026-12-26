@@ -43,17 +43,17 @@ type BrandConfigUpdateRequest struct {
 	Theme        string `json:"THEME,omitempty"`
 
 	// Site Configuration Fields
-	SiteInit           *bool  `json:"SITE_INIT,omitempty"`
-	WordmarkMode       string `json:"WORDMARK_MODE,omitempty"`
-	HomeSlug           string `json:"HOME_SLUG,omitempty"`
-	TractStackHomeSlug string `json:"TRACTSTACK_HOME_SLUG,omitempty"`
-	OpenDemo           *bool  `json:"OPEN_DEMO,omitempty"`
-	SiteURL            string `json:"SITE_URL,omitempty"`
-	SiteLang           string `json:"SITE_LANG,omitempty"`
-	Slogan             string `json:"SLOGAN,omitempty"`
-	Footer             string `json:"FOOTER,omitempty"`
-	AdminEmail         string `json:"ADMIN_EMAIL,omitempty"`
-	AdminEmailName     string `json:"ADMIN_EMAIL_NAME,omitempty"`
+	SiteInit           *bool   `json:"SITE_INIT,omitempty"`
+	WordmarkMode       string  `json:"WORDMARK_MODE,omitempty"`
+	HomeSlug           string  `json:"HOME_SLUG,omitempty"`
+	TractStackHomeSlug string  `json:"TRACTSTACK_HOME_SLUG,omitempty"`
+	OpenDemo           *bool   `json:"OPEN_DEMO,omitempty"`
+	SiteURL            string  `json:"SITE_URL,omitempty"`
+	SiteLang           string  `json:"SITE_LANG,omitempty"`
+	Slogan             *string `json:"SLOGAN,omitempty"`
+	Footer             *string `json:"FOOTER,omitempty"`
+	AdminEmail         string  `json:"ADMIN_EMAIL,omitempty"`
+	AdminEmailName     string  `json:"ADMIN_EMAIL_NAME,omitempty"`
 
 	// SEO and Social Fields
 	OGTitle  string `json:"OGTITLE,omitempty"`
@@ -97,6 +97,11 @@ type BrandConfigUpdateRequest struct {
 
 	// The Shopify page's setup helper; "dismiss" stores false
 	ShowShopifyHelper *bool `json:"SHOW_SHOPIFY_HELPER,omitempty"`
+
+	// The answer to the setup question, and the setup steps marked "Not for me".
+	// Omitted (nil) keeps what is stored, which may be no answer at all.
+	StorykeeperKinds *[]string `json:"STORYKEEPER_KINDS,omitempty"`
+	SetupSkipped     *[]string `json:"SETUP_SKIPPED,omitempty"`
 }
 
 // AdvancedConfigUpdateRequest is the body of PUT /config/advanced. An omitted or empty
@@ -558,8 +563,9 @@ func (c *ConfigService) updateBrandConfigFields(config *types.BrandConfig, reque
 	if lang := strings.TrimSpace(request.SiteLang); lang != "" {
 		config.SiteLang = lang
 	}
-	if request.Slogan != "" {
-		config.Slogan = request.Slogan
+	// Slogan and footer may be empty, so "" clears them; only an omitted one is kept.
+	if request.Slogan != nil {
+		config.Slogan = strings.TrimSpace(*request.Slogan)
 	}
 
 	// Update site configuration fields (strings protected with != "")
@@ -572,8 +578,8 @@ func (c *ConfigService) updateBrandConfigFields(config *types.BrandConfig, reque
 	if request.TractStackHomeSlug != "" {
 		config.TractStackHomeSlug = request.TractStackHomeSlug
 	}
-	if request.Footer != "" {
-		config.Footer = request.Footer
+	if request.Footer != nil {
+		config.Footer = strings.TrimSpace(*request.Footer)
 	}
 	if request.AdminEmail != "" {
 		config.AdminEmail = request.AdminEmail
@@ -617,6 +623,13 @@ func (c *ConfigService) updateBrandConfigFields(config *types.BrandConfig, reque
 	}
 	if request.ShowShopifyHelper != nil {
 		config.ShowShopifyHelper = *request.ShowShopifyHelper
+	}
+	if request.StorykeeperKinds != nil {
+		kinds := append([]string{}, *request.StorykeeperKinds...)
+		config.StorykeeperKinds = &kinds
+	}
+	if request.SetupSkipped != nil {
+		config.SetupSkipped = append([]string{}, *request.SetupSkipped...)
 	}
 
 	// Update known resources (already properly protected with != nil)

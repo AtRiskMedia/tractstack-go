@@ -84,6 +84,10 @@ func (h *FragmentHandlers) GetPaneFragment(c *gin.Context) {
 		return
 	}
 
+	if !seesPane(c, paneID) {
+		return
+	}
+
 	// Extract headers for personalization context
 	sessionID := c.GetHeader("X-TractStack-Session-ID")
 	storyfragmentID := c.GetHeader("X-StoryFragment-ID")
@@ -142,9 +146,14 @@ func (h *FragmentHandlers) GetPaneFragmentBatch(c *gin.Context) {
 	sessionID := c.GetHeader("X-TractStack-Session-ID")
 	storyfragmentID := c.GetHeader("X-StoryFragment-ID")
 
+	view, ok := visitorView(c)
+	if !ok {
+		return
+	}
+
 	// Generate fragments using service
 	results, errors, err := h.fragmentService.GenerateFragmentBatch(
-		tenantCtx, req.PaneIDs, sessionID, storyfragmentID,
+		tenantCtx, visiblePanes(view, req.PaneIDs), sessionID, storyfragmentID,
 	)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
@@ -181,6 +190,10 @@ func (h *FragmentHandlers) GetPaneFragmentStatic(c *gin.Context) {
 	paneID := c.Param("id")
 	if paneID == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Pane ID is required"})
+		return
+	}
+
+	if !seesPane(c, paneID) {
 		return
 	}
 

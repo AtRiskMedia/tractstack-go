@@ -96,6 +96,12 @@ func (h *PaneHandlers) GetAllPaneIDs(c *gin.Context) {
 		return
 	}
 
+	view, ok := visitorView(c)
+	if !ok {
+		return
+	}
+	paneIDs = visiblePanes(view, paneIDs)
+
 	h.logger.Content().Info("Get pane IDs request completed", "foundCount", len(paneIDs), "duration", time.Since(start))
 	h.logger.Perf().Info("Performance for GetAllPaneIDs request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)
 
@@ -126,7 +132,11 @@ func (h *PaneHandlers) GetPanesByIDs(c *gin.Context) {
 		return
 	}
 
-	panes, err := h.paneService.GetByIDs(tenantCtx, req.PaneIDs)
+	view, ok := visitorView(c)
+	if !ok {
+		return
+	}
+	panes, err := h.paneService.GetByIDs(tenantCtx, visiblePanes(view, req.PaneIDs))
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
@@ -157,6 +167,9 @@ func (h *PaneHandlers) GetPaneByID(c *gin.Context) {
 		return
 	}
 
+	if !seesPane(c, paneID) {
+		return
+	}
 	paneNode, err := h.paneService.GetByID(tenantCtx, paneID)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
@@ -190,6 +203,14 @@ func (h *PaneHandlers) GetPaneBySlug(c *gin.Context) {
 		return
 	}
 
+	view, ok := visitorView(c)
+	if !ok {
+		return
+	}
+	if view != nil && !view.PaneSlug(slug) {
+		c.JSON(http.StatusNotFound, gin.H{"error": "pane not found"})
+		return
+	}
 	paneNode, err := h.paneService.GetBySlug(tenantCtx, slug)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
@@ -249,6 +270,9 @@ func (h *PaneHandlers) GetPaneTemplate(c *gin.Context) {
 		return
 	}
 
+	if !seesPane(c, paneID) {
+		return
+	}
 	templatePayload, err := h.paneService.GetPaneTemplate(tenantCtx, paneID)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
@@ -337,6 +361,10 @@ func (h *PaneHandlers) GetContextPaneFullPayload(c *gin.Context) {
 		return
 	}
 
+	if !contextPane.IsContextPane && getPrincipal(c) == nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "context pane not found"})
+		return
+	}
 	if !contextPane.IsContextPane {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "pane is not a context pane"})
 		return

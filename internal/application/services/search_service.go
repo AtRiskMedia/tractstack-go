@@ -94,8 +94,15 @@ func (s *SearchService) GetDiscoverSuggestions(tenantCtx *tenant.Context, query 
 		return func(v any) { setError(fmt.Errorf("panic in %s: %v", name, v)) }
 	}
 
+	// The search tables hold drafts too; no words of one are suggested.
+	view, err := s.contentMapService.PublicView(tenantCtx)
+	if err != nil {
+		return nil, err
+	}
+	anyID := func(string) bool { return true }
+
 	// Wrapper for FTS searches
-	runFTSSearch := func(name string, searcher func(*tenant.Context, string) ([]repositories.FTSResult, error)) {
+	runFTSSearch := func(name string, searcher func(*tenant.Context, string) ([]repositories.FTSResult, error), public func(id string) bool) {
 		defer wg.Done()
 		defer utilities.Recover(name, s.logger.Content(), recoverInto(name))
 		results, err := searcher(tenantCtx, query)
@@ -104,15 +111,17 @@ func (s *SearchService) GetDiscoverSuggestions(tenantCtx *tenant.Context, query 
 			return
 		}
 		for _, res := range results {
-			addSuggestion(res.Term, "TEXT")
+			if public(res.ID) {
+				addSuggestion(res.Term, "TEXT")
+			}
 		}
 	}
 
 	// Goroutine 1, 2, 3: FTS Searches
 	wg.Add(3)
-	go runFTSSearch("search suggestions panes", s.paneService.SearchContent)
-	go runFTSSearch("search suggestions storyfragments", s.storyFragmentService.SearchMetadata)
-	go runFTSSearch("search suggestions resources", s.resourceService.SearchBodies)
+	go runFTSSearch("search suggestions panes", s.paneService.SearchContent, view.Pane)
+	go runFTSSearch("search suggestions storyfragments", s.storyFragmentService.SearchMetadata, view.Page)
+	go runFTSSearch("search suggestions resources", s.resourceService.SearchBodies, anyID)
 
 	// Goroutine 4: Topic Search using ContentMap
 	wg.Add(1)
@@ -121,7 +130,7 @@ func (s *SearchService) GetDiscoverSuggestions(tenantCtx *tenant.Context, query 
 		defer utilities.Recover("search suggestions topics", s.logger.Content(), recoverInto("search suggestions topics"))
 
 		// Get cached content map
-		cachedItems, err := s.contentMapService.GetCachedContentMap(tenantCtx)
+		cachedItems, err := s.contentMapService.PublicContentMap(tenantCtx)
 		if err != nil {
 			setError(err)
 			return
@@ -226,7 +235,7 @@ func (s *SearchService) GetDiscoverSuggestions(tenantCtx *tenant.Context, query 
 // RetrieveFullResults performs a deep search based on a selected term.
 func (s *SearchService) RetrieveFullResults(tenantCtx *tenant.Context, term string, isTopic bool) (*CategorizedResults, error) {
 	// Get the entire content map from cache once. This is our primary lookup table.
-	cachedItems, err := s.contentMapService.GetCachedContentMap(tenantCtx)
+	cachedItems, err := s.contentMapService.PublicContentMap(tenantCtx)
 	if err != nil {
 		return nil, err
 	}
@@ -259,6 +268,8 @@ func (s *SearchService) RetrieveFullResults(tenantCtx *tenant.Context, term stri
 	}
 
 	// --- Standard Term Search Path (uses FTS then content map) ---
+	// The map read above holds no draft, but the search tables do.
+	view := publicView(cachedItems)
 
 	var wg sync.WaitGroup
 	var mutex sync.Mutex
@@ -297,7 +308,11 @@ func (s *SearchService) RetrieveFullResults(tenantCtx *tenant.Context, term stri
 			return
 		}
 		withLock(func() {
-			results.StoryFragmentResults = append(results.StoryFragmentResults, sfResults...)
+			for _, result := range sfResults {
+				if view.Page(result.ID) {
+					results.StoryFragmentResults = append(results.StoryFragmentResults, result)
+				}
+			}
 		})
 	}()
 

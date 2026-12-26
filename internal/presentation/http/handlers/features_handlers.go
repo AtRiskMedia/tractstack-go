@@ -4,9 +4,11 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/types"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/AtRiskMedia/tractstack-go/internal/presentation/http/middleware"
 	"github.com/gin-gonic/gin"
@@ -23,6 +25,9 @@ type FeatureStatus struct {
 	// MissingSettings are the settings the feature needs that are not set (Bookings:
 	// the booking time zone).
 	MissingSettings []tenant.Setting `json:"missingSettings"`
+	// UnusableWithout are the settings that do not switch the feature off but leave it
+	// with nothing to offer (Bookings: opening hours).
+	UnusableWithout []tenant.Setting `json:"unusableWithout"`
 }
 
 // FeaturesResponse is the answer of GET and PUT /api/v1/config/features.
@@ -48,6 +53,7 @@ func buildFeaturesResponse(cfg *tenant.Config) FeaturesResponse {
 			Prerequisites:   tenant.FeaturePrerequisites(feature),
 			Missing:         tenant.MissingModules(cfg, feature),
 			MissingSettings: tenant.MissingSettings(cfg, feature),
+			UnusableWithout: tenant.UnusableWithout(cfg, feature),
 		})
 	}
 	return response
@@ -65,9 +71,10 @@ func (h *ConfigHandlers) GetFeatures(c *gin.Context) {
 
 // UpdateFeature handles PUT /api/v1/config/features: it stores one feature's switch and
 // returns what is stored. Turning a feature on is refused while a module it needs is not
-// connected; turning it off is always allowed. Turning Bookings on with no stored time
-// zone needs one in the request (timezone), which is stored in SCHEDULING first; a site
-// that already has one keeps it (the Schedule tab changes it).
+// connected; turning it off is always allowed. Turning Bookings on needs a booking time
+// zone and at least one open day: each that is not stored yet comes in the request
+// (timezone, businessHours) and is stored in SCHEDULING first. What a site already has
+// is kept (the Schedule tab changes it).
 func (h *ConfigHandlers) UpdateFeature(c *gin.Context) {
 	tenantCtx, exists := middleware.GetTenantContext(c)
 	if !exists {
@@ -79,41 +86,73 @@ func (h *ConfigHandlers) UpdateFeature(c *gin.Context) {
 		Feature  tenant.Feature `json:"feature"`
 		Enabled  *bool          `json:"enabled"`
 		Timezone string         `json:"timezone"`
+		// BusinessHours are the open days, by weekday.
+		BusinessHours map[string]types.TimeBlock `json:"businessHours"`
 	}
 	if err := c.ShouldBindJSON(&request); err != nil || request.Enabled == nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request format"})
 		return
 	}
 
-	if *request.Enabled && request.Feature == tenant.FeatureBookings && !tenant.ScheduleTimezoneSet(tenantCtx.CurrentConfig()) {
-		if missing := tenant.MissingModules(tenantCtx.CurrentConfig(), request.Feature); len(missing) > 0 {
-			c.JSON(http.StatusBadRequest, missingModulesBody(request.Feature, missing))
-			return
-		}
-		timezone := strings.TrimSpace(request.Timezone)
-		if timezone == "" {
-			c.JSON(http.StatusBadRequest, gin.H{
-				"error":           "Choose the booking time zone to enable bookings",
-				"missingSettings": []tenant.Setting{tenant.SettingTimezone},
-			})
-			return
-		}
-		if _, err := time.LoadLocation(timezone); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("%q is not a known time zone", timezone)})
-			return
-		}
-		if _, err := h.configService.UpdateBrand(tenantCtx, func(cfg *tenant.Config) error {
-			if cfg.BrandConfig == nil {
-				return errors.New("brand configuration not loaded")
+	if *request.Enabled && request.Feature == tenant.FeatureBookings {
+		current := tenantCtx.CurrentConfig()
+		needTimezone, needHours := !tenant.ScheduleTimezoneSet(current), !tenant.ScheduleHoursSet(current)
+		if needTimezone || needHours {
+			if missing := tenant.MissingModules(current, request.Feature); len(missing) > 0 {
+				c.JSON(http.StatusBadRequest, missingModulesBody(request.Feature, missing))
+				return
 			}
-			brand := *cfg.BrandConfig
-			brand.Scheduling.Timezone = timezone
-			cfg.BrandConfig = &brand
-			return nil
-		}); err != nil {
-			h.logger.System().Error("Failed to store the booking time zone", "tenantId", tenantCtx.TenantID, "error", err)
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to store the booking time zone"})
-			return
+			timezone := strings.TrimSpace(request.Timezone)
+			if needTimezone {
+				if timezone == "" {
+					c.JSON(http.StatusBadRequest, gin.H{
+						"error":           "Choose the booking time zone to enable bookings",
+						"missingSettings": []tenant.Setting{tenant.SettingTimezone},
+					})
+					return
+				}
+				if _, err := time.LoadLocation(timezone); err != nil {
+					c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("%q is not a known time zone", timezone)})
+					return
+				}
+			}
+			if needHours {
+				if len(request.BusinessHours) == 0 {
+					c.JSON(http.StatusBadRequest, gin.H{
+						"error":           "Choose at least one open day to enable bookings",
+						"missingSettings": []tenant.Setting{tenant.SettingOpeningHours},
+					})
+					return
+				}
+				for day, hours := range request.BusinessHours {
+					if !slices.Contains(tenant.Weekdays, day) {
+						c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("%q is not a day of the week", day)})
+						return
+					}
+					if !tenant.OpenDay(hours) {
+						c.JSON(http.StatusBadRequest, gin.H{"error": "On each open day, the closing time must be after the opening time"})
+						return
+					}
+				}
+			}
+			if _, err := h.configService.UpdateBrand(tenantCtx, func(cfg *tenant.Config) error {
+				if cfg.BrandConfig == nil {
+					return errors.New("brand configuration not loaded")
+				}
+				brand := *cfg.BrandConfig
+				if needTimezone {
+					brand.Scheduling.Timezone = timezone
+				}
+				if needHours {
+					brand.Scheduling.BusinessHours = request.BusinessHours
+				}
+				cfg.BrandConfig = &brand
+				return nil
+			}); err != nil {
+				h.logger.System().Error("Failed to store the booking schedule", "tenantId", tenantCtx.TenantID, "error", err)
+				c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to store the booking schedule"})
+				return
+			}
 		}
 	}
 

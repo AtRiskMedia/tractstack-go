@@ -213,6 +213,8 @@ func (h *DatabaseHandlers) GetGeneralHealth(c *gin.Context) {
 		if tenantCtx.Status == "inactive" && tenantCtx.TenantID == "default" {
 			c.JSON(http.StatusOK, gin.H{
 				"needsSetup": true,
+				// The first-run form asks for the installer\'s code only where there is one.
+				"setupCodeNeeded": services.SetupCodeNeeded(),
 			})
 			return
 		}
@@ -232,6 +234,8 @@ func (h *DatabaseHandlers) GetGeneralHealth(c *gin.Context) {
 			if defaultTenantStatus == "inactive" {
 				c.JSON(http.StatusOK, gin.H{
 					"needsSetup": true,
+					// The first-run form asks for the installer\'s code only where there is one.
+					"setupCodeNeeded": services.SetupCodeNeeded(),
 				})
 				return
 			}

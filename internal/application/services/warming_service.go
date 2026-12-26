@@ -217,7 +217,7 @@ func (ws *WarmingService) WarmTenant(tenantCtx *tenant.Context, tenantID string,
 }
 
 func (ws *WarmingService) warmContentMap(tenantCtx *tenant.Context, contentMapSvc *ContentMapService, cache interfaces.Cache) error {
-	_, _, err := contentMapSvc.GetContentMap(tenantCtx, "", cache)
+	_, _, err := contentMapSvc.GetContentMap(tenantCtx, "", cache, true)
 	if err != nil {
 		return fmt.Errorf("failed to warm content map: %w", err)
 	}

@@ -34,6 +34,9 @@ type StoryFragmentRepository interface {
 	// are sent, and its changed date, and nothing else. found is false when
 	// there is no such page.
 	UpdateSEO(tenantID, id string, update content.SEOUpdate, changed time.Time) (found bool, err error)
+	// SetPublished publishes a page or makes it a draft again, and changes nothing
+	// else but its changed date. found is false when there is no such page.
+	SetPublished(tenantID, id string, published bool, changed time.Time) (found bool, err error)
 	Delete(tenantID, id string) error
 	FindIDsByPaneIDs(paneIDs []string) ([]string, error)
 	SearchMetadata(tenantID, term string) ([]FTSResult, error)

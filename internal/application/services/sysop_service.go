@@ -448,7 +448,7 @@ func (s *SysOpService) getContentMap(tenantID string) (map[string]struct{ Title,
 	}()
 
 	// Use content map service to get cached content map
-	response, _, err := s.contentMapService.GetContentMap(tenantCtx, "", tenantCtx.CacheManager)
+	response, _, err := s.contentMapService.GetContentMap(tenantCtx, "", tenantCtx.CacheManager, true)
 	if err != nil {
 		return contentMap, fmt.Errorf("failed to get content map: %w", err)
 	}

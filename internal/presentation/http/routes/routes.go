@@ -467,7 +467,10 @@ func registerTenantRoutes(
 	}
 
 	// Content endpoints
-	api.GET("/content/full-map", contentMapHandlers.GetContentMap)
+	// What names pages or panes shows a draft to a signed-in admin or editor only: each
+	// such public route runs visitorView (a test asks every public route for a draft).
+	visitorView := handlers.VisitorView(authHandlers, container.ContentMapService)
+	api.GET("/content/full-map", visitorView, contentMapHandlers.GetContentMap)
 	// Where an old page slug moved to: the site asks after a page miss.
 	api.GET("/redirects/:slug", redirectHandlers.Resolve)
 
@@ -491,9 +494,9 @@ func registerTenantRoutes(
 	// Fragment rendering endpoints
 	fragments := api.Group("/fragments")
 	{
-		fragments.GET("/panes/:id", fragmentHandlers.GetPaneFragment)
-		fragments.GET("/panes/:id/static", fragmentHandlers.GetPaneFragmentStatic)
-		fragments.POST("/panes", fragmentHandlers.GetPaneFragmentBatch)
+		fragments.GET("/panes/:id", visitorView, fragmentHandlers.GetPaneFragment)
+		fragments.GET("/panes/:id/static", visitorView, fragmentHandlers.GetPaneFragmentStatic)
+		fragments.POST("/panes", visitorView, fragmentHandlers.GetPaneFragmentBatch)
 		// Editor previews: a StoryKeep session, or the /sandbox proxy's shared secret.
 		fragments.POST("/preview", authHandlers.LLMAuthMiddleware(), fragmentHandlers.GeneratePreviewFromPayload)
 		fragments.POST("/ast-preview", authHandlers.LLMAuthMiddleware(), fragmentHandlers.GenerateASTPreview)
@@ -516,35 +519,34 @@ func registerTenantRoutes(
 		nodes.GET("/menus/:id", menuHandlers.GetMenuByID)
 
 		// Pane endpoints - Read
-		nodes.GET("/panes", paneHandlers.GetAllPaneIDs)
-		nodes.POST("/panes", paneHandlers.GetPanesByIDs)
-		nodes.GET("/panes/:id", paneHandlers.GetPaneByID)
-		nodes.GET("/panes/:id/template", paneHandlers.GetPaneTemplate)
-		nodes.GET("/panes/slug/:slug", paneHandlers.GetPaneBySlug)
-		nodes.GET("/panes/context", paneHandlers.GetContextPanes)
+		nodes.GET("/panes", visitorView, paneHandlers.GetAllPaneIDs)
+		nodes.POST("/panes", visitorView, paneHandlers.GetPanesByIDs)
+		nodes.GET("/panes/:id", visitorView, paneHandlers.GetPaneByID)
+		nodes.GET("/panes/:id/template", visitorView, paneHandlers.GetPaneTemplate)
+		nodes.GET("/panes/slug/:slug", visitorView, paneHandlers.GetPaneBySlug)
+		nodes.GET("/panes/context", visitorView, paneHandlers.GetContextPanes)
 		// A pane's private meta (what made it) goes only to a signed-in admin or
 		// editor, and only in the two payloads the editor loads: this one and the
 		// page's below. The route is public, so it notes who is asking.
-		nodes.GET("/panes/slug/:slug/full-payload", authHandlers.OptionalPrincipalMiddleware(), paneHandlers.GetContextPaneFullPayload)
+		nodes.GET("/panes/slug/:slug/full-payload", visitorView, paneHandlers.GetContextPaneFullPayload)
 
 		// Resource endpoints - Read
-		nodes.GET("/resources", resourceHandlers.GetAllResourceIDs)
-		nodes.POST("/resources", resourceHandlers.GetResourcesByIDs)
-		nodes.GET("/resources/:id", resourceHandlers.GetResourceByID)
-		nodes.GET("/resources/slug/:slug", resourceHandlers.GetResourceBySlug)
+		nodes.GET("/resources", visitorView, resourceHandlers.GetAllResourceIDs)
+		nodes.POST("/resources", visitorView, resourceHandlers.GetResourcesByIDs)
+		nodes.GET("/resources/:id", visitorView, resourceHandlers.GetResourceByID)
+		nodes.GET("/resources/slug/:slug", visitorView, resourceHandlers.GetResourceBySlug)
 
 		// Story fragment endpoints - Read
-		nodes.GET("/storyfragments", storyFragmentHandlers.GetAllStoryFragmentIDs)
+		nodes.GET("/storyfragments", visitorView, storyFragmentHandlers.GetAllStoryFragmentIDs)
 		// A page's private meta (its story record) goes only to a signed-in admin
 		// or editor: these routes are public, so each notes who is asking.
-		pageReader := authHandlers.OptionalPrincipalMiddleware()
-		nodes.GET("/storyfragments/slug/:slug/full-payload", pageReader, storyFragmentHandlers.GetStoryFragmentFullPayloadBySlug)
-		nodes.GET("/storyfragments/slug/:slug/personalized-payload", storyFragmentHandlers.GetStoryFragmentPersonalizedPayloadBySlug)
-		nodes.GET("/storyfragments/home/personalized-payload", storyFragmentHandlers.GetStoryFragmentPersonalizedPayloadBySlug)
-		nodes.POST("/storyfragments", pageReader, storyFragmentHandlers.GetStoryFragmentsByIDs)
-		nodes.GET("/storyfragments/:id", pageReader, storyFragmentHandlers.GetStoryFragmentByID)
-		nodes.GET("/storyfragments/slug/:slug", pageReader, storyFragmentHandlers.GetStoryFragmentBySlug)
-		nodes.GET("/storyfragments/home", pageReader, storyFragmentHandlers.GetHomeStoryFragment)
+		nodes.GET("/storyfragments/slug/:slug/full-payload", visitorView, storyFragmentHandlers.GetStoryFragmentFullPayloadBySlug)
+		nodes.GET("/storyfragments/slug/:slug/personalized-payload", visitorView, storyFragmentHandlers.GetStoryFragmentPersonalizedPayloadBySlug)
+		nodes.GET("/storyfragments/home/personalized-payload", visitorView, storyFragmentHandlers.GetStoryFragmentPersonalizedPayloadBySlug)
+		nodes.POST("/storyfragments", visitorView, storyFragmentHandlers.GetStoryFragmentsByIDs)
+		nodes.GET("/storyfragments/:id", visitorView, storyFragmentHandlers.GetStoryFragmentByID)
+		nodes.GET("/storyfragments/slug/:slug", visitorView, storyFragmentHandlers.GetStoryFragmentBySlug)
+		nodes.GET("/storyfragments/home", visitorView, storyFragmentHandlers.GetHomeStoryFragment)
 
 		// TractStack endpoints - Read
 		nodes.GET("/tractstacks", tractStackHandlers.GetAllTractStackIDs)
@@ -594,6 +596,7 @@ func registerTenantRoutes(
 			// The narrow saves of search and share details: a page's description, topics
 			// and social image, and a context page's description and social image.
 			protectedNodes.PUT("/storyfragments/:id/seo", storyFragmentHandlers.UpdateStoryFragmentSEO)
+			protectedNodes.PUT("/storyfragments/:id/published", storyFragmentHandlers.SetStoryFragmentPublished)
 			protectedNodes.PUT("/panes/:id/seo", paneHandlers.UpdatePaneSEO)
 
 			// TractStack - Write

@@ -23,7 +23,7 @@ func TestWriteContentExportHoldsContentAndNoSecrets(t *testing.T) {
 
 	stmts := []string{
 		`CREATE TABLE tractstacks (id TEXT PRIMARY KEY, title TEXT, slug TEXT, social_image_path TEXT)`,
-		`CREATE TABLE storyfragments (id TEXT PRIMARY KEY, title TEXT, slug TEXT, social_image_path TEXT, tailwind_background_colour TEXT, created TIMESTAMP, changed TIMESTAMP, menu_id TEXT, tractstack_id TEXT)`,
+		`CREATE TABLE storyfragments (id TEXT PRIMARY KEY, title TEXT, slug TEXT, social_image_path TEXT, tailwind_background_colour TEXT, created TIMESTAMP, changed TIMESTAMP, menu_id TEXT, tractstack_id TEXT, is_published BOOLEAN NOT NULL DEFAULT 1)`,
 		`CREATE TABLE storyfragment_panes (id TEXT PRIMARY KEY, storyfragment_id TEXT, pane_id TEXT, weight INTEGER)`,
 		`CREATE TABLE panes (id TEXT PRIMARY KEY, title TEXT, slug TEXT, created TIMESTAMP, changed TIMESTAMP, markdown_id TEXT, options_payload TEXT, is_context_pane BOOLEAN, pane_type TEXT)`,
 		`CREATE TABLE markdowns (id TEXT PRIMARY KEY, body TEXT)`,

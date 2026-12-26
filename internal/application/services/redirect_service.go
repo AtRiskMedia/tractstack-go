@@ -56,9 +56,18 @@ func (s *RedirectService) List(tenantCtx *tenant.Context) ([]*repositories.Redir
 	return tenantCtx.RedirectRepo().FindAll(tenantCtx.TenantID)
 }
 
-// Resolve returns the slug an old slug moved to, or "" when it has no redirect.
+// Resolve returns the slug an old slug moved to, or "" when it has no redirect or it leads
+// to a draft, which is not told.
 func (s *RedirectService) Resolve(tenantCtx *tenant.Context, fromSlug string) (string, error) {
-	return resolveRedirect(tenantCtx.RedirectRepo(), tenantCtx.TenantID, fromSlug)
+	to, err := resolveRedirect(tenantCtx.RedirectRepo(), tenantCtx.TenantID, fromSlug)
+	if err != nil || to == "" {
+		return "", err
+	}
+	page, err := tenantCtx.StoryFragmentRepo().FindBySlug(tenantCtx.TenantID, to)
+	if err != nil || page == nil || !page.IsPublished {
+		return "", err
+	}
+	return to, nil
 }
 
 func resolveRedirect(repo repositories.RedirectRepository, tenantID, fromSlug string) (string, error) {

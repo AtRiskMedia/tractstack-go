@@ -26,7 +26,7 @@ type exportTable struct {
 // so cannot appear.
 var contentExportTables = []exportTable{
 	{"tractstacks", []string{"id", "title", "slug", "social_image_path"}},
-	{"storyfragments", []string{"id", "title", "slug", "social_image_path", "tailwind_background_colour", "created", "changed", "menu_id", "tractstack_id"}},
+	{"storyfragments", []string{"id", "title", "slug", "social_image_path", "tailwind_background_colour", "created", "changed", "menu_id", "tractstack_id", "is_published"}},
 	{"storyfragment_panes", []string{"id", "storyfragment_id", "pane_id", "weight"}},
 	{"panes", []string{"id", "title", "slug", "created", "changed", "markdown_id", "options_payload", "is_context_pane", "pane_type"}},
 	{"markdowns", []string{"id", "body"}},

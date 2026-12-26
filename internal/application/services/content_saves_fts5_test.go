@@ -189,7 +189,7 @@ func TestSavesAtOnce(t *testing.T) {
 // Whoever saved finds it in the map, also when a build was under way or saves came at once.
 func TestMapHoldsEveryEarlierWrite(t *testing.T) {
 	x := newSavesTest(t)
-	build := func() error { _, _, err := x.maps.GetContentMap(x.ctx, "", x.ctx.CacheManager); return err }
+	build := func() error { _, _, err := x.maps.GetContentMap(x.ctx, "", x.ctx.CacheManager, true); return err }
 	x.during("UNION ALL", build, func() error {
 		err := x.menus.Update(x.ctx, &content.MenuNode{ID: "m2", Title: "Newer", Theme: "t"})
 		x.want("map after the save", x.inMap("m2"), "Newer")

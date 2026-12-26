@@ -8,10 +8,12 @@ import (
 	"net/url"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/types"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 )
 
 // BrandRole is the least role allowed to change a brand field.
@@ -67,6 +69,11 @@ type brandField struct {
 // trimmed stored value.
 func stringChanged(value, stored string) bool {
 	return value != "" && strings.TrimSpace(value) != strings.TrimSpace(stored)
+}
+
+// textChanged is for a text that may be empty: only an omitted value keeps the stored one.
+func textChanged(value *string, stored string) bool {
+	return value != nil && strings.TrimSpace(*value) != strings.TrimSpace(stored)
 }
 
 func boolChanged(value *bool, stored bool) bool {
@@ -216,6 +223,12 @@ func lookupExists(field string, check func(string) (bool, error), slug, what str
 	return nil
 }
 
+// The setup steps are StoryKeep's own (utils/setupSteps.ts); here a step is only a name
+// of a safe form, and there are never many.
+var setupStepPattern = regexp.MustCompile(`^[a-z][a-zA-Z0-9.-]{0,40}$`)
+
+const maxSetupSkipped = 60
+
 var brandFields = []brandField{
 	{key: "THEME", role: brandRoleEditor,
 		changed: func(c *types.BrandConfig, r *BrandConfigUpdateRequest) bool { return stringChanged(r.Theme, c.Theme) },
@@ -246,9 +259,9 @@ var brandFields = []brandField{
 			return nil
 		}},
 	{key: "SLOGAN", role: brandRoleEditor,
-		changed: func(c *types.BrandConfig, r *BrandConfigUpdateRequest) bool { return stringChanged(r.Slogan, c.Slogan) }},
+		changed: func(c *types.BrandConfig, r *BrandConfigUpdateRequest) bool { return textChanged(r.Slogan, c.Slogan) }},
 	{key: "FOOTER", role: brandRoleEditor,
-		changed: func(c *types.BrandConfig, r *BrandConfigUpdateRequest) bool { return stringChanged(r.Footer, c.Footer) }},
+		changed: func(c *types.BrandConfig, r *BrandConfigUpdateRequest) bool { return textChanged(r.Footer, c.Footer) }},
 	{key: "SITE_LANG", role: brandRoleEditor,
 		changed: func(c *types.BrandConfig, r *BrandConfigUpdateRequest) bool {
 			return stringChanged(r.SiteLang, c.SiteLang)
@@ -338,6 +351,35 @@ var brandFields = []brandField{
 		changed: func(c *types.BrandConfig, r *BrandConfigUpdateRequest) bool {
 			return boolChanged(r.ShowShopifyHelper, c.ShowShopifyHelper)
 		}},
+	{key: "STORYKEEPER_KINDS", role: brandRoleAdmin,
+		changed: func(c *types.BrandConfig, r *BrandConfigUpdateRequest) bool {
+			return r.StorykeeperKinds != nil && (c.StorykeeperKinds == nil || !slices.Equal(*r.StorykeeperKinds, *c.StorykeeperKinds))
+		},
+		validate: func(r *BrandConfigUpdateRequest, _ []string, _ BrandLookups) error {
+			seen := map[string]bool{}
+			for _, kind := range *r.StorykeeperKinds {
+				if seen[kind] || !slices.Contains(tenant.Features, tenant.Feature(kind)) {
+					return invalid("STORYKEEPER_KINDS", "STORYKEEPER_KINDS must name features, each once")
+				}
+				seen[kind] = true
+			}
+			return nil
+		}},
+	{key: "SETUP_SKIPPED", role: brandRoleEditor,
+		changed: func(c *types.BrandConfig, r *BrandConfigUpdateRequest) bool {
+			return r.SetupSkipped != nil && !slices.Equal(*r.SetupSkipped, c.SetupSkipped)
+		},
+		validate: func(r *BrandConfigUpdateRequest, _ []string, _ BrandLookups) error {
+			if len(*r.SetupSkipped) > maxSetupSkipped {
+				return invalid("SETUP_SKIPPED", "SETUP_SKIPPED holds too many steps")
+			}
+			for _, step := range *r.SetupSkipped {
+				if !setupStepPattern.MatchString(step) {
+					return invalid("SETUP_SKIPPED", "SETUP_SKIPPED must hold setup step names")
+				}
+			}
+			return nil
+		}},
 	{key: "HOME_SLUG", role: brandRoleEditor,
 		changed: func(c *types.BrandConfig, r *BrandConfigUpdateRequest) bool {
 			return stringChanged(r.HomeSlug, c.HomeSlug)
@@ -346,7 +388,7 @@ var brandFields = []brandField{
 			if !slugRegex.MatchString(r.HomeSlug) {
 				return invalid("HOME_SLUG", "HOME_SLUG must be lower-case letters, digits and hyphens")
 			}
-			return lookupExists("HOME_SLUG", lookups.StoryFragmentSlugExists, r.HomeSlug, "page")
+			return lookupExists("HOME_SLUG", lookups.StoryFragmentSlugExists, r.HomeSlug, "published page")
 		}},
 	{key: "TRACTSTACK_HOME_SLUG", role: brandRoleAdmin,
 		changed: func(c *types.BrandConfig, r *BrandConfigUpdateRequest) bool {
