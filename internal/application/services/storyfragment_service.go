@@ -210,8 +210,7 @@ func (s *StoryFragmentService) GetHome(tenantCtx *tenant.Context, sessionID stri
 	return storyFragment, nil
 }
 
-// Create creates a new storyfragment, as a draft whatever the request says. Only the
-// home page is public at once: a site always has one.
+// Create creates a new storyfragment, as a draft whatever the request says.
 func (s *StoryFragmentService) Create(tenantCtx *tenant.Context, sf *content.StoryFragmentNode) error {
 	start := time.Now()
 	if sf.ID == "" {
@@ -230,7 +229,7 @@ func (s *StoryFragmentService) Create(tenantCtx *tenant.Context, sf *content.Sto
 		return fmt.Errorf("tractstack ID cannot be empty")
 	}
 
-	sf.IsPublished = sf.Slug == homeSlugOf(tenantCtx)
+	sf.IsPublished = false
 	if err := tenantCtx.StoryFragmentRepo().StoreWithPanes(tenantCtx.TenantID, sf); err != nil {
 		return fmt.Errorf("failed to create storyfragment %s: %w", sf.ID, err)
 	}
@@ -242,8 +241,8 @@ func (s *StoryFragmentService) Create(tenantCtx *tenant.Context, sf *content.Sto
 	return nil
 }
 
-// ErrHomePageIsPublic refuses to make the home page a draft.
-var ErrHomePageIsPublic = errors.New("The home page is always published. Make another page the home page first.")
+// ErrHomePageIsPublic refuses to make a published home page a draft again.
+var ErrHomePageIsPublic = errors.New("The home page stays published. Make another page the home page first.")
 
 // homeSlugOf is the slug of the site's home page.
 func homeSlugOf(tenantCtx *tenant.Context) string {

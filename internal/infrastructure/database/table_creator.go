@@ -46,7 +46,8 @@ func (tc *TableCreator) SeedInitialContent(ctx context.Context, db *sql.DB) erro
 		return fmt.Errorf("failed to check for default tractstack: %w", err)
 	}
 
-	// Idempotently create the default "hello" StoryFragment.
+	// Idempotently create the default "hello" StoryFragment: empty, and a draft until its
+	// author publishes it.
 	var storyFragmentExists bool
 	err = db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM storyfragments WHERE slug = 'hello')").Scan(&storyFragmentExists)
 	if err != nil {
@@ -56,7 +57,7 @@ func (tc *TableCreator) SeedInitialContent(ctx context.Context, db *sql.DB) erro
 	if !storyFragmentExists {
 		storyFragmentID := security.GenerateULID()
 		now := time.Now().UTC()
-		_, err = db.ExecContext(ctx, `INSERT INTO storyfragments (id, title, slug, tractstack_id, created, changed) VALUES (?, ?, ?, ?, ?, ?)`,
+		_, err = db.ExecContext(ctx, `INSERT INTO storyfragments (id, title, slug, tractstack_id, created, changed, is_published) VALUES (?, ?, ?, ?, ?, ?, 0)`,
 			storyFragmentID, "", "hello", tractStackID, now, now)
 		if err != nil {
 			return fmt.Errorf("failed to insert default storyfragment: %w", err)
