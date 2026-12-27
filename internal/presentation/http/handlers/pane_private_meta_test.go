@@ -77,7 +77,7 @@ func TestWithPaneMetaIsForSignedInReadersOnly(t *testing.T) {
 
 // Only known keys of a sane size are stored.
 func TestValidPaneMeta(t *testing.T) {
-	ok := map[string]json.RawMessage{content.PaneMetaKeyMade: json.RawMessage(`[{"step":"paste-html"}]`)}
+	ok := map[string]json.RawMessage{content.PaneMetaKeyMade: json.RawMessage(`[{"step":"paste-html"}]`), content.PaneMetaKeyBrief: json.RawMessage(`{"topic":"t"}`)}
 	if err := content.ValidPaneMeta(ok); err != nil {
 		t.Errorf("a record was refused: %v", err)
 	}
@@ -88,7 +88,7 @@ func TestValidPaneMeta(t *testing.T) {
 		t.Errorf("no meta was refused: %v", err)
 	}
 	for name, bad := range map[string]map[string]json.RawMessage{
-		"an unknown key": {"brief": json.RawMessage(`"the user's words"`)},
+		"an unknown key": {"notes": json.RawMessage(`"the user's words"`)},
 		"not JSON":       {content.PaneMetaKeyMade: json.RawMessage(`[{`)},
 		"too large":      {content.PaneMetaKeyMade: json.RawMessage(`"` + strings.Repeat("x", 17*1024) + `"`)},
 	} {

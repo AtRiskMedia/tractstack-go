@@ -101,12 +101,17 @@ func (h *AnalyticsHandlers) HandleEpinetSankey(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	userCounts, err := h.analyticsService.GetFilteredVisitorCounts(tenantCtx, epinetID, filters.VisitorType, startHour, endHour)
+	slice, err := h.epinetAnalyticsService.Slice(tenantCtx, filters)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	hourlyNodeActivity, err := h.contentAnalyticsService.GetHourlyNodeActivity(tenantCtx, epinetID, startHour, endHour)
+	userCounts, err := h.analyticsService.GetFilteredVisitorCounts(tenantCtx, epinetID, filters.VisitorType, startHour, endHour, slice)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	hourlyNodeActivity, err := h.contentAnalyticsService.GetHourlyNodeActivity(tenantCtx, epinetID, startHour, endHour, slice)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
@@ -144,6 +149,14 @@ func (h *AnalyticsHandlers) parseSankeyFilters(c *gin.Context, tenantCtx *tenant
 			filters.AppliedFilters = nil
 		}
 	}
+	// Campaign names are the author's own notes, so a public chart never shows them.
+	if getPrincipal(c) != nil {
+		filters.CampaignID = c.Query("campaign")
+		filters.SplitBy = c.Query("split")
+		if arrival := c.Query("arrival"); arrival == "new" || arrival == "returning" {
+			filters.Arrival = arrival
+		}
+	}
 	return filters
 }
 
@@ -151,21 +164,10 @@ func (h *AnalyticsHandlers) parseSankeyFilters(c *gin.Context, tenantCtx *tenant
 // /analytics/all answers with: the promoted epinet (the lowest id if several are
 // promoted), else the lowest id. The public widget picks by the same rule.
 func primaryEpinetID(epinets []*content.EpinetNode) string {
-	primary := ""
-	promoted := false
-	for _, epinet := range epinets {
-		if epinet == nil {
-			continue
-		}
-		switch {
-		case primary == "",
-			epinet.Promoted && !promoted,
-			epinet.Promoted == promoted && epinet.ID < primary:
-			primary = epinet.ID
-			promoted = epinet.Promoted
-		}
+	if primary := services.PrimaryEpinet(epinets); primary != nil {
+		return primary.ID
 	}
-	return primary
+	return ""
 }
 
 // maxUserCounts caps the userCounts list (20 pages of the user picker).
@@ -292,6 +294,41 @@ func (h *AnalyticsHandlers) startWarm(tenantCtx *tenant.Context, startHour int, 
 	})
 }
 
+// HandlePages handles GET /api/v1/analytics/pages: what is known of each page, for the
+// people who edit the site.
+func (h *AnalyticsHandlers) HandlePages(c *gin.Context) {
+	tenantCtx, exists := middleware.GetTenantContext(c)
+	if !exists {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
+		return
+	}
+	startHour, endHour, err := parseTimeRange(c)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	epinets, _, err := h.getEpinets(tenantCtx)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to get epinet IDs"})
+		return
+	}
+	epinetID, refreshing := primaryEpinetID(epinets), false
+	if epinetID != "" {
+		ready, stale := h.rangeReady(c, tenantCtx, []string{epinetID}, startHour, endHour, gin.H{"pages": nil, "status": "loading"})
+		if !ready {
+			return
+		}
+		refreshing = stale
+	}
+	pages, err := h.epinetAnalyticsService.Pages(tenantCtx, epinetID, h.parseSankeyFilters(c, tenantCtx, epinetID, startHour, endHour))
+	if err != nil {
+		h.logger.Analytics().Error("Page insights failed", "tenantId", tenantCtx.TenantID, "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to read the pages' numbers"})
+		return
+	}
+	respondAnalytics(c, gin.H{"pages": pages}, refreshing)
+}
+
 // HandleDashboardAnalytics handles GET /api/v1/analytics/dashboard
 func (h *AnalyticsHandlers) HandleDashboardAnalytics(c *gin.Context) {
 	tenantCtx, exists := middleware.GetTenantContext(c)
@@ -375,6 +412,20 @@ func (h *AnalyticsHandlers) HandleAllAnalytics(c *gin.Context) {
 		return
 	}
 
+	slice, err := h.epinetAnalyticsService.Slice(tenantCtx, filters)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to compute all analytics"})
+		return
+	}
+	// Only the people who edit the site choose slices; a public chart has none to list.
+	var groups []services.SliceGroup
+	if getPrincipal(c) != nil {
+		if groups, err = h.epinetAnalyticsService.Groups(tenantCtx, epinetID, filters); err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to compute all analytics"})
+			return
+		}
+	}
+
 	var dashboard *services.DashboardAnalytics
 	var leadMetrics *services.LeadMetrics
 	var epinet *services.SankeyDiagram
@@ -392,7 +443,7 @@ func (h *AnalyticsHandlers) HandleAllAnalytics(c *gin.Context) {
 			errChan <- fmt.Errorf("panic in analytics dashboard: %v", v)
 		})
 		var err error
-		dashboard, err = h.dashboardAnalyticsService.ComputeDashboard(tenantCtx, startHour, endHour)
+		dashboard, err = h.dashboardAnalyticsService.ComputeDashboard(tenantCtx, startHour, endHour, slice)
 		if err != nil {
 			errChan <- fmt.Errorf("dashboard error: %w", err)
 		}
@@ -428,7 +479,7 @@ func (h *AnalyticsHandlers) HandleAllAnalytics(c *gin.Context) {
 			errChan <- fmt.Errorf("panic in analytics user counts: %v", v)
 		})
 		var err error
-		userCounts, err = h.analyticsService.GetFilteredVisitorCounts(tenantCtx, epinetID, filters.VisitorType, startHour, endHour)
+		userCounts, err = h.analyticsService.GetFilteredVisitorCounts(tenantCtx, epinetID, filters.VisitorType, startHour, endHour, slice)
 		if err != nil {
 			errChan <- fmt.Errorf("user counts error: %w", err)
 		}
@@ -440,7 +491,7 @@ func (h *AnalyticsHandlers) HandleAllAnalytics(c *gin.Context) {
 			errChan <- fmt.Errorf("panic in analytics hourly activity: %v", v)
 		})
 		var err error
-		hourlyNodeActivity, err = h.contentAnalyticsService.GetHourlyNodeActivity(tenantCtx, epinetID, startHour, endHour)
+		hourlyNodeActivity, err = h.contentAnalyticsService.GetHourlyNodeActivity(tenantCtx, epinetID, startHour, endHour, slice)
 		if err != nil {
 			errChan <- fmt.Errorf("hourly activity error: %w", err)
 		}
@@ -460,6 +511,7 @@ func (h *AnalyticsHandlers) HandleAllAnalytics(c *gin.Context) {
 
 	body := gin.H{
 		"dashboard":          dashboard,
+		"slices":             groups,
 		"leads":              leadMetrics,
 		"epinet":             epinet,
 		"hourlyNodeActivity": hourlyNodeActivity,

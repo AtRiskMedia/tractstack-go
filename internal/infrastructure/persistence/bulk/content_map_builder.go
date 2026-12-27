@@ -55,7 +55,8 @@ func (cmb *ContentMapBuilder) BuildContentMap(tenantID string) ([]*content.MapIt
 			NULL as promoted,
 			NULL as social_image_path,
 			NULL as code_hook,
-			NULL as is_published
+			NULL as is_published,
+			NULL as created
 		FROM menus
 		
 		UNION ALL
@@ -79,7 +80,8 @@ func (cmb *ContentMapBuilder) BuildContentMap(tenantID string) ([]*content.MapIt
 			NULL as promoted,
 			pd.social_image_path as social_image_path,
 			json_extract(p.options_payload, '$.codeHookTarget') as code_hook,
-			NULL as is_published
+			NULL as is_published,
+			NULL as created
 		FROM panes p
 		LEFT JOIN pane_details pd ON pd.pane_id = p.id
 		
@@ -104,7 +106,8 @@ func (cmb *ContentMapBuilder) BuildContentMap(tenantID string) ([]*content.MapIt
 			NULL as promoted,
 			NULL as social_image_path,
 			NULL as code_hook,
-			NULL as is_published
+			NULL as is_published,
+			NULL as created
 		FROM resources
 		
 		UNION ALL
@@ -128,7 +131,8 @@ func (cmb *ContentMapBuilder) BuildContentMap(tenantID string) ([]*content.MapIt
 			json_extract(options_payload, '$.promoted') as promoted,
 			NULL as social_image_path,
 			NULL as code_hook,
-			NULL as is_published
+			NULL as is_published,
+			NULL as created
 		FROM epinets
 		
 		UNION ALL
@@ -161,7 +165,8 @@ func (cmb *ContentMapBuilder) BuildContentMap(tenantID string) ([]*content.MapIt
 			NULL as promoted,
 			sf.social_image_path,
 			NULL as code_hook,
-			sf.is_published
+			sf.is_published,
+			sf.created
 		FROM storyfragments sf
 		JOIN tractstacks ts ON sf.tractstack_id = ts.id
 		LEFT JOIN storyfragment_details sfd ON sfd.storyfragment_id = sf.id
@@ -187,7 +192,8 @@ func (cmb *ContentMapBuilder) BuildContentMap(tenantID string) ([]*content.MapIt
 			NULL as promoted,
 			social_image_path,
 			NULL as code_hook,
-			NULL as is_published
+			NULL as is_published,
+			NULL as created
 		FROM tractstacks
 		
 		UNION ALL
@@ -211,7 +217,8 @@ func (cmb *ContentMapBuilder) BuildContentMap(tenantID string) ([]*content.MapIt
 			NULL as promoted,
 			NULL as social_image_path,
 			NULL as code_hook,
-			NULL as is_published
+			NULL as is_published,
+			NULL as created
 		FROM beliefs
 		
 		ORDER BY title`
@@ -289,6 +296,7 @@ func (cmb *ContentMapBuilder) scanContentMapRow(rows *sql.Rows) (*content.MapIte
 	var promoted sql.NullBool
 	var socialImagePath, codeHook sql.NullString
 	var isPublished sql.NullBool
+	var created sql.NullString
 
 	err := rows.Scan(
 		&item.ID,
@@ -310,6 +318,7 @@ func (cmb *ContentMapBuilder) scanContentMapRow(rows *sql.Rows) (*content.MapIte
 		&socialImagePath,
 		&codeHook,
 		&isPublished,
+		&created,
 	)
 	if err != nil {
 		return nil, err
@@ -367,6 +376,9 @@ func (cmb *ContentMapBuilder) scanContentMapRow(rows *sql.Rows) (*content.MapIte
 		}
 		if changed.Valid {
 			item.Changed = &changed.String
+		}
+		if created.Valid {
+			item.Created = &created.String
 		}
 		if paneIDs.Valid && paneIDs.String != "" {
 			item.Panes = strings.Split(paneIDs.String, ",")

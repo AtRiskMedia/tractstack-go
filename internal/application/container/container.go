@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/AtRiskMedia/tractstack-go/internal/application/press"
 	"github.com/AtRiskMedia/tractstack-go/internal/application/services"
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/user"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/manager"
@@ -32,6 +33,10 @@ type Container struct {
 	ContentMapService           *services.ContentMapService
 	OrphanAnalysisService       *services.OrphanAnalysisService
 	RedirectService             *services.RedirectService
+	CampaignService             *services.CampaignService
+	FontService                 *services.FontService
+	Press                       *press.Service
+	LeadListService             *services.LeadListService
 	BeliefRegistryService       *services.BeliefRegistryService
 	WarmingService              *services.WarmingService
 	RegistryRebuildOrchestrator *services.RegistryRebuildOrchestrator
@@ -276,6 +281,10 @@ func NewContainer(tenantManager *tenant.Manager, cacheManager *manager.Manager) 
 		ContentMapService:           contentMapService,
 		OrphanAnalysisService:       services.NewOrphanAnalysisService(logger),
 		RedirectService:             services.NewRedirectService(logger),
+		CampaignService:             services.NewCampaignService(logger),
+		FontService:                 services.NewFontService(configService, logger),
+		Press:                       press.NewService(llmService, youtubeService, epinetService, logger),
+		LeadListService:             services.NewLeadListService(logger),
 		BeliefRegistryService:       beliefRegistryService,
 		WarmingService:              warmingService,
 		RegistryRebuildOrchestrator: registryRebuildOrchestrator,

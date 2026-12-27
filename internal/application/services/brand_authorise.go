@@ -47,7 +47,7 @@ var brandThemes = map[string]bool{
 	"dark": true, "dark-bw": true, "dark-bold": true,
 }
 
-var brandWordmarkModes = map[string]bool{"default": true, "wordmark": true, "logo": true}
+var brandWordmarkModes = map[string]bool{"default": true, "wordmark": true, "logo": true, "name": true}
 
 // siteLangPattern is a language tag as SITE_LANG holds one: a 2 or 3 letter language,
 // then an optional 4 letter script, then an optional region (2 letters or 3 digits),
@@ -257,7 +257,7 @@ var brandFields = []brandField{
 		},
 		validate: func(r *BrandConfigUpdateRequest, _ []string, _ BrandLookups) error {
 			if !brandWordmarkModes[strings.TrimSpace(r.WordmarkMode)] {
-				return invalid("WORDMARK_MODE", "WORDMARK_MODE must be default, wordmark or logo")
+				return invalid("WORDMARK_MODE", "WORDMARK_MODE must be default, wordmark, logo or name")
 			}
 			return nil
 		}},

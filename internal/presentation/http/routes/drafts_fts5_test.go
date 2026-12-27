@@ -16,6 +16,7 @@ import (
 	"testing"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/application/container"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/adapters"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/manager"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/database"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
@@ -47,6 +48,10 @@ type draftsSite struct {
 	router *gin.Engine
 	token  string
 	sent   int
+	// warm builds the charts' counts; there is no tenant manager here to do it when asked.
+	warm func()
+	// restart forgets every visitor, as a restarted server has.
+	restart func()
 }
 
 func newDraftsSite(t *testing.T) *draftsSite {
@@ -98,22 +103,29 @@ func newDraftsSite(t *testing.T) *draftsSite {
 
 	site := &draftsSite{T: t, db: db, token: signAdminToken(t, routesTestJWTSecret, "default", "main-admin", "admin", true)}
 	site.router = gin.New()
-	loadTenant := func(c *gin.Context) {
+	tenantContext := func() *tenant.Context {
 		cfg, err := tenant.LoadTenantConfig("default", nil)
 		if err != nil {
 			t.Fatalf("load tenant config: %v", err)
 		}
-		c.Set("tenant", &tenant.Context{
+		return &tenant.Context{
 			TenantID: "default", Config: cfg, Logger: services.Logger, CacheManager: cache,
 			Database: &tenant.Database{Conn: db, TenantID: "default"},
-		})
+		}
+	}
+	loadTenant := func(c *gin.Context) { c.Set("tenant", tenantContext()) }
+	site.restart = func() { cache.InvalidateUserStateCache("default") }
+	site.warm = func() {
+		if err := services.WarmingService.WarmHourlyEpinetData(tenantContext(), adapters.NewWriteOnlyAnalyticsCacheAdapter(cache), 168); err != nil {
+			t.Fatal(err)
+		}
 	}
 	hooksAPI := site.router.Group("/api/v1/hooks")
 	hooksAPI.Use(loadTenant)
 	api := site.router.Group("/api/v1")
 	api.Use(loadTenant)
 	registerTenantRoutes(hooksAPI, api, services, handlers.NewSysOpHandlers(services),
-		handlers.NewMultiTenantHandlers(services.MultiTenantService, services.Logger), context.Background())
+		handlers.NewMultiTenantHandlers(services.MultiTenantService, services.Press, services.Logger), context.Background())
 
 	site.makePage(livePageID, "open-page", "Open page", livePaneID, "open-pane", "Everyday words", "Everyday")
 	site.publish(livePageID, true, http.StatusOK)
@@ -408,5 +420,26 @@ func TestASiteThatWasGivenTheColumn(t *testing.T) {
 	var published int
 	if err := site.db.QueryRow(`SELECT count(*) FROM storyfragments WHERE is_published = 1`).Scan(&published); err != nil || published != 3 {
 		t.Errorf("published pages = %d (%v), want all 3", published, err)
+	}
+}
+
+// setEnv changes one setting of env.json, which each request of the test site reads.
+func (s *draftsSite) setEnv(key string, value any) {
+	s.Helper()
+	path := filepath.Join(config.BackendPath, "config", "default", "env.json")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		s.Fatal(err)
+	}
+	env := map[string]any{}
+	if err := json.Unmarshal(data, &env); err != nil {
+		s.Fatal(err)
+	}
+	env[key] = value
+	if data, err = json.Marshal(env); err != nil {
+		s.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		s.Fatal(err)
 	}
 }

@@ -15,6 +15,9 @@ import (
 // claudeDefaultModel is the model Claude answers with when a call names none.
 const claudeDefaultModel = "claude-sonnet-5-5"
 
+// claudePlanningModel is the model for calls that plan.
+const claudePlanningModel = "claude-opus-5-5"
+
 // claudeProvider answers through the Claude API with the tenant's own key.
 type claudeProvider struct {
 	// baseURL is empty for the Claude API itself; tests point it at a server.
@@ -23,6 +26,7 @@ type claudeProvider struct {
 
 func (p *claudeProvider) vendor() tenant.Module { return tenant.ModuleClaude }
 func (p *claudeProvider) defaultModel() string  { return claudeDefaultModel }
+func (p *claudeProvider) planningModel() string { return claudePlanningModel }
 
 // client builds a client for one tenant's key. Nothing is read from the
 // server's environment: a tenant's calls use that tenant's key and the Claude
@@ -45,17 +49,22 @@ func (p *claudeProvider) fail(kind LLMErrorKind, detail string) *LLMError {
 // Thinking is off. These calls are single replies of HTML or JSON, and thinking
 // counts against max_tokens, so with it off each cap means the length of the
 // reply. On claude-sonnet-5-5 "between_tools" is the setting that turns it off;
-// "disabled" is refused there.
+// "disabled" is refused there. No other model takes it, so another model named by a call
+// is sent no setting; and a call that asks to think is sent none either.
 func (p *claudeProvider) complete(ctx context.Context, apiKey string, call LLMCall) (*LLMResult, *LLMError) {
 	betweenTools := anthropic.NewThinkingConfigBetweenToolsParam()
 	params := anthropic.MessageNewParams{
 		Model:     anthropic.Model(call.Model),
 		MaxTokens: int64(call.MaxTokens),
-		Thinking:  anthropic.ThinkingConfigParamUnion{OfBetweenTools: &betweenTools},
-		Messages: []anthropic.MessageParam{
-			anthropic.NewUserMessage(anthropic.NewTextBlock(call.User)),
-		},
 	}
+	if !call.Think && (call.Model == claudeDefaultModel || call.Effort == "") {
+		params.Thinking = anthropic.ThinkingConfigParamUnion{OfBetweenTools: &betweenTools}
+	}
+	var blocks []anthropic.ContentBlockParamUnion
+	for _, picture := range call.Pictures {
+		blocks = append(blocks, anthropic.NewTextBlock(picture.Label), anthropic.NewImageBlockBase64(picture.Type, picture.Data))
+	}
+	params.Messages = []anthropic.MessageParam{anthropic.NewUserMessage(append(blocks, anthropic.NewTextBlock(call.User))...)}
 	if call.System != "" {
 		params.System = []anthropic.TextBlockParam{{Text: call.System}}
 	}
@@ -68,13 +77,22 @@ func (p *claudeProvider) complete(ctx context.Context, apiKey string, call LLMCa
 			Format: anthropic.JSONOutputFormatParam{Schema: schema},
 		}
 	}
+	if call.Effort != "" {
+		params.OutputConfig.Effort = anthropic.OutputConfigEffort(call.Effort)
+	}
 
 	client := p.client(apiKey)
 	stream := client.Messages.NewStreaming(ctx, params)
 	message := anthropic.Message{}
+	var soFar strings.Builder
 	for stream.Next() {
-		if err := message.Accumulate(stream.Current()); err != nil {
+		event := stream.Current()
+		if err := message.Accumulate(event); err != nil {
 			return nil, p.fail(LLMFailed, "could not read the stream: "+err.Error())
+		}
+		if call.OnText != nil && event.Delta.Text != "" {
+			soFar.WriteString(event.Delta.Text)
+			call.OnText(soFar.String())
 		}
 	}
 	if err := stream.Err(); err != nil {

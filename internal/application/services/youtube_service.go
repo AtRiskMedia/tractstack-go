@@ -142,6 +142,12 @@ func (s *YouTubeService) ensureAccessToken(ctx context.Context, tenantCtx *tenan
 	return payload.AccessToken, nil
 }
 
+// OwnChannel is the connected channel's id, with a token that may read it.
+func (s *YouTubeService) OwnChannel(ctx context.Context, tenantCtx *tenant.Context) (channelID, token string, err error) {
+	token, err = s.ensureAccessToken(ctx, tenantCtx, false)
+	return tenantCtx.CurrentConfig().YouTubeChannelID, token, err
+}
+
 // Get calls a YouTube Data API method for the tenant's connected channel. resource is
 // the path under /youtube/v3 (for example "channels").
 func (s *YouTubeService) Get(ctx context.Context, tenantCtx *tenant.Context, resource string, query url.Values, responseBody any) error {

@@ -133,14 +133,15 @@ func (s *EpinetService) Update(tenantCtx *tenant.Context, epinet *content.Epinet
 		return fmt.Errorf("epinet %s not found", epinet.ID)
 	}
 
-	err = epinetRepo.Update(tenantCtx.TenantID, epinet)
-	if err != nil {
-		return fmt.Errorf("failed to update epinet %s: %w", epinet.ID, err)
+	// Which journey is shown is not changed by saving one, and a save that does not know
+	// the flag does not lose it.
+	epinet.Promoted = existing.Promoted
+	if err := checkEpinet(tenantCtx, existing, epinet); err != nil {
+		return err
 	}
-
-	// The bins were computed from the old steps; the next analytics request finds
-	// them missing and warms them from the new ones.
-	tenantCtx.CacheManager.DeleteEpinetBins(tenantCtx.TenantID, epinet.ID)
+	if err := s.store(tenantCtx, epinet); err != nil {
+		return err
+	}
 
 	s.logger.Content().Info("Successfully updated epinet", "tenantId", tenantCtx.TenantID, "epinetId", epinet.ID, "title", epinet.Title, "duration", time.Since(start))
 	s.logger.Perf().Info("Performance for UpdateEpinet", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "epinetId", epinet.ID)
@@ -176,5 +177,15 @@ func (s *EpinetService) Delete(tenantCtx *tenant.Context, id string) error {
 	s.logger.Content().Info("Successfully deleted epinet", "tenantId", tenantCtx.TenantID, "epinetId", id, "duration", time.Since(start))
 	s.logger.Perf().Info("Performance for DeleteEpinet", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "epinetId", id)
 
+	return nil
+}
+
+// store writes an epinet and drops the counts made from its old steps: the next analytics
+// request finds them missing and makes them from the new ones.
+func (s *EpinetService) store(tenantCtx *tenant.Context, epinet *content.EpinetNode) error {
+	if err := tenantCtx.EpinetRepo().Update(tenantCtx.TenantID, epinet); err != nil {
+		return fmt.Errorf("failed to update epinet %s: %w", epinet.ID, err)
+	}
+	tenantCtx.CacheManager.DeleteEpinetBins(tenantCtx.TenantID, epinet.ID)
 	return nil
 }

@@ -3,8 +3,15 @@
 package services
 
 import (
+	"bytes"
+	"encoding/base64"
 	"encoding/json"
+	"image"
+	"image/color"
+	"image/draw"
+	"image/png"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
@@ -29,6 +36,16 @@ func liveContext(t *testing.T, vendor tenant.Module) *tenant.Context {
 		if cfg.AAIAPIKey == "" {
 			t.Skip("LLM_LIVE_AAI_KEY is not set")
 		}
+	case tenant.ModuleOpenAI:
+		cfg.OpenAIAPIKey = os.Getenv("LLM_LIVE_OPENAI_KEY")
+		if cfg.OpenAIAPIKey == "" {
+			t.Skip("LLM_LIVE_OPENAI_KEY is not set")
+		}
+	case tenant.ModuleGemini:
+		cfg.GeminiAPIKey = os.Getenv("LLM_LIVE_GEMINI_KEY")
+		if cfg.GeminiAPIKey == "" {
+			t.Skip("LLM_LIVE_GEMINI_KEY is not set")
+		}
 	}
 	return &tenant.Context{TenantID: "live", Config: cfg}
 }
@@ -47,7 +64,7 @@ func liveVendor(t *testing.T, vendor tenant.Module, model string) {
 	t.Logf("finished: vendor=%s model=%s in=%d out=%d elapsed=%s content=%q", result.Vendor, result.Model, result.InputTokens, result.OutputTokens, result.Elapsed, result.Content)
 
 	// A reply cut off at the limit is an error, never a result.
-	_, err = llmService.Complete(tenantCtx, LLMCall{User: "Write 500 words about bread.", Model: model, MaxTokens: 20})
+	_, err = llmService.Complete(tenantCtx, LLMCall{User: "Write 9000 words about bread.", Model: model, MaxTokens: 20})
 	wantLLMKind(t, err, LLMTruncated, vendor)
 
 	// A schema reply parses.
@@ -69,6 +86,41 @@ func TestLiveClaude(t *testing.T) { liveVendor(t, tenant.ModuleClaude, "") }
 
 func TestLiveGateway(t *testing.T) {
 	liveVendor(t, tenant.ModuleAAI, os.Getenv("LLM_LIVE_AAI_MODEL"))
+}
+
+// A small red picture, and the reply as it is written.
+func liveLook(t *testing.T, vendor tenant.Module) {
+	llmService := NewLLMService(testsupport.QuietLogger(t))
+	canvas := image.NewRGBA(image.Rect(0, 0, 64, 64))
+	draw.Draw(canvas, canvas.Bounds(), image.NewUniform(color.RGBA{220, 0, 0, 255}), image.Point{}, draw.Src)
+	var file bytes.Buffer
+	if err := png.Encode(&file, canvas); err != nil {
+		t.Fatal(err)
+	}
+	told := 0
+	result, err := llmService.Complete(liveContext(t, vendor), LLMCall{
+		User: "Which colour is the picture? One word, then count from one to twenty in words.", MaxTokens: 400, OnText: func(string) { told++ },
+		Pictures: []LLMPicture{{Label: "[p1]", Type: "image/png", Data: base64.StdEncoding.EncodeToString(file.Bytes())}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("%s in=%d out=%d cost=%d told %d times: %q", result.Model, result.InputTokens, result.OutputTokens, result.Cost, told, result.Content)
+	if !strings.Contains(strings.ToLower(result.Content), "red") || told == 0 {
+		t.Error("the picture was not seen, or nothing was streamed")
+	}
+}
+
+func TestLiveGatewayLook(t *testing.T) { liveLook(t, tenant.ModuleAAI) }
+
+func TestLiveOpenAI(t *testing.T) {
+	liveVendor(t, tenant.ModuleOpenAI, "")
+	liveLook(t, tenant.ModuleOpenAI)
+}
+
+func TestLiveGemini(t *testing.T) {
+	liveVendor(t, tenant.ModuleGemini, "")
+	liveLook(t, tenant.ModuleGemini)
 }
 
 func TestLiveClaudeKeyCheck(t *testing.T) {

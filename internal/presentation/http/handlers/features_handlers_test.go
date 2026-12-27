@@ -38,6 +38,7 @@ func claudeKeyServer(t *testing.T) *httptest.Server {
 }
 
 type featuresTestSite struct {
+	keys   *services.VendorKeyChecker
 	t      *testing.T
 	router *gin.Engine
 	dir    string
@@ -75,7 +76,8 @@ func newFeaturesTestSite(t *testing.T, env map[string]any, brand map[string]any)
 	llmService := services.NewLLMServiceWithEndpoints(logger, "", site.claude.URL)
 	configHandlers := NewConfigHandlers(configService, nil, llmService, logger)
 	site.vendors = vendorKeyServer(t)
-	configHandlers.keys = &services.VendorKeyChecker{ResendBase: site.vendors.URL, AssemblyAIBase: site.vendors.URL, Client: site.vendors.Client()}
+	site.keys = &services.VendorKeyChecker{ResendBase: site.vendors.URL, AssemblyAIBase: site.vendors.URL, YouTubeBase: site.vendors.URL, Client: site.vendors.Client()}
+	configHandlers.keys = site.keys
 	googleHandlers := NewGoogleHandlers(nil, nil, configService, logger)
 
 	site.router = gin.New()
@@ -198,6 +200,7 @@ func TestGetFeatures(t *testing.T) {
 	wantModules := map[tenant.Module]bool{
 		tenant.ModuleShopify: false, tenant.ModuleCalendar: false, tenant.ModuleResend: true,
 		tenant.ModuleBunny: true, tenant.ModuleAAI: true, tenant.ModuleClaude: false, tenant.ModuleYouTube: true,
+		tenant.ModuleOpenAI: false, tenant.ModuleGemini: false,
 	}
 	if len(response.Modules) != len(wantModules) {
 		t.Fatalf("modules = %v", response.Modules)

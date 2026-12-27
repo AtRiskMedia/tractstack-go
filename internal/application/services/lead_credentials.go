@@ -44,6 +44,20 @@ func (g *leadBcryptGate) matches(hash, codeword string) (bool, error) {
 	return bcrypt.CompareHashAndPassword([]byte(hash), []byte(codeword)) == nil, nil
 }
 
+// hash makes a codeword's hash inside the gate, or answers ErrLeadBusy.
+func (g *leadBcryptGate) hash(codeword string) (string, error) {
+	timer := time.NewTimer(g.wait)
+	defer timer.Stop()
+	select {
+	case g.slots <- struct{}{}:
+	case <-timer.C:
+		return "", ErrLeadBusy
+	}
+	defer func() { <-g.slots }()
+	hash, err := bcrypt.GenerateFromPassword([]byte(codeword), bcrypt.DefaultCost)
+	return string(hash), err
+}
+
 // leadDummyHash is compared for an unknown email, so both answers take one bcrypt.
 var leadDummyHash = sync.OnceValue(func() string {
 	hash, err := bcrypt.GenerateFromPassword([]byte("tractstack-unknown-lead"), bcrypt.DefaultCost)

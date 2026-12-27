@@ -215,7 +215,9 @@ func TestEpinetUpdateClearsBins(t *testing.T) {
 	}
 
 	svc := NewEpinetService(f.tenantCtx.Logger)
-	if err := svc.Update(f.tenantCtx, &content.EpinetNode{ID: "E1", Title: "E1 edited", NodeType: "Epinet"}); err != nil {
+	if err := svc.Update(f.tenantCtx, &content.EpinetNode{ID: "E1", Title: "E1 edited", NodeType: "Epinet", Steps: []*content.EpinetStep{{
+		Title: "Viewed", GateType: "commitmentAction", ObjectType: new("StoryFragment"), Values: []string{"PAGEVIEWED"},
+	}}}); err != nil {
 		t.Fatal(err)
 	}
 	if has("E1") {

@@ -2,10 +2,14 @@ package handlers
 
 import (
 	"errors"
+	"io"
 	"net/http"
 	"net/url"
+	"strings"
+	"sync"
 	"time"
 
+	"github.com/AtRiskMedia/tractstack-go/internal/application/press"
 	"github.com/AtRiskMedia/tractstack-go/internal/application/services"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
@@ -25,6 +29,7 @@ type SetupRequest struct {
 	TursoAuthToken    string `json:"tursoAuthToken,omitempty"`
 	Domain            string `json:"domain"`
 	AAIAPIKey         string `json:"aaiApiKey"`
+	ClaudeAPIKey      string `json:"claudeApiKey"`
 	// WantedDomain is the domain the customer named when they ordered, if any. The site
 	// is not set up under it: it is kept as a note and offered to the admin afterwards.
 	WantedDomain string `json:"wantedDomain"`
@@ -35,17 +40,23 @@ type SetupRequest struct {
 // MultiTenantHandlers contains the logic for managing multi-tenant lifecycle and routing.
 type MultiTenantHandlers struct {
 	service *services.MultiTenantService
+	press   *press.Service
 	logger  *logging.ChanneledLogger
+	// forget clears the token of a suitcase that was taken in; tests set another.
+	forget func(*tenant.Context) error
 }
 
 // NewMultiTenantHandlers creates a new instance of MultiTenantHandlers with required dependencies.
 func NewMultiTenantHandlers(
 	service *services.MultiTenantService,
+	press *press.Service,
 	logger *logging.ChanneledLogger,
 ) *MultiTenantHandlers {
 	return &MultiTenantHandlers{
 		service: service,
+		press:   press,
 		logger:  logger,
+		forget:  service.CompleteSetup,
 	}
 }
 
@@ -90,6 +101,7 @@ func (h *MultiTenantHandlers) HandleSetupInitialize(c *gin.Context) {
 		TursoAuthToken:    req.TursoAuthToken,
 		HydrationToken:    req.HydrationToken,
 		AAIAPIKey:         req.AAIAPIKey,
+		ClaudeAPIKey:      req.ClaudeAPIKey,
 		SetupCode:         req.SetupCode,
 		WantedDomain:      req.WantedDomain,
 	}, c.GetHeader("X-Provisioning-Secret"))
@@ -152,92 +164,80 @@ func (h *MultiTenantHandlers) getTenantManager() *tenant.Manager {
 var suitcaseAgentBase = "http://127.0.0.1:8081"
 
 // suitcaseClient fetches from the local agent; the timeout ends a hung agent's request.
-var suitcaseClient = &http.Client{Timeout: 10 * time.Second}
+var suitcaseClient = &http.Client{Timeout: 60 * time.Second}
 
-// HandleFetchSuitcase returns the tenant's suitcase, the content its hydrate wizard
-// loads, from the local agent. The route is for the tenant's signed-in admin.
+// suitcaseOnce lets one request at a time take a suitcase in, however many tabs ask.
+var suitcaseOnce sync.Mutex
+
+// HandleFetchSuitcase takes in the draft a hosted site was ordered with: it is fetched
+// from the node's agent once, checked like any other, and kept as the main admin's build.
+// Then the agent is told to delete its copy and the site forgets the token.
 func (h *MultiTenantHandlers) HandleFetchSuitcase(c *gin.Context) {
-	// Context is now provided by TenantMiddleware
 	tenantCtx, exists := middleware.GetTenantContext(c)
 	if !exists {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Tenant context not found"})
 		return
 	}
-	tenantID := tenantCtx.TenantID
-
-	// 1. Security Guard: Only allow access if the site is NOT yet initialized.
-	if tenantCtx.Config.BrandConfig.SiteInit {
-		c.JSON(http.StatusForbidden, gin.H{"error": "Site is already initialized."})
+	p := getPrincipal(c)
+	if p == nil || !p.IsMain {
+		c.JSON(http.StatusForbidden, gin.H{"error": "Only the main site admin can take the draft in"})
 		return
 	}
-
-	// 2. Retrieve the token directly from the already-loaded tenant configuration
-	token := tenantCtx.Config.HydrationToken
-
-	if token == "" {
-		c.JSON(http.StatusNotFound, gin.H{"error": "No suitcase available"})
-		return
-	}
+	suitcaseOnce.Lock()
+	defer suitcaseOnce.Unlock()
+	tenantID, token := tenantCtx.TenantID, tenantCtx.CurrentConfig().HydrationToken
 	// A token stored before initialize checked its form is never sent to the agent.
-	if !services.ValidHydrationToken(token) {
-		h.logger.System().Warn("Stored hydration token is not a UUID; no suitcase fetched", "tenantId", tenantID)
-		c.JSON(http.StatusNotFound, gin.H{"error": "No suitcase available"})
+	if token == "" || !services.ValidHydrationToken(token) {
+		c.JSON(http.StatusNotFound, gin.H{"error": "No draft is waiting"})
 		return
 	}
-
-	// 3. Fetch the suitcase using the resolved token from the local agent. The agent
-	// answers only a caller that proves itself with the node's provisioning secret:
-	// anything on the host can reach it, a site's own code included.
-	agentRequest, err := http.NewRequest(http.MethodGet, suitcaseAgentBase+"/api/local/suitcase/"+url.PathEscape(token), nil)
+	resp, err := askSuitcaseAgent(http.MethodGet, token)
 	if err != nil {
-		h.logger.System().Error("Failed to build the suitcase request", "error", err, "tenantId", tenantID)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch suitcase"})
+		h.logger.System().Error("Failed to fetch the suitcase from the agent", "error", err, "tenantId", tenantID)
+		c.JSON(http.StatusBadGateway, gin.H{"error": "The draft could not be fetched. Reload the page to try again."})
 		return
 	}
-	if config.ProvisioningSecret != "" {
-		agentRequest.Header.Set("X-Provisioning-Secret", config.ProvisioningSecret)
-	}
-	resp, err := suitcaseClient.Do(agentRequest)
-	if err != nil {
-		h.logger.System().Error("Failed to fetch suitcase from agent", "error", err, "tenantId", tenantID)
-		c.JSON(http.StatusBadGateway, gin.H{"error": "Failed to connect to local agent"})
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, press.MaxSuitcaseIn+1))
+	_ = resp.Body.Close()
+	if err != nil || resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNotFound {
+		h.logger.System().Error("The agent did not give the suitcase", "error", err, "status", resp.StatusCode, "tenantId", tenantID)
+		c.JSON(http.StatusBadGateway, gin.H{"error": "The draft could not be fetched. Reload the page to try again."})
 		return
 	}
-
-	defer func() {
-		if closeErr := resp.Body.Close(); closeErr != nil {
-			h.logger.System().Warn("Failed to close suitcase response body", "error", closeErr, "tenantId", tenantID)
+	id := ""
+	// An order from a price list has no draft in it.
+	if words := strings.TrimSpace(string(raw)); resp.StatusCode == http.StatusOK && words != "" && words != "{}" {
+		if id, err = h.press.Bring(tenantCtx, press.Owner{ID: p.Sub}, raw); err != nil {
+			h.logger.System().Error("The suitcase was not taken in", "error", err, "tenantId", tenantID)
+			c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+			return
 		}
-	}()
-
-	// 4. Stream the data back to the original request.
-	c.DataFromReader(resp.StatusCode, resp.ContentLength, resp.Header.Get("Content-Type"), resp.Body, nil)
+	}
+	// The draft is on the site now. A copy left at the node is only a waste of its disk.
+	if gone, err := askSuitcaseAgent(http.MethodDelete, token); err != nil {
+		h.logger.System().Warn("The agent was not told to delete the suitcase", "error", err, "tenantId", tenantID)
+	} else {
+		_ = gone.Body.Close()
+	}
+	if err := h.forget(tenantCtx); err != nil {
+		h.logger.System().Error("Failed to forget the suitcase's token", "error", err, "tenantId", tenantID)
+	}
+	if id == "" {
+		c.JSON(http.StatusNotFound, gin.H{"error": "No draft is waiting"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"id": id})
 }
 
-// HandleSetupComplete ends the tenant's hydration window. The route is for the tenant's
-// signed-in admin.
-func (h *MultiTenantHandlers) HandleSetupComplete(c *gin.Context) {
-	// Context is now provided by TenantMiddleware
-	tenantCtx, exists := middleware.GetTenantContext(c)
-	if !exists {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Tenant context not found"})
-		return
+// askSuitcaseAgent asks the node's agent, which answers only a caller that proves itself
+// with the provisioning secret: anything on the host can reach it.
+func askSuitcaseAgent(method, token string) (*http.Response, error) {
+	request, err := http.NewRequest(method, suitcaseAgentBase+"/api/local/suitcase/"+url.PathEscape(token), nil)
+	if err != nil {
+		return nil, err
 	}
-	tenantID := tenantCtx.TenantID
-
-	// 1. Security Guard: Only allow completion if site is NOT initialized
-	if tenantCtx.Config.BrandConfig.SiteInit {
-		c.JSON(http.StatusForbidden, gin.H{"error": "Site is already initialized"})
-		return
+	if config.ProvisioningSecret != "" {
+		request.Header.Set("X-Provisioning-Secret", config.ProvisioningSecret)
 	}
-
-	// 2. The caller is the tenant's signed-in admin (route middleware): clear the token
-	// on disk and in the published config.
-	if err := h.service.CompleteSetup(tenantCtx); err != nil {
-		h.logger.System().Error("Failed to complete setup", "error", err, "tenantId", tenantID)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to complete setup", "details": err.Error()})
-		return
-	}
-
-	c.JSON(http.StatusOK, gin.H{"success": true})
+	return suitcaseClient.Do(request)
 }

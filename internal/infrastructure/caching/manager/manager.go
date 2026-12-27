@@ -304,6 +304,26 @@ func (m *Manager) SetKnownVisitors(tenantID string, known map[string]struct{}, r
 	m.analyticsStore.SetKnownVisitors(tenantID, known, readAt)
 }
 
+// GetCampaignVisitors returns who came by each campaign, nil when it was never read.
+func (m *Manager) GetCampaignVisitors(tenantID string) *types.CampaignVisitors {
+	return m.analyticsStore.GetCampaignVisitors(tenantID)
+}
+
+// SetCampaignVisitors stores who came by each campaign; nil makes the next request read it again.
+func (m *Manager) SetCampaignVisitors(tenantID string, visitors *types.CampaignVisitors) {
+	m.analyticsStore.SetCampaignVisitors(tenantID, visitors)
+}
+
+// GetHeldAnswers returns who holds which answer, nil when it was never read.
+func (m *Manager) GetHeldAnswers(tenantID string) *types.HeldAnswers {
+	return m.analyticsStore.GetHeldAnswers(tenantID)
+}
+
+// SetHeldAnswers stores who holds which answer; nil makes the next request read it again.
+func (m *Manager) SetHeldAnswers(tenantID string, answers *types.HeldAnswers) {
+	m.analyticsStore.SetHeldAnswers(tenantID, answers)
+}
+
 // ContentVersion is taken before a read asks the database; see types.ContentVersion.
 func (m *Manager) ContentVersion(tenantID string) types.ContentVersion {
 	return m.contentStore.ContentVersion(tenantID)

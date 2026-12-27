@@ -73,6 +73,18 @@ type SessionData struct {
 	LastActivity  time.Time `json:"lastActivity"`
 	ExpiresAt     time.Time `json:"expiresAt"`
 	IsExpired     bool      `json:"isExpired"`
+	// Unwritten holds what the visitor's rows will say while they have none. It is nil once
+	// they are written, which is when the browser first does something.
+	Unwritten *UnwrittenVisit `json:"-"`
+}
+
+// UnwrittenVisit is a visit nobody has yet shown to be a person's: a crawler never does.
+type UnwrittenVisit struct {
+	ArrivedAt time.Time
+	// CampaignID is the campaign of the link they came by; ReferrerHost, without one, the
+	// site that linked here.
+	CampaignID   string
+	ReferrerHost string
 }
 
 // SessionBeliefContext represents belief evaluation context for a session+storyfragment.

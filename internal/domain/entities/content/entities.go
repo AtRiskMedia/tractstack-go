@@ -53,6 +53,8 @@ const (
 	// MetaKeyStory holds the page record of a page made from a video's moments:
 	// the video, the recipe and what each pane was written from.
 	MetaKeyStory = "story"
+	// MetaKeyLook holds the look a page was drafted in: its idea, colours and rules.
+	MetaKeyLook = "look"
 )
 
 // privateMetaKeys are the page meta keys only a signed-in admin or editor is
@@ -61,6 +63,7 @@ const (
 // page is drawn from it.
 var privateMetaKeys = map[string]bool{
 	MetaKeyStory: true,
+	MetaKeyLook:  true,
 }
 
 // ForPublic returns the page as a request with no admin or editor sign-in may
@@ -227,6 +230,10 @@ type PaneNode struct {
 // the model each used. The editor writes it; the backend stores it as it comes.
 const PaneMetaKeyMade = "made"
 
+// PaneMetaKeyBrief is the pane meta key that holds what a section was drafted from: its
+// part of the plan, its facts, and what has been asked since.
+const PaneMetaKeyBrief = "brief"
+
 // paneMetaMaxBytes is the most one pane meta value may hold. The record of what
 // made a pane is at most ten short entries.
 const paneMetaMaxBytes = 16 * 1024
@@ -235,7 +242,7 @@ const paneMetaMaxBytes = 16 * 1024
 // only known keys, each a JSON value of a sane size (null deletes the key).
 func ValidPaneMeta(meta map[string]json.RawMessage) error {
 	for key, value := range meta {
-		if key != PaneMetaKeyMade {
+		if key != PaneMetaKeyMade && key != PaneMetaKeyBrief {
 			return fmt.Errorf("unknown pane meta key %q", key)
 		}
 		if len(value) > paneMetaMaxBytes {

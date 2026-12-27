@@ -99,19 +99,36 @@ func (r *EpinetRepository) FindByIDs(tenantID string, ids []string) ([]*content.
 	return result, nil
 }
 
+// epinetPayload is an epinet's stored form: whether it is promoted, and its steps. A list
+// of steps alone, as saves before 2.19.0 wrote, is still read.
+func epinetPayload(epinet *content.EpinetNode) (string, error) {
+	steps := epinet.Steps
+	if steps == nil {
+		steps = []*content.EpinetStep{}
+	}
+	payload, err := json.Marshal(map[string]any{"promoted": epinet.Promoted, "steps": steps})
+	if err != nil {
+		return "", fmt.Errorf("failed to encode epinet: %w", err)
+	}
+	return string(payload), nil
+}
+
 // Store saves a new Epinet node to the database and ensures cache consistency.
 func (r *EpinetRepository) Store(tenantID string, epinet *content.EpinetNode) error {
 	ctx, cancel := database.QueryContext()
 	defer cancel()
 
-	stepsJSON, _ := json.Marshal(epinet.Steps)
+	payload, err := epinetPayload(epinet)
+	if err != nil {
+		return err
+	}
 
 	query := `INSERT INTO epinets (id, title, options_payload) VALUES (?, ?, ?)`
 
 	start := time.Now()
 	r.logger.Database().Debug("Executing epinet insert", "id", epinet.ID)
 
-	_, err := r.db.ExecContext(ctx, query, epinet.ID, epinet.Title, string(stepsJSON))
+	_, err = r.db.ExecContext(ctx, query, epinet.ID, epinet.Title, payload)
 	r.cache.InvalidateEpinet(tenantID, epinet.ID) // whatever the answer: a write may land unanswered
 	if err != nil {
 		r.logger.Database().Error("Epinet insert failed", "error", err.Error(), "id", epinet.ID)
@@ -131,14 +148,17 @@ func (r *EpinetRepository) Update(tenantID string, epinet *content.EpinetNode) e
 	ctx, cancel := database.QueryContext()
 	defer cancel()
 
-	stepsJSON, _ := json.Marshal(epinet.Steps)
+	payload, err := epinetPayload(epinet)
+	if err != nil {
+		return err
+	}
 
 	query := `UPDATE epinets SET title = ?, options_payload = ? WHERE id = ?`
 
 	start := time.Now()
 	r.logger.Database().Debug("Executing epinet update", "id", epinet.ID)
 
-	_, err := r.db.ExecContext(ctx, query, epinet.Title, string(stepsJSON), epinet.ID)
+	_, err = r.db.ExecContext(ctx, query, epinet.Title, payload, epinet.ID)
 	r.cache.InvalidateEpinet(tenantID, epinet.ID) // whatever the answer: a write may land unanswered
 	if err != nil {
 		r.logger.Database().Error("Epinet update failed", "error", err.Error(), "id", epinet.ID)

@@ -557,7 +557,7 @@ func (s *PageRecipeService) validateRecipeModels(result *RecipeValidation, tenan
 	if err != nil {
 		for _, field := range fields {
 			if vendor == "" {
-				result.addWarning(field, "No Claude or AssemblyAI key is set, so the model %q was not checked", modelFields[field])
+				result.addWarning(field, "No key for a text service is set, so the model %q was not checked", modelFields[field])
 			} else {
 				result.addWarning(field, "%s can't be reached, so the model %q was not checked", VendorName(vendor), modelFields[field])
 			}

@@ -44,6 +44,11 @@
       "category": "system",
       "name": "lead-codeword-reset",
       "adminTitle": "Lead Codeword Reset"
+    },
+    {
+      "category": "system",
+      "name": "list-welcome",
+      "adminTitle": "Mailing List Welcome"
     }
   ]
 }

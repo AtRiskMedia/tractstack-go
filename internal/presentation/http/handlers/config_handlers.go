@@ -27,7 +27,14 @@ type AdvancedConfigStatusResponse struct {
 	TursoTokenSet   bool `json:"tursoTokenSet"`
 	AAIAPIKeySet    bool `json:"aaiAPIKeySet"`
 	ClaudeAPIKeySet bool `json:"claudeAPIKeySet"`
-	// TextVendor is the service that writes designs and copy: "claude", "aai" or "".
+	// YouTubeAPIKeySet says a key for reading public channels is stored.
+	YouTubeAPIKeySet bool `json:"youtubeAPIKeySet"`
+	OpenAIAPIKeySet  bool `json:"openaiAPIKeySet"`
+	GeminiAPIKeySet  bool `json:"geminiAPIKeySet"`
+	// Spend is what each text service has cost this month.
+	Spend []services.LLMSpend `json:"spend"`
+	// TextVendor is the service that writes designs and copy: "claude", "aai", "openai",
+	// "gemini" or "".
 	TextVendor                 string               `json:"textVendor"`
 	TursoEnabled               bool                 `json:"tursoEnabled"`
 	ShopifyStorefrontTokenSet  bool                 `json:"shopifyStorefrontTokenSet"`
@@ -129,6 +136,7 @@ type PublicBrandConfig struct {
 	Theme               string                     `json:"THEME"`
 	OpenDemo            bool                       `json:"OPEN_DEMO"`
 	BrandColours        string                     `json:"BRAND_COLOURS"`
+	BrandFonts          *types.BrandFonts          `json:"BRAND_FONTS,omitempty"`
 	DesignLibrary       *types.DesignLibraryConfig `json:"DESIGN_LIBRARY,omitempty"`
 	Scheduling          PublicSchedulingConfig     `json:"SCHEDULING"`
 	HasAAI              bool                       `json:"HAS_AAI"`
@@ -196,6 +204,7 @@ func publicBrandConfig(full types.BrandConfig) PublicBrandConfig {
 		Theme:         full.Theme,
 		OpenDemo:      full.OpenDemo,
 		BrandColours:  full.BrandColours,
+		BrandFonts:    full.BrandFonts,
 		DesignLibrary: full.DesignLibrary,
 		Scheduling: PublicSchedulingConfig{
 			MaxLengthMinutes: full.Scheduling.MaxLengthMinutes,
@@ -388,6 +397,7 @@ func (h *ConfigHandlers) GetAdvancedConfig(c *gin.Context) {
 		TursoTokenSet:              tenantCtx.Config.TursoToken != "",
 		AAIAPIKeySet:               tenantCtx.Config.AAIAPIKey != "",
 		ClaudeAPIKeySet:            tenant.ModuleConnected(tenantCtx.Config, tenant.ModuleClaude),
+		YouTubeAPIKeySet:           strings.TrimSpace(tenantCtx.Config.YouTubeAPIKey) != "",
 		TextVendor:                 textVendorName(tenantCtx.Config),
 		TursoEnabled:               tenantCtx.Config.TursoEnabled,
 		ShopifyStorefrontTokenSet:  tenantCtx.Config.ShopifyStorefrontToken != "",
@@ -407,6 +417,13 @@ func (h *ConfigHandlers) GetAdvancedConfig(c *gin.Context) {
 		BunnyLibraryID:             tenantCtx.Config.BunnyLibraryID,
 		BunnyLibraryName:           tenantCtx.Config.BunnyLibraryName,
 		BunnyReadOnlyKeySet:        tenantCtx.Config.BunnyReadOnlyAPIKey != "",
+	}
+	status.OpenAIAPIKeySet = tenant.ModuleConnected(tenantCtx.Config, tenant.ModuleOpenAI)
+	status.GeminiAPIKeySet = tenant.ModuleConnected(tenantCtx.Config, tenant.ModuleGemini)
+	if spend, err := services.SpentThisMonth(tenantCtx); err != nil {
+		h.logger.System().Error("Could not read what the text models cost", "error", err, "tenantId", tenantCtx.TenantID)
+	} else {
+		status.Spend = spend
 	}
 	status.HasGoogleSync = tenant.ModuleConnected(tenantCtx.Config, tenant.ModuleCalendar)
 	status.HasResend = tenant.ModuleConnected(tenantCtx.Config, tenant.ModuleResend)
@@ -484,14 +501,20 @@ func (h *ConfigHandlers) UpdateAdvancedConfig(c *gin.Context) {
 		return
 	}
 	request.AAIAPIKey = strings.TrimSpace(request.AAIAPIKey)
+	request.YouTubeAPIKey = strings.TrimSpace(request.YouTubeAPIKey)
+	request.OpenAIAPIKey = strings.TrimSpace(request.OpenAIAPIKey)
+	request.GeminiAPIKey = strings.TrimSpace(request.GeminiAPIKey)
 
-	// Both are checked with their vendor before anything is stored, as Claude's is.
+	// Each is checked with its vendor before anything is stored, as Claude's is.
 	for _, check := range []struct {
 		key, vendor, field string
 		ask                func(string) error
 	}{
 		{request.ResendAPIKey, "Resend", "RESEND_API_KEY", h.keys.CheckResendKey},
 		{request.AAIAPIKey, "AssemblyAI", "AAI_API_KEY", h.keys.CheckAssemblyAIKey},
+		{request.YouTubeAPIKey, "YouTube", "YOUTUBE_API_KEY", h.keys.CheckYouTubeKey},
+		{request.OpenAIAPIKey, "OpenAI", "OPENAI_API_KEY", func(key string) error { return h.llmService.CheckKey(tenant.ModuleOpenAI, key) }},
+		{request.GeminiAPIKey, "Google", "GEMINI_API_KEY", func(key string) error { return h.llmService.CheckKey(tenant.ModuleGemini, key) }},
 	} {
 		if check.key == "" {
 			continue
@@ -566,7 +589,10 @@ func (h *ConfigHandlers) UpdateAdvancedConfig(c *gin.Context) {
 
 		// Create the AssemblyAI webhook secret once Bunny is connected (video pipeline)
 		return h.configService.EnsureAAIWebhookSecret(cfg)
-	}); err != nil {
+	}); errors.Is(err, services.ErrTextService) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Add a key for that service first.", "field": "TEXT_SERVICE"})
+		return
+	} else if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}

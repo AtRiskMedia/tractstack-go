@@ -1,0 +1,30 @@
+{
+  "subject": "You're on the list",
+  "blocks": [
+    {
+      "type": "text",
+      "content": "This address was added to the mailing list of {{.SiteName}}. We'll only write with major news.",
+      "align": "left",
+      "color": "#111827",
+      "isBold": false
+    },
+    {
+      "type": "divider",
+      "color": "#E5E7EB"
+    },
+    {
+      "type": "text",
+      "content": "Not you, or changed your mind?",
+      "align": "left",
+      "color": "#374151",
+      "isBold": false
+    },
+    {
+      "type": "button",
+      "label": "Leave the list",
+      "url": "{{.LeaveURL}}",
+      "bgColor": "#374151",
+      "textColor": "#FFFFFF"
+    }
+  ]
+}

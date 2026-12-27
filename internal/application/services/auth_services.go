@@ -89,6 +89,7 @@ var ErrLeadExists = errors.New("lead already exists")
 // browser's fast-pass copy; the codeword itself is stored only as a bcrypt hash.
 func (a *AuthService) CreateLead(firstName, email, password, contactPersona, shortBio string, tenantCtx *tenant.Context) (*CreateLeadResult, error) {
 	leadRepo := tenantCtx.LeadRepo()
+	email = NormaliseLeadEmail(email)
 
 	existing, err := leadRepo.FindByEmail(email)
 	if err != nil {

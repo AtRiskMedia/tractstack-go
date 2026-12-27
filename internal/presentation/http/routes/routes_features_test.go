@@ -111,6 +111,12 @@ var openRoutes = []string{
 	"GET /api/v1/config/advanced",
 	"PUT /api/v1/config/advanced",
 	"GET /api/v1/config/export",
+	"GET /api/v1/config/fonts",
+	"PUT /api/v1/config/fonts",
+	"GET /api/v1/config/fonts/find",
+	"POST /api/v1/config/fonts/install",
+	"POST /api/v1/config/fonts/upload",
+	"DELETE /api/v1/config/fonts/:id",
 	"GET /api/v1/config/features",
 	"PUT /api/v1/config/features",
 }
@@ -240,7 +246,7 @@ func newRoutesTestSiteWith(t *testing.T, env map[string]any, extend func(*contai
 	registerTenantRoutes(
 		hooksAPI, api, appContainer,
 		handlers.NewSysOpHandlers(appContainer),
-		handlers.NewMultiTenantHandlers(nil, logger),
+		handlers.NewMultiTenantHandlers(nil, nil, logger),
 		context.Background(),
 	)
 	return site

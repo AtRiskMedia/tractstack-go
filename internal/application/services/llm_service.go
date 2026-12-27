@@ -26,8 +26,10 @@ const (
 type LLMCall struct {
 	System string
 	User   string
-	// Model defaults to the answering vendor's default model.
+	// Model defaults to the answering vendor's default model, or, when Plan is set, to the
+	// one it plans with.
 	Model string
+	Plan  bool
 	// MaxTokens defaults to 4000.
 	MaxTokens int
 	// Timeout covers the whole call, including a retry. It defaults to 90 s.
@@ -36,6 +38,27 @@ type LLMCall struct {
 	Schema json.RawMessage
 	// SchemaName names the schema for vendors that want a name.
 	SchemaName string
+
+	// The rest is for calls that need more than the editor's tools do. Left empty, the
+	// request is the one those tools have always sent.
+
+	// Pictures are shown before the user message, each after its label.
+	Pictures []LLMPicture
+	// Effort is how hard Claude works: low, medium or high. The others are always asked
+	// for low.
+	Effort string
+	// Think lets Claude think first. The thinking counts against MaxTokens.
+	Think bool
+	// OnText is told the whole reply so far, each time more of it arrives.
+	OnText func(soFar string)
+}
+
+// LLMPicture is one picture shown to the model.
+type LLMPicture struct {
+	Label string
+	Type  string
+	// Data is the file in base64.
+	Data string
 }
 
 // LLMResult is a finished reply. A reply that was cut off or declined is never
@@ -47,7 +70,10 @@ type LLMResult struct {
 	RequestID    string
 	InputTokens  int
 	OutputTokens int
-	Elapsed      time.Duration
+	// Cost is in millionths of a US dollar, by the vendor's list price; 0 for a model whose
+	// price is not known here.
+	Cost    int64
+	Elapsed time.Duration
 }
 
 // LLMErrorKind says why a call gave no usable reply. The browser turns a kind
@@ -105,6 +131,7 @@ func AsLLMError(err error) (*LLMError, bool) {
 type llmProvider interface {
 	vendor() tenant.Module
 	defaultModel() string
+	planningModel() string
 	complete(ctx context.Context, apiKey string, call LLMCall) (*LLMResult, *LLMError)
 	// modelIDs lists the models the vendor offers, with the day each retires
 	// (zero for none).
@@ -117,12 +144,13 @@ type llmModelList struct {
 }
 
 // LLMService writes text for a tenant through whichever vendor the tenant's
-// keys select (tenant.TextVendor): Claude when its key is set, AssemblyAI's
-// LLM Gateway otherwise. The vendor is chosen once per call from the keys; a
-// failed call is never retried on the other vendor.
+// settings select (tenant.TextVendor). The vendor is chosen once per call; a
+// failed call is never retried on another.
 type LLMService struct {
 	logger  *logging.ChanneledLogger
-	gateway *gatewayProvider
+	gateway *chatProvider
+	openai  *chatProvider
+	gemini  *chatProvider
 	claude  *claudeProvider
 
 	modelsMu sync.Mutex
@@ -132,7 +160,9 @@ type LLMService struct {
 func NewLLMService(logger *logging.ChanneledLogger) *LLMService {
 	return &LLMService{
 		logger:  logger,
-		gateway: &gatewayProvider{baseURL: gatewayBaseURL},
+		gateway: newGateway(),
+		openai:  newOpenAI(),
+		gemini:  newGemini(),
 		claude:  &claudeProvider{},
 		models:  make(map[string]llmModelList),
 	}
@@ -143,7 +173,7 @@ func NewLLMService(logger *logging.ChanneledLogger) *LLMService {
 func NewLLMServiceWithEndpoints(logger *logging.ChanneledLogger, gatewayURL, claudeURL string) *LLMService {
 	service := NewLLMService(logger)
 	if gatewayURL != "" {
-		service.gateway.baseURL = gatewayURL
+		service.gateway.baseURL = gatewayURL + "/v1"
 	}
 	service.claude.baseURL = claudeURL
 	return service
@@ -155,8 +185,13 @@ func (s *LLMService) provider(cfg *tenant.Config) (llmProvider, string, bool) {
 	if !ok {
 		return nil, "", false
 	}
-	if vendor == tenant.ModuleClaude {
+	switch vendor {
+	case tenant.ModuleClaude:
 		return s.claude, cfg.ClaudeAPIKey, true
+	case tenant.ModuleOpenAI:
+		return s.openai, cfg.OpenAIAPIKey, true
+	case tenant.ModuleGemini:
+		return s.gemini, cfg.GeminiAPIKey, true
 	}
 	return s.gateway, cfg.AAIAPIKey, true
 }
@@ -179,6 +214,9 @@ func (s *LLMService) Complete(tenantCtx *tenant.Context, call LLMCall) (*LLMResu
 	}
 	if call.Model == "" {
 		call.Model = provider.defaultModel()
+		if call.Plan {
+			call.Model = provider.planningModel()
+		}
 	}
 	if call.MaxTokens == 0 {
 		call.MaxTokens = llmDefaultMaxTokens
@@ -207,16 +245,19 @@ func (s *LLMService) Complete(tenantCtx *tenant.Context, call LLMCall) (*LLMResu
 		return nil, llmErr
 	}
 
+	result.Vendor = vendor
+	if result.Model == "" {
+		result.Model = call.Model
+	}
+	result.Cost = priceOf(call.Model, result.InputTokens, result.OutputTokens)
+	s.keepSpend(tenantCtx, result)
+
 	if len(call.Schema) == 0 {
 		result.Content = StripFence(result.Content)
 	}
 	if strings.TrimSpace(result.Content) == "" {
 		s.logger.System().Error("Text model returned an empty reply", "tenantId", tenantCtx.TenantID, "vendor", vendor, "model", call.Model, "duration", elapsed)
 		return nil, &LLMError{Kind: LLMFailed, Vendor: vendor, Detail: "empty reply"}
-	}
-	result.Vendor = vendor
-	if result.Model == "" {
-		result.Model = call.Model
 	}
 	result.Elapsed = elapsed
 
@@ -276,6 +317,21 @@ func (s *LLMService) CheckClaudeKey(apiKey string) error {
 	return nil
 }
 
+// CheckKey asks OpenAI or Google to list its models with a key, as CheckClaudeKey does.
+func (s *LLMService) CheckKey(vendor tenant.Module, apiKey string) error {
+	provider := s.openai
+	if vendor == tenant.ModuleGemini {
+		provider = s.gemini
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), llmModelsFetchTimeout)
+	defer cancel()
+	_, err := provider.modelIDs(ctx, apiKey)
+	if llmErr, ok := AsLLMError(err); ok && llmErr.Kind == LLMKey {
+		return ErrKeyRejected
+	}
+	return err
+}
+
 // VendorName is a vendor's name in a message.
 func VendorName(vendor tenant.Module) string {
 	switch vendor {
@@ -283,6 +339,10 @@ func VendorName(vendor tenant.Module) string {
 		return "Claude"
 	case tenant.ModuleAAI:
 		return "AssemblyAI"
+	case tenant.ModuleOpenAI:
+		return "OpenAI"
+	case tenant.ModuleGemini:
+		return "Google"
 	}
 	return string(vendor)
 }

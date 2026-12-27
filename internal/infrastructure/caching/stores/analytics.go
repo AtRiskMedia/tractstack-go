@@ -194,6 +194,54 @@ func (as *AnalyticsStore) SetKnownVisitors(tenantID string, known map[string]str
 	cache.KnownVisitorsAt = readAt
 }
 
+// GetCampaignVisitors returns who came by each campaign, nil when it was never read.
+func (as *AnalyticsStore) GetCampaignVisitors(tenantID string) *types.CampaignVisitors {
+	cache, exists := as.GetTenantCache(tenantID)
+	if !exists {
+		return nil
+	}
+	cache.Mu.RLock()
+	defer cache.Mu.RUnlock()
+	return cache.CampaignVisitors
+}
+
+// SetCampaignVisitors stores who came by each campaign; nil makes the next request read
+// it again.
+func (as *AnalyticsStore) SetCampaignVisitors(tenantID string, visitors *types.CampaignVisitors) {
+	cache, exists := as.GetTenantCache(tenantID)
+	if !exists {
+		as.InitializeTenant(tenantID)
+		cache, _ = as.GetTenantCache(tenantID)
+	}
+	cache.Mu.Lock()
+	defer cache.Mu.Unlock()
+	cache.CampaignVisitors = visitors
+}
+
+// GetHeldAnswers returns who holds which answer, nil when it was never read.
+func (as *AnalyticsStore) GetHeldAnswers(tenantID string) *types.HeldAnswers {
+	cache, exists := as.GetTenantCache(tenantID)
+	if !exists {
+		return nil
+	}
+	cache.Mu.RLock()
+	defer cache.Mu.RUnlock()
+	return cache.HeldAnswers
+}
+
+// SetHeldAnswers stores who holds which answer; nil makes the next request read
+// it again.
+func (as *AnalyticsStore) SetHeldAnswers(tenantID string, answers *types.HeldAnswers) {
+	cache, exists := as.GetTenantCache(tenantID)
+	if !exists {
+		as.InitializeTenant(tenantID)
+		cache, _ = as.GetTenantCache(tenantID)
+	}
+	cache.Mu.Lock()
+	defer cache.Mu.Unlock()
+	cache.HeldAnswers = answers
+}
+
 // =============================================================================
 // Computed Metrics Operations
 // =============================================================================
