@@ -83,6 +83,9 @@ func (h *PressHandlers) fail(c *gin.Context, tenantCtx *tenant.Context, err erro
 		if !limit.Resets.IsZero() {
 			answer["resets"] = limit.Resets
 		}
+		if limit.Which == "points" {
+			answer["left"] = limit.Left
+		}
 		c.JSON(http.StatusTooManyRequests, answer)
 	case respondLLMError(c, err):
 	case errors.Is(err, press.ErrNoBuild), errors.Is(err, press.ErrPicture):
@@ -91,6 +94,8 @@ func (h *PressHandlers) fail(c *gin.Context, tenantCtx *tenant.Context, err erro
 		c.JSON(http.StatusConflict, gin.H{"error": "building"})
 	case errors.Is(err, press.ErrUnfinished):
 		c.JSON(http.StatusConflict, gin.H{"error": "unfinished"})
+	case errors.Is(err, press.ErrUnchecked):
+		c.JSON(http.StatusConflict, gin.H{"error": "unchecked"})
 	case errors.Is(err, press.ErrSource), errors.Is(err, press.ErrPane), errors.Is(err, press.ErrTooMuch), errors.Is(err, press.ErrVisitors), errors.Is(err, press.ErrCards),
 		errors.Is(err, press.ErrSuitcase), errors.Is(err, press.ErrSuitcaseNewer), errors.Is(err, press.ErrStep):
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
@@ -149,7 +154,14 @@ func (h *PressHandlers) Current(c *gin.Context) {
 	if err == nil && id == "" {
 		done, err = h.press.LastSaved(tenantCtx, owner)
 	}
-	h.answer(c, tenantCtx, err, gin.H{"id": id, "saved": done, "channels": h.press.ChannelsHere(tenantCtx), "writes": writes})
+	body := gin.H{"id": id, "saved": done, "channels": h.press.ChannelsHere(tenantCtx), "writes": writes}
+	// A sandbox visitor is not told how the site stands.
+	if !owner.Sandbox {
+		if points := h.press.Points(tenantCtx); points != nil {
+			body["points"] = points
+		}
+	}
+	h.answer(c, tenantCtx, err, body)
 }
 
 // View handles GET /api/v1/builds/:id.
@@ -168,6 +180,16 @@ func (h *PressHandlers) Remove(c *gin.Context) {
 	tenantCtx, owner, ok := h.asked(c)
 	if ok {
 		h.answer(c, tenantCtx, h.press.Remove(tenantCtx, owner, c.Param("id")), gin.H{"success": true})
+	}
+}
+
+// Paths handles POST /api/v1/builds/:id/paths: what the author does with the paths found.
+func (h *PressHandlers) Paths(c *gin.Context) {
+	tenantCtx, owner, ok := h.asked(c)
+	var asked press.CheckRequest
+	if ok && bound(c, &asked) {
+		found, err := h.press.Paths(tenantCtx, owner, c.Param("id"), asked)
+		h.answer(c, tenantCtx, err, gin.H{"found": found})
 	}
 }
 
@@ -252,10 +274,7 @@ func (h *PressHandlers) Change(c *gin.Context) {
 		h.fail(c, tenantCtx, err)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"success": true, "data": gin.H{
-		"response": result.Content, "vendor": result.Vendor, "model": result.Model,
-		"usage": gin.H{"input": result.InputTokens, "output": result.OutputTokens}, "elapsed_ms": result.Elapsed.Milliseconds(),
-	}})
+	c.JSON(http.StatusOK, gin.H{"success": true, "data": writtenBody(result)})
 }
 
 // Picture handles GET /api/v1/builds/:id/pictures/:picture.

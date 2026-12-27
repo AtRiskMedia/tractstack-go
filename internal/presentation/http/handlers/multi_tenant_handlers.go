@@ -30,6 +30,8 @@ type SetupRequest struct {
 	Domain            string `json:"domain"`
 	AAIAPIKey         string `json:"aaiApiKey"`
 	ClaudeAPIKey      string `json:"claudeApiKey"`
+	// HostedPlan is taken only from tractstack-saas, which proves itself with the secret.
+	HostedPlan string `json:"hostedPlan"`
 	// WantedDomain is the domain the customer named when they ordered, if any. The site
 	// is not set up under it: it is kept as a note and offered to the admin afterwards.
 	WantedDomain string `json:"wantedDomain"`
@@ -102,6 +104,7 @@ func (h *MultiTenantHandlers) HandleSetupInitialize(c *gin.Context) {
 		HydrationToken:    req.HydrationToken,
 		AAIAPIKey:         req.AAIAPIKey,
 		ClaudeAPIKey:      req.ClaudeAPIKey,
+		HostedPlan:        req.HostedPlan,
 		SetupCode:         req.SetupCode,
 		WantedDomain:      req.WantedDomain,
 	}, c.GetHeader("X-Provisioning-Secret"))

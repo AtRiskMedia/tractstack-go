@@ -64,8 +64,8 @@ func paneJSON(id, heading string) string {
 var planned = `{"look":{"idea":"wheels","palette":{"ink":"#111111","paper":"#fafafa","accent":"#aa3300","second":"#224466","quiet":"#dddddd"},"bands":["#fafafa"],"fonts":"Anton + Epilogue","rules":["square corners"]},"menu":[{"label":"Races","href":"/races"},{"label":"Gone","href":"/gone"}],"about":{"slogan":"Wheels trued on Queen Street.","description":""},"footerLine":"Queen Street","pages":[{"slug":"/","name":"Queen Street Bikes","description":"Repairs","panes":[` +
 	paneJSON("hero", "Wheels trued while you wait") + `,` + paneJSON("work", "Sam at the bench") + `]},{"slug":"/races","name":"Races","description":"","panes":[` + paneJSON("sundays", "Sundays at nine") + `]}]}`
 
-const twoKinds = `{"visitors":[{"name":"I ride to work","came":"","needs":[{"need":"How fast?","found":[{"words":"We mend wheels on the same day"},{"words":"We never close"}],"items":[]}],"action":"write","href":"mailto:hi@bikes.example"},{"name":"I race","came":"","needs":[{"need":"When?","found":[{"words":"Races leave on Sundays"}],"items":["Sunday race","Nobody"]}],"action":"come on Sunday","href":"https://evil.example"}]}`
-const oneKind = `{"visitors":[{"name":"I ride a bike","came":"","needs":[{"need":"How fast?","found":[{"words":"We mend wheels"}],"items":[]}],"action":"write","href":""}]}`
+const twoKinds = `{"considered":[],"paths":[{"name":"I ride to work","came":"I ride","what":"same day repairs","found":[{"words":"We mend wheels on the same day. Bring your bicycle to the bench and we will look at it."},{"words":"We never close"}],"items":[],"action":"write","href":"mailto:hi@bikes.example"},{"name":"I race","came":"I race","what":"the races","found":[{"words":"Races leave on Sundays and are free to join. The ride is forty kilometres with a stop at the lake."}],"items":["Sunday race","Nobody","Sam Lee"],"action":"come on Sunday","href":"https://evil.example"}]}`
+const oneKind = `{"considered":[],"paths":[{"name":"I ride a bike","came":"","what":"repairs","found":[{"words":"We mend wheels on the same day. Bring your bicycle to the bench and we will look at it."}],"items":[],"action":"write","href":""}]}`
 
 const listing = `{"items":[
 {"kind":"people","title":"Sam Lee","page":1,"role":"Mechanic","group":"Our team","when":"","date":"","end":"","place":"","picture":"p1","own":"","link":""},
@@ -95,7 +95,7 @@ func newPressTest(t *testing.T) *pressTest {
 		switch r.URL.Path {
 		case "/":
 			w.Header().Set("Content-Type", "text/html")
-			_, _ = fmt.Fprint(w, `<html lang="en"><title>Bikes</title><body><main><h1>Bikes</h1><p>We mend wheels on the same day. `+strings.Repeat("Bring your bicycle to the bench and we will look at it. ", 10)+`</p><img src="/shop.png" alt="Shop"><p>Races leave on Sundays and are free to join.</p><h2>Our team</h2><h3>Sam Lee</h3><p>Mechanic</p><p>Sam trues wheels.</p><h3>Ada Wells</h3><p>Ada orders the parts.</p><h3>Jo Park</h3><h2>Coming</h2><h3>Sunday race</h3><p>March 7, 2027</p><a href="mailto:hi@bikes.example">Write</a></main>`)
+			_, _ = fmt.Fprint(w, `<html lang="en"><title>Bikes</title><body><main><h1>Bikes</h1><p>We mend wheels on the same day. `+strings.Repeat("Bring your bicycle to the bench and we will look at it. ", 10)+`</p><img src="/shop.png" alt="Shop"><p>Races leave on Sundays and are free to join. The ride is forty kilometres with a stop at the lake.</p><h2>Our team</h2><h3>Sam Lee</h3><p>Mechanic</p><p>Sam trues wheels.</p><h3>Ada Wells</h3><p>Ada orders the parts.</p><h3>Jo Park</h3><h2>Coming</h2><h3>Sunday race</h3><p>March 7, 2027</p><a href="mailto:hi@bikes.example">Write</a></main>`)
 		case "/shop.png":
 			w.Header().Set("Content-Type", "image/png")
 			_ = png.Encode(w, image.NewGray(image.Rect(0, 0, 900, 600)))
@@ -228,6 +228,12 @@ func (p *pressTest) until(owner Owner, id, what string, ok func(*View) bool) *Vi
 		view := p.view(owner, id)
 		if ok(view) {
 			return view
+		}
+		if view.Status == dealt && !p.look && view.Check != nil && view.Check.Needed {
+			if _, err := p.Paths(p.tenant, owner, id, CheckRequest{Do: "go", Keep: view.Check.Kept}); err != nil {
+				p.Fatal(err)
+			}
+			continue
 		}
 		if view.Status == dealt && !p.look {
 			if err := p.Choose(p.tenant, owner, id, Choice{Build: true}); err != nil {
@@ -414,56 +420,126 @@ func TestABuildFromStartToSuitcase(t *testing.T) {
 	}
 }
 
-func TestWhoComesIsTheAuthorsToSay(t *testing.T) {
+// The paths are found in the content, shown to their author, and only then written.
+func TestThePathsAreTheirAuthorsToCheck(t *testing.T) {
 	p := newPressTest(t)
-	p.answer["who"] = oneKind
+	p.look = true
 	id := p.begin(staff)
-	view := p.make(staff, id)
-	if view.Candidate || len(view.Held) != 0 || len(view.Card.Visitors) != 1 || p.called("paths") != 0 {
-		t.Fatalf("one kind of visitor: %+v", view.Card.Visitors)
+	view := p.until(staff, id, "the check", func(v *View) bool { return v.Status == dealt })
+	check := view.Check
+	if check == nil || !check.Needed || len(check.Offered) != 2 || view.Candidate || p.called("paths") != 0 {
+		t.Fatalf("before the check: %+v", check)
+	}
+	first, race := check.Offered[0], check.Offered[1]
+	if len(first.Found) != 1 || first.What != "same day repairs" || race.Href != "" || strings.Join(race.Items, ",") != "Sunday race" {
+		t.Errorf("what is not in the source was kept: %+v", check.Offered)
+	}
+	// Nothing is built before the author went on.
+	if err := p.Choose(p.tenant, staff, id, Choice{Build: true}); !errors.Is(err, ErrUnchecked) || p.called("plan") != 0 {
+		t.Errorf("built unchecked: %v", err)
+	}
+
+	ask := func(do, words string, keep ...string) int {
+		t.Helper()
+		found, err := p.Paths(p.tenant, staff, id, CheckRequest{Do: do, Words: words, Keep: keep})
+		if err != nil {
+			t.Fatalf("%s: %v", do, err)
+		}
+		return found
+	}
+	sent := func() string { raw, _ := json.Marshal(p.asked["who"]["messages"]); return string(raw) }
+
+	// Another one: what the author adds is read, and those there are stay.
+	p.answer["who"] = `{"considered":[],"paths":[{"name":"I run a shop","came":"","what":"work for shops","found":[{"words":"We true wheels for four other shops, back within two days, from ten dollars a wheel."},{"words":"We mend wheels on the same day"}],"items":[],"action":"","href":""}]}`
+	if n := ask("look", "We true wheels for four other shops, back within two days, from ten dollars a wheel."); n != 1 {
+		t.Fatalf("%d found in what was added", n)
+	}
+	check = p.view(staff, id).Check
+	if len(check.Offered) != 3 || check.Offered[0].Key != first.Key || check.Offered[2].Key != "v3" || len(check.Offered[2].Found) != 1 || check.Offered[2].Found[0].From != addedPage {
+		t.Errorf("after another: %+v", check.Offered)
+	}
+	if !strings.Contains(sent(), "four other shops") || !strings.Contains(sent(), "Paths there are already") {
+		t.Error("the search was not given what was added, or what there is")
+	}
+	// Nothing more to find is an answer.
+	if n := ask("look", "And we are nice."); n != 0 || len(p.view(staff, id).Check.Offered) != 3 {
+		t.Errorf("%d found in nothing", n)
+	}
+
+	// A direction is followed and is no content: the paths are new ones, and what stands
+	// only in the direction is not in the source.
+	p.answer["who"] = `{"considered":[],"paths":[{"name":"I like the lake","came":"","what":"the ride","found":[{"words":"The ride is forty kilometres with a stop at the lake. Races leave on Sundays"},{"words":"Races leave on Sundays and are free to join. The ride is forty kilometres with a stop at the lake."}],"items":[],"action":"","href":""},{"name":"I like swimming","came":"","what":"","found":[{"words":"Focus on the lake and say that everybody may swim there all summer long for nothing at all"}],"items":[],"action":"","href":""}]}`
+	if n := ask("refine", "Focus on the lake and say that everybody may swim there all summer long for nothing at all"); n != 1 {
+		t.Errorf("%d paths after a direction", n)
+	}
+	check = p.view(staff, id).Check
+	if len(check.Offered) != 1 || check.Offered[0].Key != "v4" || !strings.HasPrefix(check.Direction, "Focus on the lake") || !check.Needed {
+		t.Errorf("after a direction: %+v", check)
+	}
+	// One that finds nothing changes nothing.
+	p.answer["who"] = `{"considered":[],"paths":[]}`
+	if n := ask("refine", "Only the moon"); n != 0 || len(p.view(staff, id).Check.Offered) != 1 {
+		t.Error("a direction with no answer took the paths away")
+	}
+	// Those that stay as they were keep their keys.
+	p.answer["who"] = strings.Replace(twoKinds, `"paths":[`, `"paths":[{"name":"I like the lake","came":"","what":"the ride","found":[{"words":"The ride is forty kilometres with a stop at the lake. Races leave on Sundays"},{"words":"Races leave on Sundays and are free to join. The ride is forty kilometres with a stop at the lake."}],"items":[],"action":"","href":""},`, 1)
+	ask("refine", "The bench too")
+	if check = p.view(staff, id).Check; len(check.Offered) < 2 || check.Offered[0].Key != "v4" || !strings.Contains(sent(), "Paths the owner was shown") {
+		t.Errorf("a path that stayed: %+v", check.Offered)
+	}
+	p.answer["who"] = twoKinds
+	ask("refine", "As before")
+	check = p.view(staff, id).Check
+	if len(check.Offered) != 2 || check.Offered[0].Name != "I ride to work" {
+		t.Fatalf("as before: %+v", check.Offered)
+	}
+	bench, races := check.Offered[0].Key, check.Offered[1].Key
+
+	for name, asked := range map[string]CheckRequest{
+		"a path nobody found": {Do: "go", Keep: []string{"v1"}}, "one twice": {Do: "go", Keep: []string{bench, bench}}, "no words": {Do: "look"},
+		"too many words": {Do: "refine", Words: strings.Repeat("x", mostWordsSaid+1)}, "something else": {Do: "write", Words: "x"},
+	} {
+		if _, err := p.Paths(p.tenant, staff, id, asked); err == nil {
+			t.Errorf("%s: taken", name)
+		}
+	}
+
+	// One path is no question, and the draft goes on without.
+	ask("go", "", bench)
+	p.look = false
+	view = p.make(staff, id)
+	if view.Candidate || len(view.Held) != 0 || p.called("paths") != 0 || view.Check.Needed {
+		t.Fatalf("one path left on: %+v", view.Held)
 	}
 	drafts := p.called("draft")
 
-	say := func(kinds ...Visitor) error { return p.Understanding(p.tenant, staff, id, Card{Visitors: &kinds}) }
-	found := view.Card.Visitors[0]
-	shop := Visitor{Name: "I run a shop", Line: "We true wheels for four other shops."}
-	if err := say(found, shop); err != nil {
-		t.Fatal(err)
-	}
+	// Looked at again, both are on: only their two sections are written, from their content.
+	ask("go", "", bench, races)
 	view = p.make(staff, id)
-	if len(view.Held) != 2 || view.Held[1].Visitor != "v2" || p.called("paths") != 1 || p.called("draft") != drafts+2 {
-		t.Fatalf("a kind was added: %d held, %d drafts", len(view.Held), p.called("draft")-drafts)
+	if len(view.Held) != 2 || p.called("paths") != 1 || p.called("draft") != drafts+2 || p.called("plan") != 1 {
+		t.Fatalf("two paths: %d held, %v", len(view.Held), p.calls)
 	}
-	if !strings.Contains(view.Held[1].Brief.Topic, "We true wheels for four other shops.") {
-		t.Errorf("the author's line is not in the brief: %s", view.Held[1].Brief.Topic)
+	if brief := view.Held[0].Brief.Topic; !strings.Contains(brief, "Bring your bicycle to the bench") || strings.Contains(brief, "swim") {
+		t.Errorf("the section is not written from its content: %s", brief)
 	}
-
-	// The same kinds make no second call, and no kind without a line is added.
-	if err := say(view.Card.Visitors...); err != nil {
-		t.Fatal(err)
+	if actions := view.Held[0].Actions; len(actions) != 1 || actions[0].Href != "mailto:hi@bikes.example" {
+		t.Errorf("a section without its next step: %+v", actions)
 	}
-	if err := say(append(view.Card.Visitors, Visitor{Name: "x"})...); !errors.Is(err, ErrVisitors) {
-		t.Errorf("a kind with no line: %v", err)
-	}
-	if err := say(append(view.Card.Visitors, shop, shop, shop)...); !errors.Is(err, ErrVisitors) {
-		t.Errorf("a fifth kind: %v", err)
-	}
+	ask("go", "", bench, races)
 	p.until(staff, id, "rest", isReady)
-	if p.called("paths") != 1 || p.called("plan") != 1 {
-		t.Errorf("asked again: %v", p.calls)
+	if p.called("paths") != 1 {
+		t.Error("the same paths were written again")
 	}
 
-	// A section edited by hand outlives its kind of visitor; the others go.
+	// A section edited by hand outlives its path; the others go.
 	edited := Made{Brief: view.Held[1].Brief.Key, Kind: "creative", Edited: true, Pane: json.RawMessage(`{"htmlAst":{"tree":[{"tag":"p"}]}}`)}
 	if err := p.KeepPane(p.tenant, staff, id, view.Held[1].Key, edited); err != nil {
 		t.Fatal(err)
 	}
-	if err := say(found); err != nil {
-		t.Fatal(err)
-	}
+	ask("go", "")
 	view = p.make(staff, id)
 	if len(view.Held) != 1 || !view.Held[0].Loose || view.Question != "" {
-		t.Errorf("after the kind went: %+v", view.Held)
+		t.Errorf("after the paths went: %+v", view.Held)
 	}
 	raw, err := p.Pack(p.tenant, staff, id, "")
 	if err != nil {
@@ -473,27 +549,20 @@ func TestWhoComesIsTheAuthorsToSay(t *testing.T) {
 	if len(kit.Questions) != 0 || len(kit.Pages[0].Panes) != 3 || kit.Pages[0].Panes[1].For != nil {
 		t.Errorf("packed %+v", kit.Pages[0].Panes)
 	}
-	// Another kind never takes the key the edited section has.
-	if err := say(found, shop); err != nil {
-		t.Fatal(err)
-	}
-	if view = p.make(staff, id); view.Card.Visitors[1].Key != "v3" || len(view.Held) != 3 {
-		t.Errorf("kinds %+v, held %d", view.Card.Visitors, len(view.Held))
-	}
 
-	// Not in English: the kinds are kept, and nothing is written.
+	// Not in English: there is nothing to check, and nothing is written.
 	french := "fr"
-	if err := p.Understanding(p.tenant, staff, id, Card{Language: &french, Visitors: &[]Visitor{found}}); err != nil {
+	if err := p.Understanding(p.tenant, staff, id, Card{Language: &french}); err != nil {
 		t.Fatal(err)
 	}
-	if view = p.until(staff, id, "rest", isReady); view.Candidate || !view.Stale {
+	if view = p.view(staff, id); view.Candidate || !view.Stale || view.Check != nil {
 		t.Errorf("in French: candidate %v, stale %v", view.Candidate, view.Stale)
 	}
 	before := p.called("plan")
 	if err := p.Retry(p.tenant, staff, id, "plan"); err != nil {
 		t.Fatal(err)
 	}
-	if view = p.until(staff, id, "a new plan", func(v *View) bool { return v.Status == ready && !v.Stale }); p.called("plan") <= before {
+	if p.until(staff, id, "a new plan", func(v *View) bool { return v.Status == ready && !v.Stale }); p.called("plan") <= before {
 		t.Error("the plan was not made again")
 	}
 }
@@ -648,17 +717,11 @@ func TestSandboxLimits(t *testing.T) {
 	if _, err := p.Change(p.tenant, first, id, DraftRequest{User: "shorter"}); !errors.As(err, &limit) || limit.Which != "changes" {
 		t.Errorf("one change too many: %v", err)
 	}
-	kinds := p.view(first, id).Card.Visitors
-	for i, name := range []string{"One", "Two", "Three"} {
-		kinds[0].Name = name
-		err := p.Understanding(p.tenant, first, id, Card{Visitors: &kinds})
-		if (err != nil) != (i == 2) {
-			t.Errorf("change %d to who comes: %v", i+1, err)
+	for i := range 3 {
+		_, err := p.Paths(p.tenant, first, id, CheckRequest{Do: "refine", Words: fmt.Sprint("again ", i)})
+		if (err != nil) != (i == 2) || i == 2 && (!errors.As(err, &limit) || limit.Which != "who") {
+			t.Errorf("search %d for paths: %v", i+1, err)
 		}
-	}
-	p.until(first, id, "rest", isReady)
-	if name := p.view(first, id).Card.Visitors[0].Name; name != "Two" {
-		t.Errorf("the refused change was kept: %s", name)
 	}
 
 	// Taken away, it still counts, after a restart too.
@@ -678,7 +741,7 @@ func TestSandboxLimits(t *testing.T) {
 	}
 	limited(visitor(9, 9), "day")
 	days, _, err := p.Days(p.tenant, 7)
-	if err != nil || len(days) != 1 || days[0].Day != "2026-07-01" || days[0].Steps["go"] != 3 || days[0].Steps["limit"] != 3 || days[0].Steps["changed"] != sandboxChanges || days[0].Steps["who:yes"] != 2 || days[0].Steps["cost"] == 0 {
+	if err != nil || len(days) != 1 || days[0].Day != "2026-07-01" || days[0].Steps["go"] != 3 || days[0].Steps["limit"] != 3 || days[0].Steps["changed"] != sandboxChanges || days[0].Steps["who:yes"] != 1 || days[0].Steps["cost"] == 0 {
 		t.Errorf("the day is %+v (%v)", days, err)
 	}
 	p.setNow(p.now.Add(2 * time.Hour))
@@ -744,6 +807,10 @@ func TestTheCardsWaitForTheirAuthor(t *testing.T) {
 	if p.called("plan") != 0 || p.called("draft") != 0 || view.Built || view.Counts["people"] != 3 || view.Lists == nil {
 		t.Fatalf("before the author said so: %v, counts %v", p.calls, view.Counts)
 	}
+	if _, err := p.Paths(p.tenant, staff, id, CheckRequest{Do: "go", Keep: view.Check.Kept}); err != nil {
+		t.Fatal(err)
+	}
+	view = p.until(staff, id, "the cards again", func(v *View) bool { return v.Status == dealt })
 	names := []string{}
 	for _, card := range view.Deck.Cards {
 		names = append(names, fmt.Sprint(card.Recipe, card.On))
@@ -845,5 +912,34 @@ func TestListsOfAStrangersFile(t *testing.T) {
 	}
 	if _, err := open([]byte(strings.Replace(string(file("")), `"text":"Words."`, `"text":""`, 1))); !errors.Is(err, ErrSuitcase) {
 		t.Errorf("an article with no words: %v", err)
+	}
+}
+
+// A path's section may be a list with no items named, which says all of them, and one with
+// nothing written has what it was found in. Neither is sent back. What is sent back is
+// asked for twice, and no more.
+func TestAPathsSectionIsNotSentBackForNothing(t *testing.T) {
+	p := newPressTest(t)
+	list := `{"id":"x","kind":"events","question":"q","job":"j","heading":"Out on Sunday","points":[],"visibleText":[],"facts":[],"pictures":[],"actions":[],"layout":"","background":"#ffffff","videoId":"","block":{"layout":"list","band":"soft","limit":3,"only":[]}}`
+	p.answer["cards"] = strings.Replace(dealtCards, `{"cards":[`, `{"cards":[{"recipe":"events","deal":true,"why":"One is coming.","pages":[]},`, 1)
+	p.answer["paths"] = `{"question":"What brings you here?","paths":[{"visitor":"v1","answer":"I'm (unsure)","pane":` + paneJSON("x", "The same day") + `},{"visitor":"v2","answer":"I race","pane":` + list + `}]}`
+	id := p.begin(staff)
+	view := p.make(staff, id)
+	if len(view.Held) != 2 || p.called("paths") != 1 {
+		t.Fatalf("%d sections, %d calls, %+v", len(view.Held), p.called("paths"), view.Steps["paths"])
+	}
+	if first := view.Held[0]; first.Answer != "I ride to work" || len(first.Points) != 1 || !strings.HasPrefix(first.Points[0], "We mend wheels") {
+		t.Errorf("a section with nothing written: %+v", first.Pane)
+	}
+	if race := view.Held[1]; race.Kind != "events" || race.Block == nil || strings.Join(race.Block.Only, " ") != "sunday-race" {
+		t.Errorf("a list with no items named: %+v %+v", race.Pane, race.Block)
+	}
+
+	p = newPressTest(t)
+	p.answer["paths"] = `{"question":"","paths":[]}`
+	id = p.begin(staff)
+	view = p.until(staff, id, "the refusal", func(v *View) bool { return v.Status != running && v.Steps["paths"].State == failed })
+	if p.called("paths") != 2 {
+		t.Errorf("a reply that was sent back was asked for %d times", p.called("paths"))
 	}
 }

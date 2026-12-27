@@ -43,6 +43,10 @@ func buildFeaturesResponse(cfg *tenant.Config) FeaturesResponse {
 		Features: make([]FeatureStatus, 0, len(tenant.Features)),
 	}
 	for _, module := range tenant.Modules {
+		// What only a hosted site has is not told of on another.
+		if module == tenant.ModuleIncluded && !tenant.ModuleConnected(cfg, module) {
+			continue
+		}
 		response.Modules[module] = tenant.ModuleConnected(cfg, module)
 	}
 	for _, feature := range tenant.Features {

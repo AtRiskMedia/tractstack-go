@@ -51,6 +51,11 @@ type LLMCall struct {
 	Think bool
 	// OnText is told the whole reply so far, each time more of it arrives.
 	OnText func(soFar string)
+	// Draft says the call is a step or a section of a first draft that has begun. On a
+	// hosted site such a call may go past the week's points, to finish.
+	Draft bool
+	// site is the hosted site's id at tractstack-saas.
+	site string
 }
 
 // LLMPicture is one picture shown to the model.
@@ -109,7 +114,8 @@ type LLMError struct {
 
 func (e *LLMError) Error() string {
 	if e.Vendor == "" {
-		return fmt.Sprintf("text generation: %s", e.Kind)
+		// What was wrong is ours to know: a log without it says nothing.
+		return strings.TrimSuffix(fmt.Sprintf("text generation: %s: %s", e.Kind, e.Detail), ": ")
 	}
 	if e.Detail == "" {
 		return fmt.Sprintf("text generation by %s: %s", e.Vendor, e.Kind)
@@ -152,6 +158,9 @@ type LLMService struct {
 	openai  *chatProvider
 	gemini  *chatProvider
 	claude  *claudeProvider
+	// included is Claude through the tractstack-saas beside a hosted site.
+	included *claudeProvider
+	hosted   string
 
 	modelsMu sync.Mutex
 	models   map[string]llmModelList
@@ -159,12 +168,14 @@ type LLMService struct {
 
 func NewLLMService(logger *logging.ChanneledLogger) *LLMService {
 	return &LLMService{
-		logger:  logger,
-		gateway: newGateway(),
-		openai:  newOpenAI(),
-		gemini:  newGemini(),
-		claude:  &claudeProvider{},
-		models:  make(map[string]llmModelList),
+		logger:   logger,
+		gateway:  newGateway(),
+		openai:   newOpenAI(),
+		gemini:   newGemini(),
+		claude:   &claudeProvider{},
+		included: &claudeProvider{baseURL: hostedBase + "/ai", included: true},
+		hosted:   hostedBase,
+		models:   make(map[string]llmModelList),
 	}
 }
 
@@ -186,6 +197,8 @@ func (s *LLMService) provider(cfg *tenant.Config) (llmProvider, string, bool) {
 		return nil, "", false
 	}
 	switch vendor {
+	case tenant.ModuleIncluded:
+		return s.included, "", true
 	case tenant.ModuleClaude:
 		return s.claude, cfg.ClaudeAPIKey, true
 	case tenant.ModuleOpenAI:
@@ -221,6 +234,14 @@ func (s *LLMService) Complete(tenantCtx *tenant.Context, call LLMCall) (*LLMResu
 	if call.MaxTokens == 0 {
 		call.MaxTokens = llmDefaultMaxTokens
 	}
+	if vendor == tenant.ModuleIncluded {
+		most := hostedMaxTokens
+		if call.Draft {
+			most = hostedMaxDraftTokens
+		}
+		call.MaxTokens = min(call.MaxTokens, most)
+		call.site = hostedSiteID(tenantCtx.TenantID)
+	}
 	if call.Timeout <= 0 {
 		call.Timeout = llmDefaultTimeout
 	}
@@ -249,8 +270,11 @@ func (s *LLMService) Complete(tenantCtx *tenant.Context, call LLMCall) (*LLMResu
 	if result.Model == "" {
 		result.Model = call.Model
 	}
-	result.Cost = priceOf(call.Model, result.InputTokens, result.OutputTokens)
-	s.keepSpend(tenantCtx, result)
+	// What a call on points costs is tractstack-saas's to know: nothing of it is kept here.
+	if vendor != tenant.ModuleIncluded {
+		result.Cost = priceOf(call.Model, result.InputTokens, result.OutputTokens)
+		s.keepSpend(tenantCtx, result)
+	}
 
 	if len(call.Schema) == 0 {
 		result.Content = StripFence(result.Content)
@@ -335,6 +359,8 @@ func (s *LLMService) CheckKey(vendor tenant.Module, apiKey string) error {
 // VendorName is a vendor's name in a message.
 func VendorName(vendor tenant.Module) string {
 	switch vendor {
+	case tenant.ModuleIncluded:
+		return "this site's points"
 	case tenant.ModuleClaude:
 		return "Claude"
 	case tenant.ModuleAAI:

@@ -36,11 +36,8 @@ type section struct {
 }
 
 // brief writes what a section is drafted from. before and after are its neighbours.
-func (s *Service) brief(study Study, look Look, page string, pane Pane, before, after *Pane, read *readResult, line string, passages ...string) *Brief {
+func (s *Service) brief(study Study, look Look, page string, pane Pane, before, after *Pane, read *readResult, passages ...string) *Brief {
 	facts, shown := study.Facts, map[string]string{}
-	if line != "" {
-		facts = append(slices.Clone(facts), authorsLine(strings.TrimPrefix(pane.ID, "path-"), line))
-	}
 	for _, picture := range study.Pictures {
 		shown[picture.ID] = picture.Shows
 	}
@@ -186,7 +183,7 @@ func (s *Service) pages(b *build, study Study, read *readResult) (plan Plan, who
 				if i < len(page.Panes)-1 {
 					after = &page.Panes[i+1]
 				}
-				part.brief = s.brief(known, plan.Look, plan.Pages[p].Title, pane, before, after, read, "")
+				part.brief = s.brief(known, plan.Look, plan.Pages[p].Title, pane, before, after, read)
 			}
 			row = append(row, part)
 		}
@@ -201,31 +198,29 @@ func (s *Service) heldFor(b *build, study Study, plan Plan, read *readResult) (q
 	if !b.result("paths", &paths) || paths == nil || len(plan.Pages) == 0 {
 		return "", nil
 	}
-	kinds, _, _ := b.kinds()
+	// One the author has just taken off is gone at once, not when the rest is written.
+	kinds, _ := b.kinds()
 	for _, path := range paths.Paths {
-		line := ""
-		if at := slices.IndexFunc(kinds, func(kind Visitor) bool { return kind.Key == path.Visitor }); at >= 0 {
-			line = kinds[at].Line
+		if !slices.ContainsFunc(kinds, func(kind Visitor) bool { return kind.Key == path.Visitor }) {
+			continue
 		}
 		held = append(held, section{
 			pane: path.Pane, visitor: path.Visitor, answer: path.Answer,
-			brief: s.brief(study, plan.Look, plan.Pages[0].Title, path.Pane, nil, nil, read, line, b.passages(path.Visitor)...),
+			brief: s.brief(study, plan.Look, plan.Pages[0].Title, path.Pane, nil, nil, read, b.passages(path.Visitor)...),
 		})
 	}
 	return paths.Question, held
 }
 
-// passages are the source's words that answer a kind of visitor.
+// passages are the source's words that a path was found in.
 func (b *build) passages(visitor string) (passages []string) {
-	kinds, _, _ := b.kinds()
+	kinds, _ := b.kinds()
 	for _, kind := range kinds {
 		if kind.Key != visitor {
 			continue
 		}
-		for _, need := range kind.Needs {
-			for _, said := range need.Found {
-				passages = append(passages, said.Words)
-			}
+		for _, said := range kind.words() {
+			passages = append(passages, said.Words)
 		}
 	}
 	return passages
@@ -296,7 +291,7 @@ func (s *Service) draft(t *tenant.Context, b *build, key string, asked DraftRequ
 		defer utilities.Recover("draft of "+key, s.logger.System(), func(any) {
 			_ = s.put(t, b, name, step{Fingerprint: print, State: failed, Error: "failed"})
 		})
-		result, cost, err := s.write(t, services.LLMCall{System: asked.System, User: asked.User, Effort: "medium", MaxTokens: 16_000, Timeout: 2 * time.Minute})
+		result, cost, err := s.write(t, services.LLMCall{System: asked.System, User: asked.User, Effort: "medium", MaxTokens: 16_000, Timeout: 2 * time.Minute, Draft: true})
 		b.mu.Lock()
 		later := b.steps[name] == nil || b.steps[name].Fingerprint != print
 		b.mu.Unlock()
@@ -305,12 +300,27 @@ func (s *Service) draft(t *tenant.Context, b *build, key string, asked DraftRequ
 			return
 		}
 		if err != nil {
+			if lasting(err) {
+				// Nobody wrote anything: with points or a key again, the section may be asked for.
+				s.untry(t, b, key, asked.Brief)
+			}
 			_ = s.put(t, b, name, step{Fingerprint: print, State: failed, Error: errorCode(err), Cost: cost})
 			return
 		}
 		raw, _ := json.Marshal(replyResult{Reply: result.Content, Vendor: string(result.Vendor), Model: result.Model})
 		_ = s.put(t, b, name, step{Fingerprint: print, State: done, Result: raw, Cost: cost})
 	})
+}
+
+// untry takes back one of a section's tries.
+func (s *Service) untry(t *tenant.Context, b *build, key, brief string) {
+	kept := b.get("tries:" + key)
+	count := 0
+	if kept.Fingerprint != brief || json.Unmarshal(kept.Result, &count) != nil || count < 1 {
+		return
+	}
+	raw, _ := json.Marshal(count - 1)
+	_ = s.put(t, b, "tries:"+key, step{Fingerprint: brief, State: done, Result: raw})
 }
 
 func (s *Service) gate(tenantID string) *gate {
@@ -418,28 +428,6 @@ func (s *Service) Understanding(t *tenant.Context, owner Owner, id string, chang
 		}
 		card.Language = change.Language
 	}
-	if change.Visitors != nil {
-		kinds, err := b.authorsKinds(*change.Visitors)
-		if err != nil {
-			return err
-		}
-		before, candidate, _ := b.kinds()
-		if fingerprint(before) == fingerprint(kinds) {
-			change.Visitors = nil
-		} else {
-			if owner.Sandbox {
-				if err := s.spend(t, b, "who", sandboxWhoChanges); err != nil {
-					return err
-				}
-				if candidate {
-					s.Count(t, "who:yes")
-				} else {
-					s.Count(t, "who:no")
-				}
-			}
-			card.Visitors = &kinds
-		}
-	}
 	raw, _ := json.Marshal(card)
 	print := fingerprint(json.RawMessage(raw))
 	if b.get("card").Fingerprint == print {
@@ -448,64 +436,7 @@ func (s *Service) Understanding(t *tenant.Context, owner Owner, id string, chang
 	if err := s.put(t, b, "card", step{Fingerprint: print, State: done, Result: raw}); err != nil {
 		return err
 	}
-	if change.Visitors != nil {
-		s.setStatus(t, b, running)
-		s.advance(t, b)
-	}
 	return nil
-}
-
-// authorsKinds is who comes as the author leaves it. A kind the loop found keeps its
-// facts whatever it is called now; one the author adds has the one line they gave.
-func (b *build) authorsKinds(wanted []Visitor) ([]Visitor, error) {
-	if len(wanted) > maxVisitorKinds {
-		return nil, ErrVisitors
-	}
-	known := map[string]Visitor{}
-	var who whoResult
-	b.result("who", &who)
-	now, _, _ := b.kinds()
-	for _, kind := range append(slices.Clone(who.Kinds), now...) {
-		known[kind.Key] = kind
-	}
-	// A key is never used for a second kind: a section that was edited may still have it.
-	next := 1
-	b.mu.Lock()
-	for name := range b.steps {
-		var n int
-		if _, err := fmt.Sscanf(name, "pane:path-v%d", &n); err == nil {
-			next = max(next, n+1)
-		}
-	}
-	b.mu.Unlock()
-	for key := range known {
-		var n int
-		if _, err := fmt.Sscanf(key, "v%d", &n); err == nil {
-			next = max(next, n+1)
-		}
-	}
-	kinds, seen := []Visitor{}, map[string]bool{}
-	for _, kind := range wanted {
-		name, line := strings.Join(strings.Fields(kind.Name), " "), strings.Join(strings.Fields(kind.Line), " ")
-		if name == "" || len(name) > 80 || len(line) > 300 {
-			return nil, ErrVisitors
-		}
-		if was, ok := known[kind.Key]; ok && !seen[kind.Key] {
-			seen[kind.Key] = true
-			was.Name = name
-			if was.By == "author" && line != "" {
-				was.Line = line
-			}
-			kinds = append(kinds, was)
-			continue
-		}
-		if line == "" {
-			return nil, ErrVisitors
-		}
-		kinds = append(kinds, Visitor{Key: fmt.Sprintf("v%d", next), Name: name, By: "author", Line: line})
-		next++
-	}
-	return kinds, nil
 }
 
 // ViewPane is a section as the browser is told of it.
@@ -583,6 +514,8 @@ type View struct {
 	// Whole says the plan is finished: no more pages or sections will come.
 	Whole bool       `json:"whole"`
 	Pages []ViewPage `json:"pages"`
+	// Check is the paths that were found, for their author to look at.
+	Check *ViewCheck `json:"check,omitempty"`
 	// Candidate says the site has a question to ask; Question is it, once written.
 	Candidate bool       `json:"candidate"`
 	Question  string     `json:"question"`
@@ -607,9 +540,7 @@ type ViewCard struct {
 	Gaps     []string  `json:"gaps"`
 	Facts    []Fact    `json:"facts"`
 	Visitors []Visitor `json:"visitors"`
-	// ByAuthor says the author has said who comes.
-	ByAuthor bool   `json:"byAuthor"`
-	Logo     string `json:"logo"`
+	Logo     string    `json:"logo"`
 }
 
 // View tells the browser how a build stands. since is the version it has: what has not
@@ -671,11 +602,12 @@ func (s *Service) View(t *tenant.Context, owner Owner, id string, since int64) (
 		view.Deck, view.Built = &deck, b.asked()
 	}
 	study := b.study()
-	kinds, candidate, byAuthor := b.kinds()
+	kinds, candidate := b.kinds()
 	view.Candidate = candidate && baseLanguage(study.Language) == "en"
+	view.Check = b.checkView()
 	view.Card = &ViewCard{
 		Name: study.Name, OneLine: study.OneLine, Language: study.Language, Type: study.Type, Tension: study.Tension, Gaps: study.Gaps,
-		Facts: study.Facts, Visitors: kinds, ByAuthor: byAuthor, Logo: read.Site.Logo,
+		Facts: study.Facts, Visitors: kinds, Logo: read.Site.Logo,
 	}
 	if view.Card.Visitors == nil {
 		view.Card.Visitors = []Visitor{}

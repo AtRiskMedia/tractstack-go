@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 
@@ -66,6 +67,8 @@ type ProvisionRequest struct {
 	TursoAuthToken    string
 	AAIAPIKey         string
 	ClaudeAPIKey      string
+	// HostedPlan is the plan tractstack-saas gives the site, one of tenant.HostedPlans.
+	HostedPlan string
 	// SetupCode is the one-time code the installer printed, presented by the browser
 	// first-run form.
 	SetupCode string
@@ -361,6 +364,7 @@ func (s *MultiTenantService) ProvisionTenant(req ProvisionRequest) error {
 		AdminPasswordHash: finalPasswordHash,
 		AAIAPIKey:         req.AAIAPIKey,
 		ClaudeAPIKey:      strings.TrimSpace(req.ClaudeAPIKey),
+		HostedPlan:        req.HostedPlan,
 	}
 
 	if err := s.saveTenantConfig(newConfig); err != nil {
@@ -433,6 +437,11 @@ func (s *MultiTenantService) validateProvisionRequest(req ProvisionRequest) erro
 	}
 	if req.Domain != "" && !validHostname(req.Domain) {
 		return refuse(SetupInvalid, "The domain must be a lowercase hostname, with no scheme, port, path or wildcard")
+	}
+
+	// Only tractstack-saas gives a plan. Without a secret the caller is a browser.
+	if req.HostedPlan != "" && (pkgconfig.ProvisioningSecret == "" || !slices.Contains(tenant.HostedPlans, req.HostedPlan)) {
+		return refuse(SetupInvalid, "This plan is not known here")
 	}
 
 	registry := s.tenantManager.GetDetector().GetRegistry()

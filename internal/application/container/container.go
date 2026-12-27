@@ -72,6 +72,7 @@ type Container struct {
 	GoogleCalendarService       *services.GoogleCalendarService
 	YouTubeService              *services.YouTubeService
 	YouTubeWorker               *services.YouTubeWorker
+	HostedService               *services.HostedService
 	TailwindService             *services.TailwindService
 	MultiTenantService          *services.MultiTenantService
 	LLMService                  *services.LLMService
@@ -320,6 +321,7 @@ func NewContainer(tenantManager *tenant.Manager, cacheManager *manager.Manager) 
 		GoogleCalendarService:       googleCalendarService,
 		YouTubeService:              youtubeService,
 		YouTubeWorker:               youtubeWorker,
+		HostedService:               services.NewHostedService(llmService, configService, tenantManager, logger),
 		TailwindService:             tailwindService,
 		MultiTenantService:          multiTenantService,
 		LLMService:                  llmService,

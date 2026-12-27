@@ -79,7 +79,7 @@ func atLeast(n int, items func(*Lists) []Item) func(*build, Study, *Lists, *read
 var recipes = []recipe{
 	{name: recipeHome, what: "who this is, what is here, and the way to it", ready: always},
 	{name: recipePaths, ready: func(b *build, study Study, _ *Lists, _ *readResult) int {
-		if kinds, candidate, _ := b.kinds(); candidate && baseLanguage(study.Language) == "en" {
+		if kinds, candidate := b.kinds(); candidate && baseLanguage(study.Language) == "en" {
 			return len(kinds)
 		}
 		return 0
@@ -144,8 +144,7 @@ func (s *Service) deal(t *tenant.Context, b *build, study Study, lists *Lists, r
 		}
 	}
 	brief, _ := json.Marshal(map[string]any{"name": study.Name, "oneLine": study.OneLine, "type": study.Type, "facts": study.Facts, "gaps": study.Gaps, "destinations": study.Destinations})
-	kinds, _, _ := b.kinds()
-	who, _ := json.Marshal(kinds)
+	who, _ := json.Marshal(b.check().Offered)
 	pages := make([]string, len(read.Site.Pages))
 	for i, page := range read.Site.Pages {
 		pages[i] = fmt.Sprintf("%d. %s (%d words)", i+1, page.Title, len(strings.Fields(page.Text)))
@@ -330,7 +329,7 @@ func (b *build) deck() (deck Deck, dealt bool) {
 	if !b.result("choice", &deck) && !b.result("cards", &deck) {
 		return deck, false
 	}
-	kinds, candidate, _ := b.kinds()
+	kinds, candidate := b.kinds()
 	candidate = candidate && baseLanguage(b.study().Language) == "en"
 	at := slices.IndexFunc(deck.Cards, func(card Dealt) bool { return card.Recipe == recipePaths })
 	if candidate && at < 0 {
@@ -409,6 +408,9 @@ func (s *Service) Choose(t *tenant.Context, owner Owner, id string, choice Choic
 	}
 	if !choice.Build || b.asked() && len(choice.Cards) == 0 {
 		return nil
+	}
+	if b.unchecked() {
+		return ErrUnchecked
 	}
 	if !b.asked() {
 		if owner.Sandbox {

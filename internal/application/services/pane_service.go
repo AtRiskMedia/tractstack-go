@@ -202,7 +202,8 @@ func (s *PaneService) BulkProcessPanes(tenantCtx *tenant.Context, panePayloads [
 		slug, _ := payload["slug"].(string)
 		optionsPayload, _ := payload["optionsPayload"].(map[string]any)
 
-		if isSystemGenerated(title, slug) {
+		// Saving never takes points: a hosted site keeps the plain names.
+		if vendor, _ := tenant.TextVendor(tenantCtx.CurrentConfig()); isSystemGenerated(title, slug) && vendor != tenant.ModuleIncluded {
 			markdownBody, _ := s.markdownConverter.PaneMarkdown(id, optionsPayload)
 			if markdownBody != "" {
 				panesNeedingAI = append(panesNeedingAI, paneNeedingAI{payload, markdownBody, i})

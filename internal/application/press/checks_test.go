@@ -27,25 +27,39 @@ func TestFactsAreProvedByTheirWords(t *testing.T) {
 	}
 }
 
+// A path is content that is there. What is not in the source, is another path's already, is
+// a list of people, or is only a mention, makes none.
 func TestWhoComes(t *testing.T) {
-	pages := []sitereader.Page{{Address: "/a", Text: "**No appointment** is needed ⟦a3⟧ here."}, {Address: "/b", Text: "Bring ID."}}
-	lists := &Lists{Services: []Item{{Key: "food-bank", Title: "Food Bank"}}}
-	kind := func(name, words, item string) Visitor {
-		return Visitor{Name: name, Href: "/gone", Needs: []Need{{Need: "q", Found: []Said{{Words: words}}, Items: []string{item}}}}
+	bank := "**No appointment** is needed ⟦a3⟧ here. The food bank opens on Mondays at nine and gives three days of food."
+	card := "Bring two letters with your name on them and we fill in the form for your health card with you."
+	pages := []sitereader.Page{{Address: "/a", Text: bank}, {Address: "/b", Text: card + " We would love to hear from volunteers."}}
+	lists := &Lists{Services: []Item{{Key: "tax", Title: "Tax clinic", Text: strings.Repeat("We file it for you. ", 5)}}, People: []Item{{Key: "ann", Title: "Ann", Text: strings.Repeat("Ann runs the clinic. ", 9)}}}
+	kind := func(name string, items []string, words ...string) Visitor {
+		found := []Said{}
+		for _, one := range words {
+			found = append(found, Said{Words: one})
+		}
+		return Visitor{Name: name, Href: "/gone", Found: found, Items: items}
 	}
+	const food = "no appointment is needed here. The food bank opens on Mondays at nine and gives three days of food."
 	kinds := whoComes([]Visitor{
-		kind("I'm hungry", "no appointment is needed here", "food bank"), kind("I'm hungry.", "Bring ID", ""), kind("Nobody is answered", "We never close", "Nothing"),
-		kind("I need ID", "bring id.", ""), kind("Three", "ID", ""), kind("Four", "", "Food Bank"), kind("Five", "Bring ID", ""),
-	}, pages, lists, func(href string) bool { return false })
+		kind("I'm hungry", nil, food, "We never close and everything is free for everybody in the whole wide world"),
+		kind("I'm hungry.", nil, card), kind("Food again", nil, "The food bank opens on Mondays at nine and gives three days of food."),
+		kind("I volunteer", nil, "We would love to hear from volunteers."), kind("I want Ann", []string{"Ann"}), kind("I need a health card", nil, card), kind("My taxes", []string{"tax clinic", "Nothing"}),
+	}, pages, lists, nil, func(string) bool { return false })
 	names := []string{}
 	for _, kind := range kinds {
 		names = append(names, kind.Key+" "+kind.Name)
 	}
-	if !slices.Equal(names, []string{"v1 Im hungry", "v2 I need ID", "v3 Four", "v4 Five"}) {
-		t.Fatalf("kinds %q", names)
+	if !slices.Equal(names, []string{"v1 Im hungry", "v2 I need a health card", "v3 My taxes"}) {
+		t.Fatalf("paths %q", names)
 	}
-	if first := kinds[0]; first.Href != "" || first.Needs[0].Found[0].From != "/a" || first.Needs[0].Items[0] != "Food Bank" || kinds[1].Needs[0].Found[0].From != "/b" {
+	if first := kinds[0]; first.Href != "" || len(first.Found) != 1 || first.Found[0].From != "/a" || !slices.Equal(kinds[2].Items, []string{"Tax clinic"}) {
 		t.Errorf("first %+v", first)
+	}
+	// What a path that is kept stands on is not given to another.
+	if more := whoComes([]Visitor{kind("Eat", nil, food), kind("Cards", nil, card)}, pages, lists, kinds[:1], func(string) bool { return true }); len(more) != 1 || more[0].Name != "Cards" {
+		t.Errorf("beside a path there is: %+v", more)
 	}
 }
 

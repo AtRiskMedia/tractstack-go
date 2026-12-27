@@ -6,6 +6,7 @@ import (
 
 	"github.com/AtRiskMedia/tractstack-go/internal/application/services"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/AtRiskMedia/tractstack-go/internal/presentation/http/middleware"
 	"github.com/gin-gonic/gin"
 )
@@ -14,15 +15,17 @@ import (
 // the wizard in StoryKeep.
 type DomainsHandlers struct {
 	domainsService *services.DomainsService
-	logger         *logging.ChanneledLogger
+	// hosted asks which plan a hosted site has. Nil asks nobody.
+	hosted *services.HostedService
+	logger *logging.ChanneledLogger
 }
 
 // NewDomainsHandlers constructs the domains handlers.
-func NewDomainsHandlers(domainsService *services.DomainsService, logger *logging.ChanneledLogger) *DomainsHandlers {
+func NewDomainsHandlers(domainsService *services.DomainsService, hosted *services.HostedService, logger *logging.ChanneledLogger) *DomainsHandlers {
 	if domainsService == nil {
 		domainsService = services.NewDomainsService(logger)
 	}
-	return &DomainsHandlers{domainsService: domainsService, logger: logger}
+	return &DomainsHandlers{domainsService: domainsService, hosted: hosted, logger: logger}
 }
 
 // DomainsAccess guards the domains routes, which lead to root ordering a certificate and
@@ -68,6 +71,21 @@ func (h *DomainsHandlers) writeError(c *gin.Context, err error) {
 	}
 }
 
+// onFree says that a site is hosted on the free plan. The plan is asked for anew, so one
+// that began or ended within the hour is known; without an answer it is the one kept.
+func (h *DomainsHandlers) onFree(c *gin.Context) bool {
+	tenantCtx, exists := middleware.GetTenantContext(c)
+	if !exists || !tenant.ModuleConnected(tenantCtx.CurrentConfig(), tenant.ModuleIncluded) {
+		return false
+	}
+	if h.hosted != nil {
+		if state, err := h.hosted.Ask(tenantCtx); err == nil {
+			return state.Plan == "free"
+		}
+	}
+	return tenantCtx.CurrentConfig().HostedPlan == "free"
+}
+
 // GetState handles GET /api/v1/domains
 func (h *DomainsHandlers) GetState(c *gin.Context) {
 	state, err := h.domainsService.StateFor(tenantOf(c))
@@ -75,6 +93,7 @@ func (h *DomainsHandlers) GetState(c *gin.Context) {
 		h.writeError(c, err)
 		return
 	}
+	state.NeedsStarter = h.onFree(c)
 	c.JSON(http.StatusOK, state)
 }
 
@@ -104,6 +123,14 @@ func (h *DomainsHandlers) PostJob(c *gin.Context) {
 	if err := c.ShouldBindJSON(&request); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request body"})
 		return
+	}
+	if h.onFree(c) {
+		// The one thing left is the way back to the address the site began at.
+		first := h.domainsService.FirstAddress(tenantOf(c))
+		if request.Action != "promote" || len(request.Names) != 1 || first == "" || request.Names[0] != first {
+			c.JSON(http.StatusForbidden, gin.H{"error": "Your own domain comes with Starter, US$10 a month."})
+			return
+		}
 	}
 	jobID, err := h.domainsService.QueueFor(tenantOf(c), request.Action, request.Names)
 	if err != nil {

@@ -77,21 +77,25 @@ type Study struct {
 	Gaps []string `json:"gaps"`
 }
 
-// Visitor is a kind of visitor who comes for a reason of their own.
+// Visitor is a path that is in the content already: what it answers, for whom, and the
+// words it was found in.
 type Visitor struct {
 	Key  string `json:"key"`
 	Name string `json:"name"`
 	// Came is why they came, as they would tell a friend.
 	Came string `json:"came,omitempty"`
-	// Needs are what they must learn before they act, the most pressing first.
+	// What says what of the content the path is made of. Found is that content, word for
+	// word, and Items the titles of services, events or questions that belong to it.
+	What  string   `json:"what,omitempty"`
+	Found []Said   `json:"found,omitempty"`
+	Items []string `json:"items,omitempty"`
+	// Needs are how drafts made before 2.20.0 kept what was found.
 	Needs []Need `json:"needs,omitempty"`
 	// Action is what they do next, and Href where.
 	Action string `json:"action,omitempty"`
 	Href   string `json:"href,omitempty"`
-	// By is loop, or author for one the author added; Line is what the author would tell
-	// them.
-	By   string `json:"by"`
-	Line string `json:"line,omitempty"`
+	// By is always loop now. A path is found, never made up.
+	By string `json:"by"`
 }
 
 // Need is a question a visitor comes with, and what the source says to it.
@@ -252,8 +256,7 @@ type Made struct {
 // Card is what the author changed on "Here's who we think you are". A nil part was
 // left as it was.
 type Card struct {
-	Name     *string    `json:"name,omitempty"`
-	OneLine  *string    `json:"oneLine,omitempty"`
-	Language *string    `json:"language,omitempty"`
-	Visitors *[]Visitor `json:"visitors,omitempty"`
+	Name     *string `json:"name,omitempty"`
+	OneLine  *string `json:"oneLine,omitempty"`
+	Language *string `json:"language,omitempty"`
 }

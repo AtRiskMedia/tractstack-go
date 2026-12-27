@@ -174,6 +174,7 @@ func Initialize() error {
 		workers.Go(func() { appContainer.EmailWorker.Start(ctx) })
 	}
 	workers.Go(func() { appContainer.Press.Start(ctx, tenantManager) })
+	workers.Go(func() { appContainer.HostedService.Start(ctx) })
 	log.Printf("%s✓ Background Services Up   %s(%s)%s", cyan, darkGrey, time.Since(stepStart), reset)
 
 	// --- Step 8: Start HTTP Server ---

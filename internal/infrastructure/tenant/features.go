@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/types"
+	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 )
 
 // Module is something the owner connects: an outside service whose keys or grant are
@@ -23,10 +24,16 @@ const (
 	ModuleYouTube  Module = "youtube"
 	ModuleOpenAI   Module = "openai"
 	ModuleGemini   Module = "gemini"
+	// ModuleIncluded is the writing that comes with a site tractstack-saas set up: its
+	// tractstack-saas makes the calls and counts them as points. No key is on the site.
+	ModuleIncluded Module = "included"
 )
 
 // Modules lists every module, in the order they are reported.
-var Modules = []Module{ModuleShopify, ModuleCalendar, ModuleResend, ModuleBunny, ModuleAAI, ModuleClaude, ModuleYouTube, ModuleOpenAI, ModuleGemini}
+var Modules = []Module{ModuleShopify, ModuleCalendar, ModuleResend, ModuleBunny, ModuleAAI, ModuleClaude, ModuleYouTube, ModuleOpenAI, ModuleGemini, ModuleIncluded}
+
+// HostedPlans are the plans tractstack-saas gives a site.
+var HostedPlans = []string{"free", "starter", "pro", "business"}
 
 // Feature is something the owner enables. It works only while every module it needs is
 // connected.
@@ -67,6 +74,9 @@ func ModuleConnected(cfg *Config, m Module) bool {
 		return cfg.AAIAPIKey != ""
 	case ModuleClaude:
 		return strings.TrimSpace(cfg.ClaudeAPIKey) != ""
+	case ModuleIncluded:
+		// The secret is what the site proves itself with. A plan without one is a copy.
+		return cfg.HostedPlan != "" && config.ProvisioningSecret != ""
 	case ModuleOpenAI:
 		return strings.TrimSpace(cfg.OpenAIAPIKey) != ""
 	case ModuleGemini:
@@ -82,8 +92,9 @@ func ModuleConnected(cfg *Config, m Module) bool {
 }
 
 // TextVendors are the services that can write designs and copy, in the order they are
-// taken when the owner chose none.
-var TextVendors = []Module{ModuleClaude, ModuleAAI, ModuleOpenAI, ModuleGemini}
+// taken when the owner chose none. Included is first, so an AssemblyAI key added for
+// transcripts does not take the writing over; saving a key in the form chooses it.
+var TextVendors = []Module{ModuleIncluded, ModuleClaude, ModuleAAI, ModuleOpenAI, ModuleGemini}
 
 // TextVendor says which service writes designs and copy for a tenant: the one the owner
 // chose while its key is set, else the first of TextVendors with a key, else none. A
