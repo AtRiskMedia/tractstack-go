@@ -241,6 +241,19 @@ type BrandConfig struct {
 	StorykeeperKinds *[]string `json:"STORYKEEPER_KINDS,omitempty"`
 	// SetupSkipped names the setup steps marked "Not for me".
 	SetupSkipped []string `json:"SETUP_SKIPPED,omitempty"`
+	// BrandFonts is the choice made in Branding > Fonts; nil is the fonts of custom.css.
+	// Only the font service writes it.
+	BrandFonts *BrandFonts `json:"BRAND_FONTS,omitempty"`
+}
+
+// BrandFonts is a site's chosen typefaces. Pair is empty when each was chosen on its own.
+type BrandFonts struct {
+	Pair          string `json:"pair"`
+	Heading       string `json:"heading"`
+	HeadingName   string `json:"headingName"`
+	HeadingWeight int    `json:"headingWeight"`
+	Text          string `json:"text"`
+	TextName      string `json:"textName"`
 }
 
 // AdvancedConfig represents advanced configuration from main.go

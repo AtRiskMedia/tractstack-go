@@ -173,6 +173,7 @@ func Initialize() error {
 	if appContainer.EmailWorker != nil {
 		workers.Go(func() { appContainer.EmailWorker.Start(ctx) })
 	}
+	workers.Go(func() { appContainer.Press.Start(ctx, tenantManager) })
 	log.Printf("%s✓ Background Services Up   %s(%s)%s", cyan, darkGrey, time.Since(stepStart), reset)
 
 	// --- Step 8: Start HTTP Server ---

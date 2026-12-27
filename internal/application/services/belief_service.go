@@ -213,6 +213,12 @@ func (s *BeliefService) Update(tenantCtx *tenant.Context, belief *content.Belief
 	if err != nil {
 		return fmt.Errorf("failed to update belief %s: %w", belief.ID, err)
 	}
+	// Its answers changed, so the journey's step for it follows. The question is saved
+	// whatever comes of that.
+	if err := NewEpinetService(s.logger).followAnswers(tenantCtx, belief); err != nil {
+		s.logger.Content().Error("The journey did not follow a question's new answers", "tenantId", tenantCtx.TenantID, "slug", belief.Slug, "error", err)
+	}
+	tenantCtx.CacheManager.SetHeldAnswers(tenantCtx.TenantID, nil)
 
 	s.logger.Content().Info("Successfully updated belief", "tenantId", tenantCtx.TenantID, "beliefId", belief.ID, "title", belief.Title, "slug", belief.Slug, "scale", belief.Scale, "duration", time.Since(start))
 	s.logger.Perf().Info("Performance for UpdateBelief", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true, "beliefId", belief.ID)

@@ -3,6 +3,8 @@ module github.com/AtRiskMedia/tractstack-go
 go 1.26.10
 
 require (
+	github.com/JohannesKaufmann/html-to-markdown/v2 v2.5.3
+	github.com/PuerkitoBio/goquery v1.14.0
 	github.com/anthropics/anthropic-sdk-go/v2 v2.27.0
 	github.com/chai2010/webp v1.4.0
 	github.com/coder/websocket v1.8.12
@@ -16,13 +18,17 @@ require (
 	github.com/mitchellh/mapstructure v1.5.0
 	github.com/oklog/ulid/v2 v2.1.2
 	github.com/resend/resend-go/v2 v2.28.0
+	github.com/temoto/robotstxt v1.1.2
 	github.com/tursodatabase/libsql-client-go v0.0.0-20260528064733-9d5d30a29a60
 	golang.org/x/crypto v0.61.0
 	golang.org/x/net v0.65.0
 	golang.org/x/sync v0.25.0
+	golang.org/x/text v0.45.0
 )
 
 require (
+	github.com/JohannesKaufmann/dom v0.3.2 // indirect
+	github.com/andybalholm/cascadia v1.3.5 // indirect
 	github.com/antlr4-go/antlr/v4 v4.13.0 // indirect
 	github.com/aymerick/douceur v0.2.0 // indirect
 	github.com/bahlo/generic-list-go v0.2.0 // indirect
@@ -69,6 +75,5 @@ require (
 	golang.org/x/exp v0.0.0-20240325151524-a685a6edb6d8 // indirect
 	golang.org/x/image v0.49.0 // indirect
 	golang.org/x/sys v0.51.0 // indirect
-	golang.org/x/text v0.45.0 // indirect
 	google.golang.org/protobuf v1.36.12 // indirect
 )

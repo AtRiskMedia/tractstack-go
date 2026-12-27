@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -113,7 +114,17 @@ type AdvancedConfigUpdateRequest struct {
 	ClaudeAPIKey string `json:"CLAUDE_API_KEY,omitempty"`
 	// RemoveClaudeAPIKey clears the stored Claude key. An empty CLAUDE_API_KEY
 	// keeps what is stored, so removal has a field of its own.
-	RemoveClaudeAPIKey      *bool  `json:"REMOVE_CLAUDE_API_KEY,omitempty"`
+	RemoveClaudeAPIKey *bool  `json:"REMOVE_CLAUDE_API_KEY,omitempty"`
+	OpenAIAPIKey       string `json:"OPENAI_API_KEY,omitempty"`
+	RemoveOpenAIAPIKey *bool  `json:"REMOVE_OPENAI_API_KEY,omitempty"`
+	GeminiAPIKey       string `json:"GEMINI_API_KEY,omitempty"`
+	RemoveGeminiAPIKey *bool  `json:"REMOVE_GEMINI_API_KEY,omitempty"`
+	// TextService is which of the services with a key writes designs and copy.
+	TextService string `json:"TEXT_SERVICE,omitempty"`
+	// YouTubeAPIKey lets this site's sandbox read public channels. It is no part of the
+	// YouTube feature, which signs in to the owner's own channel.
+	YouTubeAPIKey           string `json:"YOUTUBE_API_KEY,omitempty"`
+	RemoveYouTubeAPIKey     *bool  `json:"REMOVE_YOUTUBE_API_KEY,omitempty"`
 	ShopifyStorefrontToken  string `json:"SHOPIFY_STOREFRONT_TOKEN,omitempty"`
 	ShopifyAPISecret        string `json:"SHOPIFY_API_SECRET,omitempty"`
 	ShopifyStoreDomain      string `json:"SHOPIFY_STORE_DOMAIN,omitempty"`
@@ -129,12 +140,22 @@ type AdvancedConfigUpdateRequest struct {
 	BunnyLibraryID          string `json:"BUNNY_LIBRARY_ID,omitempty"`
 }
 
+// ErrTextService is a choice of a service that has no key here.
+var ErrTextService = errors.New("add a key for that service first")
+
 // MainOnlyFieldSet reports whether the request changes a key, a credential or a field
 // that decides where one is sent. Only the main admin may change those.
 func (r *AdvancedConfigUpdateRequest) MainOnlyFieldSet() bool {
 	return r.AAIAPIKey != "" ||
 		r.ClaudeAPIKey != "" ||
 		(r.RemoveClaudeAPIKey != nil && *r.RemoveClaudeAPIKey) ||
+		r.OpenAIAPIKey != "" ||
+		(r.RemoveOpenAIAPIKey != nil && *r.RemoveOpenAIAPIKey) ||
+		r.GeminiAPIKey != "" ||
+		(r.RemoveGeminiAPIKey != nil && *r.RemoveGeminiAPIKey) ||
+		r.TextService != "" ||
+		r.YouTubeAPIKey != "" ||
+		(r.RemoveYouTubeAPIKey != nil && *r.RemoveYouTubeAPIKey) ||
 		r.ShopifyStorefrontToken != "" ||
 		r.ShopifyAPISecret != "" ||
 		r.ShopifyStoreDomain != "" ||
@@ -238,6 +259,31 @@ func (c *ConfigService) ProcessAdvancedConfigUpdate(
 	}
 	if request.ClaudeAPIKey != "" {
 		cfg.ClaudeAPIKey = request.ClaudeAPIKey
+	}
+	if request.RemoveOpenAIAPIKey != nil && *request.RemoveOpenAIAPIKey {
+		cfg.OpenAIAPIKey = ""
+	}
+	if request.OpenAIAPIKey != "" {
+		cfg.OpenAIAPIKey = request.OpenAIAPIKey
+	}
+	if request.RemoveGeminiAPIKey != nil && *request.RemoveGeminiAPIKey {
+		cfg.GeminiAPIKey = ""
+	}
+	if request.GeminiAPIKey != "" {
+		cfg.GeminiAPIKey = request.GeminiAPIKey
+	}
+	if request.TextService != "" {
+		chosen := tenant.Module(request.TextService)
+		if !slices.Contains(tenant.TextVendors, chosen) || !tenant.ModuleConnected(cfg, chosen) {
+			return ErrTextService
+		}
+		cfg.TextService = request.TextService
+	}
+	if request.RemoveYouTubeAPIKey != nil && *request.RemoveYouTubeAPIKey {
+		cfg.YouTubeAPIKey = ""
+	}
+	if request.YouTubeAPIKey != "" {
+		cfg.YouTubeAPIKey = request.YouTubeAPIKey
 	}
 	if request.ShopifyStorefrontToken != "" {
 		cfg.ShopifyStorefrontToken = request.ShopifyStorefrontToken
@@ -382,6 +428,10 @@ func (c *ConfigService) saveAdvancedConfig(cfg *tenant.Config) error {
 		"ADMIN_PASSWORD_HASH":                 cfg.AdminPasswordHash,
 		"AAI_API_KEY":                         cfg.AAIAPIKey,
 		"CLAUDE_API_KEY":                      cfg.ClaudeAPIKey,
+		"OPENAI_API_KEY":                      cfg.OpenAIAPIKey,
+		"GEMINI_API_KEY":                      cfg.GeminiAPIKey,
+		"TEXT_SERVICE":                        cfg.TextService,
+		"YOUTUBE_API_KEY":                     cfg.YouTubeAPIKey,
 		"AAI_WEBHOOK_SECRET":                  cfg.AAIWebhookSecret,
 		"JWT_SECRET":                          cfg.JWTSecret,
 		"AES_KEY":                             cfg.AESKey,

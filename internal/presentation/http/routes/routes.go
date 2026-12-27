@@ -34,7 +34,7 @@ func SetupRoutes(container *container.Container, streamCtx context.Context) *gin
 	r.StaticFile("/favicon.ico", "web/sysop/favicon.ico")
 
 	sysopHandlers := handlers.NewSysOpHandlers(container)
-	multiTenantHandlers := handlers.NewMultiTenantHandlers(container.MultiTenantService, container.Logger)
+	multiTenantHandlers := handlers.NewMultiTenantHandlers(container.MultiTenantService, container.Press, container.Logger)
 
 	r.GET("/health", func(c *gin.Context) {
 		c.JSON(200, gin.H{"status": "alive"})
@@ -56,6 +56,9 @@ func SetupRoutes(container *container.Container, streamCtx context.Context) *gin
 
 	// Public domain resolution endpoint (no tenant context required)
 	r.GET("/api/v1/resolve-domain", multiTenantHandlers.HandleResolveDomain)
+
+	// The core fonts, outside the tenant group: a stylesheet's request names no tenant.
+	r.GET("/api/v1/fonts/core/:file", handlers.NewFontHandlers(container.FontService).CoreFile)
 
 	hooksAPI := r.Group("/api/v1/hooks")
 	hooksAPI.Use(middleware.TenantMiddleware(container.TenantManager))
@@ -111,9 +114,13 @@ func registerTenantRoutes(
 	authHandlers := handlers.NewAuthHandlers(container.AuthService, container.Logger)
 	adminAccountHandlers := handlers.NewAdminAccountHandlers(container.AdminAccountService, container.Logger)
 	redirectHandlers := handlers.NewRedirectHandlers(container.RedirectService, container.Logger)
+	campaignHandlers := handlers.NewCampaignHandlers(container.CampaignService)
+	fontHandlers := handlers.NewFontHandlers(container.FontService)
+	leadListHandlers := handlers.NewLeadListHandlers(container.LeadListService, container.AuthService, container.Logger)
 	visitHandlers := handlers.NewVisitHandlers(container.SessionService, container.AuthService, container.Broadcaster, container.Logger)
 	stateHandlers := handlers.NewStateHandlers(container.EventProcessingService, container.Broadcaster, container.Logger)
 	dbHandlers := handlers.NewDBHandlers(container.DBService, container.Logger, container.TenantManager)
+	pressHandlers := handlers.NewPressHandlers(container.Press, container.Logger)
 	llmHandlers := handlers.NewLLMHandlers(container.LLMService, container.Logger)
 	tailwindHandlers := handlers.NewTailwindHandlers(container.TailwindService, container.Logger)
 	searchHandlers := handlers.NewSearchHandlers(container.SearchService, container.Logger)
@@ -171,9 +178,8 @@ func registerTenantRoutes(
 	hooksAPI.GET("/youtube", youtubeHandlers.HandleWebSubVerify)
 	hooksAPI.POST("/youtube", middleware.RequireFeatureWebhook(tenant.FeatureYouTube, http.StatusNoContent), youtubeHandlers.HandleWebSubNotification)
 
-	// Hydration replaces the home page; before it ends the tenant has only its main admin.
-	api.GET("/setup/suitcase", authHandlers.AuthMiddleware(), authHandlers.AdminOnlyMiddleware(), multiTenantHandlers.HandleFetchSuitcase)
-	api.POST("/setup/complete", authHandlers.AuthMiddleware(), authHandlers.AdminOnlyMiddleware(), multiTenantHandlers.HandleSetupComplete)
+	// The draft a hosted site was ordered with, taken in once by its main admin.
+	api.POST("/setup/suitcase", authHandlers.AuthMiddleware(), authHandlers.AdminOnlyMiddleware(), noWriteDeadline, multiTenantHandlers.HandleFetchSuitcase)
 
 	api.GET("/shopify/products", authHandlers.AuthMiddleware(), requireStore, shopifyHandlers.HandleGetProducts)
 	api.POST("/shopify/checkout", requireStore, shopifyHandlers.HandleCreateCheckout)
@@ -280,6 +286,7 @@ func registerTenantRoutes(
 	{
 		// Public brand config endpoint
 		configGroup.GET("/brand", configHandlers.GetBrandConfig)
+		configGroup.GET("/fonts", fontHandlers.Options)
 
 		// Protected config endpoints
 		configGroup.Use(authHandlers.AuthMiddleware())
@@ -289,6 +296,14 @@ func registerTenantRoutes(
 		configGroup.PUT("/advanced", authHandlers.AdminOnlyMiddleware(), configHandlers.UpdateAdvancedConfig)
 		configGroup.GET("/export", authHandlers.AdminOnlyMiddleware(), configHandlers.ExportContent)
 		configGroup.GET("/features", configHandlers.GetFeatures)
+		configGroup.PUT("/fonts", authHandlers.AdminOnlyMiddleware(), fontHandlers.Choose)
+		if !config.EnableMultiTenant {
+			// A site with a server of its own can add fonts to it.
+			configGroup.GET("/fonts/find", authHandlers.AdminOnlyMiddleware(), fontHandlers.Find)
+			configGroup.POST("/fonts/install", authHandlers.AdminOnlyMiddleware(), fontHandlers.Install)
+			configGroup.POST("/fonts/upload", authHandlers.AdminOnlyMiddleware(), fontHandlers.Upload)
+			configGroup.DELETE("/fonts/:id", authHandlers.AdminOnlyMiddleware(), fontHandlers.Remove)
+		}
 		configGroup.PUT("/features", authHandlers.AdminOnlyMiddleware(), configHandlers.UpdateFeature)
 	}
 
@@ -402,6 +417,8 @@ func registerTenantRoutes(
 
 	// Authentication and system routes
 	api.POST("/contact", visitHandlers.PostContactMessage)
+	api.POST("/list/join", leadListHandlers.Join)
+	api.POST("/list/leave", leadListHandlers.Leave)
 
 	auth := api.Group("/auth")
 	{
@@ -458,12 +475,17 @@ func registerTenantRoutes(
 	analytics := api.Group("/analytics")
 	if !config.ExposeAnalytics {
 		analytics.Use(authHandlers.AuthMiddleware())
+	} else {
+		// Anyone may read them; campaign names are only for the people who edit the site.
+		analytics.Use(authHandlers.OptionalPrincipalMiddleware())
 	}
 	{
 		analytics.GET("/dashboard", analyticsHandlers.HandleDashboardAnalytics)
 		analytics.GET("/content-summary", analyticsHandlers.HandleContentSummary)
 		analytics.GET("/epinet/:id", analyticsHandlers.HandleEpinetSankey)
 		analytics.GET("/all", analyticsHandlers.HandleAllAnalytics)
+		// Names drafts, so it is for the people who edit the site even when charts are public.
+		analytics.GET("/pages", authHandlers.AuthMiddleware(), analyticsHandlers.HandlePages)
 	}
 
 	// Content endpoints
@@ -485,11 +507,41 @@ func registerTenantRoutes(
 		admin.GET("/redirects", redirectHandlers.List)
 		admin.POST("/redirects", redirectHandlers.Add)
 		admin.DELETE("/redirects/:slug", redirectHandlers.Delete)
+
+		// Campaigns: the links an author shares, seen in the journey chart.
+		admin.GET("/campaigns", campaignHandlers.List)
+		admin.POST("/campaigns", campaignHandlers.Create)
+		admin.PUT("/campaigns/:id", campaignHandlers.Update)
 		// Every lead's name and email, as a list and as a file: for admins.
 		admin.GET("/leads", authHandlers.AdminOnlyMiddleware(), analyticsHandlers.HandleLeadsList)
 		admin.GET("/leads/download", authHandlers.AdminOnlyMiddleware(), analyticsHandlers.HandleLeadsDownload)
+		admin.POST("/leads/:id/remove", authHandlers.AdminOnlyMiddleware(), leadListHandlers.Remove)
 		api.POST("/llm/generate", authHandlers.LLMAuthMiddleware(), noWriteDeadline, llmHandlers.PostGenerate)
 	}
+
+	// First drafts: for an admin or editor, or for a visitor of the sandbox, who comes
+	// through its relay. Each sees only their own.
+	builds := api.Group("/builds", authHandlers.PressAuthMiddleware())
+	{
+		builds.POST("", pressHandlers.Begin)
+		builds.GET("/current", pressHandlers.Current)
+		builds.GET("/:id", pressHandlers.View)
+		builds.DELETE("/:id", pressHandlers.Remove)
+		builds.PUT("/:id/understanding", pressHandlers.Understanding)
+		builds.PUT("/:id/cards", pressHandlers.Cards)
+		builds.POST("/:id/retry", pressHandlers.Retry)
+		builds.POST("/:id/saved", pressHandlers.Saved)
+		builds.POST("/:id/panes/:pane/draft", pressHandlers.Draft)
+		builds.PUT("/:id/panes/:pane", pressHandlers.KeepPane)
+		builds.PUT("/:id/pages/:page", pressHandlers.KeepPage)
+		builds.POST("/:id/change", noWriteDeadline, pressHandlers.Change)
+		builds.GET("/:id/pictures/:picture", pressHandlers.Picture)
+		builds.POST("/:id/pictures/full", noWriteDeadline, pressHandlers.FullPictures)
+		builds.GET("/:id/suitcase", pressHandlers.Pack)
+	}
+	api.POST("/suitcases", authHandlers.AuthMiddleware(), pressHandlers.Bring)
+	api.POST("/sandbox/said", authHandlers.PressAuthMiddleware(), pressHandlers.Said)
+	api.GET("/sandbox/days", authHandlers.AuthMiddleware(), pressHandlers.Days)
 
 	// Fragment rendering endpoints
 	fragments := api.Group("/fragments")

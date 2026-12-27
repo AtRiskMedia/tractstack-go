@@ -35,6 +35,14 @@ type SankeyFilters struct {
 	StartHour      int
 	EndHour        int
 	AppliedFilters []AppliedFilter
+	// CampaignID limits the journey to who came by one campaign, or by none that is known
+	// (directArrival); empty means everyone.
+	CampaignID string
+	// Arrival limits the journey to new or returning visitors; empty means both.
+	Arrival string
+	// SplitBy starts the journey with a column of the identities of one group (arrival,
+	// known, campaign, or q: and a question's slug); empty draws the epinet alone.
+	SplitBy string
 }
 
 // AnalyticsService handles retrieval and processing of visitor analytics data.
@@ -62,8 +70,8 @@ func NewAnalyticsService(broadcaster messaging.Broadcaster, logger *logging.Chan
 }
 
 // GetFilteredVisitorCounts lists the visitors of an epinet in the range who pass the
-// visitor-type filter, with each one's active hours.
-func (s *AnalyticsService) GetFilteredVisitorCounts(tenantCtx *tenant.Context, epinetID string, visitorType string, startHour, endHour int) ([]UserCount, error) {
+// visitor-type filter and the slices, with each one's active hours.
+func (s *AnalyticsService) GetFilteredVisitorCounts(tenantCtx *tenant.Context, epinetID string, visitorType string, startHour, endHour int, only ...Slice) ([]UserCount, error) {
 	start := time.Now()
 	now := timeNow(s.now)
 	hourKeys := utilities.GetHourKeysForCustomRangeAt(now, startHour, endHour)
@@ -74,7 +82,7 @@ func (s *AnalyticsService) GetFilteredVisitorCounts(tenantCtx *tenant.Context, e
 	}
 
 	bins, _ := tenantCtx.CacheManager.GetHourlyEpinetRange(tenantCtx.TenantID, epinetID, hourKeys)
-	userCounts := countVisitors(bins, known, visitorType)
+	userCounts := countVisitors(sliceBins(bins, only), known, visitorType)
 
 	s.logger.Analytics().Info("Successfully retrieved filtered visitor counts", "tenantId", tenantCtx.TenantID, "epinetId", epinetID, "visitorType", visitorType, "count", len(userCounts), "duration", time.Since(start))
 	s.logger.Perf().Info("Performance for GetFilteredVisitorCounts", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)

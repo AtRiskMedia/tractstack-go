@@ -101,6 +101,17 @@ var tables = []string{
 	`CREATE TABLE IF NOT EXISTS fingerprints (id TEXT PRIMARY KEY, lead_id TEXT REFERENCES leads(id), created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP)`,
 	`CREATE TABLE IF NOT EXISTS leads (id TEXT PRIMARY KEY, first_name TEXT NOT NULL, email TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL, contact_persona TEXT NOT NULL, short_bio TEXT, encrypted_email TEXT, created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, changed TIMESTAMP)`,
 	`CREATE TABLE IF NOT EXISTS campaigns (id TEXT PRIMARY KEY, name TEXT NOT NULL, source TEXT, medium TEXT, term TEXT, content TEXT, http_referrer TEXT, created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP)`,
+	// The link of a campaign an author made. A campaign with no link is a site visitors came from.
+	`CREATE TABLE IF NOT EXISTS campaign_links (code TEXT PRIMARY KEY, campaign_id TEXT NOT NULL UNIQUE REFERENCES campaigns(id), page_slug TEXT NOT NULL, belief_slug TEXT NOT NULL DEFAULT '', answer TEXT NOT NULL DEFAULT '', archived BOOLEAN NOT NULL DEFAULT 0)`,
+	// What a lead said about being written to, and when. visitor_id is for counting only.
+	`CREATE TABLE IF NOT EXISTS lead_consents (id TEXT PRIMARY KEY, lead_id TEXT NOT NULL REFERENCES leads(id), preference TEXT NOT NULL, source TEXT NOT NULL, page TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '', visitor_id TEXT NOT NULL DEFAULT '', created_at TIMESTAMP NOT NULL)`,
+	// First drafts being made, and each step of one. A build is deleted when it is old.
+	`CREATE TABLE IF NOT EXISTS page_builds (id TEXT PRIMARY KEY, owner TEXT NOT NULL, address TEXT NOT NULL DEFAULT '', status TEXT NOT NULL, source TEXT NOT NULL, site TEXT NOT NULL, created_at TIMESTAMP NOT NULL, updated_at TIMESTAMP NOT NULL)`,
+	`CREATE TABLE IF NOT EXISTS page_build_steps (build_id TEXT NOT NULL REFERENCES page_builds(id), name TEXT NOT NULL, fingerprint TEXT NOT NULL, state TEXT NOT NULL, result TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '', cost INTEGER NOT NULL DEFAULT 0, updated_at TIMESTAMP NOT NULL, PRIMARY KEY (build_id, name))`,
+	// What the text models cost each day, in millionths of a US dollar.
+	`CREATE TABLE IF NOT EXISTS llm_spend (day TEXT NOT NULL, vendor TEXT NOT NULL, model TEXT NOT NULL, calls INTEGER NOT NULL DEFAULT 0, input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0, cost INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (day, vendor, model))`,
+	// How far the sandbox's visitors came each day, as numbers and nothing else.
+	`CREATE TABLE IF NOT EXISTS sandbox_days (day TEXT NOT NULL, step TEXT NOT NULL, number INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (day, step))`,
 	`CREATE TABLE IF NOT EXISTS actions (id TEXT PRIMARY KEY, object_id TEXT NOT NULL, object_type TEXT NOT NULL, duration INTEGER, visit_id TEXT NOT NULL REFERENCES visits(id), fingerprint_id TEXT NOT NULL REFERENCES fingerprints(id), verb TEXT NOT NULL, created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP)`,
 	`CREATE TABLE IF NOT EXISTS beliefs (id TEXT PRIMARY KEY, title TEXT NOT NULL, slug TEXT NOT NULL UNIQUE, scale TEXT NOT NULL, custom_values TEXT)`,
 	`CREATE TABLE IF NOT EXISTS heldbeliefs (id TEXT PRIMARY KEY, belief_id TEXT NOT NULL REFERENCES beliefs(id), fingerprint_id TEXT NOT NULL REFERENCES fingerprints(id), verb TEXT NOT NULL, object TEXT, updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP)`,
@@ -293,6 +304,10 @@ var indexes = []string{
 	`CREATE INDEX IF NOT EXISTS idx_visits_campaign_id ON visits(campaign_id)`,
 	`CREATE INDEX IF NOT EXISTS idx_fingerprints_lead_id ON fingerprints(lead_id)`,
 	`CREATE INDEX IF NOT EXISTS idx_leads_email ON leads(email)`,
+	`CREATE INDEX IF NOT EXISTS idx_lead_consents_lead_id ON lead_consents(lead_id)`,
+	`CREATE INDEX IF NOT EXISTS idx_lead_consents_visitor_id ON lead_consents(visitor_id)`,
+	`CREATE INDEX IF NOT EXISTS idx_page_builds_created_at ON page_builds(created_at)`,
+	`CREATE INDEX IF NOT EXISTS idx_page_builds_owner ON page_builds(owner)`,
 	`CREATE INDEX IF NOT EXISTS idx_actions_object ON actions(object_id, object_type)`,
 	`CREATE INDEX IF NOT EXISTS idx_actions_visit_id ON actions(visit_id)`,
 	`CREATE INDEX IF NOT EXISTS idx_actions_fingerprint_id ON actions(fingerprint_id)`,

@@ -65,6 +65,7 @@ type ProvisionRequest struct {
 	TursoDatabaseURL  string
 	TursoAuthToken    string
 	AAIAPIKey         string
+	ClaudeAPIKey      string
 	// SetupCode is the one-time code the installer printed, presented by the browser
 	// first-run form.
 	SetupCode string
@@ -359,6 +360,7 @@ func (s *MultiTenantService) ProvisionTenant(req ProvisionRequest) error {
 		HydrationToken:    req.HydrationToken,
 		AdminPasswordHash: finalPasswordHash,
 		AAIAPIKey:         req.AAIAPIKey,
+		ClaudeAPIKey:      strings.TrimSpace(req.ClaudeAPIKey),
 	}
 
 	if err := s.saveTenantConfig(newConfig); err != nil {

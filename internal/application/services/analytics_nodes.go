@@ -124,12 +124,13 @@ func parseNodeID(nodeID string) (analyticsNode, bool) {
 	return analyticsNode{}, false
 }
 
-// knownVisitorsQuery reads the fingerprints linked to a lead through
+// knownVisitorsQuery reads the fingerprints linked to a lead, and those that joined the
+// mailing list, which are tied to their lead for counting only. The first are read through
 // idx_fingerprints_lead_id. SQLite scans the whole table for lead_id IS NOT NULL; a
 // comparison is never true for NULL, so this finds the same rows.
-const knownVisitorsQuery = `SELECT id FROM fingerprints WHERE lead_id > ''`
+const knownVisitorsQuery = `SELECT id FROM fingerprints WHERE lead_id > '' UNION ALL SELECT visitor_id FROM lead_consents WHERE visitor_id > ''`
 
-// knownVisitors returns the set of fingerprint ids that are linked to a lead now.
+// knownVisitors returns the set of fingerprint ids that are known leads now.
 // It is the one source of known status for every analytics answer. The set is read
 // from the database at most once per tenant per current-hour TTL and kept in the
 // tenant's analytics cache, so a new lead shows as known within that time.

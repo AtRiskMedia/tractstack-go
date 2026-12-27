@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -40,6 +41,11 @@ type ProfileRequest struct {
 	ContactPersona string  `json:"contactPersona,omitempty"`
 	ShortBio       string  `json:"shortBio,omitempty"`
 	IsUpdate       bool    `json:"isUpdate"`
+	// SaveProfile, with IsUpdate, stores the name, bio and preference sent; without it an
+	// update is a sign-in and stores nothing.
+	SaveProfile bool `json:"saveProfile"`
+	// Source is "checkout" for a profile made while buying.
+	Source string `json:"source"`
 }
 
 // ProfileResponse defines the data returned after a profile operation.
@@ -353,6 +359,17 @@ func (h *VisitHandlers) PostProfile(c *gin.Context) {
 			return
 		}
 		leadLimiter.Succeed(tenantCtx.TenantID, c.ClientIP(), identity)
+		if req.SaveProfile {
+			if strings.TrimSpace(req.FirstName) == "" || !services.ValidPreference(req.ContactPersona) {
+				c.JSON(http.StatusBadRequest, ProfileResponse{Success: false, Error: "A first name and a contact preference are required"})
+				return
+			}
+			if err := h.authService.SaveProfile(tenantCtx, lead, strings.TrimSpace(req.FirstName), strings.TrimSpace(req.ShortBio), req.ContactPersona); err != nil {
+				h.logger.Auth().Error("Profile save failed", "tenantId", tenantCtx.TenantID, "error", err)
+				c.JSON(http.StatusInternalServerError, ProfileResponse{Success: false, Error: "Your profile could not be saved"})
+				return
+			}
+		}
 		result := h.leadSignIn(tenantCtx, lead, req.Codeword, *req.SessionID)
 		if !result.Success {
 			c.JSON(http.StatusUnauthorized, result)
@@ -360,7 +377,7 @@ func (h *VisitHandlers) PostProfile(c *gin.Context) {
 		}
 		c.JSON(http.StatusOK, result)
 	} else {
-		if req.FirstName == "" || req.ContactPersona == "" {
+		if req.FirstName == "" || !services.ValidPreference(req.ContactPersona) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "FirstName and ContactPersona required for profile creation"})
 			return
 		}
@@ -375,6 +392,14 @@ func (h *VisitHandlers) PostProfile(c *gin.Context) {
 			h.logger.Auth().Error("Profile creation failed", "tenantId", tenantCtx.TenantID, "error", err)
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "profile could not be created"})
 			return
+		}
+
+		source := services.ConsentProfile
+		if req.Source == services.ConsentCheckout {
+			source = services.ConsentCheckout
+		}
+		if err := services.RecordConsent(tenantCtx, services.Consent{LeadID: result.Profile.LeadID, Preference: result.Profile.ContactPersona, Source: source}); err != nil {
+			h.logger.Auth().Error("Consent not recorded", "tenantId", tenantCtx.TenantID, "error", err)
 		}
 
 		sessionResponse, err := h.sessionService.HandleProfileSession(tenantCtx, result.Profile, *req.SessionID)

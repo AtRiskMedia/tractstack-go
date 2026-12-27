@@ -8,6 +8,8 @@ import (
 	"io"
 	"net/http"
 	"time"
+
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/sitereader"
 )
 
 // ErrKeyRejected is a key its vendor refused. Any other error of a key check means the
@@ -21,6 +23,7 @@ const vendorKeyCheckTimeout = 15 * time.Second
 type VendorKeyChecker struct {
 	ResendBase     string
 	AssemblyAIBase string
+	YouTubeBase    string
 	Client         *http.Client
 }
 
@@ -29,6 +32,7 @@ func NewVendorKeyChecker() *VendorKeyChecker {
 	return &VendorKeyChecker{
 		ResendBase:     "https://api.resend.com",
 		AssemblyAIBase: "https://api.assemblyai.com",
+		YouTubeBase:    "https://www.googleapis.com/youtube/v3",
 		Client:         &http.Client{Timeout: vendorKeyCheckTimeout},
 	}
 }
@@ -77,6 +81,20 @@ func (v *VendorKeyChecker) CheckResendKey(apiKey string) error {
 		return ErrKeyRejected
 	}
 	return fmt.Errorf("resend answered %d", status)
+}
+
+// CheckYouTubeKey lists the languages YouTube knows. A key whose day is used up is a good
+// key.
+func (v *VendorKeyChecker) CheckYouTubeKey(apiKey string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), vendorKeyCheckTimeout)
+	defer cancel()
+	channel := sitereader.NewChannel(apiKey)
+	channel.Base = v.YouTubeBase
+	err := channel.Check(ctx)
+	if errors.Is(err, sitereader.ErrChannelKey) {
+		return ErrKeyRejected
+	}
+	return err
 }
 
 // CheckAssemblyAIKey lists one transcript.

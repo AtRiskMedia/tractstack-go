@@ -92,7 +92,7 @@ func setupRecipeTest(t *testing.T, gatewayURL string) (*PageRecipeService, *LLMS
 	logger := testsupport.QuietLogger(t)
 
 	llmService := NewLLMService(logger)
-	llmService.gateway.baseURL = gatewayURL
+	llmService.gateway.baseURL = gatewayURL + "/v1"
 
 	// The seed design library, as a new tenant receives it.
 	data, err := os.ReadFile(filepath.Join(recipeTestRepoRoot, "pkg", "designs", "designLibrary.json"))

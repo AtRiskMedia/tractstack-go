@@ -2,6 +2,7 @@ package tenant
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -20,10 +21,12 @@ const (
 	ModuleAAI      Module = "aai"
 	ModuleClaude   Module = "claude"
 	ModuleYouTube  Module = "youtube"
+	ModuleOpenAI   Module = "openai"
+	ModuleGemini   Module = "gemini"
 )
 
 // Modules lists every module, in the order they are reported.
-var Modules = []Module{ModuleShopify, ModuleCalendar, ModuleResend, ModuleBunny, ModuleAAI, ModuleClaude, ModuleYouTube}
+var Modules = []Module{ModuleShopify, ModuleCalendar, ModuleResend, ModuleBunny, ModuleAAI, ModuleClaude, ModuleYouTube, ModuleOpenAI, ModuleGemini}
 
 // Feature is something the owner enables. It works only while every module it needs is
 // connected.
@@ -64,6 +67,10 @@ func ModuleConnected(cfg *Config, m Module) bool {
 		return cfg.AAIAPIKey != ""
 	case ModuleClaude:
 		return strings.TrimSpace(cfg.ClaudeAPIKey) != ""
+	case ModuleOpenAI:
+		return strings.TrimSpace(cfg.OpenAIAPIKey) != ""
+	case ModuleGemini:
+		return strings.TrimSpace(cfg.GeminiAPIKey) != ""
 	case ModuleYouTube:
 		// The shared Google OAuth client, the owner's acceptance of the privacy
 		// policy, a YouTube refresh token and a resolved channel.
@@ -74,16 +81,25 @@ func ModuleConnected(cfg *Config, m Module) bool {
 	return false
 }
 
-// TextVendor says which service writes designs and copy for a tenant: Claude when
-// its key is set, else AssemblyAI when its key is set, else none. The keys decide
-// once; a failed call is never retried on the other vendor. Transcription does not
-// ask this: it needs AssemblyAI (ModuleAAI) whatever writes the text.
+// TextVendors are the services that can write designs and copy, in the order they are
+// taken when the owner chose none.
+var TextVendors = []Module{ModuleClaude, ModuleAAI, ModuleOpenAI, ModuleGemini}
+
+// TextVendor says which service writes designs and copy for a tenant: the one the owner
+// chose while its key is set, else the first of TextVendors with a key, else none. A
+// failed call is never retried on another vendor. Transcription does not ask this: it
+// needs AssemblyAI (ModuleAAI) whatever writes the text.
 func TextVendor(cfg *Config) (Module, bool) {
-	if ModuleConnected(cfg, ModuleClaude) {
-		return ModuleClaude, true
+	if cfg == nil {
+		return "", false
 	}
-	if ModuleConnected(cfg, ModuleAAI) {
-		return ModuleAAI, true
+	if chosen := Module(cfg.TextService); slices.Contains(TextVendors, chosen) && ModuleConnected(cfg, chosen) {
+		return chosen, true
+	}
+	for _, vendor := range TextVendors {
+		if ModuleConnected(cfg, vendor) {
+			return vendor, true
+		}
 	}
 	return "", false
 }

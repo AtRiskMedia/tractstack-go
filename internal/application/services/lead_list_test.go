@@ -22,7 +22,8 @@ func newLeadListContext(t *testing.T, statements ...string) (*sql.DB, *tenant.Co
 	db.SetMaxOpenConns(1)
 	t.Cleanup(func() { _ = db.Close() })
 	for _, statement := range append([]string{
-		`CREATE TABLE leads (id TEXT PRIMARY KEY, first_name TEXT, email TEXT, created_at TEXT)`,
+		`CREATE TABLE leads (id TEXT PRIMARY KEY, first_name TEXT, email TEXT, created_at TEXT, contact_persona TEXT NOT NULL DEFAULT 'major')`,
+		`CREATE TABLE lead_consents (id TEXT PRIMARY KEY, lead_id TEXT, preference TEXT, source TEXT, note TEXT NOT NULL DEFAULT '')`,
 		`CREATE TABLE fingerprints (id TEXT PRIMARY KEY, lead_id TEXT)`,
 		`CREATE TABLE visits (id TEXT PRIMARY KEY, fingerprint_id TEXT, campaign_id TEXT)`,
 	}, statements...) {
@@ -37,9 +38,10 @@ func newLeadListContext(t *testing.T, statements ...string) (*sql.DB, *tenant.Co
 // per lead, newest first, however many fingerprints and visits a lead has.
 func TestListLeadsMatchesTheCSV(t *testing.T) {
 	db, ctx := newLeadListContext(t,
-		`INSERT INTO leads VALUES ('L1', 'Ada', 'ada@example.com', '2026-12-01 10:00:00'), ('L2', 'Bo', 'bo@example.com', '2026-12-02 10:00:00'), ('L3', 'Cy', 'cy@example.com', '2026-12-02 10:00:00')`,
+		`INSERT INTO leads (id, first_name, email, created_at) VALUES ('L1', 'Ada', 'ada@example.com', '2026-12-01 10:00:00'), ('L2', 'Bo', 'bo@example.com', '2026-12-02 10:00:00'), ('L3', 'Cy', 'cy@example.com', '2026-12-02 10:00:00')`,
 		`INSERT INTO fingerprints VALUES ('F1', 'L1'), ('F2', 'L1')`,
 		`INSERT INTO visits VALUES ('V1', 'F1', NULL), ('V2', 'F1', NULL), ('V3', 'F2', NULL)`,
+		`INSERT INTO lead_consents (id, lead_id, preference, source) VALUES ('1', 'L1', 'major', 'list'), ('2', 'L1', 'major', 'profile')`,
 	)
 	svc := NewLeadAnalyticsService(nil)
 
@@ -48,9 +50,9 @@ func TestListLeadsMatchesTheCSV(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []LeadRow{
-		{ID: "L2", FirstName: "Bo", Email: "bo@example.com", CreatedAt: "2026-12-02 10:00:00"},
-		{ID: "L3", FirstName: "Cy", Email: "cy@example.com", CreatedAt: "2026-12-02 10:00:00"},
-		{ID: "L1", FirstName: "Ada", Email: "ada@example.com", CreatedAt: "2026-12-01 10:00:00"},
+		{ID: "L2", FirstName: "Bo", Email: "bo@example.com", CreatedAt: "2026-12-02 10:00:00", Preference: "major"},
+		{ID: "L3", FirstName: "Cy", Email: "cy@example.com", CreatedAt: "2026-12-02 10:00:00", Preference: "major"},
+		{ID: "L1", FirstName: "Ada", Email: "ada@example.com", CreatedAt: "2026-12-01 10:00:00", Preference: "major", JoinedFrom: "list"},
 	}
 	if !reflect.DeepEqual(leads, want) {
 		t.Fatalf("leads = %+v; want %+v", leads, want)
@@ -60,7 +62,7 @@ func TestListLeadsMatchesTheCSV(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantCSV := "ID,First Name,Email,Created At\nL2,Bo,bo@example.com,2026-12-02 10:00:00\nL3,Cy,cy@example.com,2026-12-02 10:00:00\nL1,Ada,ada@example.com,2026-12-01 10:00:00\n"
+	wantCSV := "ID,First Name,Email,Created At,Preference,Joined From\nL2,Bo,bo@example.com,2026-12-02 10:00:00,major,\nL3,Cy,cy@example.com,2026-12-02 10:00:00,major,\nL1,Ada,ada@example.com,2026-12-01 10:00:00,major,list\n"
 	if string(data) != wantCSV {
 		t.Fatalf("csv = %q; want %q", string(data), wantCSV)
 	}
@@ -88,7 +90,7 @@ func TestGenerateLeadsCSV(t *testing.T) {
 		"Plain",
 	}
 	for i, name := range names {
-		if _, err := ctx.Database.Conn.Exec(`INSERT INTO leads VALUES (?, ?, ?, ?)`, string(rune('a'+i)), name, "lead@example.com", "2026-12-01 10:00:0"+string(rune('9'-i))); err != nil {
+		if _, err := ctx.Database.Conn.Exec(`INSERT INTO leads (id, first_name, email, created_at) VALUES (?, ?, ?, ?)`, string(rune('a'+i)), name, "lead@example.com", "2026-12-01 10:00:0"+string(rune('9'-i))); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -104,7 +106,7 @@ func TestGenerateLeadsCSV(t *testing.T) {
 	if len(records) != len(names)+1 {
 		t.Fatalf("%d records; want a header and %d leads", len(records), len(names))
 	}
-	if !reflect.DeepEqual(records[0], []string{"ID", "First Name", "Email", "Created At"}) {
+	if !reflect.DeepEqual(records[0], []string{"ID", "First Name", "Email", "Created At", "Preference", "Joined From"}) {
 		t.Errorf("header %q", records[0])
 	}
 	want := []string{
@@ -118,7 +120,7 @@ func TestGenerateLeadsCSV(t *testing.T) {
 		"Plain",
 	}
 	for i, record := range records[1:] {
-		if len(record) != 4 {
+		if len(record) != 6 {
 			t.Errorf("record %d has %d fields: %q", i, len(record), record)
 			continue
 		}
@@ -133,7 +135,7 @@ func TestGenerateLeadsCSV(t *testing.T) {
 
 // A lead count or list that cannot be read is an error, not zero leads.
 func TestLeadMetricsReturnsErrors(t *testing.T) {
-	db, ctx := newLeadListContext(t, `INSERT INTO leads VALUES ('L1', 'Ada', 'ada@example.com', '2026-12-01 10:00:00')`)
+	db, ctx := newLeadListContext(t, `INSERT INTO leads (id, first_name, email, created_at) VALUES ('L1', 'Ada', 'ada@example.com', '2026-12-01 10:00:00')`)
 	svc := NewLeadAnalyticsService(testsupport.QuietLogger(t))
 	if metrics, err := svc.ComputeLeadMetrics(ctx); err != nil || metrics.TotalLeads != 1 {
 		t.Fatalf("metrics %+v, %v; want 1 lead", metrics, err)

@@ -11,6 +11,7 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/domain/user"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/types"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/persistence/database"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/security"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 )
@@ -55,6 +56,8 @@ type VisitRequest struct {
 	FingerprintToken string  `json:"fingerprintToken,omitempty"`
 	StoryfragmentID  *string `json:"storyfragmentId,omitempty"`
 	Consent          *string `json:"consent,omitempty"`
+	// Arrival is where the visitor came from, sent with the first page of a visit.
+	Arrival *Arrival `json:"arrival,omitempty"`
 }
 
 // SessionResponse represents the data returned to the client after session processing.
@@ -87,7 +90,7 @@ func (s *SessionService) ProcessVisitRequest(req *VisitRequest, storyfragmentID 
 
 	// An existing session: same-session restoration
 	if existingSession, exists := tenantCtx.CacheManager.GetSession(tenantCtx.TenantID, sessionID); exists {
-		return s.processExistingSession(existingSession, sessionID, storyfragmentID, consentValue, tenantCtx)
+		return s.processExistingSession(s.arriveAgain(tenantCtx, existingSession, req.Arrival), sessionID, storyfragmentID, consentValue, tenantCtx)
 	}
 
 	// A session this server lost (a restart): the same visitor, with their answers
@@ -99,13 +102,21 @@ func (s *SessionService) ProcessVisitRequest(req *VisitRequest, storyfragmentID 
 		}
 		if found {
 			if restored, exists := tenantCtx.CacheManager.GetSession(tenantCtx.TenantID, sessionID); exists {
-				return s.processExistingSession(restored, sessionID, storyfragmentID, consentValue, tenantCtx)
+				return s.processExistingSession(s.arriveAgain(tenantCtx, restored, req.Arrival), sessionID, storyfragmentID, consentValue, tenantCtx)
 			}
 		}
 	}
 
+	// A visitor whose browser had done nothing when the server lost them has no row to be
+	// found by. Their signed id says who they are all the same.
+	if tenantCtx.Config != nil {
+		if fingerprintID, signed := security.VerifyFingerprintToken(tenantCtx.TenantID, req.FingerprintToken, tenantCtx.Config.JWTSecret); signed {
+			return s.newVisitor(sessionID, consentValue, fingerprintID, req.Arrival, tenantCtx)
+		}
+	}
+
 	// A new session: warming
-	return s.processSessionWarming(sessionID, consentValue, tenantCtx)
+	return s.processSessionWarming(sessionID, consentValue, req.Arrival, tenantCtx)
 }
 
 func (s *SessionService) processExistingSession(session *types.SessionData, sessionID, storyfragmentID, consent string, tenantCtx *tenant.Context) *SessionResult {
@@ -146,17 +157,20 @@ func signFingerprint(tenantCtx *tenant.Context, fingerprintID string) string {
 	return security.SignFingerprint(tenantCtx.TenantID, fingerprintID, tenantCtx.Config.JWTSecret)
 }
 
-func (s *SessionService) processSessionWarming(sessionID, consent string, tenantCtx *tenant.Context) *SessionResult {
-	fingerprintID := security.GenerateULID()
-	if err := s.CreateFingerprint(fingerprintID, nil, tenantCtx); err != nil {
-		if !strings.Contains(err.Error(), "UNIQUE constraint failed") {
-			return &SessionResult{Success: false, Error: "failed to create fingerprint"}
-		}
-	}
+func (s *SessionService) processSessionWarming(sessionID, consent string, arrival *Arrival, tenantCtx *tenant.Context) *SessionResult {
+	return s.newVisitor(sessionID, consent, security.GenerateULID(), arrival, tenantCtx)
+}
 
-	visitID, err := s.HandleVisitCreation(fingerprintID, false, tenantCtx)
-	if err != nil {
-		return &SessionResult{Success: false, Error: "failed to create visit"}
+// newVisitor starts a session for a visitor with no rows. None are written: most requests
+// that make one are a crawler's, and never do anything.
+func (s *SessionService) newVisitor(sessionID, consent, fingerprintID string, arrival *Arrival, tenantCtx *tenant.Context) *SessionResult {
+	visitID := security.GenerateULID()
+	unwritten := &types.UnwrittenVisit{ArrivedAt: time.Now().UTC()}
+	by := s.arrivedByLink(tenantCtx, arrival)
+	if by != nil {
+		unwritten.CampaignID = by.campaignID
+	} else if arrival != nil {
+		unwritten.ReferrerHost = arrival.ReferrerHost
 	}
 
 	// A fingerprint made just now holds nothing, so there is nothing to load for it.
@@ -168,6 +182,14 @@ func (s *SessionService) processSessionWarming(sessionID, consent string, tenant
 	})
 	if err := s.updateCacheStates(tenantCtx, sessionID, fingerprintID, visitID, nil); err != nil {
 		return &SessionResult{Success: false, Error: "failed to create session"}
+	}
+	if session, ok := tenantCtx.CacheManager.GetSession(tenantCtx.TenantID, sessionID); ok {
+		next := *session
+		next.Unwritten = unwritten
+		tenantCtx.CacheManager.SetSession(tenantCtx.TenantID, &next)
+	}
+	if by != nil {
+		openPath(tenantCtx, fingerprintID, by.beliefSlug, by.answer)
 	}
 
 	return &SessionResult{
@@ -192,13 +214,20 @@ func (s *SessionService) HandleVisitCreation(fingerprintID string, _ bool, tenan
 		}
 	}
 
+	return s.createVisit(ctx, tenantCtx, fingerprintID, nil)
+}
+
+// createVisit records a visit, with the campaign it came by when that is known.
+func (s *SessionService) createVisit(ctx context.Context, tenantCtx *tenant.Context, fingerprintID string, by *arrivedBy) (string, error) {
 	visitID := security.GenerateULID()
-	query := `INSERT INTO visits (id, fingerprint_id, created_at) VALUES (?, ?, ?)`
-	_, err := tenantCtx.Database.Conn.ExecContext(ctx, query, visitID, fingerprintID, time.Now().UTC())
-	if err != nil {
+	var campaignID *string
+	if by != nil {
+		campaignID = &by.campaignID
+	}
+	const query = `INSERT INTO visits (id, fingerprint_id, campaign_id, created_at) VALUES (?, ?, ?, ?)`
+	if _, err := tenantCtx.Database.Conn.ExecContext(ctx, query, visitID, fingerprintID, campaignID, time.Now().UTC()); err != nil {
 		return "", fmt.Errorf("failed to create visit: %w", err)
 	}
-
 	return visitID, nil
 }
 
@@ -391,52 +420,23 @@ func (s *SessionService) ValidateLeadCredentials(email, password string, tenantC
 	return lead, nil
 }
 
-// GetLeadByEmail retrieves a lead entity associated with a specific email address.
+// GetLeadByEmail retrieves a lead by email, by the rule of LeadRepo().FindByEmail.
 func (s *SessionService) GetLeadByEmail(email string, tenantCtx *tenant.Context) (*user.Lead, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	query := `
-		SELECT id, first_name, email, password_hash, contact_persona, short_bio, encrypted_email, created_at, changed
-		FROM leads
-		WHERE email = ?
-		LIMIT 1
-	`
-
-	var lead user.Lead
-	var shortBio, encryptedEmail sql.NullString
-	var changed sql.NullTime
-
-	err := tenantCtx.Database.Conn.QueryRowContext(ctx, query, email).Scan(
-		&lead.ID,
-		&lead.FirstName,
-		&lead.Email,
-		&lead.PasswordHash,
-		&lead.ContactPersona,
-		&shortBio,
-		&encryptedEmail,
-		&lead.CreatedAt,
-		&changed,
-	)
-
-	if err == sql.ErrNoRows {
-		return nil, nil
-	}
+	lead, err := tenantCtx.LeadRepo().FindByEmail(email)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get lead by email: %w", err)
 	}
+	return lead, nil
+}
 
-	if shortBio.Valid {
-		lead.ShortBio = shortBio.String
+// linkLead puts a lead on a visitor row that names none. A row that names a lead keeps it.
+func linkLead(tenantCtx *tenant.Context, fingerprintID, leadID string) error {
+	ctx, cancel := database.QueryContext()
+	defer cancel()
+	if _, err := tenantCtx.Database.Conn.ExecContext(ctx, `UPDATE fingerprints SET lead_id = ? WHERE id = ? AND COALESCE(lead_id, '') = ''`, leadID, fingerprintID); err != nil {
+		return fmt.Errorf("failed to link the lead to the visitor: %w", err)
 	}
-	if encryptedEmail.Valid {
-		lead.EncryptedEmail = encryptedEmail.String
-	}
-	if changed.Valid {
-		lead.Changed = changed.Time
-	}
-
-	return &lead, nil
+	return nil
 }
 
 // HandleProfileSession manages the synchronization of a user profile with an active web session.
@@ -446,6 +446,9 @@ func (s *SessionService) HandleProfileSession(tenantCtx *tenant.Context, profile
 		"leadId", profile.LeadID,
 		"tenantId", tenantCtx.TenantID)
 
+	if err := WriteVisitor(tenantCtx, sessionID); err != nil {
+		return nil, err
+	}
 	var fingerprintID string
 
 	existingFpID, err := s.FindFingerprintByLeadID(profile.LeadID, tenantCtx)
@@ -489,6 +492,11 @@ func (s *SessionService) HandleProfileSession(tenantCtx *tenant.Context, profile
 			"sessionId", sessionID,
 			"leadId", profile.LeadID,
 			"fingerprintId", fingerprintID)
+		// They browsed before they made a profile, so their row is there and names no lead.
+		// Those visits are theirs: without this the lead is never a known visitor.
+		if err := linkLead(tenantCtx, fingerprintID, profile.LeadID); err != nil {
+			return nil, err
+		}
 	}
 
 	var visitID string
@@ -622,16 +630,16 @@ func RestoreVisitorSession(tenantCtx *tenant.Context, logger *logging.ChanneledL
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	var dbLeadID sql.NullString
+	var dbLeadID, campaignID sql.NullString
 	var latestVisitID string
 	query := `
-		SELECT f.lead_id, v.id
+		SELECT f.lead_id, v.id, v.campaign_id
 		FROM fingerprints f
 		JOIN visits v ON f.id = v.fingerprint_id
 		WHERE f.id = ?
 		ORDER BY v.created_at DESC
 		LIMIT 1`
-	err := tenantCtx.Database.Conn.QueryRowContext(ctx, query, fingerprintID).Scan(&dbLeadID, &latestVisitID)
+	err := tenantCtx.Database.Conn.QueryRowContext(ctx, query, fingerprintID).Scan(&dbLeadID, &latestVisitID, &campaignID)
 	if err == sql.ErrNoRows {
 		return false, nil
 	}
@@ -646,6 +654,12 @@ func RestoreVisitorSession(tenantCtx *tenant.Context, logger *logging.ChanneledL
 	}
 	if err := CacheVisitorSession(tenantCtx, logger, sessionID, fingerprintID, latestVisitID, leadID); err != nil {
 		return false, err
+	}
+
+	if campaignID.String != "" {
+		if err := reopenPath(ctx, tenantCtx, fingerprintID, latestVisitID); err != nil {
+			logger.Analytics().Warn("The path of a campaign link was not opened again", "tenantId", tenantCtx.TenantID, "error", err)
+		}
 	}
 
 	logger.Tenant().Info("Restored session from fingerprint token",

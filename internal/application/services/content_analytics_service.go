@@ -46,8 +46,9 @@ func NewContentAnalyticsService(logger *logging.ChanneledLogger) *ContentAnalyti
 // GetHourlyNodeActivity retrieves activity data for nodes grouped by hour. A content
 // item's Events hold, per verb, the number of visitors who did it in the hour; its
 // visitor set is built once per hour, from every node of that content. An action node
-// is listed under its content id, a belief or identifyAs node under its own node id.
-func (s *ContentAnalyticsService) GetHourlyNodeActivity(tenantCtx *tenant.Context, epinetID string, startHour, endHour int) (*HourlyActivity, error) {
+// is listed under its content id, a belief or identifyAs node under its own node id. Only
+// the visitors of the slices are counted.
+func (s *ContentAnalyticsService) GetHourlyNodeActivity(tenantCtx *tenant.Context, epinetID string, startHour, endHour int, only ...Slice) (*HourlyActivity, error) {
 	start := time.Now()
 	hourKeys := utilities.GetHourKeysForCustomRangeAt(timeNow(s.now), startHour, endHour)
 
@@ -64,6 +65,7 @@ func (s *ContentAnalyticsService) GetHourlyNodeActivity(tenantCtx *tenant.Contex
 	}
 
 	bins, _ := tenantCtx.CacheManager.GetHourlyEpinetRange(tenantCtx.TenantID, epinetID, hourKeys)
+	bins = sliceBins(bins, only)
 	for _, hourKey := range hourKeys {
 		bin, exists := bins[hourKey]
 		if !exists {

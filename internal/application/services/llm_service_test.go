@@ -435,7 +435,7 @@ func TestClaudeFailureNeverFallsBackToTheGateway(t *testing.T) {
 	claude.status, claude.errorType = 402, "billing_error"
 
 	llmService := NewLLMService(testsupport.QuietLogger(t))
-	llmService.gateway.baseURL = gateway.server.URL
+	llmService.gateway.baseURL = gateway.server.URL + "/v1"
 	llmService.claude.baseURL = claude.server.URL
 	tenantCtx := llmTestContext("aai-key", "claude-key")
 
@@ -458,7 +458,7 @@ func TestModelsPerVendor(t *testing.T) {
 	gateway := newRecipeTestGateway(t)
 	claude := newClaudeTestServer(t)
 	llmService := NewLLMService(testsupport.QuietLogger(t))
-	llmService.gateway.baseURL = gateway.server.URL
+	llmService.gateway.baseURL = gateway.server.URL + "/v1"
 	llmService.claude.baseURL = claude.server.URL
 
 	models, vendor, err := llmService.Models(llmTestContext("aai-key", ""))

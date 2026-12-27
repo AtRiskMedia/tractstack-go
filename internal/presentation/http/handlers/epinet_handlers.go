@@ -182,6 +182,10 @@ func (h *EpinetHandlers) UpdateEpinet(c *gin.Context) {
 	epinet.ID = epinetID
 
 	if err := h.epinetService.Update(tenantCtx, &epinet); err != nil {
+		if refused, ok := services.IsEpinetRuleError(err); ok {
+			c.JSON(http.StatusBadRequest, gin.H{"error": refused.Message})
+			return
+		}
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}

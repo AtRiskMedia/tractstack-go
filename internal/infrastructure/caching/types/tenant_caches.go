@@ -86,6 +86,29 @@ type HTMLChunk struct {
 	LastUpdated time.Time   `json:"lastUpdated"`
 }
 
+// CampaignVisitors is who came by each campaign, as read from the database at ReadAt.
+// Both maps are keyed by campaign id and never changed after they are stored.
+type CampaignVisitors struct {
+	ReadAt   time.Time
+	Names    map[string]string
+	Visitors map[string]map[string]struct{}
+}
+
+// HeldAnswers is what every visitor holds for each visitor question, by the question's
+// slug, as read from the database at ReadAt. It is never changed after it is stored.
+type HeldAnswers struct {
+	ReadAt    time.Time
+	Questions map[string]*HeldQuestion
+}
+
+// HeldQuestion is one question and each visitor's answer: the chosen value when the
+// question has its own (Custom), else the verb.
+type HeldQuestion struct {
+	Title   string
+	Custom  bool
+	Answers map[string]string
+}
+
 // TenantAnalyticsCache holds analytics data for a single tenant
 type TenantAnalyticsCache struct {
 	// User journey analysis (epinets)
@@ -96,6 +119,12 @@ type TenantAnalyticsCache struct {
 	// once it is older than the current-hour TTL.
 	KnownVisitors   map[string]struct{}
 	KnownVisitorsAt time.Time
+
+	// CampaignVisitors is who came by each campaign; nil until first read.
+	CampaignVisitors *CampaignVisitors
+
+	// HeldAnswers is who holds which answer to each visitor question; nil until first read.
+	HeldAnswers *HeldAnswers
 
 	// Computed metrics (shorter TTL)
 	LeadMetrics   *LeadMetricsCache
@@ -126,6 +155,7 @@ type FullContentMapItem struct {
 	Description     *string  `json:"description,omitempty"`
 	Topics          []string `json:"topics,omitempty"`
 	Changed         *string  `json:"changed,omitempty"`
+	Created         *string  `json:"created,omitempty"`
 	SocialImagePath *string  `json:"socialImagePath,omitempty"`
 	ThumbSrc        *string  `json:"thumbSrc,omitempty"`
 	ThumbSrcSet     *string  `json:"thumbSrcSet,omitempty"`

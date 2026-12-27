@@ -288,6 +288,8 @@ func (w *Worker) cleanupTenant(tenantID string) int {
 			if evicted > 0 {
 				analyticsCache.EpinetBins = make(map[string]*types.HourlyEpinetBin)
 				analyticsCache.KnownVisitors = nil
+				analyticsCache.CampaignVisitors = nil
+				analyticsCache.HeldAnswers = nil
 				totalCleaned += evicted
 				if w.logger != nil {
 					w.logger.Cache().Info("Evicted analytics bins of an idle tenant", "tenantId", tenantID, "bins", evicted, "lastRequest", analyticsCache.LastRequest)

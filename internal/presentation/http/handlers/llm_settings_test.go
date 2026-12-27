@@ -3,6 +3,7 @@ package handlers
 import (
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -146,5 +147,69 @@ func TestHasLLMFlag(t *testing.T) {
 		if got := brandFlag(t, site, "HAS_LLM"); got != tc.hasLLM {
 			t.Errorf("aai=%q claude=%q: HAS_LLM = %v, want %v", tc.aai, tc.claude, got, tc.hasLLM)
 		}
+	}
+}
+
+// The key for reading public channels lives as Claude's does: checked, kept through other
+// saves, never shown, removable, the main admin's alone. It does not turn YouTube on.
+func TestYouTubeReadingKey(t *testing.T) {
+	site := newFeaturesTestSite(t, devLikeEnv(), devLikeBrand())
+	before := brandFlag(t, site, "HAS_YOUTUBE")
+	youtube := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Goog-Api-Key") != "yt-good" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer youtube.Close()
+	site.keys.YouTubeBase = youtube.URL
+
+	if got := site.do(http.MethodPut, "/config/advanced", `{"YOUTUBE_API_KEY":"yt-wrong"}`); got.Code != http.StatusBadRequest {
+		t.Fatalf("a wrong key: %d %s", got.Code, got.Body)
+	}
+	if got := site.do(http.MethodPut, "/config/advanced", `{"YOUTUBE_API_KEY":" yt-good "}`); got.Code != http.StatusOK {
+		t.Fatalf("a good key: %d %s", got.Code, got.Body)
+	}
+	if got := site.do(http.MethodPut, "/config/advanced", `{"SHOPIFY_API_VERSION":"2026-01"}`); got.Code != http.StatusOK {
+		t.Fatalf("another save: %d %s", got.Code, got.Body)
+	}
+	if got := site.readJSON("env.json")["YOUTUBE_API_KEY"]; got != "yt-good" {
+		t.Errorf("after another save the key is %v", got)
+	}
+	if advancedStatus(t, site)["youtubeAPIKeySet"] != true || strings.Contains(site.do(http.MethodGet, "/config/advanced", "").Body.String(), "yt-good") {
+		t.Error("the status is wrong, or carries the key")
+	}
+	if brandFlag(t, site, "HAS_YOUTUBE") != before {
+		t.Error("the key turned the YouTube feature on")
+	}
+	if got := site.do(http.MethodPut, "/config/advanced", `{"REMOVE_YOUTUBE_API_KEY":true}`); got.Code != http.StatusOK || advancedStatus(t, site)["youtubeAPIKeySet"] != false {
+		t.Errorf("removal: %d", got.Code)
+	}
+	for _, request := range []services.AdvancedConfigUpdateRequest{{YouTubeAPIKey: "x"}} {
+		if !request.MainOnlyFieldSet() {
+			t.Error("any admin may set the key")
+		}
+	}
+}
+
+// The owner chooses which of the services with a key writes, and only such a one.
+func TestChoosingWhatWrites(t *testing.T) {
+	site := newFeaturesTestSite(t, devLikeEnv(), devLikeBrand())
+	recorder := site.do(http.MethodPut, "/config/advanced", `{"TEXT_SERVICE":"openai"}`)
+	if recorder.Code != http.StatusBadRequest || !strings.Contains(recorder.Body.String(), "Add a key for that service first.") {
+		t.Fatalf("a service with no key = %d: %s", recorder.Code, recorder.Body.String())
+	}
+	if recorder = site.do(http.MethodPut, "/config/advanced", `{"CLAUDE_API_KEY":"sk-good"}`); recorder.Code != http.StatusOK {
+		t.Fatalf("Claude's key = %d: %s", recorder.Code, recorder.Body.String())
+	}
+	if status := advancedStatus(t, site); status["textVendor"] != "claude" || status["openaiAPIKeySet"] != false {
+		t.Fatalf("status %v", status)
+	}
+	if recorder = site.do(http.MethodPut, "/config/advanced", `{"TEXT_SERVICE":"aai"}`); recorder.Code != http.StatusOK {
+		t.Fatalf("choosing AssemblyAI = %d: %s", recorder.Code, recorder.Body.String())
+	}
+	if status := advancedStatus(t, site); status["textVendor"] != "aai" || status["claudeAPIKeySet"] != true {
+		t.Fatalf("status %v", status)
 	}
 }

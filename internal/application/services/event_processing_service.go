@@ -50,6 +50,13 @@ func (s *EventProcessingService) ProcessEventsWithSSE(
 		"sessionId", sessionID,
 		"storyfragmentId", storyfragmentID,
 		"eventCount", len(events))
+	// The browser has done something, so this is a visitor.
+	if len(events) > 0 {
+		if err := WriteVisitor(tenantCtx, sessionID); err != nil {
+			s.logger.Database().Warn("Visitor not written; it is tried again at the next event", "tenantId", tenantCtx.TenantID, "error", err)
+		}
+	}
+
 	var changedBeliefs []string
 	visibilitySnapshot := s.captureVisibilitySnapshot(tenantCtx, sessionID, events)
 

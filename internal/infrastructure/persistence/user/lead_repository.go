@@ -64,7 +64,9 @@ func (r *SQLLeadRepository) FindByID(id string) (*user.Lead, error) {
 	return lead, nil
 }
 
-// FindByEmail retrieves a Lead by their email address.
+// FindByEmail retrieves a Lead by their email address: as typed first, then whatever its
+// case, the oldest first. Leads made before 2.19.0 were stored as typed, so two may differ
+// only in case, and each still answers to its own.
 func (r *SQLLeadRepository) FindByEmail(email string) (*user.Lead, error) {
 	ctx, cancel := database.QueryContext()
 	defer cancel()
@@ -80,6 +82,15 @@ func (r *SQLLeadRepository) FindByEmail(email string) (*user.Lead, error) {
 
 	row := r.db.QueryRowContext(ctx, query, email)
 	lead, err := r.scanLead(row)
+	if err == nil && lead == nil {
+		lead, err = r.scanLead(r.db.QueryRowContext(ctx, `
+			SELECT id, first_name, email, password_hash, contact_persona,
+			       short_bio, encrypted_email, created_at, changed
+			FROM leads
+			WHERE LOWER(email) = LOWER(?)
+			ORDER BY created_at, id
+			LIMIT 1`, email))
+	}
 	if err != nil {
 		if err == sql.ErrNoRows {
 			r.logger.Database().Debug("Lead not found by email")

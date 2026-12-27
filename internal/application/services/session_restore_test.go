@@ -123,6 +123,10 @@ func TestVisitRestoresTheVisitorAfterARestart(t *testing.T) {
 		if !result.Success || result.SessionID != sessionID {
 			t.Fatalf("visit = %+v", result)
 		}
+		// The page view every browser sends first.
+		if err := WriteVisitor(bt.tenantCtx, sessionID); err != nil {
+			t.Fatal(err)
+		}
 		return result
 	}
 	click := func(verb string) bool {
@@ -156,11 +160,10 @@ func TestVisitRestoresTheVisitorAfterARestart(t *testing.T) {
 	}
 
 	for name, token := range map[string]string{
-		"no token":           "",
-		"an unsigned id":     first.FingerprintID,
-		"another secret":     security.SignFingerprint(beliefTestTenant, first.FingerprintID, "other-secret"),
-		"another tenant":     security.SignFingerprint("other-tenant", first.FingerprintID, "restart-test-secret"),
-		"an unknown visitor": security.SignFingerprint(beliefTestTenant, security.GenerateULID(), "restart-test-secret"),
+		"no token":       "",
+		"an unsigned id": first.FingerprintID,
+		"another secret": security.SignFingerprint(beliefTestTenant, first.FingerprintID, "other-secret"),
+		"another tenant": security.SignFingerprint("other-tenant", first.FingerprintID, "restart-test-secret"),
 	} {
 		restart()
 		other := visit(token)

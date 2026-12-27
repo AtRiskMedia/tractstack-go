@@ -459,6 +459,7 @@ func testEmailData() map[string]map[string]any {
 		"system/contact-message":            {"ContactName": "Ada", "ContactEmail": "ada@example.com", "ContactMessage": "Hello </p><script>alert(1)</script>"},
 		"system/lead-activation":            {"FirstName": "Ada", "ActivationURL": "https://example.com/storykeep/init?token=abc"},
 		"system/lead-codeword-reset":        {"FirstName": "Ada", "ResetURL": "https://example.com/storykeep/profile?reset=abc", "ExpiresMinutes": 60},
+		"system/list-welcome":               {"SiteName": "Ada's <b>Bikes</b>", "LeaveURL": "https://example.com/storykeep/profile?leave=abc"},
 		"bookings/booking-confirmed":        booking,
 		"bookings/booking-remote-confirmed": booking,
 		"bookings/booking-cancelled":        booking,

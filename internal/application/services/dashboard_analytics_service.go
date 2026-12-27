@@ -73,8 +73,9 @@ func NewDashboardAnalyticsService(logger *logging.ChanneledLogger) *DashboardAna
 // number is a count of distinct visitors, de-duplicated across epinets: the visitor
 // totals of the last 24, 168 and 672 hours with their known and anonymous parts, and,
 // for the requested range, the visitors per verb per hour and per viewed page. One
-// clock reading and one read of each epinet's bins serve them all.
-func (s *DashboardAnalyticsService) ComputeDashboard(tenantCtx *tenant.Context, startHour, endHour int) (*DashboardAnalytics, error) {
+// clock reading and one read of each epinet's bins serve them all. Only the visitors of
+// the slices are counted.
+func (s *DashboardAnalyticsService) ComputeDashboard(tenantCtx *tenant.Context, startHour, endHour int, only ...Slice) (*DashboardAnalytics, error) {
 	start := time.Now()
 	epinets, err := s.getEpinets(tenantCtx)
 	if err != nil {
@@ -94,7 +95,7 @@ func (s *DashboardAnalyticsService) ComputeDashboard(tenantCtx *tenant.Context, 
 	bins := make([]map[string]*types.HourlyEpinetBin, 0, len(epinets))
 	for _, epinet := range epinets {
 		epinetBins, _ := tenantCtx.CacheManager.GetHourlyEpinetRange(tenantCtx.TenantID, epinet.ID, allHourKeys)
-		bins = append(bins, epinetBins)
+		bins = append(bins, sliceBins(epinetBins, only))
 	}
 
 	hourKeys := utilities.GetHourKeysForCustomRangeAt(now, startHour, endHour)
