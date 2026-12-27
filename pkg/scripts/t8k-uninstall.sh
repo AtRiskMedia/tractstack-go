@@ -8,6 +8,7 @@
 # Usage:
 #   ./t8k-uninstall.sh site <site-id>    # Remove a site
 #   ./t8k-uninstall.sh main              # Remove the prod or multi install (site default)
+#   ./t8k-uninstall.sh tenant <id> ...   # Remove tenants of the multi install
 #   ./t8k-uninstall.sh all               # Remove every site and the shared services
 #   ./t8k-uninstall.sh --non-interactive # Run without prompts or ASCII art
 #
@@ -31,6 +32,8 @@ RESET='\033[0m'
 NON_INTERACTIVE=false
 UNINSTALL_TARGET=""
 SITE_ID=""
+# Tenants of the multi install, for the target "tenant".
+TENANT_IDS=()
 
 # Where everything lives. Tests point these at a temp directory.
 T8K_HOME="${T8K_HOME:-/home/t8k}"
@@ -45,6 +48,7 @@ CERT_HOOK="${CERT_HOOK:-/etc/t8k/cert-hook.sh}"
 SUDOERS_FILE="${SUDOERS_FILE:-/etc/sudoers.d/t8k-services}"
 # Where a SaaS node keeps the script that removes the SaaS services.
 SAAS_UNINSTALLER="$T8K_HOME/src/tractstack-saas/pkg/scripts/t8k-saas-uninstall.sh"
+SCRIPTS_DIR="${SCRIPTS_DIR:-/usr/local/lib/t8k}"
 RUN_STAMP=$(date +%Y%m%d-%H%M%S)
 
 # Show TractStack ASCII art (only in interactive mode)
@@ -114,6 +118,22 @@ parse_args() {
       SITE_ID="$2"
       shift 2
       ;;
+    tenant)
+      UNINSTALL_TARGET="tenant"
+      shift
+      while [[ $# -gt 0 && "$1" != --* ]]; do
+        if ! valid_site_id "$1" || [[ "$1" == "default" ]]; then
+          echo -e "${RED}Not a tenant that can be removed: $1${RESET}"
+          exit 1
+        fi
+        TENANT_IDS+=("$1")
+        shift
+      done
+      if [[ ${#TENANT_IDS[@]} -eq 0 ]]; then
+        echo -e "${RED}Tenant IDs required after 'tenant'${RESET}"
+        exit 1
+      fi
+      ;;
     all)
       UNINSTALL_TARGET="all"
       shift
@@ -140,6 +160,8 @@ show_usage() {
   echo "Targets:"
   echo "  site <site-id>            Remove a site"
   echo "  main                      Remove the prod or multi install (site default)"
+  echo "  tenant <id> [<id> ...]    Remove tenants of the multi install. Every site of that"
+  echo "                            install is away for some seconds, once for all of them"
   echo "  all                       Remove every site and the shared services"
   echo
   echo "Options:"
@@ -230,6 +252,9 @@ confirm_uninstall() {
   case "$UNINSTALL_TARGET" in
   "site")
     target_desc="site: $SITE_ID"
+    ;;
+  "tenant")
+    target_desc="tenant ${TENANT_IDS[*]} of the multi install (all its sites are away for some seconds)"
     ;;
   "all")
     target_desc="every TractStack site and the shared services"
@@ -455,6 +480,66 @@ remove_site() {
   echo -e "${GREEN}Site '$site' removed; its files are in $run_dir${RESET}"
 }
 
+# The multi install's own Go program, as the t8k user (site_go in t8k-domains.sh).
+multi_go() {
+  local dir="$T8K_HOME/sites/default"
+  (cd "$dir/src/tractstack-go" && runuser -u t8k -- env GO_BACKEND_PATH="$dir/t8k-go-server/" "$dir/bin/tractstack-go" "$@")
+}
+
+# Takes tenants of the multi install out of service. The Go server holds its registry in
+# memory and writes it whole from there, so it is stopped while the tenants are taken out
+# of it: once, however many there are. Nothing is deleted.
+remove_tenants() {
+  local dir="$T8K_HOME/sites/default" tenant run_dir port try failed=false
+
+  # Everything is looked at before anything is changed.
+  for tenant in "${TENANT_IDS[@]}"; do
+    if ! multi_go --remove-tenant "$tenant" --dry-run; then
+      log_error "Nothing was changed. (Is ${tenant} a tenant here, and is the Go server as new as this script?)"
+      exit 1
+    fi
+  done
+
+  # The names of their own, with their certificates.
+  for tenant in "${TENANT_IDS[@]}"; do
+    if ! "$SCRIPTS_DIR/t8k-domains.sh" site default tenant "$tenant" --forget --non-interactive; then
+      log_error "The names of tenant ${tenant} could not be taken away. No tenant was removed."
+      exit 1
+    fi
+  done
+
+  systemctl stop "tractstack-go@default"
+  for tenant in "${TENANT_IDS[@]}"; do
+    run_dir="${REMOVED_DIR}/tenant-${tenant}-${RUN_STAMP}"
+    if ! multi_go --remove-tenant "$tenant"; then
+      log_error "Tenant ${tenant} was not removed"
+      failed=true
+      continue
+    fi
+    move_aside "$dir/t8k-go-server/config/$tenant" "$run_dir/config" || failed=true
+    move_aside "$dir/t8k-go-server/db/$tenant" "$run_dir/db" || failed=true
+    log "Tenant ${tenant} is removed; its files are in $run_dir"
+  done
+  systemctl start "tractstack-go@default"
+
+  port=$(sed -n 's/^PORT=//p' "$dir/src/tractstack-go/.env" | head -1)
+  for ((try = 1; try <= 30; try++)); do
+    if curl -fsk -o /dev/null --connect-timeout 2 --max-time 5 "https://127.0.0.1:${port}/health"; then
+      break
+    fi
+    if ((try == 30)); then
+      log_error "The Go server does not answer after its restart: sudo journalctl -u tractstack-go@default -n 50"
+      exit 1
+    fi
+    sleep "${RETRY_SLEEP:-1}"
+  done
+  if [[ "$failed" == true ]]; then
+    log_error "Not every tenant was removed: see above"
+    exit 1
+  fi
+  echo -e "${GREEN}Removed: ${TENANT_IDS[*]}. Press Remove beside each in the hub's table (/admin).${RESET}"
+}
+
 # When no site is left, take the services every site shares out: the build watcher and
 # the Go unit template, moved aside like a site's files.
 remove_shared_services() {
@@ -546,6 +631,9 @@ validate_target() {
   if [[ "$UNINSTALL_TARGET" == "all" ]]; then
     return 0
   fi
+  if [[ "$UNINSTALL_TARGET" == "tenant" ]]; then
+    SITE_ID="default"
+  fi
 
   local sites site
   read -ra sites <<<"$(read_installed_sites)"
@@ -568,6 +656,9 @@ perform_uninstall() {
   "site")
     remove_site "$SITE_ID"
     remove_shared_services
+    ;;
+  "tenant")
+    remove_tenants
     ;;
   "all")
     remove_all

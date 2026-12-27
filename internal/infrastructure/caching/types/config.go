@@ -217,7 +217,12 @@ type BrandConfig struct {
 	KnownResources     *KnownResourcesConfig `json:"KNOWN_RESOURCES,omitempty"`
 	HasAAI             bool                  `json:"HAS_AAI"`
 	// HasLLM says designs and copy can be written: a Claude or an AssemblyAI key is set.
-	HasLLM              bool                 `json:"HAS_LLM"`
+	HasLLM bool `json:"HAS_LLM"`
+	// SiteOffline says that visitors of a hosted site are told it is unavailable. This and
+	// the two below are worked out for the browser from the site's settings.
+	SiteOffline         bool                 `json:"SITE_OFFLINE,omitempty"`
+	HostedPlan          string               `json:"HOSTED_PLAN,omitempty"`
+	HostedEndsOn        string               `json:"HOSTED_ENDS_ON,omitempty"`
 	HasShopify          bool                 `json:"HAS_SHOPIFY"`
 	HasBunny            bool                 `json:"HAS_BUNNY"`
 	HasYouTube          bool                 `json:"HAS_YOUTUBE"`

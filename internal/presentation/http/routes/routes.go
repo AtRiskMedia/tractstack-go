@@ -144,7 +144,7 @@ func registerTenantRoutes(
 		container.ExtendRebuildService,
 		container.Logger,
 	)
-	domainsHandlers := handlers.NewDomainsHandlers(container.DomainsService, container.Logger)
+	domainsHandlers := handlers.NewDomainsHandlers(container.DomainsService, container.HostedService, container.Logger)
 	extendCustomCSSHandlers := handlers.NewExtendCustomCSSHandlers(
 		container.ExtendCustomCSSService,
 		container.Logger,
@@ -294,6 +294,7 @@ func registerTenantRoutes(
 		configGroup.GET("/brand/full", configHandlers.GetFullBrandConfig)
 		configGroup.GET("/advanced", configHandlers.GetAdvancedConfig)
 		configGroup.PUT("/advanced", authHandlers.AdminOnlyMiddleware(), configHandlers.UpdateAdvancedConfig)
+		configGroup.POST("/buy", authHandlers.AdminOnlyMiddleware(), configHandlers.Buy)
 		configGroup.GET("/export", authHandlers.AdminOnlyMiddleware(), configHandlers.ExportContent)
 		configGroup.GET("/features", configHandlers.GetFeatures)
 		configGroup.PUT("/fonts", authHandlers.AdminOnlyMiddleware(), fontHandlers.Choose)
@@ -535,6 +536,7 @@ func registerTenantRoutes(
 		builds.PUT("/:id/panes/:pane", pressHandlers.KeepPane)
 		builds.PUT("/:id/pages/:page", pressHandlers.KeepPage)
 		builds.POST("/:id/change", noWriteDeadline, pressHandlers.Change)
+		builds.POST("/:id/paths", noWriteDeadline, pressHandlers.Paths)
 		builds.GET("/:id/pictures/:picture", pressHandlers.Picture)
 		builds.POST("/:id/pictures/full", noWriteDeadline, pressHandlers.FullPictures)
 		builds.GET("/:id/suitcase", pressHandlers.Pack)

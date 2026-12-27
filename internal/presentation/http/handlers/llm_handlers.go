@@ -8,6 +8,7 @@ import (
 
 	"github.com/AtRiskMedia/tractstack-go/internal/application/services"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
+	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/AtRiskMedia/tractstack-go/internal/presentation/http/middleware"
 	"github.com/gin-gonic/gin"
 )
@@ -62,6 +63,21 @@ func respondLLMError(c *gin.Context, err error) bool {
 	return true
 }
 
+// writtenBody is a finished reply as the browser gets it. On a hosted site's points the
+// counts are left out: with Claude's own prices they would say what a point costs.
+func writtenBody(result *services.LLMResult) gin.H {
+	body := gin.H{
+		"response":   result.Content,
+		"vendor":     result.Vendor,
+		"model":      result.Model,
+		"elapsed_ms": result.Elapsed.Milliseconds(),
+	}
+	if result.Vendor != tenant.ModuleIncluded {
+		body["usage"] = gin.H{"input": result.InputTokens, "output": result.OutputTokens}
+	}
+	return body
+}
+
 // PostGenerate handles POST /api/v1/llm/generate: one system and one user
 // message to the tenant's text model, answered with the finished reply.
 func (h *LLMHandlers) PostGenerate(c *gin.Context) {
@@ -108,12 +124,6 @@ func (h *LLMHandlers) PostGenerate(c *gin.Context) {
 
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
-		"data": gin.H{
-			"response":   result.Content,
-			"vendor":     result.Vendor,
-			"model":      result.Model,
-			"usage":      gin.H{"input": result.InputTokens, "output": result.OutputTokens},
-			"elapsed_ms": result.Elapsed.Milliseconds(),
-		},
+		"data":    writtenBody(result),
 	})
 }

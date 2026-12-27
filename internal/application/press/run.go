@@ -38,6 +38,8 @@ const (
 func (s *Service) ask(t *tenant.Context, call services.LLMCall, into any) (*services.LLMResult, int64, error) {
 	current := *t
 	current.Config = t.CurrentConfig()
+	// Every step of a draft reads its answer into something.
+	call.Draft = call.Draft || into != nil
 	result, err := s.llm.Complete(&current, call)
 	if err != nil {
 		return nil, 0, err
@@ -98,7 +100,8 @@ func (s *Service) run(t *tenant.Context, b *build) error {
 		}
 		found := b.lists()
 		if err := s.do(t, b, "who", false, []any{read.Site.Address, found}, func() (any, int64, error) {
-			return s.who(t, found, &read)
+			kinds, cost, err := s.extract(t, found, &read, "", nil)
+			return whoResult{Kinds: kinds}, cost, err
 		}); err != nil {
 			// Magic paths are a bonus. The draft stands without them.
 			s.logger.System().Warn("Nobody is known to come", "tenantId", t.TenantID, "build", b.id, "error", err)
@@ -125,8 +128,9 @@ func (s *Service) run(t *tenant.Context, b *build) error {
 	}
 	deck, _ := b.deck()
 	if !b.asked() {
-		if slices.ContainsFunc(deck.Cards, func(card Dealt) bool { return card.Recipe != recipeHome && card.On }) {
-			// The author looks at the cards first. Nothing more is spent until they say so.
+		if b.unchecked() || slices.ContainsFunc(deck.Cards, func(card Dealt) bool { return card.Recipe != recipeHome && card.On }) {
+			// The author looks at the paths and the cards first. Nothing more is spent until
+			// they say so.
 			return nil
 		}
 		if err := s.put(t, b, "build", step{State: done}); err != nil {
@@ -740,33 +744,6 @@ func planWords(plan Plan) string {
 	return strings.Join(words, "\n")
 }
 
-type whoResult struct {
-	Kinds     []Visitor `json:"kinds"`
-	Candidate bool      `json:"candidate"`
-}
-
-// who asks who really comes, and holds the answer to the source.
-func (s *Service) who(t *tenant.Context, lists *Lists, read *readResult) (any, int64, error) {
-	links, _ := json.Marshal(read.Site.Links)
-	all := slices.Clone(listKinds)
-	var listed struct {
-		Visitors []Visitor `json:"visitors"`
-	}
-	_, cost, err := s.ask(t, services.LLMCall{
-		System: whoComesPrompt, Effort: "low", Think: true, MaxTokens: 12_000, Timeout: 2 * time.Minute, Schema: whoComesSchema, SchemaName: "visitors",
-		User: fmt.Sprintf("Today is %s.\n<source>\n%s</source>\nLinks out of the site: %s\n%s", s.today(), sourceText(read.Site.Pages), links, lists.told(slices.DeleteFunc(all, func(kind string) bool { return len(*lists.of(kind)) == 0 }))),
-	}, &listed)
-	if err != nil {
-		return nil, cost, err
-	}
-	known := map[string]bool{}
-	for _, link := range siteLinks(read) {
-		known[link.Href] = true
-	}
-	kinds := whoComes(listed.Visitors, read.Site.Pages, lists, func(href string) bool { return known[href] || written(href, read.Site.Pages) })
-	return whoResult{Kinds: kinds, Candidate: len(kinds) >= 2}, cost, nil
-}
-
 func siteLinks(read *readResult) []Link {
 	links := []Link{}
 	for _, link := range read.Site.Links {
@@ -775,27 +752,10 @@ func siteLinks(read *readResult) []Link {
 	return links
 }
 
-// kinds is who comes, and whether they are to have paths: by the author's word where it
-// was given, else by the rule.
-func (b *build) kinds() (kinds []Visitor, candidate, byAuthor bool) {
-	if card := b.card(); card.Visitors != nil {
-		speaks := 0
-		for _, kind := range *card.Visitors {
-			if kind.Line != "" || kind.answered() {
-				speaks++
-			}
-		}
-		return *card.Visitors, speaks >= 2 && speaks == len(*card.Visitors), true
-	}
-	var who whoResult
-	b.result("who", &who)
-	return who.Kinds, who.Candidate, false
-}
-
 // paths writes the question and its sections, or takes them away when who comes no longer
 // calls for them.
 func (s *Service) paths(t *tenant.Context, b *build, study Study, deck Deck, lists *Lists, read *readResult) error {
-	kinds, candidate, _ := b.kinds()
+	kinds, candidate := b.kinds()
 	var plan Plan
 	if !b.result("plan", &plan) {
 		return nil
@@ -808,10 +768,12 @@ func (s *Service) paths(t *tenant.Context, b *build, study Study, deck Deck, lis
 		return s.put(t, b, "paths", step{Fingerprint: "none", State: done, Result: json.RawMessage(`null`)})
 	}
 	return s.do(t, b, "paths", true, []any{kinds, plan.Look, plan.Pages[0], b.site.Asks, deck.menu()}, func() (any, int64, error) {
+		read = b.withAdded(read)
 		who, _ := json.Marshal(kinds)
 		home, _ := json.Marshal(plan.Pages[0])
 		look, _ := json.Marshal(plan.Look)
-		blocks := deck.blocks(lists)
+		// The people are one list, whole, on their own page. No path shows some of them.
+		blocks := slices.DeleteFunc(deck.blocks(lists), func(kind string) bool { return kind == kindPeople })
 		call := services.LLMCall{
 			System: pathsPrompt(s.today(), b.site.Asks), Plan: true, Effort: "low", Think: true, MaxTokens: 20_000, Timeout: 3 * time.Minute, Schema: pathsSchema(blocks), SchemaName: "paths",
 			User: fmt.Sprintf("Who they are: %s: %s\nHow they sound: %s\nWhere a link may go: %s\n<visitors>%s</visitors>\n<source>\n%s</source>\n<home>%s</home>\n<look>%s</look>\nPictures: %s\n%s",
@@ -825,7 +787,9 @@ func (s *Service) paths(t *tenant.Context, b *build, study Study, deck Deck, lis
 			if err != nil {
 				return nil, total, err
 			}
-			problem := b.rules(study, deck, lists, read).paths(&written, kinds, plan.Look, read)
+			rules := b.rules(study, deck, lists, read)
+			rules.blocks = blocks
+			problem := rules.paths(&written, kinds, plan.Look, read)
 			if problem == "" {
 				return written, total, nil
 			}
@@ -843,10 +807,8 @@ func citedPages(kinds []Visitor, read *readResult) string {
 	cited := map[string]bool{}
 	for _, kind := range kinds {
 		cited[kind.Href] = true
-		for _, need := range kind.Needs {
-			for _, said := range need.Found {
-				cited[said.From] = true
-			}
+		for _, said := range kind.words() {
+			cited[said.From] = true
 		}
 	}
 	var pages strings.Builder
@@ -856,11 +818,6 @@ func citedPages(kinds []Visitor, read *readResult) string {
 		}
 	}
 	return pages.String()
-}
-
-// authorsLine is a fact in the author's own words. It needs no proof in the source.
-func authorsLine(visitor, line string) Fact {
-	return Fact{ID: "a-" + visitor, Fact: line, Quote: line, Kind: "fact", From: "author"}
 }
 
 func linkList(destinations []Link, deck Deck) string {
@@ -908,32 +865,35 @@ func (rules planRules) paths(written *Paths, kinds []Visitor, look Look, read *r
 			}
 			return r
 		}, path.Answer)), " ")
+		if !answerPattern.MatchString(path.Answer) || len(path.Answer) > 60 {
+			// Its name is what the visitor would say too.
+			path.Answer = kind.Name
+		}
 		if !answerPattern.MatchString(path.Answer) || len(path.Answer) > 60 || seen[strings.ToLower(path.Answer)] {
 			return fmt.Sprintf("the answer %q may hold only letters, digits and single spaces, start with a letter, and be unlike the others.", path.Answer)
 		}
 		seen[strings.ToLower(path.Answer)] = true
-		if kind.Line != "" {
-			// What the author would tell them is what the section stands on.
-			rules.facts["a-"+kind.Key] = true
-			path.Pane.Facts = append(path.Pane.Facts, "a-"+kind.Key)
-		}
 		if rules.hrefs[kind.Href] = kind.Href != ""; !rules.hrefs[kind.Href] {
 			delete(rules.hrefs, kind.Href)
 		}
 		path.Pane.ID = "path-" + kind.Key
-		if !slices.Contains(rules.blocks, path.Pane.Kind) || path.Pane.Block == nil || len(path.Pane.Block.Only) == 0 {
-			path.Pane.Kind = "creative"
-		}
+		rules.shown(&path.Pane, kind)
 		rules.planned(&path.Pane, look)
-		// An hour or a price that is nowhere in the source was made up.
-		for _, digits := range number.FindAllString(kind.Line, -1) {
-			numbers[strings.TrimLeft(digits, "0")] = true
+		if path.Pane.Kind == "creative" && len(path.Pane.Actions) == 0 && kind.Href != "" && kind.Action != "" {
+			path.Pane.Actions = []Link{{Label: kind.Action, Href: kind.Href}}
 		}
+		// An hour or a price that is nowhere in the source was made up.
 		path.Pane.Points = slices.DeleteFunc(path.Pane.Points, func(point string) bool {
 			return slices.ContainsFunc(number.FindAllString(point, -1), func(digits string) bool { return !numbers[strings.TrimLeft(digits, "0")] })
 		})
 		if path.Pane.Kind == "creative" && len(path.Pane.Points) == 0 {
-			return "a section said nothing, or gave numbers, dates or hours that the pages do not."
+			// What the path was found in is what the section says.
+			for _, said := range kind.words() {
+				path.Pane.Points = append(path.Pane.Points, said.Words)
+			}
+			if len(path.Pane.Points) == 0 {
+				return "a section said nothing, or gave numbers, dates or hours that the pages do not."
+			}
 		}
 		if strings.TrimSpace(path.Pane.Heading) == "" {
 			return "a section had no heading."
@@ -942,6 +902,28 @@ func (rules planRules) paths(written *Paths, kinds []Visitor, look Look, read *r
 	}
 	written.Paths = ordered
 	return ""
+}
+
+// shown says which items a path's list shows: those named, else those the path was found in.
+// A list of neither is a section to be written.
+func (rules planRules) shown(pane *Pane, kind Visitor) {
+	if slices.Contains(rules.blocks, pane.Kind) && rules.lists != nil {
+		if pane.Block == nil {
+			pane.Block = &ListPane{}
+		}
+		known := func(titles []string) bool {
+			return slices.ContainsFunc(titles, func(title string) bool {
+				return slices.ContainsFunc(*rules.lists.of(pane.Kind), func(item Item) bool { return item.Key == title || plainWords(item.Title) == plainWords(title) })
+			})
+		}
+		if !known(pane.Block.Only) {
+			pane.Block.Only = kind.Items
+		}
+		if known(pane.Block.Only) {
+			return
+		}
+	}
+	pane.Kind = "creative"
 }
 
 // numbersIn are the numbers the source gives, without the zeros before them.

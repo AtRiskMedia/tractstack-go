@@ -33,7 +33,7 @@ var (
 	ErrPane        = errors.New("that section is not part of this draft")
 	ErrTooMuch     = errors.New("that is more than a section can hold")
 	ErrUnfinished  = errors.New("the draft is not finished yet")
-	ErrVisitors    = errors.New("four kinds of visitor at most, each with a name of 80 characters or fewer and one line of 300 or fewer")
+	ErrVisitors    = errors.New("those are not the paths of this draft, or there are four already")
 	ErrPicture     = errors.New("there is no such picture")
 	errNotAChannel = errors.New("no-channel")
 )
@@ -183,6 +183,9 @@ func (s *Service) Begin(t *tenant.Context, owner Owner, source Source, blocks []
 	}
 	if _, ok := tenant.TextVendor(t.CurrentConfig()); !ok {
 		return "", &services.LLMError{Kind: services.LLMOff}
+	}
+	if err := s.enoughPoints(t, owner); err != nil {
+		return "", err
 	}
 	site, err := s.onSite(t, owner, blocks)
 	if err != nil {
@@ -399,10 +402,11 @@ func errorCode(err error) string {
 	return readCode(err)
 }
 
-// lasting reports whether a failure would be the same if it were tried again.
+// lasting reports whether a failure would be the same if it were tried again. One of no
+// vendor is a reply our own rules sent back, twice already.
 func lasting(err error) bool {
 	llmErr, ok := services.AsLLMError(err)
-	return !ok || llmErr.Kind == services.LLMKey || llmErr.Kind == services.LLMCredit || llmErr.Kind == services.LLMOff
+	return !ok || llmErr.Vendor == "" || llmErr.Kind == services.LLMKey || llmErr.Kind == services.LLMCredit || llmErr.Kind == services.LLMOff
 }
 
 // do runs a step, or gives what it gave before. The same inputs are never asked twice.

@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/caching/types"
+	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 )
 
 // connectedConfig returns a config with every module connected and every switch off.
@@ -28,6 +29,7 @@ func connectedConfig() *Config {
 		ClaudeAPIKey:            "claude",
 		OpenAIAPIKey:            "openai",
 		GeminiAPIKey:            "gemini",
+		HostedPlan:              "free",
 		YouTubePrivacyAccepted:  true,
 		YouTubeRefreshToken:     "youtube-refresh",
 		YouTubeChannelID:        "UC1",
@@ -36,6 +38,9 @@ func connectedConfig() *Config {
 }
 
 func TestModuleConnected(t *testing.T) {
+	secret := config.ProvisioningSecret
+	config.ProvisioningSecret = "secret"
+	t.Cleanup(func() { config.ProvisioningSecret = secret })
 	for _, module := range Modules {
 		if !ModuleConnected(connectedConfig(), module) {
 			t.Errorf("%s: want connected with every key set", module)
@@ -79,6 +84,7 @@ func TestModuleConnected(t *testing.T) {
 		{"claude key of spaces", ModuleClaude, func(c *Config) { c.ClaudeAPIKey = "  " }},
 		{"openai key", ModuleOpenAI, func(c *Config) { c.OpenAIAPIKey = " " }},
 		{"gemini key", ModuleGemini, func(c *Config) { c.GeminiAPIKey = "" }},
+		{"hosted plan", ModuleIncluded, func(c *Config) { c.HostedPlan = "" }},
 		{"youtube privacy acceptance", ModuleYouTube, func(c *Config) { c.YouTubePrivacyAccepted = false }},
 		{"youtube refresh token", ModuleYouTube, func(c *Config) { c.YouTubeRefreshToken = "" }},
 		{"youtube channel", ModuleYouTube, func(c *Config) { c.YouTubeChannelID = "" }},
@@ -108,6 +114,13 @@ func TestModuleConnected(t *testing.T) {
 			}
 		}
 	}
+
+	// A plan on an install with no provisioning secret is a copy of a hosted site.
+	config.ProvisioningSecret = ""
+	if ModuleConnected(connectedConfig(), ModuleIncluded) {
+		t.Error("included must not be connected without a provisioning secret")
+	}
+	config.ProvisioningSecret = "secret"
 
 	// Calendar does not depend on the access token or its expiry.
 	cfg := connectedConfig()

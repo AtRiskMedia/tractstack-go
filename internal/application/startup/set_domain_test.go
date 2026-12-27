@@ -342,3 +342,33 @@ func TestSetTenantDomain(t *testing.T) {
 		t.Error("a single-tenant install: accepted")
 	}
 }
+
+// RemoveTenant takes out the one tenant it is told, and nobody else's entry changes.
+func TestRemoveTenant(t *testing.T) {
+	backend := tenantSite(t, map[string][]string{"default": {"install.com"}, "t1": {"t1.install.com", "install.com"}, "t2": {"t2.install.com", "install.com"}}, nil)
+	path := filepath.Join(backend, "config/t8k/tenants.json")
+	before, _ := os.ReadFile(path)
+	want := "tenant t1: removed, with domains [t1.install.com install.com]\n"
+	if out, err := captured(t, func() error { return RemoveTenant("t1", true) }); err != nil || out != want {
+		t.Fatalf("the dry run: %v\n%s", err, out)
+	}
+	for _, id := range []string{"default", "nobody", "", "../t2"} {
+		if _, err := captured(t, func() error { return RemoveTenant(id, false) }); err == nil {
+			t.Errorf("%q: accepted", id)
+		}
+	}
+	if after, _ := os.ReadFile(path); string(after) != string(before) {
+		t.Error("the registry was changed")
+	}
+	if out, err := captured(t, func() error { return RemoveTenant("t1", false) }); err != nil || out != want {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	domains := registryDomains(t)
+	if _, there := domains["t1"]; there || len(domains) != 2 || !slices.Equal(domains["t2"], []string{"t2.install.com", "install.com"}) {
+		t.Errorf("after: %v", domains)
+	}
+	config.EnableMultiTenant = false
+	if _, err := captured(t, func() error { return RemoveTenant("t2", false) }); err == nil {
+		t.Error("a single-tenant install: accepted")
+	}
+}

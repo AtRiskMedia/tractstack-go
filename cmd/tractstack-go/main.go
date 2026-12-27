@@ -13,9 +13,16 @@ func main() {
 	rebuildFTS := flag.Bool("rebuild-fts", false, "rebuild the search tables of every active tenant from the saved content, then exit")
 	setDomain := flag.String("set-domain", "", "<old>=<new>: move the site's registered domains and SITE_URL from one domain to another, then exit; only while the server is stopped (t8k-domains.sh runs it)")
 	setTenantDomain := flag.String("set-tenant-domain", "", "<tenant>=<domain>: register one tenant of a multi-tenant install under a domain, then exit; only while the server is stopped (t8k-domains.sh runs it)")
-	dryRun := flag.Bool("dry-run", false, "with --set-domain or --set-tenant-domain: print what would change, and change nothing")
+	removeTenant := flag.String("remove-tenant", "", "<tenant>: take one tenant of a multi-tenant install out of the registry, then exit; only while the server is stopped (t8k-uninstall.sh runs it)")
+	dryRun := flag.Bool("dry-run", false, "with --set-domain, --set-tenant-domain or --remove-tenant: print what would change, and change nothing")
 	flag.Parse()
 
+	if *removeTenant != "" {
+		if err := startup.RemoveTenant(*removeTenant, *dryRun); err != nil {
+			log.Fatalf("The tenant was not removed:\n%v", err)
+		}
+		return
+	}
 	if *setTenantDomain != "" {
 		tenantID, domain, ok := strings.Cut(*setTenantDomain, "=")
 		if !ok {

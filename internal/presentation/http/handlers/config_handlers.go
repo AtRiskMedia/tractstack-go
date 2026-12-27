@@ -33,8 +33,12 @@ type AdvancedConfigStatusResponse struct {
 	GeminiAPIKeySet  bool `json:"geminiAPIKeySet"`
 	// Spend is what each text service has cost this month.
 	Spend []services.LLMSpend `json:"spend"`
-	// TextVendor is the service that writes designs and copy: "claude", "aai", "openai",
-	// "gemini" or "".
+	// Points is how a hosted site stands, when it writes with points and tractstack-saas
+	// answers. HostedPlan is there on every hosted site.
+	Points     *services.HostedState `json:"points,omitempty"`
+	HostedPlan string                `json:"hostedPlan,omitempty"`
+	// TextVendor is the service that writes designs and copy: "included", "claude", "aai",
+	// "openai", "gemini" or "".
 	TextVendor                 string               `json:"textVendor"`
 	TursoEnabled               bool                 `json:"tursoEnabled"`
 	ShopifyStorefrontTokenSet  bool                 `json:"shopifyStorefrontTokenSet"`
@@ -80,7 +84,9 @@ type ConfigHandlers struct {
 	bunnyService  *services.BunnyService
 	llmService    *services.LLMService
 	// keys asks Resend and AssemblyAI whether they accept a key, before it is stored.
-	keys   *services.VendorKeyChecker
+	keys *services.VendorKeyChecker
+	// hosted asks how a hosted site stands, and keeps what changed.
+	hosted *services.HostedService
 	logger *logging.ChanneledLogger
 }
 
@@ -96,6 +102,7 @@ func NewConfigHandlers(
 		bunnyService:  bunnyService,
 		llmService:    llmService,
 		keys:          services.NewVendorKeyChecker(),
+		hosted:        services.NewHostedService(llmService, configService, nil, logger),
 		logger:        logger,
 	}
 }
@@ -141,6 +148,7 @@ type PublicBrandConfig struct {
 	Scheduling          PublicSchedulingConfig     `json:"SCHEDULING"`
 	HasAAI              bool                       `json:"HAS_AAI"`
 	HasLLM              bool                       `json:"HAS_LLM"`
+	SiteOffline         bool                       `json:"SITE_OFFLINE,omitempty"`
 	HasBunny            bool                       `json:"HAS_BUNNY"`
 	HasResend           bool                       `json:"HAS_RESEND"`
 	HasYouTubeChannel   bool                       `json:"HAS_YOUTUBE_CHANNEL"`
@@ -163,6 +171,10 @@ func fullBrandConfig(tenantCtx *tenant.Context) types.BrandConfig {
 	brandConfig := *tenantCtx.Config.BrandConfig
 	brandConfig.HasAAI = tenant.ModuleConnected(tenantCtx.Config, tenant.ModuleAAI)
 	_, brandConfig.HasLLM = tenant.TextVendor(tenantCtx.Config)
+	brandConfig.HostedPlan, brandConfig.HostedEndsOn, brandConfig.SiteOffline = "", "", false
+	if tenant.ModuleConnected(tenantCtx.Config, tenant.ModuleIncluded) {
+		brandConfig.HostedPlan, brandConfig.HostedEndsOn, brandConfig.SiteOffline = tenantCtx.Config.HostedPlan, tenantCtx.Config.HostedEndsOn, tenantCtx.Config.HostedOffline
+	}
 	brandConfig.HasShopify = tenant.ModuleConnected(tenantCtx.Config, tenant.ModuleShopify)
 	brandConfig.HasBunny = tenant.ModuleConnected(tenantCtx.Config, tenant.ModuleBunny)
 	brandConfig.HasYouTube = tenant.ModuleConnected(tenantCtx.Config, tenant.ModuleYouTube)
@@ -213,6 +225,7 @@ func publicBrandConfig(full types.BrandConfig) PublicBrandConfig {
 		},
 		HasAAI:              full.HasAAI,
 		HasLLM:              full.HasLLM,
+		SiteOffline:         full.SiteOffline,
 		HasBunny:            full.HasBunny,
 		HasResend:           full.HasResend,
 		HasYouTubeChannel:   full.HasYouTubeChannel,
@@ -425,6 +438,14 @@ func (h *ConfigHandlers) GetAdvancedConfig(c *gin.Context) {
 	} else {
 		status.Spend = spend
 	}
+	if tenant.ModuleConnected(tenantCtx.Config, tenant.ModuleIncluded) {
+		status.HostedPlan = tenantCtx.Config.HostedPlan
+		if points, err := h.hosted.Ask(tenantCtx); err != nil {
+			h.logger.System().Warn("The points of a site could not be asked for", "error", err, "tenantId", tenantCtx.TenantID)
+		} else {
+			status.Points, status.HostedPlan = points, points.Plan
+		}
+	}
 	status.HasGoogleSync = tenant.ModuleConnected(tenantCtx.Config, tenant.ModuleCalendar)
 	status.HasResend = tenant.ModuleConnected(tenantCtx.Config, tenant.ModuleResend)
 	status.HasYouTube = tenant.ModuleConnected(tenantCtx.Config, tenant.ModuleYouTube)
@@ -446,6 +467,38 @@ var (
 	shopifyStoreDomainPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*\.myshopify\.com$`)
 	shopifyAdminSlugPattern   = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
 )
+
+// Buy handles POST /api/v1/config/buy: the main admin of a hosted site is given the address
+// to pay at, for Starter, for points, or for the card and the invoices.
+func (h *ConfigHandlers) Buy(c *gin.Context) {
+	tenantCtx, exists := middleware.GetTenantContext(c)
+	if !exists {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
+		return
+	}
+	if p := getPrincipal(c); p == nil || !p.IsMain {
+		c.JSON(http.StatusForbidden, gin.H{"error": "Ask your main admin."})
+		return
+	}
+	var request struct {
+		What string `json:"what"`
+	}
+	if err := c.ShouldBindJSON(&request); err != nil || !slices.Contains([]string{"starter", "points", "card"}, request.What) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request body"})
+		return
+	}
+	if !tenant.ModuleConnected(tenantCtx.Config, tenant.ModuleIncluded) {
+		c.JSON(http.StatusNotFound, gin.H{"error": "This site has no plan with us."})
+		return
+	}
+	url, err := h.llmService.Buy(tenantCtx, request.What)
+	if err != nil {
+		h.logger.System().Error("No address to pay at", "error", err, "tenantId", tenantCtx.TenantID, "what", request.What)
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "We can't open the payment page just now. Try again in a few minutes."})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"url": url})
+}
 
 // UpdateAdvancedConfig handles PUT /api/v1/config/advanced
 func (h *ConfigHandlers) UpdateAdvancedConfig(c *gin.Context) {

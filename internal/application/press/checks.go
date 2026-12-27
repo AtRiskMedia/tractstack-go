@@ -353,26 +353,35 @@ func half(written string) (plan Plan, ok bool) {
 
 const maxVisitorKinds = 4
 
-// answered says the source answers something this visitor came with.
-func (kind Visitor) answered() bool {
-	return slices.ContainsFunc(kind.Needs, func(need Need) bool { return len(need.Found) > 0 || len(need.Items) > 0 })
-}
+// leastWords is how much content a path must have to be one. Less is a mention.
+const leastWords = 15
 
-// whoComes holds the kinds of visitor to the source: the words that answer them must stand
-// in it, and one with no answer at all is left out. Two kinds make a site a candidate for
-// magic paths.
-func whoComes(listed []Visitor, pages []sitereader.Page, lists *Lists, leads func(href string) bool) []Visitor {
+// whoComes holds the paths to the source. A path is what is written in it, word for word,
+// and belongs to one path only: what was not found, or is another's already, does not count,
+// and a path left with too little is none.
+func whoComes(listed []Visitor, pages []sitereader.Page, lists *Lists, have []Visitor, leads func(href string) bool) []Visitor {
 	texts := make([]string, len(pages))
 	for i, page := range pages {
 		texts[i] = plainWords(page.Text)
 	}
-	titles := map[string]string{}
+	// People are no answer: they are one list, and it is shown whole.
+	titles := map[string]Item{}
 	for _, kind := range listKinds {
+		if kind == kindPeople {
+			continue
+		}
 		for _, item := range *lists.of(kind) {
-			titles[plainWords(item.Title)] = item.Title
+			titles[plainWords(item.Title)] = item
 		}
 	}
-	kinds, seen := []Visitor{}, map[string]bool{}
+	seen, used := map[string]bool{}, []string{}
+	for _, kind := range have {
+		seen[strings.ToLower(kind.Name)] = true
+		for _, said := range kind.words() {
+			used = append(used, strings.Trim(plainWords(said.Words), " ."))
+		}
+	}
+	kinds := []Visitor{}
 	for _, kind := range listed {
 		kind.Name = strings.Join(strings.Fields(strings.Map(func(r rune) rune {
 			switch r {
@@ -383,38 +392,34 @@ func whoComes(listed []Visitor, pages []sitereader.Page, lists *Lists, leads fun
 			}
 			return r
 		}, kind.Name)), " ")
-		if kind.Name == "" || len(kind.Name) > 80 || seen[strings.ToLower(kind.Name)] || len(kinds) >= maxVisitorKinds {
+		if kind.Name == "" || len(kind.Name) > 80 || seen[strings.ToLower(kind.Name)] || len(have)+len(kinds) >= maxVisitorKinds {
 			continue
 		}
-		needs := []Need{}
-		for _, need := range kind.Needs[:min(len(kind.Needs), 5)] {
-			kept := Need{Need: clipped(need.Need, 200), Found: []Said{}, Items: []string{}}
-			for _, said := range need.Found[:min(len(need.Found), 4)] {
-				words := strings.Trim(plainWords(said.Words), " .")
-				if len(words) < 3 {
-					continue
-				}
-				if at := slices.IndexFunc(texts, func(page string) bool { return strings.Contains(page, words) }); at >= 0 {
-					kept.Found = append(kept.Found, Said{Words: squash(plainText(said.Words)), From: pages[at].Address})
-				}
+		found, items, words, own := []Said{}, []string{}, 0, []string{}
+		for _, said := range kind.Found[:min(len(kind.Found), 8)] {
+			plain := strings.Trim(plainWords(said.Words), " .")
+			if len(plain) < 3 || slices.ContainsFunc(append(slices.Clone(used), own...), func(other string) bool { return strings.Contains(other, plain) || strings.Contains(plain, other) }) {
+				continue
 			}
-			for _, title := range need.Items {
-				if known := titles[plainWords(title)]; known != "" && !slices.Contains(kept.Items, known) {
-					kept.Items = append(kept.Items, known)
-				}
+			if at := slices.IndexFunc(texts, func(page string) bool { return strings.Contains(page, plain) }); at >= 0 {
+				found = append(found, Said{Words: squash(plainText(said.Words)), From: pages[at].Address})
+				own, words = append(own, plain), words+len(strings.Fields(plain))
 			}
-			needs = append(needs, kept)
 		}
-		kind.Needs, kind.Line = needs, ""
-		if !kind.answered() {
+		for _, title := range kind.Items {
+			if known, ok := titles[plainWords(title)]; ok && !slices.Contains(items, known.Title) {
+				items, words = append(items, known.Title), words+len(strings.Fields(known.Title))+len(strings.Fields(known.Text))
+			}
+		}
+		if words < leastWords {
 			continue
 		}
 		if !leads(kind.Href) {
 			kind.Href = ""
 		}
+		used = append(used, own...)
 		seen[strings.ToLower(kind.Name)] = true
-		kind.Key, kind.By = fmt.Sprintf("v%d", len(kinds)+1), "loop"
-		kinds = append(kinds, kind)
+		kinds = append(kinds, Visitor{Key: fmt.Sprintf("v%d", len(have)+len(kinds)+1), Name: kind.Name, Came: clipped(kind.Came, 300), What: clipped(kind.What, 300), Found: found, Items: items, Action: clipped(kind.Action, 80), Href: kind.Href, By: "loop"})
 	}
 	return kinds
 }

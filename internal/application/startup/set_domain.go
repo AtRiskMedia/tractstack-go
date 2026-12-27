@@ -340,3 +340,36 @@ func SetTenantDomain(tenantID, domain string, dryRun bool) error {
 	}
 	return nil
 }
+
+// RemoveTenant takes one tenant of a multi-tenant install out of the registry, so that the
+// server neither answers for it nor counts its place. Its folders are left where they are:
+// t8k-uninstall.sh, which runs this, moves them away. Like SetDomain it must run while the
+// Go server is stopped, prints one line for the change, and changes nothing with dryRun.
+func RemoveTenant(tenantID string, dryRun bool) error {
+	if err := config.Err(); err != nil {
+		return fmt.Errorf("invalid configuration (.env or environment):\n%w", err)
+	}
+	if !config.EnableMultiTenant {
+		return fmt.Errorf("this is not a multi-tenant install: its one site is removed with t8k-uninstall.sh")
+	}
+	if tenantID == "default" {
+		return fmt.Errorf("the default tenant is the install itself")
+	}
+	registry, err := tenant.LoadTenantRegistry()
+	if err != nil {
+		return err
+	}
+	info, ok := registry.Tenants[tenantID]
+	if !ok {
+		return fmt.Errorf("no tenant %q", tenantID)
+	}
+	fmt.Printf("tenant %s: removed, with domains %v\n", tenantID, info.Domains)
+	if dryRun {
+		return nil
+	}
+	_, err = tenant.UpdateRegistry(func(r *tenant.Registry) error {
+		delete(r.Tenants, tenantID)
+		return nil
+	})
+	return err
+}

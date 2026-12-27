@@ -22,14 +22,17 @@ const (
 	sandboxWhoChanges = 2
 )
 
-// LimitError is a sandbox limit that was reached. Which is day, visitor, address, changes
-// or who; the browser has the words. Resets is when a daily one starts again.
+// LimitError is a limit that was reached: one of the sandbox (day, visitor, address,
+// changes or who), or points on a hosted site. The browser has the words. Resets is when
+// it starts again, and zero when it does not.
 type LimitError struct {
 	Which  string
 	Resets time.Time
+	// Left is how many points a hosted site has.
+	Left int
 }
 
-func (e *LimitError) Error() string { return "sandbox limit: " + e.Which }
+func (e *LimitError) Error() string { return "limit: " + e.Which }
 
 // day is the first moment of today on the site, and of tomorrow.
 func (s *Service) day(t *tenant.Context) (from, to time.Time) {
@@ -57,11 +60,11 @@ func (s *Service) mayBegin(t *tenant.Context, owner Owner) error {
 	case err != nil:
 		return err
 	case visitor >= sandboxByVisitor:
-		return &LimitError{"visitor", to}
+		return &LimitError{Which: "visitor", Resets: to}
 	case address >= sandboxByAddress:
-		return &LimitError{"address", to}
+		return &LimitError{Which: "address", Resets: to}
 	case all >= sandboxBuilds:
-		return &LimitError{"day", to}
+		return &LimitError{Which: "day", Resets: to}
 	}
 	return nil
 }
@@ -195,7 +198,7 @@ func (s *Service) tell(t *tenant.Context, b *build, outcome string) {
 		s.Count(t, "ready")
 	case dealt:
 		s.Count(t, "dealt")
-		if _, candidate, byAuthor := b.kinds(); candidate && !byAuthor {
+		if len(b.check().Offered) >= 2 {
 			s.Count(t, "candidate")
 		}
 	case failed:
