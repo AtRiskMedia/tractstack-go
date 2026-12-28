@@ -40,7 +40,7 @@ type hostedSite struct {
 func newHostedSite(t *testing.T, token string, status int, body string) *hostedSite {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
-	path, secret, base := config.BackendPath, config.ProvisioningSecret, suitcaseAgentBase
+	path, secret := config.BackendPath, config.ProvisioningSecret
 	config.BackendPath, config.ProvisioningSecret = t.TempDir(), handlerTestSecret
 	db, err := sql.Open("sqlite3", database.SQLiteDSN(filepath.Join(t.TempDir(), "site.db")))
 	if err != nil {
@@ -57,11 +57,12 @@ func newHostedSite(t *testing.T, token string, status int, body string) *hostedS
 		w.WriteHeader(status)
 		_, _ = w.Write([]byte(body))
 	}))
-	suitcaseAgentBase = agent.URL
+	// The site's own setting is where its host answers it.
+	site.cfg.SaaSEndpoint = agent.URL + "/api/local"
 	t.Cleanup(func() {
 		agent.Close()
 		_ = db.Close()
-		config.BackendPath, config.ProvisioningSecret, suitcaseAgentBase = path, secret, base
+		config.BackendPath, config.ProvisioningSecret = path, secret
 	})
 	logger := testsupport.QuietLogger(t)
 	handlers := NewMultiTenantHandlers(nil, press.NewService(nil, nil, nil, logger), logger)
@@ -138,7 +139,7 @@ func TestAHungAgent(t *testing.T) {
 	release := make(chan struct{})
 	hung := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { <-release }))
 	client := suitcaseClient
-	suitcaseAgentBase, suitcaseClient = hung.URL, &http.Client{Timeout: 50 * time.Millisecond}
+	site.cfg.SaaSEndpoint, suitcaseClient = hung.URL+"/api/local", &http.Client{Timeout: 50 * time.Millisecond}
 	defer func() { suitcaseClient = client; close(release); hung.Close() }()
 	if got := site.ask(); got.Code != http.StatusBadGateway {
 		t.Errorf("%d, want 502", got.Code)

@@ -12,7 +12,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"strings"
 	"sync"
 
@@ -67,8 +66,9 @@ type ProvisionRequest struct {
 	TursoAuthToken    string
 	AAIAPIKey         string
 	ClaudeAPIKey      string
-	// HostedPlan is the plan tractstack-saas gives the site, one of tenant.HostedPlans.
-	HostedPlan string
+	// SaaSEndpoint is where the site's host answers it: the one thing that makes a site
+	// a hosted one. Only a caller with the provisioning secret may give it.
+	SaaSEndpoint string
 	// SetupCode is the one-time code the installer printed, presented by the browser
 	// first-run form.
 	SetupCode string
@@ -364,7 +364,7 @@ func (s *MultiTenantService) ProvisionTenant(req ProvisionRequest) error {
 		AdminPasswordHash: finalPasswordHash,
 		AAIAPIKey:         req.AAIAPIKey,
 		ClaudeAPIKey:      strings.TrimSpace(req.ClaudeAPIKey),
-		HostedPlan:        req.HostedPlan,
+		SaaSEndpoint:      strings.TrimSpace(req.SaaSEndpoint),
 	}
 
 	if err := s.saveTenantConfig(newConfig); err != nil {
@@ -439,9 +439,10 @@ func (s *MultiTenantService) validateProvisionRequest(req ProvisionRequest) erro
 		return refuse(SetupInvalid, "The domain must be a lowercase hostname, with no scheme, port, path or wildcard")
 	}
 
-	// Only tractstack-saas gives a plan. Without a secret the caller is a browser.
-	if req.HostedPlan != "" && (pkgconfig.ProvisioningSecret == "" || !slices.Contains(tenant.HostedPlans, req.HostedPlan)) {
-		return refuse(SetupInvalid, "This plan is not known here")
+	// Only a host gives its address, and the site's secret is sent there. Without a
+	// secret on this install the caller is a browser.
+	if endpoint := strings.TrimSpace(req.SaaSEndpoint); endpoint != "" && (pkgconfig.ProvisioningSecret == "" || !ValidSaaSEndpoint(endpoint)) {
+		return refuse(SetupInvalid, "This host is not known here")
 	}
 
 	registry := s.tenantManager.GetDetector().GetRegistry()

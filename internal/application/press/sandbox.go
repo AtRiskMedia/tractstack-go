@@ -28,8 +28,9 @@ const (
 type LimitError struct {
 	Which  string
 	Resets time.Time
-	// Left is how many points a hosted site has.
+	// Left is how many points a hosted site has, and Need how many a draft needs to begin.
 	Left int
+	Need int
 }
 
 func (e *LimitError) Error() string { return "limit: " + e.Which }

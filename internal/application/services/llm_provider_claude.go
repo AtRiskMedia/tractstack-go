@@ -20,12 +20,12 @@ const claudeDefaultModel = "claude-sonnet-5-5"
 const claudePlanningModel = "claude-opus-5-5"
 
 // claudeProvider answers through the Claude API with the tenant's own key, or, when it is
-// the one included with a hosted site, through the tractstack-saas beside it.
+// the one included with a hosted site, through the site's host.
 type claudeProvider struct {
 	// baseURL is empty for the Claude API itself; tests point it at a server.
 	baseURL string
-	// included says tractstack-saas makes the calls: no key is sent, and the site proves
-	// itself with the provisioning secret.
+	// included says the site's host makes the calls: no key is sent, the site proves
+	// itself with the provisioning secret, and the address is the site's own (call.host).
 	included bool
 }
 
@@ -49,11 +49,12 @@ func (p *claudeProvider) client(apiKey string, call LLMCall) anthropic.Client {
 		if call.Draft {
 			opts = append(opts, option.WithHeader("X-Draft", "1"))
 		}
+		opts = append(opts, option.WithBaseURL(call.host+"/ai"))
 	} else {
 		opts = append(opts, option.WithAPIKey(apiKey))
-	}
-	if p.baseURL != "" {
-		opts = append(opts, option.WithBaseURL(p.baseURL))
+		if p.baseURL != "" {
+			opts = append(opts, option.WithBaseURL(p.baseURL))
+		}
 	}
 	return anthropic.NewClient(opts...)
 }
@@ -165,7 +166,7 @@ func (p *claudeProvider) classify(ctx context.Context, err error) *LLMError {
 		return p.fail(LLMFailed, apiErr.Error())
 	}
 	if p.included {
-		// tractstack-saas is not there. It will be again.
+		// The host is not there. It will be again.
 		return p.fail(LLMBusy, err.Error())
 	}
 	return p.fail(LLMFailed, err.Error())
@@ -175,7 +176,7 @@ func (p *claudeProvider) classify(ctx context.Context, err error) *LLMError {
 // to retire.
 func (p *claudeProvider) modelIDs(ctx context.Context, apiKey string) (map[string]time.Time, error) {
 	if p.included {
-		// tractstack-saas takes these two and no other.
+		// A host takes these two and no other.
 		return map[string]time.Time{claudeDefaultModel: {}, claudePlanningModel: {}}, nil
 	}
 	client := p.client(apiKey, LLMCall{})

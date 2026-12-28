@@ -29,10 +29,8 @@ type Config struct {
 	OpenAIAPIKey            string             `json:"OPENAI_API_KEY,omitempty"`
 	GeminiAPIKey            string             `json:"GEMINI_API_KEY,omitempty"`
 	TextService             string             `json:"TEXT_SERVICE,omitempty"`
-	HostedPlan              string             `json:"HOSTED_PLAN,omitempty"`    // the plan of a site tractstack-saas set up; empty on any other
-	HostedEndsOn            string             `json:"HOSTED_ENDS_ON,omitempty"` // when its free days end, RFC 3339
-	HostedOffline           bool               `json:"HOSTED_OFFLINE,omitempty"` // visitors are told that it is unavailable
-	StagingMode             bool               `json:"STAGING_MODE,omitempty"`   // search engines are asked not to list the site
+	SaaSEndpoint            string             `json:"TRACTSTACK_SAAS_ENDPOINT,omitempty"` // where the site's host answers it; only a site a host set up has it
+	StagingMode             bool               `json:"STAGING_MODE,omitempty"`             // search engines are asked not to list the site
 	YouTubeAPIKey           string             `json:"YOUTUBE_API_KEY"`
 	AAIWebhookSecret        string             `json:"AAI_WEBHOOK_SECRET"`
 	JWTSecret               string             `json:"JWT_SECRET"`

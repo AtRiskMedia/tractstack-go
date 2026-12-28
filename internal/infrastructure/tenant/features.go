@@ -24,16 +24,13 @@ const (
 	ModuleYouTube  Module = "youtube"
 	ModuleOpenAI   Module = "openai"
 	ModuleGemini   Module = "gemini"
-	// ModuleIncluded is the writing that comes with a site tractstack-saas set up: its
-	// tractstack-saas makes the calls and counts them as points. No key is on the site.
+	// ModuleIncluded is the writing that comes with a site a host set up: the host makes
+	// the calls and counts them as points. No key is on the site.
 	ModuleIncluded Module = "included"
 )
 
 // Modules lists every module, in the order they are reported.
 var Modules = []Module{ModuleShopify, ModuleCalendar, ModuleResend, ModuleBunny, ModuleAAI, ModuleClaude, ModuleYouTube, ModuleOpenAI, ModuleGemini, ModuleIncluded}
-
-// HostedPlans are the plans tractstack-saas gives a site.
-var HostedPlans = []string{"free", "starter", "pro", "business"}
 
 // Feature is something the owner enables. It works only while every module it needs is
 // connected.
@@ -75,8 +72,9 @@ func ModuleConnected(cfg *Config, m Module) bool {
 	case ModuleClaude:
 		return strings.TrimSpace(cfg.ClaudeAPIKey) != ""
 	case ModuleIncluded:
-		// The secret is what the site proves itself with. A plan without one is a copy.
-		return cfg.HostedPlan != "" && config.ProvisioningSecret != ""
+		// The host's address is the site's own setting, given when the host set it up. The
+		// secret is what the site proves itself with there.
+		return strings.TrimSpace(cfg.SaaSEndpoint) != "" && config.ProvisioningSecret != ""
 	case ModuleOpenAI:
 		return strings.TrimSpace(cfg.OpenAIAPIKey) != ""
 	case ModuleGemini:

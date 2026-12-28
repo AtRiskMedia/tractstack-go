@@ -54,8 +54,9 @@ type LLMCall struct {
 	// Draft says the call is a step or a section of a first draft that has begun. On a
 	// hosted site such a call may go past the week's points, to finish.
 	Draft bool
-	// site is the hosted site's id at tractstack-saas.
+	// site is the hosted site's id at its host, and host where that host answers it.
 	site string
+	host string
 }
 
 // LLMPicture is one picture shown to the model.
@@ -158,9 +159,8 @@ type LLMService struct {
 	openai  *chatProvider
 	gemini  *chatProvider
 	claude  *claudeProvider
-	// included is Claude through the tractstack-saas beside a hosted site.
+	// included is Claude through a hosted site's host, at the address the site has.
 	included *claudeProvider
-	hosted   string
 
 	modelsMu sync.Mutex
 	models   map[string]llmModelList
@@ -173,8 +173,7 @@ func NewLLMService(logger *logging.ChanneledLogger) *LLMService {
 		openai:   newOpenAI(),
 		gemini:   newGemini(),
 		claude:   &claudeProvider{},
-		included: &claudeProvider{baseURL: hostedBase + "/ai", included: true},
-		hosted:   hostedBase,
+		included: &claudeProvider{included: true},
 		models:   make(map[string]llmModelList),
 	}
 }
@@ -240,7 +239,7 @@ func (s *LLMService) Complete(tenantCtx *tenant.Context, call LLMCall) (*LLMResu
 			most = hostedMaxDraftTokens
 		}
 		call.MaxTokens = min(call.MaxTokens, most)
-		call.site = hostedSiteID(tenantCtx.TenantID)
+		call.site, call.host = hostedSiteID(tenantCtx.TenantID), hostOf(tenantCtx.Config)
 	}
 	if call.Timeout <= 0 {
 		call.Timeout = llmDefaultTimeout
@@ -270,7 +269,7 @@ func (s *LLMService) Complete(tenantCtx *tenant.Context, call LLMCall) (*LLMResu
 	if result.Model == "" {
 		result.Model = call.Model
 	}
-	// What a call on points costs is tractstack-saas's to know: nothing of it is kept here.
+	// What a call on points costs is the host's to know: nothing of it is kept here.
 	if vendor != tenant.ModuleIncluded {
 		result.Cost = priceOf(call.Model, result.InputTokens, result.OutputTokens)
 		s.keepSpend(tenantCtx, result)

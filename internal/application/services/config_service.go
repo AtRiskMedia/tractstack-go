@@ -436,9 +436,6 @@ func (c *ConfigService) saveAdvancedConfig(cfg *tenant.Config) error {
 		"OPENAI_API_KEY":                      cfg.OpenAIAPIKey,
 		"GEMINI_API_KEY":                      cfg.GeminiAPIKey,
 		"TEXT_SERVICE":                        cfg.TextService,
-		"HOSTED_PLAN":                         cfg.HostedPlan,
-		"HOSTED_ENDS_ON":                      cfg.HostedEndsOn,
-		"HOSTED_OFFLINE":                      cfg.HostedOffline,
 		"STAGING_MODE":                        cfg.StagingMode,
 		"YOUTUBE_API_KEY":                     cfg.YouTubeAPIKey,
 		"AAI_WEBHOOK_SECRET":                  cfg.AAIWebhookSecret,
@@ -488,6 +485,12 @@ func (c *ConfigService) saveAdvancedConfig(cfg *tenant.Config) error {
 	// HYDRATION_TOKEN is loaded with omitempty, so it is only written while it is set.
 	if cfg.HydrationToken != "" {
 		configData["HYDRATION_TOKEN"] = cfg.HydrationToken
+	}
+	// The host's address is in the file of a site a host set up, and of no other. No
+	// request can set it (it is not in AdvancedConfigUpdateRequest): the site's secret is
+	// sent to it.
+	if cfg.SaaSEndpoint != "" {
+		configData["TRACTSTACK_SAAS_ENDPOINT"] = cfg.SaaSEndpoint
 	}
 
 	data, err := json.MarshalIndent(configData, "", "  ")

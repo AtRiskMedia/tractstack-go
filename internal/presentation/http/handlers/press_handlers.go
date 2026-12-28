@@ -84,7 +84,7 @@ func (h *PressHandlers) fail(c *gin.Context, tenantCtx *tenant.Context, err erro
 			answer["resets"] = limit.Resets
 		}
 		if limit.Which == "points" {
-			answer["left"] = limit.Left
+			answer["left"], answer["need"] = limit.Left, limit.Need
 		}
 		c.JSON(http.StatusTooManyRequests, answer)
 	case respondLLMError(c, err):
@@ -155,12 +155,6 @@ func (h *PressHandlers) Current(c *gin.Context) {
 		done, err = h.press.LastSaved(tenantCtx, owner)
 	}
 	body := gin.H{"id": id, "saved": done, "channels": h.press.ChannelsHere(tenantCtx), "writes": writes}
-	// A sandbox visitor is not told how the site stands.
-	if !owner.Sandbox {
-		if points := h.press.Points(tenantCtx); points != nil {
-			body["points"] = points
-		}
-	}
 	h.answer(c, tenantCtx, err, body)
 }
 

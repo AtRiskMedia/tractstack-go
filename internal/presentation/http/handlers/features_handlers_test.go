@@ -98,6 +98,8 @@ func newFeaturesTestSite(t *testing.T, env map[string]any, brand map[string]any)
 	site.router.PUT("/config/brand", configHandlers.UpdateBrandConfig)
 	site.router.GET("/config/advanced", configHandlers.GetAdvancedConfig)
 	site.router.PUT("/config/advanced", configHandlers.UpdateAdvancedConfig)
+	site.router.GET("/config/host", configHandlers.GetHost)
+	site.router.POST("/config/buy", configHandlers.Buy)
 	site.router.GET("/google/oauth/callback", googleHandlers.HandleOAuthCallback)
 	return site
 }

@@ -39,10 +39,10 @@ SETUP_CODE=""
 # The two values a release holds. To try unreleased work on a staging server, a branch
 # may name itself here and a packed package; both go back to these before the merge.
 # The tractstack-go branch a site's backend is cloned from.
-GO_REPO_BRANCH="main"
+GO_REPO_BRANCH="saas"
 # A packed astro-tractstack (pnpm pack) to install the frontend from. Empty: the latest
 # release on npm. The installer copies the file into each site's folder.
-FRONTEND_PACKAGE_FILE=""
+FRONTEND_PACKAGE_FILE="/opt/t8k-test/astro-tractstack.tgz"
 
 # The Go version the build needs: the "go" line of go.mod. A test in pkg/config fails
 # when the two differ.

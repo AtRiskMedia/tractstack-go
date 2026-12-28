@@ -377,9 +377,10 @@ var (
 	// SandboxSecret is the secret key used to authorize access to sandbox features.
 	SandboxSecret string
 
-	// ProvisioningSecret is what the SaaS node sends in X-Provisioning-Secret when it calls
+	// ProvisioningSecret is what a host sends in X-Provisioning-Secret when it calls
 	// /setup/initialize. When set, every initialize needs it; when unset, a multi-tenant
-	// server initializes no tenant but "default".
+	// server initializes no tenant but "default". A site that a host set up sends it to that
+	// host in turn, at the address in the site's own TRACTSTACK_SAAS_ENDPOINT.
 	ProvisioningSecret string
 
 	// SetupCode is the one-time code the installer prints. When it is set and no

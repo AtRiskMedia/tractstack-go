@@ -33,10 +33,9 @@ type AdvancedConfigStatusResponse struct {
 	GeminiAPIKeySet  bool `json:"geminiAPIKeySet"`
 	// Spend is what each text service has cost this month.
 	Spend []services.LLMSpend `json:"spend"`
-	// Points is how a hosted site stands, when it writes with points and tractstack-saas
-	// answers. HostedPlan is there on every hosted site.
-	Points     *services.HostedState `json:"points,omitempty"`
-	HostedPlan string                `json:"hostedPlan,omitempty"`
+	// Hosted says a host set the site up, so its points are among the text services.
+	// How the site stands there is GET /config/host.
+	Hosted bool `json:"hosted,omitempty"`
 	// TextVendor is the service that writes designs and copy: "included", "claude", "aai",
 	// "openai", "gemini" or "".
 	TextVendor                 string               `json:"textVendor"`
@@ -85,9 +84,7 @@ type ConfigHandlers struct {
 	bunnyService  *services.BunnyService
 	llmService    *services.LLMService
 	// keys asks Resend and AssemblyAI whether they accept a key, before it is stored.
-	keys *services.VendorKeyChecker
-	// hosted asks how a hosted site stands, and keeps what changed.
-	hosted *services.HostedService
+	keys   *services.VendorKeyChecker
 	logger *logging.ChanneledLogger
 }
 
@@ -103,7 +100,6 @@ func NewConfigHandlers(
 		bunnyService:  bunnyService,
 		llmService:    llmService,
 		keys:          services.NewVendorKeyChecker(),
-		hosted:        services.NewHostedService(llmService, configService, nil, logger),
 		logger:        logger,
 	}
 }
@@ -149,7 +145,6 @@ type PublicBrandConfig struct {
 	Scheduling          PublicSchedulingConfig     `json:"SCHEDULING"`
 	HasAAI              bool                       `json:"HAS_AAI"`
 	HasLLM              bool                       `json:"HAS_LLM"`
-	SiteOffline         bool                       `json:"SITE_OFFLINE,omitempty"`
 	StagingMode         bool                       `json:"STAGING_MODE,omitempty"`
 	HasBunny            bool                       `json:"HAS_BUNNY"`
 	HasResend           bool                       `json:"HAS_RESEND"`
@@ -173,10 +168,8 @@ func fullBrandConfig(tenantCtx *tenant.Context) types.BrandConfig {
 	brandConfig := *tenantCtx.Config.BrandConfig
 	brandConfig.HasAAI = tenant.ModuleConnected(tenantCtx.Config, tenant.ModuleAAI)
 	_, brandConfig.HasLLM = tenant.TextVendor(tenantCtx.Config)
-	brandConfig.HostedPlan, brandConfig.HostedEndsOn, brandConfig.SiteOffline = "", "", false
-	if tenant.ModuleConnected(tenantCtx.Config, tenant.ModuleIncluded) {
-		brandConfig.HostedPlan, brandConfig.HostedEndsOn, brandConfig.SiteOffline = tenantCtx.Config.HostedPlan, tenantCtx.Config.HostedEndsOn, tenantCtx.Config.HostedOffline
-	}
+	// From the site's settings alone: no page waits for a host to answer.
+	brandConfig.HasHost = tenant.ModuleConnected(tenantCtx.Config, tenant.ModuleIncluded)
 	brandConfig.StagingMode = tenantCtx.Config.StagingMode
 	brandConfig.HasShopify = tenant.ModuleConnected(tenantCtx.Config, tenant.ModuleShopify)
 	brandConfig.HasBunny = tenant.ModuleConnected(tenantCtx.Config, tenant.ModuleBunny)
@@ -228,7 +221,6 @@ func publicBrandConfig(full types.BrandConfig) PublicBrandConfig {
 		},
 		HasAAI:              full.HasAAI,
 		HasLLM:              full.HasLLM,
-		SiteOffline:         full.SiteOffline,
 		StagingMode:         full.StagingMode,
 		HasBunny:            full.HasBunny,
 		HasResend:           full.HasResend,
@@ -442,14 +434,7 @@ func (h *ConfigHandlers) GetAdvancedConfig(c *gin.Context) {
 	} else {
 		status.Spend = spend
 	}
-	if tenant.ModuleConnected(tenantCtx.Config, tenant.ModuleIncluded) {
-		status.HostedPlan = tenantCtx.Config.HostedPlan
-		if points, err := h.hosted.Ask(tenantCtx); err != nil {
-			h.logger.System().Warn("The points of a site could not be asked for", "error", err, "tenantId", tenantCtx.TenantID)
-		} else {
-			status.Points, status.HostedPlan = points, points.Plan
-		}
-	}
+	status.Hosted = tenant.ModuleConnected(tenantCtx.Config, tenant.ModuleIncluded)
 	status.HasGoogleSync = tenant.ModuleConnected(tenantCtx.Config, tenant.ModuleCalendar)
 	status.HasResend = tenant.ModuleConnected(tenantCtx.Config, tenant.ModuleResend)
 	status.HasYouTube = tenant.ModuleConnected(tenantCtx.Config, tenant.ModuleYouTube)
@@ -473,8 +458,32 @@ var (
 	shopifyAdminSlugPattern   = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
 )
 
+// GetHost handles GET /api/v1/config/host: how a hosted site stands, asked of its host at
+// this moment and passed on as the host says it. Nothing of it is kept.
+func (h *ConfigHandlers) GetHost(c *gin.Context) {
+	tenantCtx, exists := middleware.GetTenantContext(c)
+	if !exists {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "tenant context not found"})
+		return
+	}
+	if !tenant.ModuleConnected(tenantCtx.Config, tenant.ModuleIncluded) {
+		c.JSON(http.StatusNotFound, gin.H{"error": "This site has no host."})
+		return
+	}
+	state, err := h.llmService.Hosted(tenantCtx)
+	if err != nil {
+		h.logger.System().Warn("A site's host did not say how the site stands", "error", err, "tenantId", tenantCtx.TenantID)
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "Your host does not answer just now."})
+		return
+	}
+	c.JSON(http.StatusOK, state)
+}
+
+// offerID is what a host may call a thing a site can buy. The host decides which there are.
+var offerID = regexp.MustCompile(`^[a-z0-9-]{1,32}$`)
+
 // Buy handles POST /api/v1/config/buy: the main admin of a hosted site is given the address
-// to pay at, for Starter, for points, or for the card and the invoices.
+// to pay at for one of the offers its host made.
 func (h *ConfigHandlers) Buy(c *gin.Context) {
 	tenantCtx, exists := middleware.GetTenantContext(c)
 	if !exists {
@@ -488,18 +497,18 @@ func (h *ConfigHandlers) Buy(c *gin.Context) {
 	var request struct {
 		What string `json:"what"`
 	}
-	if err := c.ShouldBindJSON(&request); err != nil || !slices.Contains([]string{"starter", "points", "card"}, request.What) {
+	if err := c.ShouldBindJSON(&request); err != nil || !offerID.MatchString(request.What) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request body"})
 		return
 	}
 	if !tenant.ModuleConnected(tenantCtx.Config, tenant.ModuleIncluded) {
-		c.JSON(http.StatusNotFound, gin.H{"error": "This site has no plan with us."})
+		c.JSON(http.StatusNotFound, gin.H{"error": "This site has no host."})
 		return
 	}
 	url, err := h.llmService.Buy(tenantCtx, request.What)
 	if err != nil {
 		h.logger.System().Error("No address to pay at", "error", err, "tenantId", tenantCtx.TenantID, "what", request.What)
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "We can't open the payment page just now. Try again in a few minutes."})
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "The payment page does not open just now. Try again in a few minutes."})
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"url": url})

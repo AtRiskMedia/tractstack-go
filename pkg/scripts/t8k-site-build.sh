@@ -25,7 +25,7 @@ set -euo pipefail
 # A build moves the site to npm's latest astro-tractstack. false only while unreleased
 # work is tried on a staging server from a packed file, and true again before the merge:
 # a test in pkg/config fails on main while it is false.
-UPDATE_FRONTEND_PACKAGE=true
+UPDATE_FRONTEND_PACKAGE=false
 
 # The site's own package store, beside the frontend folder.
 STORE_DIR="${T8K_STORE_DIR:-../pnpm-store}"

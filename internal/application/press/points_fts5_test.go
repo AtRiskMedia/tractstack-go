@@ -17,21 +17,23 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 )
 
-// hostedTest is a press test on a hosted site: a stand-in for tractstack-saas counts.
+// hostedTest is a press test on a hosted site: a stand-in for its host counts, and says
+// how many points a draft needs to begin.
 type hostedTest struct {
 	*pressTest
 	left   int
+	need   int
 	away   bool
 	drafts map[bool]int
 }
 
 func newHostedTest(t *testing.T) *hostedTest {
-	h := &hostedTest{pressTest: newPressTest(t), left: 1250, drafts: map[bool]int{}}
+	h := &hostedTest{pressTest: newPressTest(t), left: 1250, need: 500, drafts: map[bool]int{}}
 	secret := config.ProvisioningSecret
 	config.ProvisioningSecret = "secret"
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h.mu.Lock()
-		left, away := h.left, h.away
+		left, away, toBegin := h.left, h.away, h.need
 		if r.URL.Path != "/ai/state" {
 			h.drafts[r.Header.Get("X-Draft") == "1"]++
 		}
@@ -42,7 +44,7 @@ func newHostedTest(t *testing.T) *hostedTest {
 			w.WriteHeader(529)
 			_, _ = fmt.Fprint(w, `{"type":"error","error":{"type":"overloaded_error","message":"no"}}`)
 		case r.URL.Path == "/ai/state":
-			_ = json.NewEncoder(w).Encode(map[string]any{"status": "live", "plan": "free", "left": left, "pointsAWeek": 1250, "newOn": "2026-12-28T05:00:00Z"})
+			_ = json.NewEncoder(w).Encode(map[string]any{"plan": "Free", "left": left, "pointsAWeek": 1250, "newOn": "2026-12-28T05:00:00Z", "toBegin": toBegin, "notice": "", "contact": "host@example.com", "offers": []any{}})
 		case left <= 0:
 			w.WriteHeader(402)
 			_, _ = fmt.Fprint(w, `{"type":"error","error":{"type":"billing_error","message":"no"}}`)
@@ -51,8 +53,7 @@ func newHostedTest(t *testing.T) *hostedTest {
 		}
 	}))
 	t.Cleanup(func() { server.Close(); config.ProvisioningSecret = secret })
-	h.tenant.Config.ClaudeAPIKey, h.tenant.Config.HostedPlan = "", "free"
-	h.llm.PointAtHost(server.URL)
+	h.tenant.Config.ClaudeAPIKey, h.tenant.Config.SaaSEndpoint = "", server.URL
 	return h
 }
 
@@ -67,7 +68,7 @@ func TestPointsToBegin(t *testing.T) {
 	source := Source{Kind: "website", Address: "http://bikes.example"}
 	h.set(499, false)
 	var limit *LimitError
-	if _, err := h.Begin(h.tenant, staff, source, nil); !errors.As(err, &limit) || limit.Which != "points" || limit.Left != 499 || limit.Resets.IsZero() {
+	if _, err := h.Begin(h.tenant, staff, source, nil); !errors.As(err, &limit) || limit.Which != "points" || limit.Left != 499 || limit.Need != 500 || limit.Resets.IsZero() {
 		t.Errorf("499 points: %v", err)
 	}
 	h.set(500, true)
@@ -128,7 +129,27 @@ func TestPointsOnlyWhenTheyWrite(t *testing.T) {
 	if h.Points(h.tenant) != nil {
 		t.Error("points on a site that writes with its own key")
 	}
-	if raw, _ := json.Marshal(services.HostedState{Status: "live"}); strings.Contains(string(raw), "newOn") {
+	if raw, _ := json.Marshal(services.HostedState{Plan: "Free"}); strings.Contains(string(raw), "newOn") {
 		t.Errorf("a date that is not there: %s", raw)
+	}
+}
+
+// How many points a draft needs to begin is the host's to say: this server has no number
+// of its own.
+func TestTheHostSaysHowManyPointsADraftNeeds(t *testing.T) {
+	h := newHostedTest(t)
+	source := Source{Kind: "website", Address: "http://bikes.example"}
+	h.mu.Lock()
+	h.left, h.need = 700, 800
+	h.mu.Unlock()
+	var limit *LimitError
+	if _, err := h.Begin(h.tenant, staff, source, nil); !errors.As(err, &limit) || limit.Which != "points" || limit.Left != 700 || limit.Need != 800 {
+		t.Errorf("700 points where 800 are needed: %v", err)
+	}
+	h.mu.Lock()
+	h.left, h.need = 30, 20
+	h.mu.Unlock()
+	if _, err := h.Begin(h.tenant, staff, source, nil); err != nil {
+		t.Errorf("30 points where 20 are needed: %v", err)
 	}
 }

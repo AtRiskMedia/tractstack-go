@@ -157,9 +157,6 @@ type DomainsState struct {
 	// tenant's domain is another, its first address is a redirect domain that stays.
 	Tenant       string `json:"tenant,omitempty"`
 	FirstAddress string `json:"firstAddress,omitempty"`
-	// NeedsStarter: the site is on the free plan, which comes with no domain of its own.
-	// All it may do is go back to its first address.
-	NeedsStarter bool `json:"needsStarter,omitempty"`
 	// WantedDomain is the domain the customer named when they ordered, while it is not
 	// yet the domain. WantedState is "asked" when it is no name of the site yet, and
 	// "added" when it is a redirect domain, ready to be made the domain.
@@ -260,16 +257,6 @@ func (s *DomainsService) owner(tenantID string) (domainsOwner, error) {
 		}
 	}
 	return o, nil
-}
-
-// FirstAddress is where a tenant of a multi-tenant install began, or "" for the site
-// itself, which has none.
-func (s *DomainsService) FirstAddress(tenantID string) string {
-	o, err := s.owner(tenantID)
-	if err != nil {
-		return ""
-	}
-	return o.First
 }
 
 // namesFault is why a list of redirect domains cannot be the owner's, or "". A tenant's

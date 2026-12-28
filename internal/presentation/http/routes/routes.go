@@ -144,7 +144,7 @@ func registerTenantRoutes(
 		container.ExtendRebuildService,
 		container.Logger,
 	)
-	domainsHandlers := handlers.NewDomainsHandlers(container.DomainsService, container.HostedService, container.Logger)
+	domainsHandlers := handlers.NewDomainsHandlers(container.DomainsService, container.Logger)
 	extendCustomCSSHandlers := handlers.NewExtendCustomCSSHandlers(
 		container.ExtendCustomCSSService,
 		container.Logger,
@@ -294,6 +294,7 @@ func registerTenantRoutes(
 		configGroup.GET("/brand/full", configHandlers.GetFullBrandConfig)
 		configGroup.GET("/advanced", configHandlers.GetAdvancedConfig)
 		configGroup.PUT("/advanced", authHandlers.AdminOnlyMiddleware(), configHandlers.UpdateAdvancedConfig)
+		configGroup.GET("/host", authHandlers.AdminOnlyMiddleware(), configHandlers.GetHost)
 		configGroup.POST("/buy", authHandlers.AdminOnlyMiddleware(), configHandlers.Buy)
 		configGroup.GET("/export", authHandlers.AdminOnlyMiddleware(), configHandlers.ExportContent)
 		configGroup.GET("/features", configHandlers.GetFeatures)

@@ -4,7 +4,6 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -14,7 +13,6 @@ import (
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/observability/logging"
 	"github.com/AtRiskMedia/tractstack-go/internal/infrastructure/tenant"
 	"github.com/AtRiskMedia/tractstack-go/internal/presentation/http/middleware"
-	"github.com/AtRiskMedia/tractstack-go/pkg/config"
 	"github.com/gin-gonic/gin"
 )
 
@@ -30,8 +28,9 @@ type SetupRequest struct {
 	Domain            string `json:"domain"`
 	AAIAPIKey         string `json:"aaiApiKey"`
 	ClaudeAPIKey      string `json:"claudeApiKey"`
-	// HostedPlan is taken only from tractstack-saas, which proves itself with the secret.
-	HostedPlan string `json:"hostedPlan"`
+	// SaaSEndpoint is where the site's host answers it. It is taken only from a host,
+	// which proves itself with the secret, and it is what makes the site a hosted one.
+	SaaSEndpoint string `json:"saasEndpoint"`
 	// WantedDomain is the domain the customer named when they ordered, if any. The site
 	// is not set up under it: it is kept as a note and offered to the admin afterwards.
 	WantedDomain string `json:"wantedDomain"`
@@ -104,7 +103,7 @@ func (h *MultiTenantHandlers) HandleSetupInitialize(c *gin.Context) {
 		HydrationToken:    req.HydrationToken,
 		AAIAPIKey:         req.AAIAPIKey,
 		ClaudeAPIKey:      req.ClaudeAPIKey,
-		HostedPlan:        req.HostedPlan,
+		SaaSEndpoint:      req.SaaSEndpoint,
 		SetupCode:         req.SetupCode,
 		WantedDomain:      req.WantedDomain,
 	}, c.GetHeader("X-Provisioning-Secret"))
@@ -162,19 +161,15 @@ func (h *MultiTenantHandlers) getTenantManager() *tenant.Manager {
 	return h.service.GetTenantManager()
 }
 
-// suitcaseAgentBase is the SaaS node's local agent, which serves suitcases by token;
-// tests point it at an httptest server.
-var suitcaseAgentBase = "http://127.0.0.1:8081"
-
-// suitcaseClient fetches from the local agent; the timeout ends a hung agent's request.
+// suitcaseClient fetches from the site's host; the timeout ends a hung host's request.
 var suitcaseClient = &http.Client{Timeout: 60 * time.Second}
 
 // suitcaseOnce lets one request at a time take a suitcase in, however many tabs ask.
 var suitcaseOnce sync.Mutex
 
 // HandleFetchSuitcase takes in the draft a hosted site was ordered with: it is fetched
-// from the node's agent once, checked like any other, and kept as the main admin's build.
-// Then the agent is told to delete its copy and the site forgets the token.
+// from the site's host once, checked like any other, and kept as the main admin's build.
+// Then the host is told to delete its copy and the site forgets the token.
 func (h *MultiTenantHandlers) HandleFetchSuitcase(c *gin.Context) {
 	tenantCtx, exists := middleware.GetTenantContext(c)
 	if !exists {
@@ -189,21 +184,25 @@ func (h *MultiTenantHandlers) HandleFetchSuitcase(c *gin.Context) {
 	suitcaseOnce.Lock()
 	defer suitcaseOnce.Unlock()
 	tenantID, token := tenantCtx.TenantID, tenantCtx.CurrentConfig().HydrationToken
-	// A token stored before initialize checked its form is never sent to the agent.
+	// A token stored before initialize checked its form is never sent to the host.
 	if token == "" || !services.ValidHydrationToken(token) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "No draft is waiting"})
 		return
 	}
-	resp, err := askSuitcaseAgent(http.MethodGet, token)
+	resp, err := services.AskHostForSuitcase(suitcaseClient, tenantCtx, http.MethodGet, token)
+	if errors.Is(err, services.ErrNoHost) {
+		c.JSON(http.StatusNotFound, gin.H{"error": "No draft is waiting"})
+		return
+	}
 	if err != nil {
-		h.logger.System().Error("Failed to fetch the suitcase from the agent", "error", err, "tenantId", tenantID)
+		h.logger.System().Error("Failed to fetch the suitcase from the host", "error", err, "tenantId", tenantID)
 		c.JSON(http.StatusBadGateway, gin.H{"error": "The draft could not be fetched. Reload the page to try again."})
 		return
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, press.MaxSuitcaseIn+1))
 	_ = resp.Body.Close()
 	if err != nil || resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNotFound {
-		h.logger.System().Error("The agent did not give the suitcase", "error", err, "status", resp.StatusCode, "tenantId", tenantID)
+		h.logger.System().Error("The host did not give the suitcase", "error", err, "status", resp.StatusCode, "tenantId", tenantID)
 		c.JSON(http.StatusBadGateway, gin.H{"error": "The draft could not be fetched. Reload the page to try again."})
 		return
 	}
@@ -216,9 +215,9 @@ func (h *MultiTenantHandlers) HandleFetchSuitcase(c *gin.Context) {
 			return
 		}
 	}
-	// The draft is on the site now. A copy left at the node is only a waste of its disk.
-	if gone, err := askSuitcaseAgent(http.MethodDelete, token); err != nil {
-		h.logger.System().Warn("The agent was not told to delete the suitcase", "error", err, "tenantId", tenantID)
+	// The draft is on the site now. A copy left at the host is only a waste of its disk.
+	if gone, err := services.AskHostForSuitcase(suitcaseClient, tenantCtx, http.MethodDelete, token); err != nil {
+		h.logger.System().Warn("The host was not told to delete the suitcase", "error", err, "tenantId", tenantID)
 	} else {
 		_ = gone.Body.Close()
 	}
@@ -230,17 +229,4 @@ func (h *MultiTenantHandlers) HandleFetchSuitcase(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"id": id})
-}
-
-// askSuitcaseAgent asks the node's agent, which answers only a caller that proves itself
-// with the provisioning secret: anything on the host can reach it.
-func askSuitcaseAgent(method, token string) (*http.Response, error) {
-	request, err := http.NewRequest(method, suitcaseAgentBase+"/api/local/suitcase/"+url.PathEscape(token), nil)
-	if err != nil {
-		return nil, err
-	}
-	if config.ProvisioningSecret != "" {
-		request.Header.Set("X-Provisioning-Secret", config.ProvisioningSecret)
-	}
-	return suitcaseClient.Do(request)
 }
