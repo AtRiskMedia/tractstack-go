@@ -138,6 +138,8 @@ type AdvancedConfigUpdateRequest struct {
 	GoogleCalendarID        string `json:"GOOGLE_CALENDAR_ID,omitempty"`
 	BunnyAPIKey             string `json:"BUNNY_API_KEY,omitempty"`
 	BunnyLibraryID          string `json:"BUNNY_LIBRARY_ID,omitempty"`
+	// StagingMode asks search engines not to list the site. Any admin may change it.
+	StagingMode *bool `json:"STAGING_MODE,omitempty"`
 }
 
 // ErrTextService is a choice of a service that has no key here.
@@ -326,6 +328,9 @@ func (c *ConfigService) ProcessAdvancedConfigUpdate(
 	if request.BunnyLibraryID != "" {
 		cfg.BunnyLibraryID = request.BunnyLibraryID
 	}
+	if request.StagingMode != nil {
+		cfg.StagingMode = *request.StagingMode
+	}
 	return nil
 }
 
@@ -434,6 +439,7 @@ func (c *ConfigService) saveAdvancedConfig(cfg *tenant.Config) error {
 		"HOSTED_PLAN":                         cfg.HostedPlan,
 		"HOSTED_ENDS_ON":                      cfg.HostedEndsOn,
 		"HOSTED_OFFLINE":                      cfg.HostedOffline,
+		"STAGING_MODE":                        cfg.StagingMode,
 		"YOUTUBE_API_KEY":                     cfg.YouTubeAPIKey,
 		"AAI_WEBHOOK_SECRET":                  cfg.AAIWebhookSecret,
 		"JWT_SECRET":                          cfg.JWTSecret,

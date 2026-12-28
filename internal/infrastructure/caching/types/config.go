@@ -223,6 +223,7 @@ type BrandConfig struct {
 	SiteOffline         bool                 `json:"SITE_OFFLINE,omitempty"`
 	HostedPlan          string               `json:"HOSTED_PLAN,omitempty"`
 	HostedEndsOn        string               `json:"HOSTED_ENDS_ON,omitempty"`
+	StagingMode         bool                 `json:"STAGING_MODE,omitempty"`
 	HasShopify          bool                 `json:"HAS_SHOPIFY"`
 	HasBunny            bool                 `json:"HAS_BUNNY"`
 	HasYouTube          bool                 `json:"HAS_YOUTUBE"`

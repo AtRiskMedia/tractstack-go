@@ -68,6 +68,7 @@ type AdvancedConfigStatusResponse struct {
 	YouTubeWebSubStatus        string               `json:"youtubeWebSubStatus"`
 	YouTubeWebSubExpiresAt     string               `json:"youtubeWebSubExpiresAt"`
 	YouTubeWebSubLastNotice    string               `json:"youtubeWebSubLastNotificationAt"`
+	StagingMode                bool                 `json:"stagingMode"`
 }
 
 // YouTubeChannelStatus is the connected channel as StoryKeep shows it. Its fields are
@@ -149,6 +150,7 @@ type PublicBrandConfig struct {
 	HasAAI              bool                       `json:"HAS_AAI"`
 	HasLLM              bool                       `json:"HAS_LLM"`
 	SiteOffline         bool                       `json:"SITE_OFFLINE,omitempty"`
+	StagingMode         bool                       `json:"STAGING_MODE,omitempty"`
 	HasBunny            bool                       `json:"HAS_BUNNY"`
 	HasResend           bool                       `json:"HAS_RESEND"`
 	HasYouTubeChannel   bool                       `json:"HAS_YOUTUBE_CHANNEL"`
@@ -175,6 +177,7 @@ func fullBrandConfig(tenantCtx *tenant.Context) types.BrandConfig {
 	if tenant.ModuleConnected(tenantCtx.Config, tenant.ModuleIncluded) {
 		brandConfig.HostedPlan, brandConfig.HostedEndsOn, brandConfig.SiteOffline = tenantCtx.Config.HostedPlan, tenantCtx.Config.HostedEndsOn, tenantCtx.Config.HostedOffline
 	}
+	brandConfig.StagingMode = tenantCtx.Config.StagingMode
 	brandConfig.HasShopify = tenant.ModuleConnected(tenantCtx.Config, tenant.ModuleShopify)
 	brandConfig.HasBunny = tenant.ModuleConnected(tenantCtx.Config, tenant.ModuleBunny)
 	brandConfig.HasYouTube = tenant.ModuleConnected(tenantCtx.Config, tenant.ModuleYouTube)
@@ -226,6 +229,7 @@ func publicBrandConfig(full types.BrandConfig) PublicBrandConfig {
 		HasAAI:              full.HasAAI,
 		HasLLM:              full.HasLLM,
 		SiteOffline:         full.SiteOffline,
+		StagingMode:         full.StagingMode,
 		HasBunny:            full.HasBunny,
 		HasResend:           full.HasResend,
 		HasYouTubeChannel:   full.HasYouTubeChannel,
@@ -456,6 +460,7 @@ func (h *ConfigHandlers) GetAdvancedConfig(c *gin.Context) {
 	status.YouTubeWebSubStatus = services.YouTubeWebSubStatus(tenantCtx.Config, time.Now())
 	status.YouTubeWebSubExpiresAt = tenantCtx.Config.YouTubeWebSubExpiresAt
 	status.YouTubeWebSubLastNotice = tenantCtx.Config.YouTubeWebSubLastNotice
+	status.StagingMode = tenantCtx.Config.StagingMode
 
 	h.logger.System().Info("Get advanced config request completed", "duration", time.Since(start))
 	h.logger.Perf().Info("Performance for GetAdvancedConfig request", "duration", time.Since(start), "tenantId", tenantCtx.TenantID, "success", true)

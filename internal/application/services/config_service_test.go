@@ -275,3 +275,33 @@ func TestCompleteSetupRefusesInactiveFallback(t *testing.T) {
 		t.Fatalf("env.json was written for a tenant that is not set up: %v", err)
 	}
 }
+
+// One tenant's staging mode is not another's.
+func TestStagingModeIsPerTenant(t *testing.T) {
+	previous := pkgconfig.BackendPath
+	pkgconfig.BackendPath = t.TempDir()
+	t.Cleanup(func() { pkgconfig.BackendPath = previous })
+	svc := NewConfigService(testsupport.QuietLogger(t))
+	load := func(id string) *tenant.Config {
+		t.Helper()
+		cfg, err := tenant.LoadTenantConfig(id, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cfg
+	}
+	for _, id := range []string{"one", "two"} {
+		if err := svc.saveAdvancedConfig(&tenant.Config{TenantID: id, JWTSecret: "s"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	on := true
+	if _, err := svc.UpdateAdvanced(&tenant.Context{TenantID: "one", Config: load("one")}, func(cfg *tenant.Config) error {
+		return svc.ProcessAdvancedConfigUpdate(&AdvancedConfigUpdateRequest{StagingMode: &on}, cfg)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !load("one").StagingMode || load("two").StagingMode {
+		t.Fatalf("one %t, two %t; want on, off", load("one").StagingMode, load("two").StagingMode)
+	}
+}

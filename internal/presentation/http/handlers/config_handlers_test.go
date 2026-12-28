@@ -261,3 +261,70 @@ func TestUpdateAdvancedConfigRejectsBadShopifySlug(t *testing.T) {
 		t.Fatalf("stored slug %q, want my-shop2", got)
 	}
 }
+
+// Any admin turns staging mode on and off; env.json and every answer agree each time.
+func TestStagingModeSwitch(t *testing.T) {
+	site := newFeaturesTestSite(t, devLikeEnv(), devLikeBrand())
+	site.principal = nonMainAdmin
+	get := func(path string) map[string]any {
+		t.Helper()
+		var body map[string]any
+		if err := json.Unmarshal(site.do(http.MethodGet, path, "").Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		return body
+	}
+	check := func(when string, on bool) {
+		t.Helper()
+		stored, _ := site.readJSON("env.json")["STAGING_MODE"].(bool)
+		if stored != on {
+			t.Errorf("%s: env.json says %t, want %t", when, stored, on)
+		}
+		for _, path := range []string{"/config/brand", "/config/brand/full"} {
+			value, named := get(path)["STAGING_MODE"]
+			if named != on || (on && value != true) {
+				t.Errorf("%s: %s has STAGING_MODE %v (named %t), want %t", when, path, value, named, on)
+			}
+		}
+		if got := get("/config/advanced")["data"].(map[string]any)["stagingMode"]; got != on {
+			t.Errorf("%s: /config/advanced says %v, want %t", when, got, on)
+		}
+		if _, named := site.readJSON("brand.json")["STAGING_MODE"]; named {
+			t.Errorf("%s: brand.json has STAGING_MODE", when)
+		}
+	}
+
+	check("never set", false)
+	if code := site.putAdvanced(map[string]any{"STAGING_MODE": true}); code != http.StatusOK {
+		t.Fatalf("turning it on = %d", code)
+	}
+	check("turned on", true)
+	if code := site.putAdvanced(map[string]any{"SHOPIFY_API_VERSION": "2026-01"}); code != http.StatusOK {
+		t.Fatalf("saving another field = %d", code)
+	}
+	check("another field saved", true)
+	if code := site.do(http.MethodPut, "/config/brand", `{"SLOGAN":"Hello","STAGING_MODE":false}`).Code; code != http.StatusOK {
+		t.Fatalf("saving the brand = %d", code)
+	}
+	check("brand saved", true)
+	if code := site.putAdvanced(map[string]any{"STAGING_MODE": false}); code != http.StatusOK {
+		t.Fatalf("turning it off = %d", code)
+	}
+	check("turned off", false)
+	if code := site.do(http.MethodPut, "/config/brand", `{"SLOGAN":"Hi","STAGING_MODE":true}`).Code; code != http.StatusOK {
+		t.Fatalf("saving the brand = %d", code)
+	}
+	check("turned on through the brand", false)
+}
+
+// A value typed into brand.json counts for nothing.
+func TestStagingModeIgnoresBrandFile(t *testing.T) {
+	brand := devLikeBrand()
+	brand["STAGING_MODE"] = true
+	site := newFeaturesTestSite(t, devLikeEnv(), brand)
+	for _, path := range []string{"/config/brand", "/config/brand/full"} {
+		if bytes.Contains(site.do(http.MethodGet, path, "").Body.Bytes(), []byte("STAGING_MODE")) {
+			t.Errorf("%s took STAGING_MODE from brand.json", path)
+		}
+	}
+}
